@@ -72,6 +72,20 @@ impl AppState {
             )
     }
 
+    /// Purely in-memory check for whether an external CLI tab has any queued,
+    /// draining, or Stage-2-pending inbox work.
+    pub(crate) fn external_tab_has_pending_inbox_work(&self, terminal_id: &str) -> bool {
+        self.external_queued_inbox_count(terminal_id) > 0
+            || self
+                .plan_board_ui
+                .external_pending_submits
+                .contains_key(terminal_id)
+            || self
+                .plan_board_ui
+                .external_drain_in_flight
+                .contains(terminal_id)
+    }
+
     /// Purely in-memory check for whether an external CLI tab has deliverable
     /// inbox work that should defer settle notifications. Held-back messages
     /// waiting on `user_input_dirty` do not stall parent notifications.
@@ -82,15 +96,7 @@ impl AppState {
         if !tab_can_receive_inbox(tab) || tab.user_input_dirty {
             return false;
         }
-        self.external_queued_inbox_count(terminal_id) > 0
-            || self
-                .plan_board_ui
-                .external_pending_submits
-                .contains_key(terminal_id)
-            || self
-                .plan_board_ui
-                .external_drain_in_flight
-                .contains(terminal_id)
+        self.external_tab_has_pending_inbox_work(terminal_id)
     }
 
     pub(crate) fn note_external_inbox_enqueued(&mut self, terminal_id: &str, added: usize) {
@@ -159,6 +165,10 @@ impl AppState {
         };
         let tab = &self.terminals.tabs[tab_idx];
         if !matches!(tab.kind, TerminalTabKind::ExternalCli { .. }) || !tab_can_receive_inbox(tab) {
+            return ExternalGateStatus::Blocked;
+        }
+        #[cfg(not(test))]
+        if tab.pty.is_none() {
             return ExternalGateStatus::Blocked;
         }
         if self
@@ -303,11 +313,19 @@ impl AppState {
                 continue;
             }
             let is_active_tab = self.terminals.active == Some(idx);
+            let activity_still_idle = self.terminals.activity.activity_for(&tid).is_some_and(|a| {
+                a.status == ActivityStatus::Idle
+                    && !a.run_active
+                    && a.pending_intervention_id.is_none()
+            });
             let user_typed_since_paste = tab
                 .last_user_input_at
-                .is_some_and(|ts| ts > pending.pasted_at)
+                .is_some_and(|ts| ts >= pending.pasted_at)
                 || (is_active_tab && self.terminals.has_active_ime_session());
-            if user_typed_since_paste {
+            if !activity_still_idle
+                || !tab.emulator.bracketed_paste_enabled()
+                || user_typed_since_paste
+            {
                 self.plan_board_ui.external_pending_submits.remove(&tid);
                 changed = true;
                 continue;
@@ -374,12 +392,9 @@ impl AppState {
             };
             let claimer = format!("ext-{tid}");
             if let Some(wake) = self.bg_wake.clone() {
-                self.plan_board_ui
-                    .external_drain_in_flight
-                    .insert(tid.clone());
                 let drain_tx = self.plan_board_ui.bg_external_drain_tx.clone();
                 let tid_bg = tid.clone();
-                let _ = std::thread::Builder::new()
+                let spawn_res = std::thread::Builder::new()
                     .name("selt-ext-inbox-drain".into())
                     .spawn(move || {
                         let messages = drain_session_inbox(&events_dir, &tid_bg, &claimer);
@@ -392,6 +407,9 @@ impl AppState {
                         });
                         wake();
                     });
+                if spawn_res.is_ok() {
+                    self.plan_board_ui.external_drain_in_flight.insert(tid);
+                }
             } else {
                 let messages = drain_session_inbox(&events_dir, &tid, &claimer);
                 let remaining_on_disk = count_unread_session_inbox(&events_dir, &tid);
@@ -511,7 +529,19 @@ impl AppState {
         for tab in &self.terminals.tabs {
             if !matches!(tab.kind, TerminalTabKind::ExternalCli { .. })
                 || self.external_queued_inbox_count(&tab.id) == 0
+                || self
+                    .plan_board_ui
+                    .external_drain_in_flight
+                    .contains(&tab.id)
             {
+                continue;
+            }
+            let has_retained = self
+                .plan_board_ui
+                .external_pending_delivery
+                .get(&tab.id)
+                .is_some_and(|m| !m.is_empty());
+            if !has_retained && self.terminals.events_dir().is_none() {
                 continue;
             }
             match self.external_inbox_gate_status(&tab.id, now) {
@@ -529,6 +559,11 @@ impl AppState {
             tab.last_user_input_at = None;
         }
         self.poll_external_inbox_delivery();
+        if self.next_external_inbox_wake_delay().is_some()
+            && let Some(wake) = &self.bg_wake
+        {
+            wake();
+        }
     }
 }
 
@@ -1421,6 +1456,359 @@ mod tests {
                 .external_pending_submits
                 .contains_key(&ext_tid)
         );
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn stage2_aborts_on_intervention_working_lost_bracketed_paste_and_session_end() {
+        let data_dir = temp_dir("stage2-abort-data");
+        let proj_dir = temp_dir("stage2-abort-proj");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.open_project_dir(&proj_dir).unwrap();
+        let events_dir = state.terminals.events_dir().unwrap().clone();
+
+        let (ext_tid, ext_gen) = seed_ext_tab(&mut state, "Claude", "claude", true, Some("c-1"));
+        state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == ext_tid)
+            .unwrap()
+            .emulator
+            .feed_bytes(b"\x1b[?2004h");
+
+        let queue_and_stage1 = |state: &mut AppState, now: Instant, body: &str| {
+            apply_external_hook_message(
+                state,
+                &hook_msg(
+                    &ext_tid,
+                    ext_gen,
+                    ExternalCli::Claude,
+                    r#"{"hook_event_name":"Stop"}"#,
+                ),
+            );
+            state
+                .terminals
+                .activity
+                .set_idle_since(&ext_tid, Some(now - Duration::from_secs(1)));
+            let msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, body);
+            append_session_inbox_message(&events_dir, &ext_tid, &msg).unwrap();
+            state.note_external_inbox_enqueued(&ext_tid, 1);
+            assert!(state.poll_external_inbox_delivery_at(now));
+            assert!(
+                state
+                    .plan_board_ui
+                    .external_pending_submits
+                    .contains_key(&ext_tid)
+            );
+        };
+
+        let t0 = Instant::now();
+        // 1. PermissionRequest arrives during the 100ms window -> Stage 2 aborts.
+        queue_and_stage1(&mut state, t0, "m1");
+        let writes_before = state.plan_board_ui.test_external_pty_writes.len();
+        apply_external_hook_message(
+            &mut state,
+            &hook_msg(
+                &ext_tid,
+                ext_gen,
+                ExternalCli::Claude,
+                r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"#,
+            ),
+        );
+        state.poll_external_inbox_delivery_at(t0 + Duration::from_millis(120));
+        assert_eq!(
+            state.plan_board_ui.test_external_pty_writes.len(),
+            writes_before
+        );
+        assert!(
+            !state
+                .plan_board_ui
+                .external_pending_submits
+                .contains_key(&ext_tid)
+        );
+
+        // 2. UserPromptSubmit arrives during the 100ms window -> Stage 2 aborts.
+        let t1 = t0 + Duration::from_secs(5);
+        queue_and_stage1(&mut state, t1, "m2");
+        let writes_before = state.plan_board_ui.test_external_pty_writes.len();
+        apply_external_hook_message(
+            &mut state,
+            &hook_msg(
+                &ext_tid,
+                ext_gen,
+                ExternalCli::Claude,
+                r#"{"hook_event_name":"UserPromptSubmit"}"#,
+            ),
+        );
+        state.poll_external_inbox_delivery_at(t1 + Duration::from_millis(120));
+        assert_eq!(
+            state.plan_board_ui.test_external_pty_writes.len(),
+            writes_before
+        );
+        assert!(
+            !state
+                .plan_board_ui
+                .external_pending_submits
+                .contains_key(&ext_tid)
+        );
+
+        // 3. BRACKETED_PASTE disabled during the 100ms window -> Stage 2 aborts.
+        let t2 = t1 + Duration::from_secs(5);
+        queue_and_stage1(&mut state, t2, "m3");
+        let writes_before = state.plan_board_ui.test_external_pty_writes.len();
+        state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == ext_tid)
+            .unwrap()
+            .emulator
+            .feed_bytes(b"\x1b[?2004l");
+        state.poll_external_inbox_delivery_at(t2 + Duration::from_millis(120));
+        assert_eq!(
+            state.plan_board_ui.test_external_pty_writes.len(),
+            writes_before
+        );
+        assert!(
+            !state
+                .plan_board_ui
+                .external_pending_submits
+                .contains_key(&ext_tid)
+        );
+
+        // 4. SessionEnd cancels pending Stage 2 submit immediately.
+        let t3 = t2 + Duration::from_secs(5);
+        state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == ext_tid)
+            .unwrap()
+            .emulator
+            .feed_bytes(b"\x1b[?2004h");
+        queue_and_stage1(&mut state, t3, "m4");
+        let writes_before = state.plan_board_ui.test_external_pty_writes.len();
+        apply_external_hook_message(
+            &mut state,
+            &hook_msg(
+                &ext_tid,
+                ext_gen,
+                ExternalCli::Claude,
+                r#"{"hook_event_name":"SessionEnd"}"#,
+            ),
+        );
+        assert!(
+            !state
+                .plan_board_ui
+                .external_pending_submits
+                .contains_key(&ext_tid)
+        );
+        state.poll_external_inbox_delivery_at(t3 + Duration::from_millis(120));
+        assert_eq!(
+            state.plan_board_ui.test_external_pty_writes.len(),
+            writes_before
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn next_wake_delay_skips_in_flight_drain_to_avoid_spin() {
+        let data_dir = temp_dir("wake-spin-data");
+        let proj_dir = temp_dir("wake-spin-proj");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.open_project_dir(&proj_dir).unwrap();
+
+        let (ext_tid, ext_gen) = seed_ext_tab(&mut state, "Claude", "claude", true, None);
+        let now = Instant::now();
+        apply_external_hook_message(
+            &mut state,
+            &hook_msg(
+                &ext_tid,
+                ext_gen,
+                ExternalCli::Claude,
+                r#"{"hook_event_name":"SessionStart"}"#,
+            ),
+        );
+        state
+            .terminals
+            .activity
+            .set_idle_since(&ext_tid, Some(now - Duration::from_secs(1)));
+        state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == ext_tid)
+            .unwrap()
+            .emulator
+            .feed_bytes(b"\x1b[?2004h");
+        state
+            .plan_board_ui
+            .external_inbox_on_disk
+            .insert(ext_tid.clone(), 1);
+        state
+            .plan_board_ui
+            .external_drain_in_flight
+            .insert(ext_tid.clone());
+
+        assert!(state.next_external_inbox_wake_delay_at(now).is_none());
+
+        state
+            .plan_board_ui
+            .external_drain_in_flight
+            .remove(&ext_tid);
+        assert!(state.next_external_inbox_wake_delay_at(now).is_some());
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn worldline_guard_blocks_collab_mutations_and_solo_post_and_shift_enter_preserve_hops() {
+        use selt_runtime::worldlines::{CandidateInfo, WorldlineComparison, WorldlineLabel};
+
+        let data_dir = temp_dir("wl-guard-data");
+        let proj_dir = temp_dir("wl-guard-proj");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.open_project_dir(&proj_dir).unwrap();
+        let proj = state.active_project_key();
+
+        let (ext_tid, _) = seed_ext_tab(&mut state, "Claude", "claude", true, Some("c-1"));
+
+        // Solo plan_board_post(broadcast=true) with zero notified peers must not increment hops.
+        let solo_resp = send_cmd(
+            &mut state,
+            json!({
+                "type": "plan_board_post",
+                "sourceTerminalId": ext_tid,
+                "topic": "solo",
+                "message": "nobody else is open",
+                "broadcast": true,
+            }),
+        );
+        assert!(solo_resp.ok);
+        assert_eq!(
+            solo_resp.data.unwrap()["notifiedTerminals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(
+            !state
+                .plan_board_ui
+                .external_no_progress_hops
+                .contains_key(&ext_tid)
+        );
+
+        // Shift+Enter must not reset external_no_progress_hops; plain Enter must.
+        state
+            .plan_board_ui
+            .external_no_progress_hops
+            .insert(ext_tid.clone(), 2);
+        let ext_idx = state
+            .terminals
+            .tabs
+            .iter()
+            .position(|t| t.id == ext_tid)
+            .unwrap();
+        state.terminals.active = Some(ext_idx);
+        let mut shift = rune::Mods::NONE;
+        shift.shift = true;
+        state.reset_external_hops_on_terminal_enter(&rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: shift,
+        });
+        assert_eq!(
+            state
+                .plan_board_ui
+                .external_no_progress_hops
+                .get(&ext_tid)
+                .copied(),
+            Some(2)
+        );
+        state.reset_external_hops_on_terminal_enter(&rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::NONE,
+        });
+        assert!(
+            !state
+                .plan_board_ui
+                .external_no_progress_hops
+                .contains_key(&ext_tid)
+        );
+
+        // Server-side Worldline candidate guard blocks send, post, and close even without client env check.
+        let wl_tid = state.terminals.seed_demo_tab("WL-A", b"");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == wl_tid) {
+            tab.project_key = proj;
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some("wl-sess-a".into()),
+                session_file: None,
+            };
+        }
+        state.worldlines.seed_demo_comparison(WorldlineComparison {
+            id: "cmp-guard".into(),
+            primary_root: proj_dir.clone(),
+            source_git_dir: proj_dir.join(".git"),
+            object_format: "sha1".into(),
+            store_dir: data_dir.join("wl-store"),
+            store_lifecycle: serde_json::Map::new(),
+            base_state_id: "base".into(),
+            candidate_a: CandidateInfo {
+                label: WorldlineLabel::A,
+                root: proj_dir.clone(),
+                session_dir: None,
+                head_state_id: "a".into(),
+                terminal_id: Some(wl_tid.clone()),
+                changed_files: Vec::new(),
+            },
+            candidate_b: CandidateInfo {
+                label: WorldlineLabel::B,
+                root: proj_dir.clone(),
+                session_dir: None,
+                head_state_id: "b".into(),
+                terminal_id: None,
+                changed_files: Vec::new(),
+            },
+            created_at_ms: 0,
+            promoted: None,
+            challenge_prompt: None,
+        });
+
+        for cmd in [
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": wl_tid,
+                "targetTerminalId": ext_tid,
+                "message": "blocked",
+            }),
+            json!({
+                "type": "plan_board_post",
+                "sourceTerminalId": wl_tid,
+                "topic": "blocked",
+                "message": "blocked",
+            }),
+            json!({
+                "type": "session_close",
+                "sourceTerminalId": wl_tid,
+                "targetTerminalId": ext_tid,
+            }),
+        ] {
+            let resp = send_cmd(&mut state, cmd);
+            assert!(!resp.ok);
+            assert!(
+                resp.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Worldline candidate")),
+                "unexpected error: {:?}",
+                resp.error
+            );
+        }
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&proj_dir);

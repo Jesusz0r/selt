@@ -542,33 +542,7 @@ pub(crate) fn init_external_hooks(
 }
 
 fn resolve_mcp_bridge_binary() -> Option<String> {
-    let bin_name = if cfg!(windows) {
-        "selt-agent.exe"
-    } else {
-        "selt-agent"
-    };
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(bin_name);
-        if sibling.is_file() {
-            return Some(sibling.to_string_lossy().into_owned());
-        }
-        // Unit test executables live in `target/debug/deps/`.
-        if let Some(parent) = dir.parent() {
-            let parent_sibling = parent.join(bin_name);
-            if parent_sibling.is_file() {
-                return Some(parent_sibling.to_string_lossy().into_owned());
-            }
-        }
-    }
-    if std::env::var_os("SELT_CORE_BIN").is_none_or(|v| v.is_empty()) {
-        let fallback = crate::plan_board_workers::resolve_core_agent_binary();
-        if fallback.is_file() {
-            return Some(fallback.to_string_lossy().into_owned());
-        }
-    }
-    None
+    resolve_core_agent_bin().map(|p| p.to_string_lossy().into_owned())
 }
 
 fn spawn_external_cli_tab(
@@ -935,8 +909,19 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         {
             tab.session_ending = true;
         }
+        state
+            .plan_board_ui
+            .external_pending_submits
+            .remove(&msg.terminal_id);
         state.terminals.activity.mark_exiting(&msg.terminal_id);
         state.release_agent_lease(&msg.terminal_id);
+        let affected_claims = state
+            .plan_board_ui
+            .project_claims
+            .release_auto_claims_for_terminal(&msg.terminal_id);
+        for pk in affected_claims {
+            state.persist_project_claims(&pk);
+        }
         if let Some(entry) = state
             .plan_board_ui
             .board_sessions
@@ -1279,9 +1264,20 @@ pub(crate) fn resolve_core_agent_bin() -> Option<PathBuf> {
             }
         }
     }
+    let bin_name = if cfg!(windows) {
+        "selt-agent.exe"
+    } else {
+        "selt-agent"
+    };
     let exe = std::env::current_exe().ok()?;
-    let sibling = exe.parent()?.join("selt-agent");
-    sibling.is_file().then_some(sibling)
+    let dir = exe.parent()?;
+    let sibling = dir.join(bin_name);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    // Unit test executables live in `target/debug/deps/`.
+    let parent_sibling = dir.parent()?.join(bin_name);
+    parent_sibling.is_file().then_some(parent_sibling)
 }
 
 impl AppState {

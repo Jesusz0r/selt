@@ -110,6 +110,7 @@ impl AppState {
 
     pub(crate) fn reset_external_hops_on_terminal_enter(&mut self, ev: &rune::KeyEvent) {
         if ev.key == rune::Key::Enter
+            && !ev.mods.shift
             && !ev.mods.ctrl
             && !ev.mods.alt
             && !ev.mods.cmd
@@ -189,6 +190,15 @@ impl AppState {
                 .or_else(|| cmd.get("terminalId")),
         )
         .map(ToString::to_string);
+        if source_tid
+            .as_deref()
+            .is_some_and(|stid| self.worldlines.is_candidate_terminal(stid))
+        {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal.",
+            ));
+            return;
+        }
         let source_sid = non_empty_trimmed(
             cmd.get("sourceSessionId")
                 .or_else(|| cmd.get("source_session_id")),
@@ -526,6 +536,15 @@ impl AppState {
                 .or_else(|| cmd.get("terminalId")),
         )
         .map(ToString::to_string);
+        if source_tid
+            .as_deref()
+            .is_some_and(|stid| self.worldlines.is_candidate_terminal(stid))
+        {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal.",
+            ));
+            return;
+        }
         let source_sid = non_empty_trimmed(
             cmd.get("sourceSessionId")
                 .or_else(|| cmd.get("source_session_id")),
@@ -634,12 +653,7 @@ impl AppState {
             }
             if !target_exited && target_can_receive_inbox {
                 if target_is_external {
-                    if self.external_queued_inbox_count(&target_tid) > 0
-                        || self
-                            .plan_board_ui
-                            .external_pending_submits
-                            .contains_key(&target_tid)
-                    {
+                    if self.external_tab_has_pending_inbox_work(&target_tid) {
                         let _ = pending.reply_tx.send(CliControlResponse::err(format!(
                             "Target session '{target_title}' ({target_tid}) has unread inbox messages; wait for it to process them or pass force=true to close it"
                         )));
@@ -1486,6 +1500,15 @@ impl AppState {
                 .or_else(|| cmd.get("source_terminal_id")),
         )
         .map(ToString::to_string);
+        if source_tid
+            .as_deref()
+            .is_some_and(|stid| self.worldlines.is_candidate_terminal(stid))
+        {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal.",
+            ));
+            return;
+        }
         let source_sid = non_empty_trimmed(
             cmd.get("sourceSessionId")
                 .or_else(|| cmd.get("source_session_id")),
@@ -1577,6 +1600,7 @@ impl AppState {
             Ok((stored, notified, broadcast_suppressed)) => {
                 if source_is_external
                     && (broadcast || has_explicit_targets)
+                    && !notified.is_empty()
                     && let Some(ref stid) = source_tid
                 {
                     self.plan_board_ui
@@ -1777,6 +1801,12 @@ impl AppState {
             }
         } else {
             let parent_tid = self.session_parent_terminal_id(terminal_id, project_key);
+            let messageable = self
+                .terminals
+                .tabs
+                .iter()
+                .find(|t| t.id == terminal_id)
+                .is_some_and(tab_can_receive_inbox);
             self.plan_board_ui.board_sessions.push(BoardSessionEntry {
                 terminal_id: terminal_id.to_string(),
                 project_key: project_key.to_string(),
@@ -1792,7 +1822,7 @@ impl AppState {
                     .collect(),
                 status: BoardSessionStatus::Working,
                 waiting_on_tasks: Vec::new(),
-                messageable: true,
+                messageable,
             });
         }
     }
@@ -2128,6 +2158,12 @@ impl AppState {
             entry.waiting_on_tasks = pending_wait_ids.clone();
         } else {
             let parent_tid = self.session_parent_terminal_id(&source_tid, &source_project);
+            let messageable = self
+                .terminals
+                .tabs
+                .iter()
+                .find(|t| t.id == source_tid)
+                .is_some_and(tab_can_receive_inbox);
             self.plan_board_ui.board_sessions.push(BoardSessionEntry {
                 terminal_id: source_tid,
                 project_key: source_project,
@@ -2138,7 +2174,7 @@ impl AppState {
                 paths: Vec::new(),
                 status: BoardSessionStatus::StandBy,
                 waiting_on_tasks: pending_wait_ids.clone(),
-                messageable: true,
+                messageable,
             });
         }
 

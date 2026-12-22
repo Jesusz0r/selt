@@ -107,7 +107,7 @@ pub fn external_cli_launch_args(cli: ExternalCli, opts: &ExternalCliLaunchOpts<'
             if let Some(bin) = mcp_bin {
                 // Codex strips host env from stdio MCP children unless explicitly allowlisted.
                 let override_toml = format!(
-                    "mcp_servers.selt={{command={},args=[\"--mcp-bridge\"],env_vars=[\"SELT_CLI_SOCK\",\"SELT_CLI_TOKEN\",\"SELT_TERMINAL_ID\",\"SELT_PROJECT_KEY\"]}}",
+                    "mcp_servers.selt={{command={},args=[\"--mcp-bridge\"],env_vars=[\"SELT_CLI_SOCK\",\"SELT_CLI_TOKEN\",\"SELT_TERMINAL_ID\",\"SELT_PROJECT_KEY\",\"SELT_WORLDLINE_CANDIDATE\"]}}",
                     toml_basic_string(bin),
                 );
                 args.push("-c".into());
@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(codex[0], "-c");
         assert!(codex[1].contains(r#"command="/Applications/My \"Selt\"\\selt-agent""#));
         assert!(codex[1].contains(
-            r#"env_vars=["SELT_CLI_SOCK","SELT_CLI_TOKEN","SELT_TERMINAL_ID","SELT_PROJECT_KEY"]"#
+            r#"env_vars=["SELT_CLI_SOCK","SELT_CLI_TOKEN","SELT_TERMINAL_ID","SELT_PROJECT_KEY","SELT_WORLDLINE_CANDIDATE"]"#
         ));
         assert_eq!(&codex[2..], &["--model", "o4-mini", "resume", "codex-9"]);
         assert!(!codex.iter().any(|a| a.contains("secret-token")));

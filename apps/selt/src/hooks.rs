@@ -371,7 +371,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
                 s.terminals.activity.clear_failure(&tid);
             }
             s.reset_external_hops_on_terminal_enter(ev);
-            s.terminals.send_key(ev)
+            let sent = s.terminals.send_key(ev);
+            crate::sync_external_inbox_wake(s, tx);
+            sent
         }),
         on_paste: Rc::new(|s, txt, _| {
             s.active_pane = ActivePane::Terminal;

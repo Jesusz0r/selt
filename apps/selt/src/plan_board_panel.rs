@@ -997,11 +997,7 @@ impl AppState {
                     selt_shared::session_inbox::has_pending_session_inbox(dir, &tab.id)
                 }),
                 TerminalTabKind::ExternalCli { .. } => {
-                    self.external_queued_inbox_count(&tab.id) > 0
-                        || self
-                            .plan_board_ui
-                            .external_pending_submits
-                            .contains_key(&tab.id)
+                    self.external_tab_has_pending_inbox_work(&tab.id)
                 }
                 TerminalTabKind::Shell { .. } => false,
             };

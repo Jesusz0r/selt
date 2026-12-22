@@ -707,6 +707,9 @@ fn route_direct_terminal_key(
         (state.terminals.send_key(event), "terminal-viewport")
     };
     if sent {
+        if !is_shell {
+            sync_external_inbox_wake(state, tx);
+        }
         tx.focus_when_shown(viewport_key, false);
         return true;
     }
@@ -839,16 +842,20 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     } else if std::mem::take(&mut state.collab_grace_wake_armed) {
         tx.cancel_wake(rune::WakeKey::new(6));
     }
+    sync_external_inbox_wake(state, tx);
+    changed
+}
+
+pub(crate) fn sync_external_inbox_wake(state: &mut AppState, tx: &mut Tx) {
     if let Some(delay) = state.next_external_inbox_wake_delay() {
         state.external_inbox_wake_armed = true;
         tx.wake_after_key(rune::WakeKey::new(7), delay);
     } else if std::mem::take(&mut state.external_inbox_wake_armed) {
         tx.cancel_wake(rune::WakeKey::new(7));
     }
-    changed
 }
 
-fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
+fn handle_ime(state: &mut AppState, ime: &Ime, tx: &mut Tx) -> bool {
     if state.active_pane == ActivePane::Preview
         && state.right_pane == RightPane::Preview
         && !state.terminal_fullscreen
@@ -872,7 +879,9 @@ fn handle_ime(state: &mut AppState, ime: &Ime, _tx: &mut Tx) -> bool {
     if (state.terminals.has_active_ime_session() || hooks::terminal_accepts_ime(state))
         && !state.has_focused_text_input()
     {
-        return state.terminals.handle_ime(ime);
+        let handled = state.terminals.handle_ime(ime);
+        sync_external_inbox_wake(state, tx);
+        return handled;
     }
     if (state.shells.has_active_ime_session() || hooks::shell_accepts_ime(state))
         && !state.has_focused_text_input()

@@ -726,7 +726,7 @@ fn handle_cli_client(
 /// a canonical JSON command for `CliControlServer`. Returns `None` when the
 /// arguments represent normal GUI launch (including `--snap`/`--tree` or a folder path).
 const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--no-broadcast] (--stdin | <message...>)";
-const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions send (--terminal <id> | --session <id>) (--stdin | <message...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
+const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
@@ -915,6 +915,7 @@ fn parse_sessions_subcommand<F: FnOnce() -> Result<String, String>>(
         "send" => {
             let mut terminal: Option<&str> = None;
             let mut session: Option<&str> = None;
+            let mut notify_on_done = false;
             let mut use_stdin = false;
             let mut after_double_dash = false;
             let mut pos: Vec<&str> = Vec::new();
@@ -938,6 +939,10 @@ fn parse_sessions_subcommand<F: FnOnce() -> Result<String, String>>(
                     }
                     "--session" => {
                         session = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--notify-on-done" if inline.is_none() => {
+                        notify_on_done = true;
+                        i += 1;
                     }
                     "--stdin" if inline.is_none() => {
                         use_stdin = true;
@@ -966,19 +971,25 @@ fn parse_sessions_subcommand<F: FnOnce() -> Result<String, String>>(
                 )),
                 (Some(tid), None) => {
                     let message = resolve_message_arg(use_stdin, pos, SESSIONS_USAGE, read_stdin)?;
-                    Ok(json!({
-                        "type": "session_send",
-                        "targetTerminalId": tid.trim(),
-                        "message": message,
-                    }))
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".into(), json!("session_send"));
+                    obj.insert("targetTerminalId".into(), json!(tid.trim()));
+                    obj.insert("message".into(), json!(message));
+                    if notify_on_done {
+                        obj.insert("notifyOnDone".into(), json!(true));
+                    }
+                    Ok(Value::Object(obj))
                 }
                 (None, Some(sid)) => {
                     let message = resolve_message_arg(use_stdin, pos, SESSIONS_USAGE, read_stdin)?;
-                    Ok(json!({
-                        "type": "session_send",
-                        "targetSessionId": sid.trim(),
-                        "message": message,
-                    }))
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".into(), json!("session_send"));
+                    obj.insert("targetSessionId".into(), json!(sid.trim()));
+                    obj.insert("message".into(), json!(message));
+                    if notify_on_done {
+                        obj.insert("notifyOnDone".into(), json!(true));
+                    }
+                    Ok(Value::Object(obj))
                 }
             }
         }
@@ -1757,6 +1768,32 @@ mod tests {
         assert_eq!(ss["type"], "session_send");
         assert_eq!(ss["targetTerminalId"], "term-2");
         assert_eq!(ss["message"], "hello\npeer");
+        assert!(ss.get("notifyOnDone").is_none());
+
+        let ss_notify = parse_cli_subcommand(&s(&[
+            "sessions",
+            "send",
+            "--terminal",
+            "term-2",
+            "--notify-on-done",
+            "ping",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ss_notify["notifyOnDone"], true);
+        assert_eq!(ss_notify["message"], "ping");
+        assert!(
+            parse_cli_subcommand(&s(&[
+                "sessions",
+                "send",
+                "--terminal",
+                "term-2",
+                "--notify-on-done=yes",
+                "ping",
+            ]))
+            .unwrap()
+            .is_err()
+        );
 
         // sessions close
         let sc = parse_cli_subcommand(&s(&[
