@@ -6,7 +6,7 @@ use std::rc::Rc;
 use rune::tok::{TextStyle, radius, type_};
 use rune::{
     Align, Color, Cursor, El, KeyEvent, Mods, Phase, Pixels, ScrollSpec, SurfaceFit, SurfacePlace,
-    TextEdit, Tx, col, el, row, text, text_input,
+    TextEdit, Tx, col, el, row, spacer, text, text_input,
 };
 use selt_runtime::preview::{PreviewSession, WebPreviewManager};
 use selt_shared::web_preview::{
@@ -14,7 +14,7 @@ use selt_shared::web_preview::{
     PickKind, PreviewCursor, PreviewMouseButton, PreviewPointerPhase, WebPreviewViewport,
 };
 
-use crate::app::PreviewDrawerTab;
+use crate::app::{PreviewDrawerTab, RightPaneTier};
 use crate::theme::SeltPalette;
 
 pub type PreviewTxHook<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
@@ -49,6 +49,8 @@ pub struct PreviewProps<'a> {
     pub expanded_log: Option<usize>,
     pub expanded: bool,
     pub is_high_contrast: bool,
+    pub tier: RightPaneTier,
+    pub pane_height: f32,
 }
 
 #[derive(Clone)]
@@ -437,7 +439,7 @@ fn drawer_tab_btn<S: 'static>(
         .label(format!("{label} ({count})"))
         .checked(active)
         .focusable(true)
-        .h_full()
+        .h(34.0)
         .px(2.0)
         .shrink_by(0.0)
         .center_y()
@@ -474,6 +476,7 @@ fn drawer_tab_btn<S: 'static>(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn overlay_card<S: 'static>(
     key: &'static str,
     copy_key: &'static str,
@@ -481,55 +484,68 @@ fn overlay_card<S: 'static>(
     body: &str,
     accent: Color,
     cta: El,
+    compact: bool,
     p: SeltPalette,
 ) -> El {
     let copy_payload = format!("{title}\n{body}");
+    let actions = row()
+        .w_full()
+        .min_w(0.0)
+        .pt(4.0)
+        .gap(8.0)
+        .center_y()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .child(spacer())
+        .child(crate::copy_button::copy_text_button::<S>(
+            copy_key,
+            "Copy error",
+            "Copy error message",
+            copy_payload,
+            p,
+        ))
+        .child(cta);
     el().key(key)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .fill(p.bg.alpha(0.92))
-        .center()
-        .padding(20.0)
+        .scroll(ScrollSpec::default())
         .child(
             col()
                 .w_full()
-                .max_w(400.0)
-                .padding(18.0)
-                .gap(10.0)
-                .radius(radius::LG)
-                .continuous_corners()
-                .clip_rounded(radius::LG)
-                .fill(p.bg_panel)
-                .border(1.0, accent.alpha(0.35))
+                .min_h_frac(1.0)
+                .center()
+                .padding(if compact { 12.0 } else { 20.0 })
                 .child(
-                    text(title.to_string())
-                        .font(TextStyle::new(13.5, 600.0))
-                        .color(p.text),
-                )
-                .child(
-                    text(body.to_string())
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(p.text_dim)
+                    col()
                         .w_full()
+                        .max_w(400.0)
                         .min_w(0.0)
-                        .wrap_anywhere(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .pt(4.0)
-                        .gap(8.0)
-                        .center_y()
-                        .justify_end()
-                        .child(crate::copy_button::copy_text_button::<S>(
-                            copy_key,
-                            "Copy error",
-                            "Copy error message",
-                            copy_payload,
-                            p,
-                        ))
-                        .child(cta),
+                        .padding(if compact { 14.0 } else { 18.0 })
+                        .gap(10.0)
+                        .radius(radius::LG)
+                        .continuous_corners()
+                        .clip_rounded(radius::LG)
+                        .fill(p.bg_panel)
+                        .border(1.0, accent.alpha(0.35))
+                        .child(
+                            text(title.to_string())
+                                .font(TextStyle::new(13.5, 600.0))
+                                .color(p.text)
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            text(body.to_string())
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(p.text_dim)
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        )
+                        .child(actions),
                 ),
         )
 }
@@ -547,6 +563,8 @@ pub fn web_preview_pane<S: 'static>(
     // 1. Tab header (42px, matching editor-tabs & terminal-tabs)
     let mut tabs_row = row().h_full().center_y().gap(2.0);
 
+    let is_compact = props.tier.is_compact();
+    let is_wide = props.tier.is_wide();
     for idx in props.previews.visible_session_indices() {
         let session = &props.previews.sessions()[idx];
         let is_active = active_idx == Some(idx);
@@ -572,7 +590,7 @@ pub fn web_preview_pane<S: 'static>(
             .checked(is_active)
             .focusable(true)
             .h_full()
-            .max_w(168.0)
+            .max_w(if is_compact { 112.0 } else { 168.0 })
             .shrink_by(0.0)
             .pl(10.0)
             .pr(4.0)
@@ -767,9 +785,9 @@ pub fn web_preview_pane<S: 'static>(
     let url_box = row()
         .key("preview-url")
         .grow(1.0)
-        .min_w(80.0)
+        .min_w(72.0)
         .h(26.0)
-        .px(10.0)
+        .px(if is_wide { 10.0 } else { 8.0 })
         .center_y()
         .gap(6.0)
         .radius(6.0)
@@ -814,114 +832,142 @@ pub fn web_preview_pane<S: 'static>(
         "DevTools".to_string()
     };
 
+    let nav_back = push_btn(
+        "preview-back",
+        "←",
+        "Back",
+        !can_back,
+        hc,
+        p,
+        hooks.on_back.clone(),
+    );
+    let nav_forward = push_btn(
+        "preview-forward",
+        "→",
+        "Forward",
+        !can_forward,
+        hc,
+        p,
+        hooks.on_forward.clone(),
+    );
+    let nav_reload = if is_loading {
+        push_btn(
+            "preview-reload",
+            "✕",
+            "Stop loading (Esc)",
+            !has_active,
+            hc,
+            p,
+            hooks.on_stop_loading.clone(),
+        )
+    } else {
+        push_btn(
+            "preview-reload",
+            "↻",
+            "Reload preview",
+            !has_active,
+            hc,
+            p,
+            hooks.on_reload.clone(),
+        )
+    };
+    let inspect_btn = toggle_btn(
+        "preview-inspect",
+        "Inspect",
+        "Toggle element inspector",
+        if is_inspect {
+            "Stop inspecting (Esc)"
+        } else {
+            "Inspect element or drag a region"
+        },
+        is_inspect,
+        !has_active,
+        hc,
+        p,
+        hooks.on_toggle_inspect.clone(),
+    );
+    let viewport_btn = preview_btn(
+        "preview-viewport",
+        &viewport_label,
+        "Cycle viewport preset (Desktop / Tablet / Mobile)",
+        "Cycle viewport preset (Desktop / Tablet / Mobile)",
+        if active.is_some_and(|s| s.state.viewport != WebPreviewViewport::Desktop) {
+            BtnTone::Active
+        } else {
+            BtnTone::Neutral
+        },
+        None,
+        !has_active,
+        hc,
+        p,
+        hooks.on_cycle_viewport.clone(),
+    );
+    let devtools_btn = preview_btn(
+        "preview-errors-toggle",
+        &devtools_label,
+        "Toggle preview console and errors drawer",
+        "Toggle Errors / Console / Network drawer",
+        if error_count > 0 && !props.errors_open {
+            BtnTone::Danger
+        } else if props.errors_open {
+            BtnTone::Active
+        } else {
+            BtnTone::Neutral
+        },
+        Some(props.errors_open),
+        !has_active,
+        hc,
+        p,
+        hooks.on_toggle_errors.clone(),
+    );
+    let more_btn = toggle_btn(
+        "preview-more-toggle",
+        "•••",
+        "More preview actions",
+        "More preview actions",
+        props.more_open,
+        false,
+        hc,
+        p,
+        hooks.on_toggle_more.clone(),
+    );
+
     let toolbar = row()
         .key("preview-toolbar")
         .w_full()
-        .h(40.0)
-        .px(10.0)
+        .min_w(0.0)
+        .min_h(40.0)
+        .px(8.0)
+        .py(6.0)
         .center_y()
         .gap(6.0)
+        .flex_wrap()
         .fill(p.bg_panel)
-        .child(push_btn(
-            "preview-back",
-            "←",
-            "Back",
-            !can_back,
-            hc,
-            p,
-            hooks.on_back.clone(),
-        ))
-        .child(push_btn(
-            "preview-forward",
-            "→",
-            "Forward",
-            !can_forward,
-            hc,
-            p,
-            hooks.on_forward.clone(),
-        ))
-        .child(if is_loading {
-            push_btn(
-                "preview-reload",
-                "✕",
-                "Stop loading (Esc)",
-                !has_active,
-                hc,
-                p,
-                hooks.on_stop_loading.clone(),
-            )
-        } else {
-            push_btn(
-                "preview-reload",
-                "↻",
-                "Reload preview",
-                !has_active,
-                hc,
-                p,
-                hooks.on_reload.clone(),
-            )
-        })
-        .child(url_box)
-        .child(toggle_btn(
-            "preview-inspect",
-            "Inspect",
-            "Toggle element inspector",
-            if is_inspect {
-                "Stop inspecting (Esc)"
-            } else {
-                "Inspect element or drag a region"
-            },
-            is_inspect,
-            !has_active,
-            hc,
-            p,
-            hooks.on_toggle_inspect.clone(),
-        ))
-        .child(preview_btn(
-            "preview-viewport",
-            &viewport_label,
-            "Cycle viewport preset (Desktop / Tablet / Mobile)",
-            "Cycle viewport preset (Desktop / Tablet / Mobile)",
-            if active.is_some_and(|s| s.state.viewport != WebPreviewViewport::Desktop) {
-                BtnTone::Active
-            } else {
-                BtnTone::Neutral
-            },
-            None,
-            !has_active,
-            hc,
-            p,
-            hooks.on_cycle_viewport.clone(),
-        ))
-        .child(preview_btn(
-            "preview-errors-toggle",
-            &devtools_label,
-            "Toggle preview console and errors drawer",
-            "Toggle Errors / Console / Network drawer",
-            if error_count > 0 && !props.errors_open {
-                BtnTone::Danger
-            } else if props.errors_open {
-                BtnTone::Active
-            } else {
-                BtnTone::Neutral
-            },
-            Some(props.errors_open),
-            !has_active,
-            hc,
-            p,
-            hooks.on_toggle_errors.clone(),
-        ))
-        .child(toggle_btn(
-            "preview-more-toggle",
-            "•••",
-            "More preview actions",
-            "More preview actions",
-            props.more_open,
-            false,
-            hc,
-            p,
-            hooks.on_toggle_more.clone(),
-        ));
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(190.0)
+                .max_w_full()
+                .center_y()
+                .gap(4.0)
+                .child(nav_back)
+                .child(nav_forward)
+                .child(nav_reload)
+                .child(url_box),
+        )
+        .child(
+            row()
+                .key("preview-toolbar-actions")
+                .max_w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(4.0)
+                .flex_wrap()
+                .child(inspect_btn)
+                .child(viewport_btn)
+                .child(devtools_btn)
+                .child(more_btn),
+        );
 
     let mut pane = col()
         .key("web-preview-pane")
@@ -944,17 +990,22 @@ pub fn web_preview_pane<S: 'static>(
         );
 
     if props.more_open {
+        let mut more_bar = row()
+            .key("preview-more-bar")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(6.0)
+            .center_y()
+            .gap(6.0)
+            .flex_wrap()
+            .fill(p.bg_panel);
+        if is_wide {
+            more_bar = more_bar.child(spacer());
+        }
         pane = pane
             .child(
-                row()
-                    .key("preview-more-bar")
-                    .w_full()
-                    .px(12.0)
-                    .py(6.0)
-                    .center_y()
-                    .justify_end()
-                    .gap(6.0)
-                    .fill(p.bg_panel)
+                more_bar
                     .child(toggle_btn(
                         "preview-private",
                         "Private",
@@ -1019,63 +1070,100 @@ pub fn web_preview_pane<S: 'static>(
     {
         let on_cont = hooks.on_resolve_handoff.clone();
         let on_cancel = hooks.on_resolve_handoff.clone();
+        let handoff_actions = row()
+            .shrink_by(0.0)
+            .center_y()
+            .gap(6.0)
+            .child(preview_btn(
+                "preview-handoff-continue",
+                "Continue",
+                "Continue after manual handoff",
+                "Continue after manual handoff",
+                BtnTone::Primary,
+                None,
+                false,
+                hc,
+                p,
+                Rc::new(move |s: &mut S, tx: &mut Tx| on_cont(s, HandoffDecision::Continue, tx)),
+            ))
+            .child(push_btn(
+                "preview-handoff-cancel",
+                "Cancel",
+                "Cancel manual handoff",
+                false,
+                hc,
+                p,
+                Rc::new(move |s: &mut S, tx: &mut Tx| on_cancel(s, HandoffDecision::Cancel, tx)),
+            ));
+        let handoff_bar = if is_compact {
+            col()
+                .key("preview-handoff-bar")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(6.0)
+                .fill(p.yellow.alpha(0.10))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .items_start()
+                        .gap(8.0)
+                        .child(
+                            el().mt(5.0)
+                                .size(7.0, 7.0)
+                                .shrink_by(0.0)
+                                .radius(3.5)
+                                .fill(p.yellow),
+                        )
+                        .child(
+                            text(handoff.reason.clone())
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(p.text)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(handoff_actions),
+                )
+        } else {
+            row()
+                .key("preview-handoff-bar")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .items_start()
+                .gap(8.0)
+                .fill(p.yellow.alpha(0.10))
+                .child(
+                    el().mt(5.0)
+                        .size(7.0, 7.0)
+                        .shrink_by(0.0)
+                        .radius(3.5)
+                        .fill(p.yellow),
+                )
+                .child(
+                    text(handoff.reason.clone())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .child(handoff_actions)
+        };
         pane = pane
-            .child(
-                row()
-                    .key("preview-handoff-bar")
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .items_start()
-                    .gap(8.0)
-                    .fill(p.yellow.alpha(0.10))
-                    .child(
-                        el().mt(5.0)
-                            .size(7.0, 7.0)
-                            .shrink_by(0.0)
-                            .radius(3.5)
-                            .fill(p.yellow),
-                    )
-                    .child(
-                        text(handoff.reason.clone())
-                            .font(TextStyle::new(11.5, 500.0))
-                            .color(p.text)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .wrap_anywhere(),
-                    )
-                    .child(
-                        row()
-                            .shrink_by(0.0)
-                            .center_y()
-                            .gap(6.0)
-                            .child(preview_btn(
-                                "preview-handoff-continue",
-                                "Continue",
-                                "Continue after manual handoff",
-                                "Continue after manual handoff",
-                                BtnTone::Primary,
-                                None,
-                                false,
-                                hc,
-                                p,
-                                Rc::new(move |s: &mut S, tx: &mut Tx| {
-                                    on_cont(s, HandoffDecision::Continue, tx)
-                                }),
-                            ))
-                            .child(push_btn(
-                                "preview-handoff-cancel",
-                                "Cancel",
-                                "Cancel manual handoff",
-                                false,
-                                hc,
-                                p,
-                                Rc::new(move |s: &mut S, tx: &mut Tx| {
-                                    on_cancel(s, HandoffDecision::Cancel, tx)
-                                }),
-                            )),
-                    ),
-            )
+            .child(handoff_bar)
             .child(el().w_full().h(1.0).fill(p.yellow.alpha(0.45)));
     }
 
@@ -1102,14 +1190,14 @@ pub fn web_preview_pane<S: 'static>(
 
         let drawer_tabs_bar = row()
             .w_full()
-            .h(36.0)
-            .px(12.0)
+            .min_w(0.0)
+            .min_h(36.0)
+            .px(10.0)
             .center_y()
-            .gap(20.0)
+            .gap(if is_compact { 12.0 } else { 20.0 })
+            .flex_wrap()
             .fill(p.bg_panel)
             .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
-            .scroll_x()
-            .scroll_x_wheel(true)
             .child(drawer_tab_btn(
                 "preview-drawer-tab-errors",
                 "Errors",
@@ -1143,6 +1231,7 @@ pub fn web_preview_pane<S: 'static>(
 
         let drawer_filter_row = row()
             .w_full()
+            .min_w(0.0)
             .px(10.0)
             .center_y()
             .gap(6.0)
@@ -1153,7 +1242,7 @@ pub fn web_preview_pane<S: 'static>(
                     .single_line()
                     .align_y(Align::Center)
                     .grow(1.0)
-                    .min_w(80.0)
+                    .min_w(60.0)
                     .h(26.0)
                     .px(8.0)
                     .radius(6.0)
@@ -1184,10 +1273,15 @@ pub fn web_preview_pane<S: 'static>(
                 on_copy_all,
             ));
 
+        let drawer_list_max_h = if props.pane_height > 0.0 {
+            (props.pane_height * 0.28).clamp(72.0, 160.0)
+        } else {
+            130.0
+        };
         let mut list = col()
             .w_full()
             .gap(3.0)
-            .max_h(130.0)
+            .max_h(drawer_list_max_h)
             .scroll(ScrollSpec::default());
         if filtered.is_empty() {
             let empty_msg = if !raw_lines.is_empty() {
@@ -1265,9 +1359,11 @@ pub fn web_preview_pane<S: 'static>(
         let get_err_note = hooks.get_errors_note_mut.clone();
         let on_send_errs = hooks.on_send_errors.clone();
 
-        let mut footer = row().w_full().center_y().gap(6.0);
-        if props.drawer_tab == PreviewDrawerTab::Errors {
-            footer = footer
+        let footer = if is_compact && props.drawer_tab == PreviewDrawerTab::Errors {
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
                 .child(note_input(
                     "preview-errors-note",
                     "Error note for terminal",
@@ -1278,28 +1374,72 @@ pub fn web_preview_pane<S: 'static>(
                     on_send_errs.clone(),
                     hooks.on_focus_pane.clone(),
                 ))
-                .child(preview_btn(
-                    "preview-send-errors",
-                    "Send to terminal",
-                    "Send preview errors to terminal",
-                    "Send preview errors to terminal",
-                    BtnTone::Primary,
-                    None,
-                    session.errors.is_empty(),
-                    hc,
-                    p,
-                    on_send_errs,
-                ));
-        }
-        footer = footer.child(push_btn(
-            "preview-clear-errors",
-            "Clear",
-            "Clear active log tab",
-            raw_lines.is_empty(),
-            hc,
-            p,
-            on_clear_errs,
-        ));
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(preview_btn(
+                            "preview-send-errors",
+                            "Send to terminal",
+                            "Send preview errors to terminal",
+                            "Send preview errors to terminal",
+                            BtnTone::Primary,
+                            None,
+                            session.errors.is_empty(),
+                            hc,
+                            p,
+                            on_send_errs,
+                        ))
+                        .child(push_btn(
+                            "preview-clear-errors",
+                            "Clear",
+                            "Clear active log tab",
+                            raw_lines.is_empty(),
+                            hc,
+                            p,
+                            on_clear_errs,
+                        )),
+                )
+        } else {
+            let mut footer_row = row().w_full().min_w(0.0).center_y().gap(6.0);
+            if props.drawer_tab == PreviewDrawerTab::Errors {
+                footer_row = footer_row
+                    .child(note_input(
+                        "preview-errors-note",
+                        "Error note for terminal",
+                        "Optional note before sending errors...",
+                        props.errors_note_edit,
+                        p,
+                        get_err_note,
+                        on_send_errs.clone(),
+                        hooks.on_focus_pane.clone(),
+                    ))
+                    .child(preview_btn(
+                        "preview-send-errors",
+                        "Send to terminal",
+                        "Send preview errors to terminal",
+                        "Send preview errors to terminal",
+                        BtnTone::Primary,
+                        None,
+                        session.errors.is_empty(),
+                        hc,
+                        p,
+                        on_send_errs,
+                    ));
+            }
+            footer_row.child(push_btn(
+                "preview-clear-errors",
+                "Clear",
+                "Clear active log tab",
+                raw_lines.is_empty(),
+                hc,
+                p,
+                on_clear_errs,
+            ))
+        };
 
         pane = pane
             .child(
@@ -1354,56 +1494,70 @@ pub fn web_preview_pane<S: 'static>(
                     .child(
                         row()
                             .w_full()
+                            .min_w(0.0)
                             .center_y()
-                            .gap(8.0)
+                            .gap(6.0)
+                            .flex_wrap()
                             .child(
                                 text(summary)
                                     .font(TextStyle::new(11.5, 500.0).mono())
                                     .color(p.accent)
                                     .grow(1.0)
-                                    .min_w(0.0)
+                                    .min_w(100.0)
                                     .truncate(),
                             )
-                            .child(toggle_btn(
-                                "preview-include-errors",
-                                if props.include_errors {
-                                    "+ Errors"
-                                } else {
-                                    "No errors"
-                                },
-                                "Include recent errors with selection",
-                                "Include recent errors with selection",
-                                props.include_errors,
-                                false,
-                                hc,
-                                p,
-                                on_toggle_inc,
-                            ))
-                            .child(push_btn(
-                                "preview-dismiss-selection",
-                                "×",
-                                "Dismiss picked element",
-                                false,
-                                hc,
-                                p,
-                                on_dismiss,
-                            )),
+                            .child(
+                                row()
+                                    .shrink_by(0.0)
+                                    .center_y()
+                                    .gap(6.0)
+                                    .flex_wrap()
+                                    .child(toggle_btn(
+                                        "preview-include-errors",
+                                        if props.include_errors {
+                                            "+ Errors"
+                                        } else {
+                                            "No errors"
+                                        },
+                                        "Include recent errors with selection",
+                                        "Include recent errors with selection",
+                                        props.include_errors,
+                                        false,
+                                        hc,
+                                        p,
+                                        on_toggle_inc,
+                                    ))
+                                    .child(push_btn(
+                                        "preview-dismiss-selection",
+                                        "×",
+                                        "Dismiss picked element",
+                                        false,
+                                        hc,
+                                        p,
+                                        on_dismiss,
+                                    )),
+                            ),
                     )
                     .child(
                         row()
                             .w_full()
+                            .min_w(0.0)
                             .center_y()
                             .gap(6.0)
-                            .child(note_input(
-                                "preview-selection-note",
-                                "Selection note",
-                                "Describe change for agent...",
-                                props.note_edit,
-                                p,
-                                get_note,
-                                on_send.clone(),
-                                hooks.on_focus_pane.clone(),
-                            ))
+                            .flex_wrap()
+                            .child(
+                                note_input(
+                                    "preview-selection-note",
+                                    "Selection note",
+                                    "Describe change for agent...",
+                                    props.note_edit,
+                                    p,
+                                    get_note,
+                                    on_send.clone(),
+                                    hooks.on_focus_pane.clone(),
+                                )
+                                .min_w(120.0),
+                            )
                             .child(preview_btn(
                                 "preview-send-selection",
                                 "Send to terminal",
@@ -1435,6 +1589,7 @@ pub fn web_preview_pane<S: 'static>(
         .key("preview-stage")
         .w_full()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .padding(stage_pad)
         .center()
@@ -1661,6 +1816,7 @@ pub fn web_preview_pane<S: 'static>(
                 msg,
                 p.red,
                 cta,
+                is_compact,
                 p,
             ));
         } else if let Some(err) = &session.state.last_load_error {
@@ -1683,50 +1839,62 @@ pub fn web_preview_pane<S: 'static>(
                 err,
                 p.yellow,
                 cta,
+                is_compact,
                 p,
             ));
         }
     } else {
         let on_3000 = hooks.on_new_tab.clone();
         let on_5173 = hooks.on_new_tab.clone();
+        let quick_buttons = row()
+            .max_w_full()
+            .min_w(0.0)
+            .center()
+            .gap(8.0)
+            .flex_wrap()
+            .child(push_btn(
+                "preview-quick-3000",
+                "localhost:3000",
+                "Open localhost:3000",
+                false,
+                hc,
+                p,
+                Rc::new(move |s: &mut S, tx: &mut Tx| on_3000(s, "http://localhost:3000", tx)),
+            ))
+            .child(push_btn(
+                "preview-quick-5173",
+                "localhost:5173",
+                "Open localhost:5173",
+                false,
+                hc,
+                p,
+                Rc::new(move |s: &mut S, tx: &mut Tx| on_5173(s, "http://localhost:5173", tx)),
+            ));
         stage = stage.child(
             col()
                 .key("preview-empty")
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
                 .center()
                 .gap(10.0)
-                .child(text("Web Preview").font(type_::TITLE).color(p.text))
+                .child(
+                    text("Web Preview")
+                        .font(type_::TITLE)
+                        .color(p.text)
+                        .max_w_full()
+                        .min_w(0.0)
+                        .wrap(),
+                )
                 .child(
                     text("Isolated localhost & HTTPS preview.")
                         .font(type_::LABEL)
-                        .color(p.text_dim),
+                        .color(p.text_dim)
+                        .max_w_full()
+                        .min_w(0.0)
+                        .wrap(),
                 )
-                .child(
-                    row()
-                        .center_y()
-                        .gap(8.0)
-                        .child(push_btn(
-                            "preview-quick-3000",
-                            "localhost:3000",
-                            "Open localhost:3000",
-                            false,
-                            hc,
-                            p,
-                            Rc::new(move |s: &mut S, tx: &mut Tx| {
-                                on_3000(s, "http://localhost:3000", tx)
-                            }),
-                        ))
-                        .child(push_btn(
-                            "preview-quick-5173",
-                            "localhost:5173",
-                            "Open localhost:5173",
-                            false,
-                            hc,
-                            p,
-                            Rc::new(move |s: &mut S, tx: &mut Tx| {
-                                on_5173(s, "http://localhost:5173", tx)
-                            }),
-                        )),
-                ),
+                .child(quick_buttons),
         );
     }
 

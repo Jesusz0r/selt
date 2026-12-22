@@ -119,7 +119,7 @@ fn underline_tab(
         .role("tab")
         .label(format!("{label} ({count})"))
         .focusable(true)
-        .h(36.0)
+        .h(32.0)
         .shrink_by(0.0)
         .center_y()
         .gap(6.0)
@@ -261,6 +261,8 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         "Ready".to_string()
     };
 
+    let tier = state.right_pane_tier();
+    let is_compact = tier.is_compact();
     let collab_paused = state.is_collab_paused(&active_proj);
     let (collab_label, collab_fg, collab_bg) = if collab_paused {
         ("Collab Paused", p.yellow, p.yellow.alpha(0.14))
@@ -268,15 +270,12 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         ("Collab", p.green, p.green.alpha(0.11))
     };
 
-    let mut header = row()
-        .key("plan-board-header")
-        .w_full()
-        .h(42.0)
-        .px(16.0)
+    let mut title_group = row()
+        .h(28.0)
+        .min_w(0.0)
+        .shrink_by(1.0)
         .center_y()
-        .gap(10.0)
-        .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .gap(6.0)
         .child(
             text("Plan")
                 .font(TextStyle::new(13.0, 600.0))
@@ -294,10 +293,11 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_dim)
                 .min_w(0.0)
+                .shrink_by(1.0)
                 .truncate(),
         );
     if active_subs > 0 {
-        header = header.child(
+        title_group = title_group.child(
             text(format!("{active_subs} sub"))
                 .key("plan-header-active-subs")
                 .font(mono)
@@ -305,7 +305,8 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .shrink_by(0.0),
         );
     }
-    header = header.child(spacer());
+
+    let mut header_controls = row().min_w(0.0).center_y().gap(6.0).flex_wrap();
 
     if sched_count > 0 {
         let sched_label = if state.plan_board_ui.scheduler.enabled {
@@ -318,7 +319,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         } else {
             p.yellow
         };
-        header = header.child(
+        header_controls = header_controls.child(
             row()
                 .key("plan-schedules-toggle")
                 .role("button")
@@ -411,10 +412,30 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         )
     };
 
-    header = header
-        .child(collab_toggle)
-        .child(header_cta)
-        .child(panel_close_btn(
+    header_controls = header_controls.child(collab_toggle).child(header_cta);
+    let header = row()
+        .key("plan-board-header")
+        .w_full()
+        .min_w(0.0)
+        .min_h(42.0)
+        .px(if is_compact { 10.0 } else { 14.0 })
+        .py(7.0)
+        .items_start()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .flex_wrap()
+                .child(title_group)
+                .child(header_controls),
+        )
+        .child(el().h(28.0).center().shrink_by(0.0).child(panel_close_btn(
             "plan-back",
             "Close Plan Board",
             p,
@@ -422,18 +443,19 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 s.close_plan_board_panel();
                 s.focus_terminal_if_visible(tx);
             },
-        ));
+        )));
 
     let subtabs = row()
         .key("plan-board-subtabs")
         .w_full()
-        .h(36.0)
-        .px(16.0)
+        .min_w(0.0)
+        .min_h(36.0)
+        .px(12.0)
         .center_y()
-        .gap(20.0)
+        .gap(if is_compact { 12.0 } else { 18.0 })
+        .flex_wrap()
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .scroll_x()
         .child(underline_tab(
             "plan-tab-sessions",
             "Sessions",
@@ -473,7 +495,7 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
+        .padding(if is_compact { 10.0 } else { 16.0 })
         .gap(12.0)
         .scroll(ScrollSpec::default());
 
@@ -490,7 +512,50 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                 .clip_rounded(radius::MD)
                 .fill(p.bg_panel)
                 .border(1.0, p.yellow.alpha(0.35))
-                .child(
+                .child(if is_compact {
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(12.0)
+                        .py(9.0)
+                        .gap(6.0)
+                        .child(
+                            text(format!("Subagent {} requests: {}", req.run_id, req.command))
+                                .font(mono)
+                                .color(p.text)
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .center_y()
+                                .gap(6.0)
+                                .flex_wrap()
+                                .child(action_pill(
+                                    format!("subagent-approve-{idx}"),
+                                    "Approve",
+                                    ButtonStyle::Tinted(p.green),
+                                    p,
+                                    move |s| {
+                                        let _ =
+                                            s.decide_subagent_approval_by_id(&req_id_approve, true);
+                                    },
+                                ))
+                                .child(action_pill(
+                                    format!("subagent-deny-{idx}"),
+                                    "Deny",
+                                    ButtonStyle::Tinted(p.red),
+                                    p,
+                                    move |s| {
+                                        let _ =
+                                            s.decide_subagent_approval_by_id(&req_id_deny, false);
+                                    },
+                                )),
+                        )
+                } else {
                     row()
                         .w_full()
                         .min_w(0.0)
@@ -523,8 +588,8 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
                             move |s| {
                                 let _ = s.decide_subagent_approval_by_id(&req_id_deny, false);
                             },
-                        )),
-                ),
+                        ))
+                }),
         );
     }
 
@@ -578,9 +643,11 @@ fn render_sessions_tab(
     let mut header_row = row()
         .key("plan-sessions-header")
         .w_full()
+        .min_w(0.0)
         .center_y()
         .gap(8.0)
-        .child(section_label("SESSION TREE", p))
+        .flex_wrap()
+        .child(section_label("SESSION TREE", p).shrink_by(0.0))
         .child(spacer());
     if has_clearable {
         header_row = header_row.child(action_pill(
@@ -899,12 +966,8 @@ fn render_session_row(
                 .a11y_hidden(),
         );
 
-    let mut top = row()
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(8.0)
-        .child(title_btn);
+    let is_compact = state.right_pane_tier().is_compact();
+    let mut chips: Vec<El> = Vec::new();
 
     let tab_opt = state
         .terminals
@@ -923,7 +986,7 @@ fn render_session_row(
         is_external_cli && queued_count > 0 && tab_opt.is_some_and(|t| t.user_input_dirty);
 
     if is_external_cli {
-        top = top.child(
+        chips.push(
             el().key(format!("plan-session-cli-{key_idx}"))
                 .px(6.0)
                 .py(1.0)
@@ -940,7 +1003,7 @@ fn render_session_row(
     }
 
     if queued_count > 0 {
-        top = top.child(
+        chips.push(
             el().key(format!("plan-session-queued-{key_idx}"))
                 .px(7.0)
                 .py(2.0)
@@ -958,7 +1021,7 @@ fn render_session_row(
 
     if held_by_user_input {
         let tid_deliver = sess.terminal_id.clone();
-        top = top.child(action_pill(
+        chips.push(action_pill(
             format!("plan-session-deliver-{key_idx}"),
             "Deliver",
             ButtonStyle::Ghost,
@@ -975,7 +1038,7 @@ fn render_session_row(
             "files"
         };
         let label = format!("{} {file_word} {chevron}", sess.paths.len());
-        top = top.child(
+        chips.push(
             el().key(format!("plan-session-files-{key_idx}"))
                 .role("button")
                 .label(if files_expanded {
@@ -1019,10 +1082,12 @@ fn render_session_row(
             } else {
                 status_word.to_string()
             };
-        top = top.child(
+        chips.push(
             el().key(format!("plan-session-status-{key_idx}"))
                 .px(8.0)
                 .py(2.0)
+                .max_w(if is_compact { 120.0 } else { 180.0 })
+                .min_w(0.0)
                 .radius(999.0)
                 .shrink_by(0.0)
                 .fill(status_color.alpha(0.14))
@@ -1030,10 +1095,36 @@ fn render_session_row(
                     text(pill_text)
                         .font(TextStyle::new(12.0, 500.0))
                         .color(status_color)
+                        .min_w(0.0)
+                        .truncate()
                         .a11y_hidden(),
                 ),
         );
     }
+
+    let top = if is_compact && !chips.is_empty() {
+        let mut chip_row = row().w_full().min_w(0.0).center_y().gap(6.0).flex_wrap();
+        for chip in chips {
+            chip_row = chip_row.child(chip);
+        }
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(title_btn.w_full())
+            .child(chip_row)
+    } else {
+        let mut top_row = row()
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(title_btn);
+        for chip in chips {
+            top_row = top_row.child(chip);
+        }
+        top_row
+    };
 
     let mut container = col()
         .key(format!("plan-session-row-{key_idx}"))
@@ -1206,7 +1297,7 @@ fn render_notes_tab(
         .grow(1.0)
         .center_y()
         .gap(4.0)
-        .scroll_x()
+        .flex_wrap()
         .child(filter_chip(
             "plan-note-filter-all",
             "All",
@@ -1321,12 +1412,7 @@ fn render_notes_tab(
     }
 
     if state.plan_board_ui.notes_composer_open {
-        let mut kind_row = row()
-            .min_w(0.0)
-            .shrink_by(0.0)
-            .center_y()
-            .gap(4.0)
-            .scroll_x();
+        let mut kind_row = row().min_w(0.0).center_y().gap(4.0).flex_wrap();
         for kind in [
             BoardNoteKind::Contract,
             BoardNoteKind::Decision,
@@ -1365,6 +1451,86 @@ fn render_notes_tab(
             );
         }
 
+        let topic_input = text_input(&state.plan_board_ui.new_note_topic_input, mono)
+            .key("plan-note-topic-input")
+            .label("Note topic")
+            .single_line()
+            .align_y(Align::Center)
+            .min_w(0.0)
+            .h(28.0)
+            .px(9.0)
+            .radius(6.0)
+            .fill(p.bg)
+            .border(1.0, p.border)
+            .color(p.text)
+            .placeholder("Topic (e.g. templates-http)", p.text_dim)
+            .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_note_topic_input)
+            .on_submit(|s: &mut AppState, _| s.submit_human_board_note());
+        let topic_section = if state.right_pane_tier().is_wide() {
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(topic_input.grow(1.0))
+                .child(kind_row)
+        } else {
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(kind_row.w_full())
+                .child(topic_input.w_full())
+        };
+        let note_input_el = text_input(
+            &state.plan_board_ui.new_note_input,
+            TextStyle::new(12.0, 400.0),
+        )
+        .key("plan-note-input")
+        .label("Share note or contract")
+        .single_line()
+        .align_y(Align::Center)
+        .min_w(0.0)
+        .h(28.0)
+        .px(9.0)
+        .radius(6.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .color(p.text)
+        .placeholder("Contract, decision, or blocker details…", p.text_dim)
+        .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_note_input)
+        .on_submit(|s: &mut AppState, _| s.submit_human_board_note());
+        let note_post_btn = action_pill_sized(
+            "plan-note-post-btn",
+            "Post",
+            28.0,
+            ButtonStyle::Primary,
+            p,
+            |s| s.submit_human_board_note(),
+        );
+        let note_input_row = if state.right_pane_tier().is_compact() {
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(note_input_el.w_full())
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(note_post_btn),
+                )
+        } else {
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(note_input_el.grow(1.0))
+                .child(note_post_btn)
+        };
         body = body.child(
             col()
                 .key("plan-note-composer")
@@ -1376,70 +1542,8 @@ fn render_notes_tab(
                 .continuous_corners()
                 .fill(p.bg_panel)
                 .border(1.0, p.border)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            text_input(&state.plan_board_ui.new_note_topic_input, mono)
-                                .key("plan-note-topic-input")
-                                .label("Note topic")
-                                .single_line()
-                                .align_y(Align::Center)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .h(28.0)
-                                .px(9.0)
-                                .radius(6.0)
-                                .fill(p.bg)
-                                .border(1.0, p.border)
-                                .color(p.text)
-                                .placeholder("Topic (e.g. templates-http)", p.text_dim)
-                                .on_edit(|s: &mut AppState| {
-                                    &mut s.plan_board_ui.new_note_topic_input
-                                })
-                                .on_submit(|s: &mut AppState, _| s.submit_human_board_note()),
-                        )
-                        .child(kind_row),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            text_input(
-                                &state.plan_board_ui.new_note_input,
-                                TextStyle::new(12.0, 400.0),
-                            )
-                            .key("plan-note-input")
-                            .label("Share note or contract")
-                            .single_line()
-                            .align_y(Align::Center)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .h(28.0)
-                            .px(9.0)
-                            .radius(6.0)
-                            .fill(p.bg)
-                            .border(1.0, p.border)
-                            .color(p.text)
-                            .placeholder("Contract, decision, or blocker details…", p.text_dim)
-                            .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_note_input)
-                            .on_submit(|s: &mut AppState, _| s.submit_human_board_note()),
-                        )
-                        .child(action_pill_sized(
-                            "plan-note-post-btn",
-                            "Post",
-                            28.0,
-                            ButtonStyle::Primary,
-                            p,
-                            |s| s.submit_human_board_note(),
-                        )),
-                ),
+                .child(topic_section)
+                .child(note_input_row),
         );
     }
 
@@ -1872,52 +1976,71 @@ fn render_messages_tab(
 
 fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
     let mono = TextStyle::new(11.5, 400.0).mono();
-    let add_row = row()
-        .key("plan-tasks-add-row")
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(8.0)
-        .child(
-            text_input(
-                &state.plan_board_ui.new_task_input,
-                TextStyle::new(12.0, 400.0),
-            )
-            .key("plan-add-input")
-            .label("Add plan task")
-            .single_line()
-            .align_y(Align::Center)
-            .grow(1.0)
+    let task_input = text_input(
+        &state.plan_board_ui.new_task_input,
+        TextStyle::new(12.0, 400.0),
+    )
+    .key("plan-add-input")
+    .label("Add plan task")
+    .single_line()
+    .align_y(Align::Center)
+    .min_w(0.0)
+    .h(32.0)
+    .px(12.0)
+    .radius(6.0)
+    .fill(p.bg_panel)
+    .border(1.0, p.border)
+    .color(p.text)
+    .placeholder(
+        "Add a task (mention files or @model provider/id)…",
+        p.text_dim,
+    )
+    .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_task_input)
+    .on_submit(|s: &mut AppState, _| s.add_plan_board_task());
+    let task_add_btn = action_pill_sized(
+        "plan-add-btn",
+        "Add",
+        32.0,
+        ButtonStyle::Secondary,
+        p,
+        |s| s.add_plan_board_task(),
+    );
+    let task_reload_btn = action_pill_sized(
+        "plan-refresh-btn",
+        "Reload",
+        32.0,
+        ButtonStyle::Ghost,
+        p,
+        |s| s.refresh_plan_board(),
+    );
+    let add_row = if state.right_pane_tier().is_compact() {
+        col()
+            .key("plan-tasks-add-row")
+            .w_full()
             .min_w(0.0)
-            .h(32.0)
-            .px(12.0)
-            .radius(6.0)
-            .fill(p.bg_panel)
-            .border(1.0, p.border)
-            .color(p.text)
-            .placeholder(
-                "Add a task (mention files or @model provider/id)…",
-                p.text_dim,
+            .gap(6.0)
+            .child(task_input.w_full())
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(task_add_btn)
+                    .child(task_reload_btn),
             )
-            .on_edit(|s: &mut AppState| &mut s.plan_board_ui.new_task_input)
-            .on_submit(|s: &mut AppState, _| s.add_plan_board_task()),
-        )
-        .child(action_pill_sized(
-            "plan-add-btn",
-            "Add",
-            32.0,
-            ButtonStyle::Secondary,
-            p,
-            |s| s.add_plan_board_task(),
-        ))
-        .child(action_pill_sized(
-            "plan-refresh-btn",
-            "Reload",
-            32.0,
-            ButtonStyle::Ghost,
-            p,
-            |s| s.refresh_plan_board(),
-        ));
+    } else {
+        row()
+            .key("plan-tasks-add-row")
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(task_input.grow(1.0))
+            .child(task_add_btn)
+            .child(task_reload_btn)
+    };
     body = body.child(add_row);
 
     if state.plan_board_ui.tasks.is_empty() {
@@ -1942,10 +2065,10 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
         .min_w(0.0)
         .center_y()
         .gap(8.0)
-        .child(section_label(
-            format!("TASKS · {}", state.plan_board_ui.tasks.len()),
-            p,
-        ))
+        .flex_wrap()
+        .child(
+            section_label(format!("TASKS · {}", state.plan_board_ui.tasks.len()), p).shrink_by(0.0),
+        )
         .child(spacer());
     if has_done {
         header_row = header_row.child(action_pill(
@@ -2042,7 +2165,8 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
                 .w_full()
                 .min_w(0.0)
                 .center_y()
-                .gap(6.0);
+                .gap(6.0)
+                .flex_wrap();
             if let Some(ref otid) = task.owner_terminal_id {
                 let owner_title = state
                     .terminals

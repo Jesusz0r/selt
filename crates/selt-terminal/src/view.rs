@@ -163,7 +163,7 @@ fn kbd_chip(key_label: &str, p: SeltPalette) -> El {
 }
 
 fn empty_hint(keys: &[&str], label: &str, p: SeltPalette) -> El {
-    let mut item = row().center_y().gap(4.0);
+    let mut item = row().shrink_by(0.0).center_y().gap(4.0);
     for k in keys {
         item = item.child(kbd_chip(k, p));
     }
@@ -216,8 +216,11 @@ fn empty_placeholder<S: 'static>(
     key_prefix: &str,
 ) -> El {
     let mut actions = row()
+        .max_w_full()
+        .min_w(0.0)
+        .center()
         .gap(space::S2)
-        .center_y()
+        .flex_wrap()
         .child(empty_action_btn(
             prefixed_key(key_prefix, "terminal-empty-agent"),
             "New chat",
@@ -232,32 +235,65 @@ fn empty_placeholder<S: 'static>(
             p,
             hooks.on_new_shell.clone(),
         ));
+    let mod_key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    };
+    let shift_key = if cfg!(target_os = "macos") {
+        "⇧"
+    } else {
+        "Shift+"
+    };
     if has_project {
         return col()
             .key(prefixed_key(key_prefix, "terminal-empty"))
             .grow(1.0)
             .w_full()
+            .min_w(0.0)
             .center()
             .gap(10.0)
             .padding(space::S6)
             .child(
                 text("No terminal open")
                     .font(TextStyle::new(15.0, 500.0))
-                    .color(p.text),
+                    .color(p.text)
+                    .max_w_full()
+                    .min_w(0.0)
+                    .wrap(),
             )
             .child(
                 text("Start a chat or open a shell.")
                     .font(TextStyle::new(12.5, 400.0))
-                    .color(p.text_dim),
+                    .color(p.text_dim)
+                    .max_w_full()
+                    .min_w(0.0)
+                    .wrap(),
             )
-            .child(actions);
+            .child(
+                row()
+                    .key(prefixed_key(key_prefix, "terminal-empty-hints"))
+                    .max_w_full()
+                    .min_w(0.0)
+                    .center()
+                    .gap(12.0)
+                    .flex_wrap()
+                    .child(empty_hint(&[mod_key, "T"], "new terminal", p))
+                    .child(empty_hint(&[mod_key, shift_key, "T"], "new chat", p))
+                    .child(empty_hint(&[mod_key, "K"], "commands", p))
+                    .child(empty_hint(&[mod_key, "P"], "files", p)),
+            )
+            .child(actions)
+            .child(
+                text("Drop files onto the terminal to attach them · Drag the divider to resize panes")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(p.text_dim)
+                    .max_w_full()
+                    .min_w(0.0)
+                    .wrap(),
+            );
     }
 
-    let mod_key = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl+"
-    };
     actions = actions.child(empty_action_btn(
         prefixed_key(key_prefix, "terminal-empty-open-folder"),
         "Open folder",
@@ -270,6 +306,7 @@ fn empty_placeholder<S: 'static>(
         .key(prefixed_key(key_prefix, "terminal-empty"))
         .grow(1.0)
         .w_full()
+        .min_w(0.0)
         .center()
         .gap(12.0)
         .padding(space::S6)
@@ -278,12 +315,19 @@ fn empty_placeholder<S: 'static>(
         .child(
             text("Start a chat right away, or open a folder to edit code beside the agent.")
                 .font(TextStyle::new(12.5, 400.0))
-                .color(p.text_dim),
+                .color(p.text_dim)
+                .max_w_full()
+                .min_w(0.0)
+                .wrap(),
         )
         .child(
             row()
+                .key(prefixed_key(key_prefix, "terminal-empty-hints"))
+                .max_w_full()
+                .min_w(0.0)
                 .center()
                 .gap(12.0)
+                .flex_wrap()
                 .child(empty_hint(&[mod_key, "T"], "new chat", p))
                 .child(empty_hint(&[mod_key, "O"], "open folder", p))
                 .child(empty_hint(&["@"], "attach file", p))
@@ -293,7 +337,10 @@ fn empty_placeholder<S: 'static>(
         .child(
             text("Drop files onto the terminal to attach them · Drag the divider to resize panes")
                 .font(TextStyle::new(11.0, 400.0))
-                .color(p.text_dim),
+                .color(p.text_dim)
+                .max_w_full()
+                .min_w(0.0)
+                .wrap(),
         )
 }
 
@@ -542,6 +589,8 @@ fn tab_bar<S: 'static>(
                 text(truncate_tab_title(&tab.title, 26))
                     .font(TextStyle::new(12.0, if is_active { 600.0 } else { 500.0 }))
                     .max_w(190.0)
+                    .min_w(0.0)
+                    .truncate()
                     .color(if is_active { p.text } else { p.text_dim })
                     .a11y_hidden(),
             );

@@ -77,6 +77,40 @@ pub(crate) enum ActivePane {
     Shell,
 }
 
+/// Responsive width tier for the active right-hand workbench pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RightPaneTier {
+    /// Narrow right pane (< 480px): split view with explorer open or small window.
+    Compact,
+    /// Mid-width right pane (480px..580px): standard split view.
+    Medium,
+    /// Wide right pane (>= 580px): expanded pane or large display.
+    Wide,
+}
+
+impl RightPaneTier {
+    pub(crate) fn from_width(width: f32) -> Self {
+        if width <= 0.0 {
+            // Safe pre-layout default so frame 0 keeps wide behavior.
+            Self::Wide
+        } else if width < 480.0 {
+            Self::Compact
+        } else if width < 580.0 {
+            Self::Medium
+        } else {
+            Self::Wide
+        }
+    }
+
+    pub(crate) fn is_compact(self) -> bool {
+        matches!(self, Self::Compact)
+    }
+
+    pub(crate) fn is_wide(self) -> bool {
+        matches!(self, Self::Wide)
+    }
+}
+
 /// Mutually exclusive right-hand workbench pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RightPane {
@@ -187,6 +221,7 @@ pub(crate) struct AppState {
     pub(crate) explorer_width: f32,
     pub(crate) split_ratio: f32,
     pub(crate) main_panes_span: [f32; 2],
+    pub(crate) right_pane_span: [f32; 2],
     pub(crate) drag_start_explorer_w: f32,
     pub(crate) drag_start_split_ratio: f32,
     pub(crate) active_modal: ActiveModal,
@@ -347,6 +382,7 @@ impl AppState {
             explorer_width: 224.0,
             split_ratio: 0.50,
             main_panes_span: [1000.0, 700.0],
+            right_pane_span: [0.0, 0.0],
             drag_start_explorer_w: 224.0,
             drag_start_split_ratio: 0.50,
             active_modal: ActiveModal::None,
@@ -410,6 +446,10 @@ impl AppState {
         };
         state.init_scheduled_tasks_store(&data_dir);
         state
+    }
+
+    pub(crate) fn right_pane_tier(&self) -> RightPaneTier {
+        RightPaneTier::from_width(self.right_pane_span[0])
     }
 
     pub(crate) fn load_preferences_on_startup(&mut self, emit_toast: bool) {

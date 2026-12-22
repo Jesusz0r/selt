@@ -82,6 +82,8 @@ mod tests_parity;
 #[cfg(test)]
 mod tests_plan_board;
 #[cfg(test)]
+mod tests_responsive;
+#[cfg(test)]
 mod tests_review;
 #[cfg(test)]
 mod tests_sessions;
@@ -231,6 +233,8 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                     expanded_log: state.preview_expanded_log,
                     expanded: !state.show_terminal,
                     is_high_contrast: state.prefs.theme == ThemeId::HighContrast,
+                    tier: state.right_pane_tier(),
+                    pane_height: state.right_pane_span[1],
                 },
                 p,
                 &preview_hooks(),

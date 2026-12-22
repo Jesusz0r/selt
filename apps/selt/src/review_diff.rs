@@ -15,12 +15,14 @@ const SNAPSHOT_LINE_GAP: f32 = 2.0;
 const SNAPSHOT_ROW_PITCH: f32 = SNAPSHOT_LINE_HEIGHT + SNAPSHOT_LINE_GAP;
 const SNAPSHOT_OVERSCAN_LINES: usize = 12;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_review_hunks(
     hunks: &[ReviewHunkView],
     baseline: &str,
     current: &str,
     side_by_side: bool,
     active_idx: usize,
+    compact: bool,
     mono: TextStyle,
     p: SeltPalette,
 ) -> Vec<El> {
@@ -37,6 +39,7 @@ pub(crate) fn render_review_hunks(
                 &cur_lines,
                 side_by_side,
                 idx == active_idx,
+                compact,
                 mono,
                 p,
             )
@@ -52,6 +55,7 @@ fn render_hunk_card(
     cur_lines: &[&str],
     side_by_side: bool,
     is_active: bool,
+    compact: bool,
     mono: TextStyle,
     p: SeltPalette,
 ) -> El {
@@ -83,16 +87,19 @@ fn render_hunk_card(
         .child(
             row()
                 .w_full()
-                .h(34.0)
-                .px(14.0)
+                .min_w(0.0)
+                .min_h(34.0)
+                .px(if compact { 10.0 } else { 14.0 })
+                .py(5.0)
                 .center_y()
-                .gap(8.0)
+                .gap(6.0)
+                .flex_wrap()
                 .fill(p.bg_raised.alpha(0.7))
                 .child(
                     el().key(format!("review-hunk-head-{idx}"))
                         .grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
+                        .min_w(110.0)
+                        .h(24.0)
                         .center_y()
                         .on_press(move |s: &mut AppState| s.select_review_hunk(idx))
                         .child(
@@ -108,24 +115,32 @@ fn render_hunk_card(
                                 .truncate(),
                         ),
                 )
-                .child(action_pill(
-                    format!("review-hunk-accept-{idx}"),
-                    "Accept hunk",
-                    ButtonStyle::Tinted(p.green),
-                    p,
-                    move |s| s.review_accept_hunk(spec_acc.clone()),
-                ))
-                .child(action_pill(
-                    format!("review-hunk-revert-{idx}"),
-                    "Revert hunk",
-                    ButtonStyle::Tinted(p.red),
-                    p,
-                    move |s| s.review_revert_hunk(spec_rev.clone()),
-                )),
+                .child(
+                    row()
+                        .max_w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(action_pill(
+                            format!("review-hunk-accept-{idx}"),
+                            "Accept hunk",
+                            ButtonStyle::Tinted(p.green),
+                            p,
+                            move |s| s.review_accept_hunk(spec_acc.clone()),
+                        ))
+                        .child(action_pill(
+                            format!("review-hunk-revert-{idx}"),
+                            "Revert hunk",
+                            ButtonStyle::Tinted(p.red),
+                            p,
+                            move |s| s.review_revert_hunk(spec_rev.clone()),
+                        )),
+                ),
         )
         .child(el().w_full().h(1.0).fill(p.border.alpha(0.45)));
 
-    let body = if side_by_side {
+    let body = if side_by_side && !compact {
         render_side_by_side_body(idx, h, base_lines, cur_lines, mono, p)
     } else {
         render_unified_body(idx, h, base_lines, cur_lines, mono, p)
@@ -462,10 +477,13 @@ pub(crate) fn render_snapshot_pane(
     let mut actions_bar = row()
         .key("snapshot-actions-bar")
         .w_full()
-        .h(36.0)
-        .px(16.0)
+        .min_w(0.0)
+        .min_h(36.0)
+        .px(12.0)
+        .py(6.0)
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
+        .flex_wrap()
         .fill(p.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(spacer())

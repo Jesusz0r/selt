@@ -20,7 +20,7 @@ use selt_runtime::worldlines::{
 };
 use selt_terminal::state::TerminalTabKind;
 
-use crate::app::{ActivePane, AppState, RightPane};
+use crate::app::{ActivePane, AppState, RightPane, RightPaneTier};
 use crate::review_panel::{
     ButtonStyle, action_pill, empty_card, hairline_container, panel_close_btn,
 };
@@ -714,7 +714,7 @@ fn underline_tab(
         .role("tab")
         .label(a11y_label)
         .focusable(true)
-        .h(36.0)
+        .h(32.0)
         .shrink_by(0.0)
         .center_y()
         .gap(6.0)
@@ -788,6 +788,90 @@ fn candidate_card(
         if files_open { "▴" } else { "▾" }
     );
 
+    let cand_title = text(format!("Candidate {}", label.as_str()))
+        .font(TextStyle::new(12.5, 500.0))
+        .color(if is_winner { p.green } else { p.text })
+        .min_w(0.0)
+        .truncate();
+    let cand_badge = if is_promoted {
+        el().key(format!("worldline-cand-badge-{tag}-{idx}"))
+            .px(6.0)
+            .py(2.0)
+            .radius(999.0)
+            .shrink_by(0.0)
+            .fill(p.green.alpha(0.12))
+            .child(
+                text("Promoted")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(p.green),
+            )
+    } else if is_recommended {
+        el().key(format!("worldline-cand-badge-{tag}-{idx}"))
+            .px(6.0)
+            .py(2.0)
+            .radius(999.0)
+            .shrink_by(0.0)
+            .fill(p.green.alpha(0.12))
+            .child(
+                text("Recommended")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(p.green),
+            )
+    } else {
+        el().key(format!("worldline-cand-badge-{tag}-{idx}"))
+            .shrink_by(0.0)
+    };
+    let cand_files_btn = el()
+        .key(format!("worldline-cand-files-{tag}-{idx}"))
+        .role("button")
+        .label(format!(
+            "Toggle changed files for Candidate {}",
+            label.as_str()
+        ))
+        .focusable(true)
+        .h(22.0)
+        .px(8.0)
+        .w_fit()
+        .shrink_by(0.0)
+        .center()
+        .radius(5.0)
+        .cursor(Cursor::Pointer)
+        .fill(if files_open { p.bg_hover } else { p.bg_raised })
+        .hover(p.bg_hover)
+        .on_press(move |s: &mut AppState| {
+            if !s
+                .worldlines_ui
+                .expanded_file_cands
+                .remove(&toggle_files_key)
+            {
+                s.worldlines_ui
+                    .expanded_file_cands
+                    .insert(toggle_files_key.clone());
+            }
+        })
+        .child(
+            text(files_chip_label)
+                .font(TextStyle::new(11.0, 500.0).mono())
+                .color(if files_open { p.text } else { p.text_dim })
+                .a11y_hidden(),
+        );
+    let cand_header = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .justify_between()
+        .gap(6.0)
+        .flex_wrap()
+        .child(
+            row()
+                .min_w(0.0)
+                .center_y()
+                .gap(6.0)
+                .flex_wrap()
+                .child(cand_title)
+                .child(cand_badge),
+        )
+        .child(cand_files_btn);
     let mut card = col()
         .key(format!("worldline-cand-{tag}-{idx}"))
         .grow(1.0)
@@ -806,88 +890,14 @@ fn candidate_card(
                 p.border.alpha(0.55)
             },
         )
+        .child(cand_header)
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .center_y()
                 .gap(6.0)
-                .child(
-                    text(format!("Candidate {}", label.as_str()))
-                        .font(TextStyle::new(12.5, 500.0))
-                        .color(if is_winner { p.green } else { p.text })
-                        .shrink_by(0.0),
-                )
-                .child(if is_promoted {
-                    el().key(format!("worldline-cand-badge-{tag}-{idx}"))
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(999.0)
-                        .shrink_by(0.0)
-                        .fill(p.green.alpha(0.12))
-                        .child(
-                            text("Promoted")
-                                .font(TextStyle::new(11.0, 500.0))
-                                .color(p.green),
-                        )
-                } else if is_recommended {
-                    el().key(format!("worldline-cand-badge-{tag}-{idx}"))
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(999.0)
-                        .shrink_by(0.0)
-                        .fill(p.green.alpha(0.12))
-                        .child(
-                            text("Recommended")
-                                .font(TextStyle::new(11.0, 500.0))
-                                .color(p.green),
-                        )
-                } else {
-                    el().key(format!("worldline-cand-badge-{tag}-{idx}"))
-                        .shrink_by(0.0)
-                })
-                .child(spacer())
-                .child(
-                    el().key(format!("worldline-cand-files-{tag}-{idx}"))
-                        .role("button")
-                        .label(format!(
-                            "Toggle changed files for Candidate {}",
-                            label.as_str()
-                        ))
-                        .focusable(true)
-                        .h(22.0)
-                        .px(8.0)
-                        .w_fit()
-                        .shrink_by(0.0)
-                        .center()
-                        .radius(5.0)
-                        .cursor(Cursor::Pointer)
-                        .fill(if files_open { p.bg_hover } else { p.bg_raised })
-                        .hover(p.bg_hover)
-                        .on_press(move |s: &mut AppState| {
-                            if !s
-                                .worldlines_ui
-                                .expanded_file_cands
-                                .remove(&toggle_files_key)
-                            {
-                                s.worldlines_ui
-                                    .expanded_file_cands
-                                    .insert(toggle_files_key.clone());
-                            }
-                        })
-                        .child(
-                            text(files_chip_label)
-                                .font(TextStyle::new(11.0, 500.0).mono())
-                                .color(if files_open { p.text } else { p.text_dim })
-                                .a11y_hidden(),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .scroll_x()
+                .flex_wrap()
                 .child(action_pill(
                     format!("worldline-open-{tag}-{idx}"),
                     "Open",
@@ -937,9 +947,10 @@ fn candidate_card(
                 row()
                     .key(format!("worldline-cand-more-drawer-{tag}-{idx}"))
                     .w_full()
+                    .min_w(0.0)
                     .center_y()
                     .gap(4.0)
-                    .scroll_x()
+                    .flex_wrap()
                     .child(action_pill(
                         format!("worldline-export-{tag}-{idx}"),
                         "Patch",
@@ -1036,6 +1047,7 @@ fn pair_card(
     b_more_open: bool,
     a_files_open: bool,
     b_files_open: bool,
+    tier: RightPaneTier,
     mono: TextStyle,
     p: SeltPalette,
 ) -> El {
@@ -1043,67 +1055,90 @@ fn pair_card(
     let id_ev = cmp.id.clone();
     let id_dis = cmp.id.clone();
     let id_more = cmp.id.clone();
+    let pair_title = row()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(cmp.id.clone())
+                .font(TextStyle::new(12.5, 600.0).mono())
+                .color(p.accent)
+                .shrink_by(0.0),
+        )
+        .child(
+            text(
+                cmp.challenge_prompt
+                    .as_deref()
+                    .unwrap_or(WORLDLINE_PAIR_ROLES_LINE),
+            )
+            .font(TextStyle::new(12.0, 400.0))
+            .color(p.text_dim.alpha(0.72))
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+        );
+    let pair_actions = row()
+        .max_w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(6.0)
+        .flex_wrap()
+        .child(action_pill(
+            format!("worldline-compare-ab-{idx}"),
+            "Compare A ⇄ B",
+            ButtonStyle::Secondary,
+            p,
+            move |s| s.compare_worldline_ab(&id_cmp),
+        ))
+        .child(action_pill(
+            format!("worldline-evidence-btn-{idx}"),
+            if evaluating {
+                "Evaluating…"
+            } else {
+                "Evidence"
+            },
+            ButtonStyle::Ghost,
+            p,
+            move |s| {
+                if !evaluating {
+                    s.evaluate_worldline_evidence_action(&id_ev);
+                }
+            },
+        ))
+        .child(action_pill(
+            format!("worldline-pair-more-{idx}"),
+            "•••",
+            ButtonStyle::Ghost,
+            p,
+            move |s| {
+                if !s.worldlines_ui.expanded_more_pairs.remove(&id_more) {
+                    s.worldlines_ui.expanded_more_pairs.insert(id_more.clone());
+                }
+            },
+        ));
+    let pair_header = if tier.is_wide() {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(14.0)
+            .py(11.0)
+            .center_y()
+            .gap(8.0)
+            .child(pair_title.grow(1.0))
+            .child(pair_actions)
+    } else {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .child(pair_title.w_full())
+            .child(row().w_full().min_w(0.0).flex_wrap().child(pair_actions))
+    };
     let mut card = hairline_container(p)
         .key(format!("worldline-pair-{idx}"))
-        .child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(11.0)
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(cmp.id.clone())
-                        .font(TextStyle::new(12.5, 600.0).mono())
-                        .color(p.accent)
-                        .shrink_by(0.0),
-                )
-                .child(
-                    text(
-                        cmp.challenge_prompt
-                            .as_deref()
-                            .unwrap_or(WORLDLINE_PAIR_ROLES_LINE),
-                    )
-                    .font(TextStyle::new(12.0, 400.0))
-                    .color(p.text_dim.alpha(0.72))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-                )
-                .child(action_pill(
-                    format!("worldline-compare-ab-{idx}"),
-                    "Compare A ⇄ B",
-                    ButtonStyle::Secondary,
-                    p,
-                    move |s| s.compare_worldline_ab(&id_cmp),
-                ))
-                .child(action_pill(
-                    format!("worldline-evidence-btn-{idx}"),
-                    if evaluating {
-                        "Evaluating…"
-                    } else {
-                        "Evidence"
-                    },
-                    ButtonStyle::Ghost,
-                    p,
-                    move |s| {
-                        if !evaluating {
-                            s.evaluate_worldline_evidence_action(&id_ev);
-                        }
-                    },
-                ))
-                .child(action_pill(
-                    format!("worldline-pair-more-{idx}"),
-                    "•••",
-                    ButtonStyle::Ghost,
-                    p,
-                    move |s| {
-                        if !s.worldlines_ui.expanded_more_pairs.remove(&id_more) {
-                            s.worldlines_ui.expanded_more_pairs.insert(id_more.clone());
-                        }
-                    },
-                )),
-        );
+        .child(pair_header);
     if pair_more_open {
         card = card
             .child(
@@ -1129,6 +1164,11 @@ fn pair_card(
                     )),
             );
     }
+    let cand_container = if tier.is_wide() {
+        row().w_full().min_w(0.0).padding(12.0).gap(10.0)
+    } else {
+        col().w_full().min_w(0.0).padding(10.0).gap(8.0)
+    };
     card = card
         .child(
             el().key(format!("worldline-pair-body-div-{idx}"))
@@ -1137,10 +1177,7 @@ fn pair_card(
                 .fill(p.border.alpha(0.45)),
         )
         .child(
-            row()
-                .w_full()
-                .padding(12.0)
-                .gap(10.0)
+            cand_container
                 .child(candidate_card(
                     &cmp.id,
                     idx,
@@ -1173,6 +1210,8 @@ fn pair_card(
 
 pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
     let mono = TextStyle::new(12.0, 400.0).mono();
+    let tier = state.right_pane_tier();
+    let is_compact = tier.is_compact();
     let pairs: Vec<&WorldlineComparison> = match state.active_root() {
         Some(root) => state.worldlines.comparisons_for_project(&root),
         None => Vec::new(),
@@ -1199,15 +1238,12 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         })
         .unwrap_or(0);
 
-    let mut header = row()
-        .key("worldlines-header")
-        .w_full()
-        .h(42.0)
-        .px(16.0)
+    let title_group = row()
+        .h(28.0)
+        .min_w(0.0)
+        .shrink_by(1.0)
         .center_y()
-        .gap(10.0)
-        .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .gap(6.0)
         .child(
             text("Worldlines")
                 .font(TextStyle::new(13.0, 600.0))
@@ -1225,12 +1261,13 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                 .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_dim)
                 .min_w(0.0)
+                .shrink_by(1.0)
                 .truncate(),
-        )
-        .child(spacer());
+        );
 
+    let mut header_actions = row().min_w(0.0).center_y().gap(6.0).flex_wrap();
     if !pairs.is_empty() {
-        header = header.child(action_pill(
+        header_actions = header_actions.child(action_pill(
             "worldlines-refresh-btn",
             "Refresh",
             ButtonStyle::Ghost,
@@ -1240,23 +1277,44 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
     }
 
     let toggle_is_close = show_composer && !pairs.is_empty();
-    header = header
-        .child(action_pill(
-            "worldlines-new-toggle",
-            if toggle_is_close {
-                "Close Form"
-            } else {
-                "+ New A/B"
-            },
-            if toggle_is_close {
-                ButtonStyle::Secondary
-            } else {
-                ButtonStyle::Primary
-            },
-            p,
-            |s| s.worldlines_ui.composer_open = !s.worldlines_ui.composer_open,
-        ))
-        .child(panel_close_btn(
+    header_actions = header_actions.child(action_pill(
+        "worldlines-new-toggle",
+        if toggle_is_close {
+            "Close Form"
+        } else {
+            "+ New A/B"
+        },
+        if toggle_is_close {
+            ButtonStyle::Secondary
+        } else {
+            ButtonStyle::Primary
+        },
+        p,
+        |s| s.worldlines_ui.composer_open = !s.worldlines_ui.composer_open,
+    ));
+    let header = row()
+        .key("worldlines-header")
+        .w_full()
+        .min_w(0.0)
+        .min_h(42.0)
+        .px(if is_compact { 10.0 } else { 14.0 })
+        .py(7.0)
+        .items_start()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .flex_wrap()
+                .child(title_group)
+                .child(header_actions),
+        )
+        .child(el().h(28.0).center().shrink_by(0.0).child(panel_close_btn(
             "worldlines-back",
             "Close Worldlines",
             p,
@@ -1264,18 +1322,19 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                 s.close_worldlines_panel();
                 s.focus_terminal_if_visible(tx);
             },
-        ));
+        )));
 
     let subtabs = row()
         .key("worldlines-subtabs")
         .w_full()
-        .h(36.0)
-        .px(16.0)
+        .min_w(0.0)
+        .min_h(36.0)
+        .px(12.0)
         .center_y()
-        .gap(20.0)
+        .gap(if is_compact { 12.0 } else { 18.0 })
+        .flex_wrap()
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .scroll_x()
         .child(underline_tab(
             "worldlines-tab-pairs",
             "Pairs",
@@ -1305,8 +1364,9 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
         .key("worldlines-body")
         .w_full()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
+        .padding(if is_compact { 10.0 } else { 16.0 })
         .gap(12.0)
         .scroll(ScrollSpec::default());
 
@@ -1336,7 +1396,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
     }
 
     if show_composer {
-        body = body.child(composer_bar(state, mono, p));
+        body = body.child(composer_bar(state, tier, mono, p));
     }
 
     match active_tab {
@@ -1373,6 +1433,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                         state.worldlines_ui.expanded_more_cands.contains(&b_key),
                         state.worldlines_ui.expanded_file_cands.contains(&a_key),
                         state.worldlines_ui.expanded_file_cands.contains(&b_key),
+                        tier,
                         mono,
                         p,
                     ));
@@ -1402,16 +1463,20 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                         .child(
                             row()
                                 .w_full()
+                                .min_w(0.0)
                                 .center_y()
+                                .gap(8.0)
                                 .child(
                                     text(format!(
                                         "A ⇄ B Diff ({cmp_id}) · {} file(s)",
                                         diff_files.len()
                                     ))
                                     .font(TextStyle::new(12.0, 600.0).mono())
-                                    .color(p.accent),
+                                    .color(p.accent)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
                                 )
-                                .child(spacer())
                                 .child(panel_close_btn(
                                     "worldlines-ab-close",
                                     "Close A/B diff",
@@ -1455,6 +1520,9 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                                     text(f.rel_path.clone())
                                         .font(mono)
                                         .color(p.text.alpha(0.92))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate()
                                         .a11y_hidden(),
                                 ),
                         );
@@ -1467,29 +1535,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                 }
 
                 if let Some((title, patch)) = &state.worldlines_ui.patch_preview {
-                    let mut patch_box = hairline_container(p)
-                        .key("worldlines-patch-preview")
-                        .px(14.0)
-                        .py(12.0)
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .pb(4.0)
-                                .child(
-                                    text(format!("Exported Patch · {title}"))
-                                        .font(TextStyle::new(12.0, 600.0).mono())
-                                        .color(p.text),
-                                )
-                                .child(spacer())
-                                .child(panel_close_btn(
-                                    "worldlines-patch-close",
-                                    "Close exported patch",
-                                    p,
-                                    |s, _| s.worldlines_ui.patch_preview = None,
-                                )),
-                        );
+                    let mut patch_lines = col().w_full().gap(2.0);
                     for line in patch.lines().take(200) {
                         let col_line = if line.starts_with('+') && !line.starts_with("+++") {
                             p.green
@@ -1498,9 +1544,47 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
                         } else {
                             p.text_dim
                         };
-                        patch_box =
-                            patch_box.child(text(line.to_string()).font(mono).color(col_line));
+                        patch_lines = patch_lines.child(
+                            text(line.to_string())
+                                .font(mono)
+                                .color(col_line)
+                                .shrink_by(0.0),
+                        );
                     }
+                    let patch_box = hairline_container(p)
+                        .key("worldlines-patch-preview")
+                        .px(14.0)
+                        .py(12.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .center_y()
+                                .gap(8.0)
+                                .pb(4.0)
+                                .child(
+                                    text(format!("Exported Patch · {title}"))
+                                        .font(TextStyle::new(12.0, 600.0).mono())
+                                        .color(p.text)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(panel_close_btn(
+                                    "worldlines-patch-close",
+                                    "Close exported patch",
+                                    p,
+                                    |s, _| s.worldlines_ui.patch_preview = None,
+                                )),
+                        )
+                        .child(
+                            el().w_full()
+                                .min_w(0.0)
+                                .scroll_x()
+                                .scroll_x_wheel(true)
+                                .child(patch_lines),
+                        );
                     body = body.child(patch_box);
                 }
             }
@@ -1510,7 +1594,7 @@ pub(crate) fn worldlines_pane(state: &AppState, p: SeltPalette) -> El {
             let mut shown_any = false;
             for (idx, cmp) in pairs.iter().enumerate() {
                 if let Some(verdict) = state.worldlines_ui.evidence_by_cmp.get(&cmp.id) {
-                    body = body.child(evidence_verdict_card(idx, verdict, p));
+                    body = body.child(evidence_verdict_card(idx, verdict, tier, p));
                     shown_any = true;
                 }
             }

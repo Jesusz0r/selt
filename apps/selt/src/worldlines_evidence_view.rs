@@ -3,7 +3,7 @@
 
 use std::sync::mpsc;
 
-use crate::app::AppState;
+use crate::app::{AppState, RightPaneTier};
 use crate::notifications::ToastTone;
 use crate::review_panel::{
     ButtonStyle, action_pill_sized, hairline_container, panel_close_btn, section_label,
@@ -11,7 +11,7 @@ use crate::review_panel::{
 use crate::theme::SeltPalette;
 use crate::worldlines_panel::{WorldlineBgOutcome, WorldlinesTab};
 use rune::tok::TextStyle;
-use rune::{Align, Color, Cursor, El, TextEdit, col, el, row, spacer, text, text_input};
+use rune::{Align, Color, Cursor, El, TextEdit, col, el, row, text, text_input};
 use selt_runtime::verify::benchmark_config_from_pkg_text;
 use selt_runtime::worldline_evidence::{
     CandidateEvidence, EvidenceEvalOptions, EvidenceHomeStore, EvidenceProfile, EvidenceVerdict,
@@ -510,52 +510,76 @@ impl AppState {
     }
 }
 
-pub(crate) fn composer_bar(state: &AppState, mono: TextStyle, p: SeltPalette) -> El {
+pub(crate) fn composer_bar(
+    state: &AppState,
+    tier: RightPaneTier,
+    mono: TextStyle,
+    p: SeltPalette,
+) -> El {
+    let input = text_input(&state.worldlines_ui.challenge_input, mono)
+        .key("worldlines-challenge-input")
+        .label("Challenge prompt")
+        .single_line()
+        .align_y(Align::Center)
+        .min_w(0.0)
+        .h(30.0)
+        .px(10.0)
+        .radius(6.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .color(p.text)
+        .placeholder("Challenge prompt for A/B candidates…", p.text_dim)
+        .on_edit(|s: &mut AppState| &mut s.worldlines_ui.challenge_input)
+        .on_submit(|s: &mut AppState, _| s.start_worldline_challenge());
+    let challenge_btn = action_pill_sized(
+        "worldlines-challenge-btn",
+        "Challenge A/B",
+        30.0,
+        ButtonStyle::Secondary,
+        p,
+        |s| s.start_worldline_challenge(),
+    );
+    let fork_btn = action_pill_sized(
+        "worldlines-fork-btn",
+        "Fork A/B",
+        30.0,
+        ButtonStyle::Primary,
+        p,
+        |s| s.fork_worldline_for_active_project(),
+    );
+    let inner = if tier.is_compact() {
+        col()
+            .key("worldlines-challenge-bar")
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(input.w_full())
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(challenge_btn)
+                    .child(fork_btn),
+            )
+    } else {
+        row()
+            .key("worldlines-challenge-bar")
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(input.grow(1.0))
+            .child(challenge_btn)
+            .child(fork_btn)
+    };
     hairline_container(p)
         .key("worldlines-composer")
         .px(12.0)
         .py(10.0)
-        .child(
-            row()
-                .key("worldlines-challenge-bar")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text_input(&state.worldlines_ui.challenge_input, mono)
-                        .key("worldlines-challenge-input")
-                        .label("Challenge prompt")
-                        .single_line()
-                        .align_y(Align::Center)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(30.0)
-                        .px(10.0)
-                        .radius(6.0)
-                        .fill(p.bg)
-                        .border(1.0, p.border)
-                        .color(p.text)
-                        .placeholder("Challenge prompt for A/B candidates…", p.text_dim)
-                        .on_edit(|s: &mut AppState| &mut s.worldlines_ui.challenge_input)
-                        .on_submit(|s: &mut AppState, _| s.start_worldline_challenge()),
-                )
-                .child(action_pill_sized(
-                    "worldlines-challenge-btn",
-                    "Challenge A/B",
-                    30.0,
-                    ButtonStyle::Secondary,
-                    p,
-                    |s| s.start_worldline_challenge(),
-                ))
-                .child(action_pill_sized(
-                    "worldlines-fork-btn",
-                    "Fork A/B",
-                    30.0,
-                    ButtonStyle::Primary,
-                    p,
-                    |s| s.fork_worldline_for_active_project(),
-                )),
-        )
+        .child(inner)
 }
 
 pub(crate) fn evidence_profile_bar(state: &AppState, p: SeltPalette) -> El {
@@ -565,7 +589,7 @@ pub(crate) fn evidence_profile_bar(state: &AppState, p: SeltPalette) -> El {
         .min_w(0.0)
         .center_y()
         .gap(4.0)
-        .scroll_x()
+        .flex_wrap()
         .child(
             el().pr(6.0)
                 .shrink_by(0.0)
@@ -673,6 +697,7 @@ fn format_benchmark(c: &CandidateEvidence) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn metric_row(
     label: &'static str,
     val_a: String,
@@ -680,37 +705,76 @@ fn metric_row(
     a_better: bool,
     b_better: bool,
     show_top_divider: bool,
+    compact: bool,
     p: SeltPalette,
 ) -> El {
-    let row_el = row()
-        .w_full()
-        .px(14.0)
-        .py(10.0)
-        .center_y()
-        .gap(12.0)
-        .child(
-            el().w(112.0).shrink_by(0.0).child(
+    let row_el = if compact {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(9.0)
+            .gap(4.0)
+            .child(
                 text(label)
-                    .font(TextStyle::new(12.0, 500.0))
+                    .font(TextStyle::new(11.5, 500.0))
                     .color(p.text_dim),
-            ),
-        )
-        .child(
-            text(format!("A: {val_a}"))
-                .font(TextStyle::new(11.5, 400.0).mono())
-                .color(if a_better { p.green } else { p.text })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            text(format!("B: {val_b}"))
-                .font(TextStyle::new(11.5, 400.0).mono())
-                .color(if b_better { p.green } else { p.text })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        text(format!("A: {val_a}"))
+                            .font(TextStyle::new(11.5, 400.0).mono())
+                            .color(if a_better { p.green } else { p.text })
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("B: {val_b}"))
+                            .font(TextStyle::new(11.5, 400.0).mono())
+                            .color(if b_better { p.green } else { p.text })
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            )
+    } else {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(14.0)
+            .py(10.0)
+            .center_y()
+            .gap(12.0)
+            .child(
+                el().w(112.0).shrink_by(0.0).child(
+                    text(label)
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(p.text_dim),
+                ),
+            )
+            .child(
+                text(format!("A: {val_a}"))
+                    .font(TextStyle::new(11.5, 400.0).mono())
+                    .color(if a_better { p.green } else { p.text })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text(format!("B: {val_b}"))
+                    .font(TextStyle::new(11.5, 400.0).mono())
+                    .color(if b_better { p.green } else { p.text })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+    };
     if show_top_divider {
         col()
             .w_full()
@@ -721,7 +785,13 @@ fn metric_row(
     }
 }
 
-pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: SeltPalette) -> El {
+pub(crate) fn evidence_verdict_card(
+    idx: usize,
+    verdict: &EvidenceVerdict,
+    tier: RightPaneTier,
+    p: SeltPalette,
+) -> El {
+    let compact = tier.is_compact();
     let winner_label = match verdict.winner {
         Some(WorldlineLabel::A) => "Winner: Candidate A",
         Some(WorldlineLabel::B) => "Winner: Candidate B",
@@ -759,40 +829,66 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
     let traj_a_better = a.trajectory.tool_errors < b.trajectory.tool_errors;
     let traj_b_better = b.trajectory.tool_errors < a.trajectory.tool_errors;
 
+    let winner_pill = row()
+        .px(8.0)
+        .py(3.0)
+        .max_w(260.0)
+        .min_w(0.0)
+        .radius(999.0)
+        .shrink_by(0.0)
+        .center_y()
+        .gap(6.0)
+        .fill(winner_col.alpha(0.12))
+        .child(
+            el().size(6.0, 6.0)
+                .shrink_by(0.0)
+                .radius(999.0)
+                .fill(winner_col),
+        )
+        .child(
+            text(format!("{winner_label} · {}", verdict.profile.label()))
+                .font(TextStyle::new(11.5, 500.0))
+                .color(winner_col)
+                .min_w(0.0)
+                .truncate(),
+        );
+    let card_header = if compact {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .child(row().w_full().min_w(0.0).flex_wrap().child(winner_pill))
+            .child(
+                text(verdict.reasons.join(" · "))
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(p.text_dim)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            )
+    } else {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(14.0)
+            .py(11.0)
+            .center_y()
+            .gap(10.0)
+            .child(winner_pill)
+            .child(
+                text(verdict.reasons.join(" · "))
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(p.text_dim)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+    };
     let mut card = hairline_container(p)
         .key(format!("worldline-evidence-card-{idx}"))
-        .child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(11.0)
-                .center_y()
-                .gap(10.0)
-                .child(
-                    row()
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(999.0)
-                        .shrink_by(0.0)
-                        .center_y()
-                        .gap(6.0)
-                        .fill(winner_col.alpha(0.12))
-                        .child(el().size(6.0, 6.0).radius(999.0).fill(winner_col))
-                        .child(
-                            text(format!("{winner_label} · {}", verdict.profile.label()))
-                                .font(TextStyle::new(11.5, 500.0))
-                                .color(winner_col),
-                        ),
-                )
-                .child(
-                    text(verdict.reasons.join(" · "))
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(p.text_dim)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        )
+        .child(card_header)
         .child(metric_row(
             "Tests",
             format_tests(a),
@@ -800,6 +896,7 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
             tests_a_better,
             tests_b_better,
             true,
+            compact,
             p,
         ))
         .child(metric_row(
@@ -809,6 +906,7 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
             foot_a_better,
             foot_b_better,
             true,
+            compact,
             p,
         ))
         .child(metric_row(
@@ -818,6 +916,7 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
             deps_a_better,
             deps_b_better,
             true,
+            compact,
             p,
         ))
         .child(metric_row(
@@ -827,6 +926,7 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
             api_a_better,
             api_b_better,
             true,
+            compact,
             p,
         ))
         .child(metric_row(
@@ -836,6 +936,7 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
             traj_a_better,
             traj_b_better,
             true,
+            compact,
             p,
         ));
 
@@ -857,6 +958,7 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
             bench_a_better,
             bench_b_better,
             true,
+            compact,
             p,
         ));
     } else if a.benchmark.is_some() || b.benchmark.is_some() {
@@ -867,6 +969,7 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
             false,
             false,
             true,
+            compact,
             p,
         ));
     }
@@ -877,13 +980,17 @@ pub(crate) fn evidence_verdict_card(idx: usize, verdict: &EvidenceVerdict, p: Se
             .child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .px(14.0)
                     .py(9.0)
                     .fill(p.yellow.alpha(0.04))
                     .child(
                         text("Warning: candidate modifies Mine-protected file(s).")
                             .font(TextStyle::new(11.5, 400.0))
-                            .color(p.yellow),
+                            .color(p.yellow)
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap_anywhere(),
                     ),
             );
     }
@@ -896,29 +1003,7 @@ pub(crate) fn file_diff_preview_box(
     mono: TextStyle,
     p: SeltPalette,
 ) -> El {
-    let mut box_el = hairline_container(p)
-        .key("worldlines-file-diff-preview")
-        .px(14.0)
-        .py(12.0)
-        .gap(2.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .pb(4.0)
-                .child(
-                    text(format!("File Diff · {title}"))
-                        .font(TextStyle::new(12.0, 600.0).mono())
-                        .color(p.text),
-                )
-                .child(spacer())
-                .child(panel_close_btn(
-                    "worldlines-file-diff-close",
-                    "Close file diff",
-                    p,
-                    |s, _| s.worldlines_ui.file_diff_preview = None,
-                )),
-        );
+    let mut diff_lines = col().w_full().gap(2.0);
     for line in diff_text.lines().take(200) {
         let col_line = if line.starts_with('+') && !line.starts_with("+++") {
             p.green
@@ -927,7 +1012,45 @@ pub(crate) fn file_diff_preview_box(
         } else {
             p.text_dim
         };
-        box_el = box_el.child(text(line.to_string()).font(mono).color(col_line));
+        diff_lines = diff_lines.child(
+            text(line.to_string())
+                .font(mono)
+                .color(col_line)
+                .shrink_by(0.0),
+        );
     }
-    box_el
+    hairline_container(p)
+        .key("worldlines-file-diff-preview")
+        .px(14.0)
+        .py(12.0)
+        .gap(2.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .pb(4.0)
+                .child(
+                    text(format!("File Diff · {title}"))
+                        .font(TextStyle::new(12.0, 600.0).mono())
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(panel_close_btn(
+                    "worldlines-file-diff-close",
+                    "Close file diff",
+                    p,
+                    |s, _| s.worldlines_ui.file_diff_preview = None,
+                )),
+        )
+        .child(
+            el().w_full()
+                .min_w(0.0)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .child(diff_lines),
+        )
 }

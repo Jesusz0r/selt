@@ -5,7 +5,7 @@ use std::rc::Rc;
 use rune::tok::{TextStyle, radius, space, type_};
 use rune::{
     Align, Color, Cursor, El, Icon, Key, Phase, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el,
-    icon, row, spacer, text, text_input,
+    icon, row, text, text_input,
 };
 use rune_kit_core::diff::{DiffState, DiffView};
 use rune_kit_core::{CodeEditor, Kit, file_icon};
@@ -100,7 +100,85 @@ fn toolbar_button_ex<S: 'static>(
     btn
 }
 
-fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<S>) -> El {
+const EDITOR_COMPACT_BREAKPOINT: f32 = 520.0;
+
+fn editor_is_compact(pane_width: f32) -> bool {
+    pane_width > 0.0 && pane_width < EDITOR_COMPACT_BREAKPOINT
+}
+
+fn editor_code_actions<S: 'static>(
+    state: &EditorState,
+    compact: bool,
+    p: SeltPalette,
+    hooks: &EditorHooks<S>,
+) -> El {
+    let mut row_el = row().center_y().gap(4.0);
+    if compact {
+        row_el = row_el.w_full().min_w(0.0).flex_wrap();
+    }
+    if let Some(active) = state.active_tab()
+        && active.is_code()
+    {
+        let diff_on = matches!(
+            active.content,
+            EditorContent::Code {
+                show_diff: true,
+                ..
+            }
+        );
+        let save_label = if active.dirty { "Save*" } else { "Save" };
+        let on_save = hooks.on_save_active.clone();
+        let get_mut_diff = hooks.get_mut.clone();
+        let on_toggle_wrap = hooks.on_toggle_wrap.clone();
+        let get_mut_find = hooks.get_mut.clone();
+
+        row_el = row_el
+            .child(toolbar_button(
+                "editor-save",
+                save_label,
+                active.dirty,
+                p,
+                move |s: &mut S, tx: &mut Tx| on_save(s, tx),
+            ))
+            .child(toolbar_button(
+                "editor-find-toggle",
+                "Find",
+                state.find_open,
+                p,
+                move |s: &mut S, tx: &mut Tx| {
+                    let st = get_mut_find(s);
+                    if st.find_open {
+                        st.close_find();
+                    } else {
+                        st.open_find();
+                        tx.focus("editor-find-input", false);
+                    }
+                },
+            ))
+            .child(toolbar_button(
+                "editor-diff-toggle",
+                "Diff",
+                diff_on,
+                p,
+                move |s: &mut S, _tx: &mut Tx| get_mut_diff(s).toggle_diff(),
+            ))
+            .child(toolbar_button(
+                "editor-wrap-toggle",
+                "Wrap",
+                state.word_wrap,
+                p,
+                move |s: &mut S, tx: &mut Tx| on_toggle_wrap(s, tx),
+            ));
+    }
+    row_el
+}
+
+fn tab_bar<S: 'static>(
+    state: &EditorState,
+    compact: bool,
+    p: SeltPalette,
+    hooks: &EditorHooks<S>,
+) -> El {
     let mut tabs_row = row().h_full().center_y().gap(2.0);
 
     let tab_count = state.tabs.len();
@@ -234,61 +312,11 @@ fn tab_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks<
         tabs_row = tabs_row.child(wrap);
     }
 
-    let mut actions = row().center_y().gap(4.0);
-    if let Some(active) = state.active_tab()
-        && active.is_code()
-    {
-        let diff_on = matches!(
-            active.content,
-            EditorContent::Code {
-                show_diff: true,
-                ..
-            }
-        );
-        let save_label = if active.dirty { "Save*" } else { "Save" };
-        let on_save = hooks.on_save_active.clone();
-        let get_mut_diff = hooks.get_mut.clone();
-        let on_toggle_wrap = hooks.on_toggle_wrap.clone();
-        let get_mut_find = hooks.get_mut.clone();
-
-        actions = actions
-            .child(toolbar_button(
-                "editor-save",
-                save_label,
-                active.dirty,
-                p,
-                move |s: &mut S, tx: &mut Tx| on_save(s, tx),
-            ))
-            .child(toolbar_button(
-                "editor-find-toggle",
-                "Find",
-                state.find_open,
-                p,
-                move |s: &mut S, tx: &mut Tx| {
-                    let st = get_mut_find(s);
-                    if st.find_open {
-                        st.close_find();
-                    } else {
-                        st.open_find();
-                        tx.focus("editor-find-input", false);
-                    }
-                },
-            ))
-            .child(toolbar_button(
-                "editor-diff-toggle",
-                "Diff",
-                diff_on,
-                p,
-                move |s: &mut S, _tx: &mut Tx| get_mut_diff(s).toggle_diff(),
-            ))
-            .child(toolbar_button(
-                "editor-wrap-toggle",
-                "Wrap",
-                state.word_wrap,
-                p,
-                move |s: &mut S, tx: &mut Tx| on_toggle_wrap(s, tx),
-            ));
-    }
+    let mut actions = if compact {
+        row().center_y().gap(4.0)
+    } else {
+        editor_code_actions(state, false, p, hooks)
+    };
     let on_open_preview = hooks.on_open_preview.clone();
     let on_min = hooks.on_minimize.clone();
     actions = actions
@@ -377,13 +405,14 @@ fn diagnostics_strip(tab: &EditorTab, p: SeltPalette) -> Option<El> {
         row()
             .key("editor-diagnostics")
             .w_full()
+            .min_w(0.0)
             .h(24.0)
             .px(space::S3)
             .center_y()
             .gap(space::S2)
             .fill(p.bg_panel)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
-            .child(text(summary).font(mono).color(ink).truncate()),
+            .child(text(summary).font(mono).color(ink).min_w(0.0).truncate()),
     )
 }
 
@@ -399,6 +428,7 @@ fn empty_editor(p: SeltPalette) -> El {
     let mono = TextStyle::new(11.0, 500.0).mono();
     let hint_chip = |key: String, label: &str| -> El {
         row()
+            .shrink_by(0.0)
             .center_y()
             .gap(4.0)
             .child(
@@ -415,20 +445,34 @@ fn empty_editor(p: SeltPalette) -> El {
     col()
         .grow(1.0)
         .w_full()
+        .min_w(0.0)
         .center()
         .gap(10.0)
         .padding(space::S6)
-        .child(text("Selt").font(TextStyle::new(18.0, 600.0)).color(p.text))
+        .child(
+            text("Selt")
+                .font(TextStyle::new(18.0, 600.0))
+                .color(p.text)
+                .max_w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
         .child(
             text("Open a folder to start — the agent edits live beside its terminal.")
                 .font(type_::BODY)
-                .color(p.text_dim),
+                .color(p.text_dim)
+                .max_w_full()
+                .min_w(0.0)
+                .wrap(),
         )
         .child(
             row()
+                .max_w_full()
+                .min_w(0.0)
                 .pt(4.0)
-                .gap(12.0)
-                .center_y()
+                .gap(10.0)
+                .center()
+                .flex_wrap()
                 .child(hint_chip(platform_shortcut_chip('O'), "open folder"))
                 .child(hint_chip(platform_shortcut_chip('K'), "commands"))
                 .child(hint_chip(platform_shortcut_chip('P'), "files"))
@@ -572,10 +616,13 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
     row()
         .key("editor-find-bar")
         .w_full()
-        .h(34.0)
+        .min_w(0.0)
+        .min_h(34.0)
+        .py(5.0)
         .px(space::S2)
         .center_y()
         .gap(6.0)
+        .flex_wrap()
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
@@ -585,7 +632,7 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
                 .single_line()
                 .align_y(Align::Center)
                 .grow(1.0)
-                .min_w(120.0)
+                .min_w(100.0)
                 .h(24.0)
                 .px(8.0)
                 .radius(6.0)
@@ -613,45 +660,51 @@ fn find_bar<S: 'static>(state: &EditorState, p: SeltPalette, hooks: &EditorHooks
                 }),
         )
         .child(
-            text(count_text)
-                .font(TextStyle::new(11.0, 500.0).mono())
-                .color(p.text_dim),
+            row()
+                .shrink_by(0.0)
+                .center_y()
+                .gap(4.0)
+                .child(
+                    text(count_text)
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(p.text_dim),
+                )
+                .child(toolbar_button_ex(
+                    "editor-find-prev",
+                    "↑",
+                    "Previous match",
+                    false,
+                    false,
+                    p,
+                    move |s: &mut S, tx: &mut Tx| {
+                        let st = get_mut_prev(s);
+                        st.step_find(false);
+                        st.scroll_active_caret_into_view(tx);
+                    },
+                ))
+                .child(toolbar_button_ex(
+                    "editor-find-next",
+                    "↓",
+                    "Next match",
+                    false,
+                    false,
+                    p,
+                    move |s: &mut S, tx: &mut Tx| {
+                        let st = get_mut_next(s);
+                        st.step_find(true);
+                        st.scroll_active_caret_into_view(tx);
+                    },
+                ))
+                .child(toolbar_button_ex(
+                    "editor-find-close",
+                    "×",
+                    "Close find",
+                    false,
+                    false,
+                    p,
+                    move |s: &mut S, _| get_mut_close(s).close_find(),
+                )),
         )
-        .child(toolbar_button_ex(
-            "editor-find-prev",
-            "↑",
-            "Previous match",
-            false,
-            false,
-            p,
-            move |s: &mut S, tx: &mut Tx| {
-                let st = get_mut_prev(s);
-                st.step_find(false);
-                st.scroll_active_caret_into_view(tx);
-            },
-        ))
-        .child(toolbar_button_ex(
-            "editor-find-next",
-            "↓",
-            "Next match",
-            false,
-            false,
-            p,
-            move |s: &mut S, tx: &mut Tx| {
-                let st = get_mut_next(s);
-                st.step_find(true);
-                st.scroll_active_caret_into_view(tx);
-            },
-        ))
-        .child(toolbar_button_ex(
-            "editor-find-close",
-            "×",
-            "Close find",
-            false,
-            false,
-            p,
-            move |s: &mut S, _| get_mut_close(s).close_find(),
-        ))
 }
 
 fn image_body<S: 'static>(
@@ -666,51 +719,63 @@ fn image_body<S: 'static>(
     let get_mut_fit = hooks.get_mut.clone();
     let controls = row()
         .w_full()
-        .h(30.0)
+        .min_w(0.0)
+        .min_h(30.0)
+        .py(4.0)
         .px(space::S3)
         .center_y()
         .gap(space::S2)
+        .flex_wrap()
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
         .child(
             text(format!("{} · {:.0}%", tab.rel_path, zoom * 100.0))
                 .font(type_::LABEL)
-                .color(p.text_dim),
+                .color(p.text_dim)
+                .grow(1.0)
+                .min_w(100.0)
+                .truncate(),
         )
-        .child(spacer())
-        .child(toolbar_button_ex(
-            "img-zoom-out",
-            "-",
-            "Zoom out",
-            false,
-            zoom <= 0.251,
-            p,
-            move |s: &mut S, _| {
-                get_mut_out(s).adjust_image_zoom(0.8);
-            },
-        ))
-        .child(toolbar_button_ex(
-            "img-zoom-fit",
-            "100%",
-            "Reset zoom",
-            false,
-            false,
-            p,
-            move |s: &mut S, _| {
-                get_mut_fit(s).adjust_image_zoom(0.0);
-            },
-        ))
-        .child(toolbar_button_ex(
-            "img-zoom-in",
-            "+",
-            "Zoom in",
-            false,
-            zoom >= 3.99,
-            p,
-            move |s: &mut S, _| {
-                get_mut_in(s).adjust_image_zoom(1.25);
-            },
-        ));
+        .child(
+            row()
+                .shrink_by(0.0)
+                .center_y()
+                .gap(space::S2)
+                .flex_wrap()
+                .child(toolbar_button_ex(
+                    "img-zoom-out",
+                    "-",
+                    "Zoom out",
+                    false,
+                    zoom <= 0.251,
+                    p,
+                    move |s: &mut S, _| {
+                        get_mut_out(s).adjust_image_zoom(0.8);
+                    },
+                ))
+                .child(toolbar_button_ex(
+                    "img-zoom-fit",
+                    "100%",
+                    "Reset zoom",
+                    false,
+                    false,
+                    p,
+                    move |s: &mut S, _| {
+                        get_mut_fit(s).adjust_image_zoom(0.0);
+                    },
+                ))
+                .child(toolbar_button_ex(
+                    "img-zoom-in",
+                    "+",
+                    "Zoom in",
+                    false,
+                    zoom >= 3.99,
+                    p,
+                    move |s: &mut S, _| {
+                        get_mut_in(s).adjust_image_zoom(1.25);
+                    },
+                )),
+        );
 
     let (iw, ih) = image.pixels().size();
     let viewport = if (zoom - 1.0).abs() > 0.01 && iw > 0 && ih > 0 {
@@ -799,69 +864,85 @@ fn pdf_body<S: 'static>(
     };
     let controls = row()
         .w_full()
-        .h(30.0)
+        .min_w(0.0)
+        .min_h(30.0)
+        .py(4.0)
         .px(space::S3)
         .center_y()
         .gap(space::S2)
+        .flex_wrap()
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
-        .child(text(status_text).font(type_::LABEL).color(p.text_dim))
-        .child(spacer())
-        .child(toolbar_button_ex(
-            "pdf-zoom-out",
-            "-",
-            "Zoom out PDF",
-            false,
-            zoom <= 0.251,
-            p,
-            move |s: &mut S, _| {
-                get_mut_zoom_out(s).adjust_pdf_zoom(0.8);
-            },
-        ))
-        .child(toolbar_button_ex(
-            "pdf-zoom-fit",
-            "100%",
-            "Reset PDF zoom",
-            false,
-            false,
-            p,
-            move |s: &mut S, _| {
-                get_mut_zoom_fit(s).adjust_pdf_zoom(0.0);
-            },
-        ))
-        .child(toolbar_button_ex(
-            "pdf-zoom-in",
-            "+",
-            "Zoom in PDF",
-            false,
-            zoom >= 3.99,
-            p,
-            move |s: &mut S, _| {
-                get_mut_zoom_in(s).adjust_pdf_zoom(1.25);
-            },
-        ))
-        .child(toolbar_button_ex(
-            "pdf-prev",
-            "Prev",
-            "Previous PDF page",
-            false,
-            prev_disabled,
-            p,
-            move |s: &mut S, _| {
-                get_mut_prev(s).step_pdf_page(-1);
-            },
-        ))
-        .child(toolbar_button_ex(
-            "pdf-next",
-            "Next",
-            "Next PDF page",
-            false,
-            next_disabled,
-            p,
-            move |s: &mut S, _| {
-                get_mut_next(s).step_pdf_page(1);
-            },
-        ));
+        .child(
+            text(status_text)
+                .font(type_::LABEL)
+                .color(p.text_dim)
+                .grow(1.0)
+                .min_w(100.0)
+                .truncate(),
+        )
+        .child(
+            row()
+                .shrink_by(0.0)
+                .center_y()
+                .gap(space::S2)
+                .flex_wrap()
+                .child(toolbar_button_ex(
+                    "pdf-zoom-out",
+                    "-",
+                    "Zoom out PDF",
+                    false,
+                    zoom <= 0.251,
+                    p,
+                    move |s: &mut S, _| {
+                        get_mut_zoom_out(s).adjust_pdf_zoom(0.8);
+                    },
+                ))
+                .child(toolbar_button_ex(
+                    "pdf-zoom-fit",
+                    "100%",
+                    "Reset PDF zoom",
+                    false,
+                    false,
+                    p,
+                    move |s: &mut S, _| {
+                        get_mut_zoom_fit(s).adjust_pdf_zoom(0.0);
+                    },
+                ))
+                .child(toolbar_button_ex(
+                    "pdf-zoom-in",
+                    "+",
+                    "Zoom in PDF",
+                    false,
+                    zoom >= 3.99,
+                    p,
+                    move |s: &mut S, _| {
+                        get_mut_zoom_in(s).adjust_pdf_zoom(1.25);
+                    },
+                ))
+                .child(toolbar_button_ex(
+                    "pdf-prev",
+                    "Prev",
+                    "Previous PDF page",
+                    false,
+                    prev_disabled,
+                    p,
+                    move |s: &mut S, _| {
+                        get_mut_prev(s).step_pdf_page(-1);
+                    },
+                ))
+                .child(toolbar_button_ex(
+                    "pdf-next",
+                    "Next",
+                    "Next PDF page",
+                    false,
+                    next_disabled,
+                    p,
+                    move |s: &mut S, _| {
+                        get_mut_next(s).step_pdf_page(1);
+                    },
+                )),
+        );
 
     let body = if let Some(pixels) = rendered_page {
         let (pw, ph) = pixels.size();
@@ -934,6 +1015,8 @@ fn pdf_body<S: 'static>(
 pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) -> El {
     let p = palette(theme);
     let state = (hooks.get)(s);
+    let compact = editor_is_compact(state.pane_width);
+    let get_mut_layout = hooks.get_mut.clone();
 
     let mut root = col()
         .key("editor-pane")
@@ -946,7 +1029,32 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
         .clip_rounded(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)
-        .child(tab_bar(state, p, hooks));
+        .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx: &mut Tx| {
+            let st = get_mut_layout(s);
+            let prev = st.pane_width;
+            st.pane_width = rect[2];
+            if editor_is_compact(prev) == editor_is_compact(rect[2]) {
+                tx.live_only();
+            }
+        })
+        .child(tab_bar(state, compact, p, hooks));
+
+    if compact && state.active_tab().is_some_and(EditorTab::is_code) {
+        root = root.child(
+            row()
+                .key("editor-compact-actions")
+                .w_full()
+                .min_w(0.0)
+                .min_h(32.0)
+                .px(8.0)
+                .py(4.0)
+                .center_y()
+                .flex_wrap()
+                .fill(p.bg_panel)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+                .child(editor_code_actions(state, true, p, hooks)),
+        );
+    }
 
     let active_shows_code_surface = state.active_tab().is_some_and(|t| {
         matches!(

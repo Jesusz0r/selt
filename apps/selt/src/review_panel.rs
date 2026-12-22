@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use rune::tok::{TextStyle, radius};
-use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 use selt_runtime::commit_message::{CommitDiffFile, CommitFileStatus};
 use selt_runtime::timeline::{
     ReviewFileStatus, ReviewScope, content_sha256_hex, scan_git_review_status,
@@ -617,11 +617,20 @@ pub(crate) fn empty_card(title: &str, subtitle: &str, p: SeltPalette) -> El {
         .continuous_corners()
         .fill(p.bg_panel)
         .border(1.0, p.border.alpha(0.55))
-        .child(text(title).font(TextStyle::new(13.0, 500.0)).color(p.text))
+        .child(
+            text(title)
+                .font(TextStyle::new(13.0, 500.0))
+                .color(p.text)
+                .max_w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
         .child(
             text(subtitle)
                 .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_dim.alpha(0.65))
+                .max_w_full()
+                .min_w(0.0)
                 .wrap(),
         )
 }
@@ -685,16 +694,19 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         .filter(|ap| files.iter().any(|f| f.rel_path == *ap))
         .or_else(|| files.first().map(|f| f.rel_path.clone()));
 
+    let tier = state.right_pane_tier();
+    let is_compact = tier.is_compact();
     let mut file_tabs = row()
         .key("review-file-tabs")
         .w_full()
         .h(36.0)
-        .px(16.0)
+        .px(if is_compact { 10.0 } else { 16.0 })
         .center_y()
-        .gap(18.0)
+        .gap(if is_compact { 12.0 } else { 18.0 })
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .scroll_x();
+        .scroll_x()
+        .scroll_x_wheel(true);
     for (idx, file) in files.iter().enumerate() {
         let is_active = active_path.as_deref() == Some(file.rel_path.as_str());
         let rel = file.rel_path.clone();
@@ -756,15 +768,12 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
     } else {
         format!("{} files", files.len())
     };
-    let mut header = row()
-        .key("review-header")
-        .w_full()
-        .h(42.0)
-        .px(16.0)
+    let title_group = row()
+        .h(28.0)
+        .min_w(0.0)
+        .shrink_by(1.0)
         .center_y()
-        .gap(10.0)
-        .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .gap(6.0)
         .child(
             text("Review")
                 .font(TextStyle::new(13.0, 600.0))
@@ -782,9 +791,17 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_dim)
                 .min_w(0.0)
+                .shrink_by(1.0)
                 .truncate(),
-        )
-        .child(spacer());
+        );
+    let mut header_inner = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .justify_between()
+        .gap(6.0)
+        .flex_wrap()
+        .child(title_group);
 
     if !files.is_empty() {
         let revert_all_label = if state.activity_ui.confirm_clear_files {
@@ -792,7 +809,11 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         } else {
             "Revert all"
         };
-        header = header
+        let header_actions = row()
+            .min_w(0.0)
+            .center_y()
+            .gap(6.0)
+            .flex_wrap()
             .child(action_pill(
                 "review-accept-all",
                 "Accept all",
@@ -818,32 +839,43 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 p,
                 |s| s.suggest_commit_for_active_review(),
             ));
+        header_inner = header_inner.child(header_actions);
     }
+    let header = row()
+        .key("review-header")
+        .w_full()
+        .min_w(0.0)
+        .min_h(42.0)
+        .px(if is_compact { 10.0 } else { 14.0 })
+        .py(7.0)
+        .items_start()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .child(header_inner)
+        .child(el().h(28.0).center().shrink_by(0.0).child(panel_close_btn(
+            "review-back",
+            "Close Review",
+            p,
+            |s, tx| {
+                s.close_review_pane();
+                s.focus_terminal_if_visible(tx);
+            },
+        )));
 
     let mut actions_bar: Option<El> = None;
     if let Some(path) = active_path.clone() {
         let open_path = path.clone();
         let hunk_count = state.review_ui.cached_hunks.len();
 
-        let mut bar = row()
-            .key("review-actions-bar")
-            .w_full()
-            .h(36.0)
-            .px(16.0)
+        let mut controls = row()
+            .max_w_full()
+            .min_w(0.0)
             .center_y()
-            .gap(8.0)
-            .fill(p.bg)
-            .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
-            .child(
-                text(path)
-                    .font(TextStyle::new(11.5, 400.0).mono())
-                    .color(p.text_dim)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
+            .gap(6.0)
+            .flex_wrap();
         if hunk_count > 1 {
-            bar = bar
+            controls = controls
                 .child(
                     el().key("review-hunk-prev")
                         .role("button")
@@ -907,7 +939,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                         ),
                 );
         }
-        bar = bar
+        controls = controls
             .child(action_pill(
                 "review-mode-toggle",
                 if state.review_ui.side_by_side {
@@ -947,18 +979,30 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                     s.review_revert_active_file();
                 },
             ));
+
+        let bar = row()
+            .key("review-actions-bar")
+            .w_full()
+            .min_w(0.0)
+            .min_h(36.0)
+            .px(if is_compact { 10.0 } else { 14.0 })
+            .py(6.0)
+            .center_y()
+            .gap(6.0)
+            .flex_wrap()
+            .fill(p.bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+            .child(
+                text(path)
+                    .font(TextStyle::new(11.5, 400.0).mono())
+                    .color(p.text_dim)
+                    .grow(1.0)
+                    .min_w(120.0)
+                    .truncate(),
+            )
+            .child(controls);
         actions_bar = Some(bar);
     }
-
-    header = header.child(panel_close_btn(
-        "review-back",
-        "Close Review",
-        p,
-        |s, tx| {
-            s.close_review_pane();
-            s.focus_terminal_if_visible(tx);
-        },
-    ));
 
     let mut root_col = col()
         .key("review-pane")
@@ -1027,7 +1071,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .padding(16.0)
+        .padding(if is_compact { 10.0 } else { 16.0 })
         .gap(12.0)
         .scroll(ScrollSpec::default());
 
@@ -1070,6 +1114,7 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 &state.review_ui.cached_current,
                 state.review_ui.side_by_side,
                 state.review_ui.active_hunk_idx,
+                is_compact,
                 mono,
                 p,
             ) {
@@ -1119,12 +1164,17 @@ pub(crate) fn review_pane(state: &AppState, p: SeltPalette) -> El {
                 .child(
                     text("Workspace is ready to commit")
                         .font(TextStyle::new(13.0, 500.0))
-                        .color(p.text),
+                        .color(p.text)
+                        .max_w_full()
+                        .min_w(0.0)
+                        .wrap(),
                 )
                 .child(
                     text("Every modified file has been accepted or reverted cleanly.")
                         .font(TextStyle::new(12.0, 400.0))
                         .color(p.text_dim.alpha(0.65))
+                        .max_w_full()
+                        .min_w(0.0)
                         .wrap(),
                 )
                 .child(el().pt(4.0).child(action_pill(

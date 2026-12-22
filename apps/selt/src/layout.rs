@@ -76,12 +76,25 @@ pub(crate) fn main_split_divider(is_horizontal: bool, p: SeltPalette) -> El {
 }
 
 pub(crate) fn wrap_split_pane(key: &'static str, is_horizontal: bool, weight: f32, pane: El) -> El {
-    let base = row()
+    let mut base = row()
         .key(key)
         .grow(weight)
         .min_w(0.0)
         .min_h(0.0)
         .child(pane);
+    if key == "split-right" {
+        base = base.on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+            let prev_tier = s.right_pane_tier();
+            let prev_h_bucket = (s.right_pane_span[1] / 24.0).floor() as i32;
+            s.right_pane_span = [rect[2], rect[3]];
+            let next_tier = s.right_pane_tier();
+            let next_h_bucket = (rect[3] / 24.0).floor() as i32;
+            let height_affects_view = s.right_pane == RightPane::Preview && s.preview_errors_open;
+            if prev_tier == next_tier && (!height_affects_view || prev_h_bucket == next_h_bucket) {
+                tx.live_only();
+            }
+        });
+    }
     if is_horizontal {
         base.h_full()
     } else {

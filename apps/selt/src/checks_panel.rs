@@ -249,6 +249,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "this workspace".to_string());
 
+    let is_compact = state.right_pane_tier().is_compact();
     let sandbox_label = if state.checks_ui.sandbox_offline {
         "Sandbox"
     } else {
@@ -292,15 +293,12 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
                 .a11y_hidden(),
         );
 
-    let mut header = row()
-        .key("checks-header")
-        .w_full()
-        .h(42.0)
-        .px(16.0)
+    let title_group = row()
+        .h(28.0)
+        .min_w(0.0)
+        .shrink_by(1.0)
         .center_y()
-        .gap(10.0)
-        .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .gap(6.0)
         .child(
             text("Checks")
                 .font(TextStyle::new(13.0, 600.0))
@@ -317,29 +315,42 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             row()
                 .key("checks-status-badge")
                 .h(22.0)
-                .px(9.0)
+                .px(8.0)
                 .w_fit()
-                .shrink_by(0.0)
+                .min_w(0.0)
+                .shrink_by(1.0)
                 .center_y()
-                .gap(6.0)
+                .gap(5.0)
                 .radius(999.0)
                 .fill(if verify_info.state == VerifyState::Untested {
                     p.bg_raised
                 } else {
                     status_col.alpha(0.13)
                 })
-                .child(el().size(6.0, 6.0).radius(3.0).fill(status_col))
+                .child(
+                    el().size(6.0, 6.0)
+                        .shrink_by(0.0)
+                        .radius(3.0)
+                        .fill(status_col),
+                )
                 .child(
                     text(status_label)
                         .font(TextStyle::new(11.5, 500.0))
-                        .color(status_col),
+                        .color(status_col)
+                        .min_w(0.0)
+                        .truncate(),
                 ),
-        )
-        .child(spacer())
+        );
+
+    let mut header_actions = row()
+        .min_w(0.0)
+        .center_y()
+        .gap(6.0)
+        .flex_wrap()
         .child(sandbox_toggle);
 
     if is_running {
-        header = header.child(action_pill(
+        header_actions = header_actions.child(action_pill(
             "checks-cancel-btn",
             "Cancel",
             ButtonStyle::Tinted(p.red),
@@ -347,7 +358,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             |s| s.cancel_verify_for_active_terminal(),
         ));
     } else {
-        header = header.child(action_pill(
+        header_actions = header_actions.child(action_pill(
             "checks-run-btn",
             "Run Verify",
             ButtonStyle::Primary,
@@ -355,15 +366,37 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             |s| s.run_verify_for_active_terminal(),
         ));
     }
-    header = header.child(panel_close_btn(
-        "checks-back",
-        "Close Checks",
-        p,
-        |s, tx| {
-            s.close_checks_panel();
-            s.focus_terminal_if_visible(tx);
-        },
-    ));
+    let header = row()
+        .key("checks-header")
+        .w_full()
+        .min_w(0.0)
+        .min_h(42.0)
+        .px(if is_compact { 10.0 } else { 14.0 })
+        .py(7.0)
+        .items_start()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .flex_wrap()
+                .child(title_group)
+                .child(header_actions),
+        )
+        .child(el().h(28.0).center().shrink_by(0.0).child(panel_close_btn(
+            "checks-back",
+            "Close Checks",
+            p,
+            |s, tx| {
+                s.close_checks_panel();
+                s.focus_terminal_if_visible(tx);
+            },
+        )));
 
     let custom_trimmed = state.checks_ui.custom_command.text.trim();
     let effective_cmd = if !custom_trimmed.is_empty() {
@@ -451,7 +484,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
+        .padding(if is_compact { 10.0 } else { 16.0 })
         .gap(12.0)
         .scroll(ScrollSpec::default())
         .child(cmd_bar);
@@ -465,7 +498,6 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .label("Custom verify command")
         .single_line()
         .align_y(Align::Center)
-        .grow(1.0)
         .min_w(0.0)
         .h(30.0)
         .px(10.0)
@@ -476,27 +508,40 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
         .placeholder(format!("Auto: {detected}"), p.text_dim)
         .on_edit(|s: &mut AppState| &mut s.checks_ui.custom_command)
         .on_submit(|s: &mut AppState, _| s.run_verify_for_active_terminal());
+        let save_btn = action_pill("checks-cmd-save", "Save", ButtonStyle::Secondary, p, |s| {
+            s.checks_ui.editing_command = false
+        });
+        let editor_inner = if is_compact {
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(cmd_input.w_full())
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .scroll_x()
+                        .scroll_x_wheel(true)
+                        .child(save_btn),
+                )
+        } else {
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(cmd_input.grow(1.0))
+                .child(save_btn)
+        };
 
         body = body.child(
             hairline_container(p)
                 .key("checks-cmd-editor")
                 .px(12.0)
                 .py(10.0)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .center_y()
-                        .gap(8.0)
-                        .child(cmd_input)
-                        .child(action_pill(
-                            "checks-cmd-save",
-                            "Save",
-                            ButtonStyle::Secondary,
-                            p,
-                            |s| s.checks_ui.editing_command = false,
-                        )),
-                ),
+                .child(editor_inner),
         );
     }
 
@@ -511,6 +556,7 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
             .min_w(0.0)
             .center_y()
             .gap(6.0)
+            .flex_wrap()
             .child(section_label("OUTPUT", p).shrink_by(0.0))
             .child(spacer());
 
@@ -593,12 +639,17 @@ pub(crate) fn checks_pane(state: &AppState, p: SeltPalette) -> El {
                 .child(
                     text(format!("Ready to verify {workspace_name}"))
                         .font(TextStyle::new(13.0, 500.0))
-                        .color(p.text),
+                        .color(p.text)
+                        .max_w_full()
+                        .min_w(0.0)
+                        .wrap(),
                 )
                 .child(
                     text("Runs in an isolated offline sandbox without touching your editor state.")
                         .font(TextStyle::new(12.0, 400.0))
                         .color(p.text_dim.alpha(0.65))
+                        .max_w_full()
+                        .min_w(0.0)
                         .wrap(),
                 )
                 .child(el().pt(4.0).child(action_pill(

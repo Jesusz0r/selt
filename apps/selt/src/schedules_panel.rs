@@ -4,9 +4,7 @@
 use std::time::Instant;
 
 use rune::tok::{TextStyle, radius};
-use rune::{
-    Align, Color, Cursor, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input,
-};
+use rune::{Align, Color, Cursor, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
 use selt_runtime::scheduler::{
     NewScheduledTask, ScheduledTask, ScheduledTaskStore, ScheduledTaskUpdate, TaskSchedule,
     add_days, epoch_ms_to_local, format_relative_time, format_task_schedule, local_to_epoch_ms,
@@ -507,7 +505,7 @@ fn scope_underline_tab(
         .role("tab")
         .label(format!("{label} ({count})"))
         .focusable(true)
-        .h(36.0)
+        .h(32.0)
         .shrink_by(0.0)
         .center_y()
         .gap(6.0)
@@ -664,6 +662,8 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
         .filter(|t| task_matches_filter(t, ScheduleStatusFilter::Paused, global_enabled))
         .count();
 
+    let tier = state.right_pane_tier();
+    let is_compact = tier.is_compact();
     let subtitle = if active_count == 0 {
         "Ready".to_string()
     } else {
@@ -675,15 +675,12 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
     let global_dot = if global_enabled { p.green } else { p.yellow };
 
     let form_is_new = state.schedules_ui.form_open && state.schedules_ui.editing_id.is_none();
-    let mut header = row()
-        .key("schedules-header")
-        .w_full()
-        .h(42.0)
-        .px(16.0)
+    let title_group = row()
+        .h(28.0)
+        .min_w(0.0)
+        .shrink_by(1.0)
         .center_y()
-        .gap(10.0)
-        .fill(p.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .gap(6.0)
         .child(
             text("Schedules")
                 .font(TextStyle::new(13.0, 600.0))
@@ -702,12 +699,13 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_dim)
                 .min_w(0.0)
+                .shrink_by(1.0)
                 .truncate(),
-        )
-        .child(spacer());
+        );
 
+    let mut header_actions = row().min_w(0.0).center_y().gap(6.0).flex_wrap();
     if show_global_toggle {
-        header = header.child(
+        header_actions = header_actions.child(
             row()
                 .key("schedules-global-toggle")
                 .role("button")
@@ -739,25 +737,46 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
         );
     }
 
-    header = header
-        .child(action_pill(
-            "schedules-new-btn",
-            if form_is_new { "Close Form" } else { "+ New" },
-            if form_is_new {
-                ButtonStyle::Secondary
+    header_actions = header_actions.child(action_pill(
+        "schedules-new-btn",
+        if form_is_new { "Close Form" } else { "+ New" },
+        if form_is_new {
+            ButtonStyle::Secondary
+        } else {
+            ButtonStyle::Primary
+        },
+        p,
+        |s| {
+            if s.schedules_ui.form_open && s.schedules_ui.editing_id.is_none() {
+                s.cancel_schedule_form();
             } else {
-                ButtonStyle::Primary
-            },
-            p,
-            |s| {
-                if s.schedules_ui.form_open && s.schedules_ui.editing_id.is_none() {
-                    s.cancel_schedule_form();
-                } else {
-                    s.open_new_schedule_form();
-                }
-            },
-        ))
-        .child(panel_close_btn(
+                s.open_new_schedule_form();
+            }
+        },
+    ));
+    let header = row()
+        .key("schedules-header")
+        .w_full()
+        .min_w(0.0)
+        .min_h(42.0)
+        .px(if is_compact { 10.0 } else { 14.0 })
+        .py(7.0)
+        .items_start()
+        .gap(8.0)
+        .fill(p.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .flex_wrap()
+                .child(title_group)
+                .child(header_actions),
+        )
+        .child(el().h(28.0).center().shrink_by(0.0).child(panel_close_btn(
             "schedules-close",
             "Close Scheduled Tasks",
             p,
@@ -765,18 +784,19 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
                 s.close_schedules_panel();
                 s.focus_terminal_if_visible(tx);
             },
-        ));
+        )));
 
     let filter_bar = row()
         .key("schedules-filter-bar")
         .w_full()
-        .h(36.0)
-        .px(16.0)
+        .min_w(0.0)
+        .min_h(36.0)
+        .px(12.0)
         .center_y()
-        .gap(20.0)
+        .gap(if is_compact { 12.0 } else { 18.0 })
+        .flex_wrap()
         .fill(p.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .scroll_x()
         .child(scope_underline_tab(
             "schedules-scope-project",
             "This project",
@@ -803,8 +823,9 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
     let mut body = col()
         .w_full()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
+        .padding(if is_compact { 10.0 } else { 16.0 })
         .gap(12.0)
         .scroll(ScrollSpec::default());
 
@@ -904,9 +925,10 @@ pub(crate) fn schedules_pane(state: &AppState, p: SeltPalette) -> El {
             row()
                 .key("schedules-status-filters")
                 .w_full()
+                .min_w(0.0)
                 .center_y()
                 .gap(4.0)
-                .scroll_x()
+                .flex_wrap()
                 .child(status_filter_chip(
                     "schedules-filter-all",
                     "All",
@@ -1019,8 +1041,10 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
 
     let kind_row = row()
         .w_full()
+        .min_w(0.0)
         .center_y()
         .gap(6.0)
+        .flex_wrap()
         .child(chip_btn(
             "schedules-kind-once",
             ScheduleFormKind::Once.label(),
@@ -1118,65 +1142,71 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
 
     match kind {
         ScheduleFormKind::Once => {
-            form = form
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .child(
-                            text_input(&state.schedules_ui.date_input, mono)
-                                .key("schedules-date-input")
-                                .label("Date (YYYY-MM-DD)")
-                                .single_line()
-                                .align_y(Align::Center)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .h(28.0)
-                                .px(8.0)
-                                .radius(6.0)
-                                .fill(p.bg)
-                                .border(1.0, p.border)
-                                .color(p.text)
-                                .placeholder("YYYY-MM-DD", p.text_dim)
-                                .on_edit(|s: &mut AppState| &mut s.schedules_ui.date_input),
-                        )
-                        .child(
-                            text_input(&state.schedules_ui.time_input, mono)
-                                .key("schedules-time-input")
-                                .label("Time (HH:MM)")
-                                .single_line()
-                                .align_y(Align::Center)
-                                .w(92.0)
-                                .h(28.0)
-                                .px(8.0)
-                                .radius(6.0)
-                                .fill(p.bg)
-                                .border(1.0, p.border)
-                                .color(p.text)
-                                .placeholder("HH:MM", p.text_dim)
-                                .on_edit(|s: &mut AppState| &mut s.schedules_ui.time_input),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .child(chip_btn("schedules-preset-15m", "+15m", false, p, |s| {
-                            s.apply_schedule_quick_preset("+15m")
-                        }))
-                        .child(chip_btn("schedules-preset-1h", "+1h", false, p, |s| {
-                            s.apply_schedule_quick_preset("+1h")
-                        }))
-                        .child(chip_btn(
-                            "schedules-preset-tmrw",
-                            "Tomorrow 09:00",
-                            false,
-                            p,
-                            |s| s.apply_schedule_quick_preset("tomorrow-9am"),
-                        )),
-                );
+            let date_input = text_input(&state.schedules_ui.date_input, mono)
+                .key("schedules-date-input")
+                .label("Date (YYYY-MM-DD)")
+                .single_line()
+                .align_y(Align::Center)
+                .min_w(0.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .color(p.text)
+                .placeholder("YYYY-MM-DD", p.text_dim)
+                .on_edit(|s: &mut AppState| &mut s.schedules_ui.date_input);
+            let time_input = text_input(&state.schedules_ui.time_input, mono)
+                .key("schedules-time-input")
+                .label("Time (HH:MM)")
+                .single_line()
+                .align_y(Align::Center)
+                .min_w(0.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .color(p.text)
+                .placeholder("HH:MM", p.text_dim)
+                .on_edit(|s: &mut AppState| &mut s.schedules_ui.time_input);
+            let date_time_row = if state.right_pane_tier().is_compact() {
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(date_input.w_full())
+                    .child(time_input.w_full())
+            } else {
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(6.0)
+                    .child(date_input.grow(1.0))
+                    .child(time_input.w(92.0))
+            };
+            form = form.child(date_time_row).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(chip_btn("schedules-preset-15m", "+15m", false, p, |s| {
+                        s.apply_schedule_quick_preset("+15m")
+                    }))
+                    .child(chip_btn("schedules-preset-1h", "+1h", false, p, |s| {
+                        s.apply_schedule_quick_preset("+1h")
+                    }))
+                    .child(chip_btn(
+                        "schedules-preset-tmrw",
+                        "Tomorrow 09:00",
+                        false,
+                        p,
+                        |s| s.apply_schedule_quick_preset("tomorrow-9am"),
+                    )),
+            );
         }
         ScheduleFormKind::Interval => {
             form = form
@@ -1199,8 +1229,10 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .center_y()
                         .gap(6.0)
+                        .flex_wrap()
                         .child(chip_btn("schedules-int-15m", "15m", false, p, |s| {
                             s.apply_schedule_quick_preset("15m")
                         }))
@@ -1222,8 +1254,10 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
             form = form.child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .center_y()
                     .gap(6.0)
+                    .flex_wrap()
                     .child(
                         text_input(&state.schedules_ui.time_input, mono)
                             .key("schedules-time-input")
@@ -1252,7 +1286,7 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
             );
         }
         ScheduleFormKind::Weekly => {
-            let mut days_row = row().w_full().center_y().gap(4.0);
+            let mut days_row = row().w_full().min_w(0.0).center_y().gap(4.0).flex_wrap();
             for d in 0..7usize {
                 let on = state.schedules_ui.weekdays[d];
                 days_row = days_row.child(chip_btn(
@@ -1266,8 +1300,10 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
             form = form.child(days_row).child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .center_y()
                     .gap(6.0)
+                    .flex_wrap()
                     .child(
                         text_input(&state.schedules_ui.time_input, mono)
                             .key("schedules-time-input")
@@ -1351,8 +1387,10 @@ fn schedule_form_card(state: &AppState, p: SeltPalette) -> El {
     form.child(
         row()
             .w_full()
+            .min_w(0.0)
             .center_y()
             .gap(6.0)
+            .flex_wrap()
             .child(action_pill_sized(
                 "schedules-submit-btn",
                 if is_edit {
@@ -1579,27 +1617,51 @@ fn schedule_task_card(
         );
     }
 
-    row()
-        .key(format!("schedules-card-{idx}"))
-        .w_full()
-        .min_w(0.0)
-        .px(14.0)
-        .py(12.0)
-        .items_start()
-        .gap(12.0)
-        .fill(if is_missed {
-            p.yellow.alpha(0.04)
-        } else {
-            p.bg_panel
-        })
-        .hover(p.bg_hover.alpha(0.55))
-        .child(
-            el().mt(6.0)
-                .size(6.0, 6.0)
-                .radius(3.0)
-                .fill(dot_color)
-                .shrink_by(0.0),
-        )
-        .child(main)
-        .child(actions)
+    let is_wide = state.right_pane_tier().is_wide();
+    let dot = el()
+        .mt(6.0)
+        .size(6.0, 6.0)
+        .radius(3.0)
+        .fill(dot_color)
+        .shrink_by(0.0);
+    let bg = if is_missed {
+        p.yellow.alpha(0.04)
+    } else {
+        p.bg_panel
+    };
+    if is_wide {
+        row()
+            .key(format!("schedules-card-{idx}"))
+            .w_full()
+            .min_w(0.0)
+            .px(14.0)
+            .py(12.0)
+            .items_start()
+            .gap(12.0)
+            .fill(bg)
+            .hover(p.bg_hover.alpha(0.55))
+            .child(dot)
+            .child(main)
+            .child(actions)
+    } else {
+        col()
+            .key(format!("schedules-card-{idx}"))
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .fill(bg)
+            .hover(p.bg_hover.alpha(0.55))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_start()
+                    .gap(10.0)
+                    .child(dot)
+                    .child(main),
+            )
+            .child(row().w_full().min_w(0.0).flex_wrap().child(actions))
+    }
 }
