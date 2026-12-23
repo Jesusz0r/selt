@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -15,6 +16,19 @@ use ureq::Agent;
 use url::Url;
 
 use crate::tools::{ToolContext, ToolExecResult};
+
+/// Shared connection-pooled HTTP agent preserving TCP + TLS 1.3 keep-alive sessions across fetches.
+fn shared_fetch_agent() -> &'static Agent {
+    static AGENT: OnceLock<Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .new_agent()
+    })
+}
 
 pub const FETCH_CAP_BYTES: usize = 32 * 1024;
 const FETCH_HTML_RAW_CAP_BYTES: usize = 256 * 1024;
@@ -52,64 +66,130 @@ fn find_ascii_icase(haystack: &str, needle: &str, from: usize) -> Option<usize> 
         .map(|pos| from + pos)
 }
 
-fn decode_basic_html_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
+/// Push `segment` into `out` while decoding basic HTML entities and collapsing inline whitespace
+/// in a single zero-intermediate-allocation pass.
+fn push_decoded_compact_segment(
+    out: &mut String,
+    segment: &str,
+    pending_space: &mut bool,
+    pending_newlines: &mut u8,
+) {
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    let emit_char =
+        |out: &mut String, ch: char, pending_space: &mut bool, pending_newlines: &mut u8| {
+            if ch == '\n' || ch == '\r' {
+                if !out.is_empty() {
+                    *pending_newlines = (*pending_newlines + 1).min(2);
+                }
+                *pending_space = false;
+                return;
+            }
+            if ch.is_whitespace() {
+                if !out.is_empty() && *pending_newlines == 0 {
+                    *pending_space = true;
+                }
+                return;
+            }
+            if *pending_newlines > 0 {
+                for _ in 0..*pending_newlines {
+                    out.push('\n');
+                }
+                *pending_newlines = 0;
+                *pending_space = false;
+            } else if *pending_space {
+                out.push(' ');
+                *pending_space = false;
+            }
+            out.push(ch);
+        };
+
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &segment[i..];
+            let entity = if rest.starts_with("&nbsp;") {
+                Some((' ', 6))
+            } else if rest.starts_with("&lt;") {
+                Some(('<', 4))
+            } else if rest.starts_with("&gt;") {
+                Some(('>', 4))
+            } else if rest.starts_with("&quot;") {
+                Some(('"', 6))
+            } else if rest.starts_with("&#39;") {
+                Some(('\'', 5))
+            } else if rest.starts_with("&apos;") {
+                Some(('\'', 6))
+            } else if rest.starts_with("&amp;") {
+                Some(('&', 5))
+            } else {
+                None
+            };
+            if let Some((decoded, len)) = entity {
+                emit_char(out, decoded, pending_space, pending_newlines);
+                i += len;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii() {
+            emit_char(out, bytes[i] as char, pending_space, pending_newlines);
+            i += 1;
+        } else if let Some(ch) = segment[i..].chars().next() {
+            emit_char(out, ch, pending_space, pending_newlines);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
     }
-    s.replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
 }
 
 /// Strip `<script>`, `<style>`, `<noscript>`, `<svg>`, `<template>`, HTML comments,
-/// and markup tags into compact readable text.
+/// and markup tags into compact readable text in a single SIMD-scanned pass.
 pub fn strip_html_boilerplate(html: &str) -> String {
     let mut out = String::with_capacity(html.len().min(FETCH_CAP_BYTES * 2));
     let bytes = html.as_bytes();
     let mut i = 0usize;
+    let mut pending_space = false;
+    let mut pending_newlines = 0u8;
+
     while i < bytes.len() {
         if bytes[i] == b'<' {
             if html[i..].starts_with("<!--") {
-                if let Some(end) = html[i + 4..].find("-->") {
+                if let Some(end) = memchr::memmem::find(&bytes[i + 4..], b"-->") {
                     i += 4 + end + 3;
                     continue;
                 }
                 break;
             }
-            if let Some(rel_end) = html[i + 1..].find('>') {
+            if let Some(rel_end) = memchr::memchr(b'>', &bytes[i + 1..]) {
                 let tag_inner = html[i + 1..i + 1 + rel_end].trim();
                 let closing = tag_inner.starts_with('/');
                 let name_src = tag_inner.trim_start_matches('/').trim_start();
-                let tag_name: String = name_src
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
+                let name_len = name_src
+                    .bytes()
+                    .take_while(u8::is_ascii_alphanumeric)
+                    .count();
+                let tag_raw = &name_src[..name_len];
                 let self_closing = tag_inner.ends_with('/');
                 i = i + 1 + rel_end + 1;
 
-                if !closing
-                    && !self_closing
-                    && matches!(
-                        tag_name.as_str(),
-                        "script" | "style" | "noscript" | "svg" | "template" | "head"
-                    )
-                {
-                    let close_pat = format!("</{tag_name}");
+                let is_skipped = tag_raw.eq_ignore_ascii_case("script")
+                    || tag_raw.eq_ignore_ascii_case("style")
+                    || tag_raw.eq_ignore_ascii_case("noscript")
+                    || tag_raw.eq_ignore_ascii_case("svg")
+                    || tag_raw.eq_ignore_ascii_case("template")
+                    || tag_raw.eq_ignore_ascii_case("head");
+                if !closing && !self_closing && is_skipped {
+                    let close_pat = format!("</{}", tag_raw.to_ascii_lowercase());
                     if let Some(close_start) = find_ascii_icase(html, &close_pat, i)
-                        && let Some(close_gt) = html[close_start..].find('>')
+                        && let Some(close_gt) = memchr::memchr(b'>', &bytes[close_start..])
                     {
                         i = close_start + close_gt + 1;
                         continue;
                     }
                     break;
                 }
-                if matches!(
-                    tag_name.as_str(),
+                let is_block = matches!(
+                    tag_raw.to_ascii_lowercase().as_str(),
                     "br" | "p"
                         | "div"
                         | "li"
@@ -126,39 +206,32 @@ pub fn strip_html_boilerplate(html: &str) -> String {
                         | "footer"
                         | "pre"
                         | "blockquote"
-                ) && !out.ends_with('\n')
-                {
-                    out.push('\n');
+                );
+                if is_block && !out.is_empty() {
+                    pending_newlines = pending_newlines.max(1);
+                    pending_space = false;
                 }
                 continue;
             }
-            out.push_str(&html[i..]);
+            push_decoded_compact_segment(
+                &mut out,
+                &html[i..],
+                &mut pending_space,
+                &mut pending_newlines,
+            );
             break;
         }
-        let next_lt = html[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
-        out.push_str(&html[i..next_lt]);
+        let next_lt = memchr::memchr(b'<', &bytes[i..]).map_or(bytes.len(), |p| i + p);
+        push_decoded_compact_segment(
+            &mut out,
+            &html[i..next_lt],
+            &mut pending_space,
+            &mut pending_newlines,
+        );
         i = next_lt;
     }
 
-    let decoded = decode_basic_html_entities(&out);
-    let mut lines: Vec<String> = Vec::new();
-    let mut last_blank = true;
-    for raw_line in decoded.lines() {
-        let compact: String = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if compact.is_empty() {
-            if !last_blank {
-                lines.push(String::new());
-                last_blank = true;
-            }
-        } else {
-            lines.push(compact);
-            last_blank = false;
-        }
-    }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
+    out
 }
 
 /// Cap UTF-8 text to at most `max_bytes` respecting Unicode scalar boundaries.
@@ -309,12 +382,7 @@ pub fn run_fetch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         r
     };
 
-    let agent = Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .new_agent();
+    let agent = shared_fetch_agent();
 
     let mut current = raw_url.to_string();
     let mut visited = HashSet::new();

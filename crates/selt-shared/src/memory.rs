@@ -406,11 +406,18 @@ fn read_entry_file(
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_READ_FILE_BYTES {
         return None;
     }
-    let canon = fs::canonicalize(path).ok()?;
-    if !canon.starts_with(scope_root_canon) {
-        return None;
-    }
-    let raw = fs::read_to_string(&canon).ok()?;
+    // `path` is a verified non-symlink file directly under canonical `scope_root_canon`,
+    // so skip redundant `fs::canonicalize` syscall when parent matches `scope_root_canon`.
+    let readable = if path.parent() == Some(scope_root_canon) {
+        path.to_path_buf()
+    } else {
+        let canon = fs::canonicalize(path).ok()?;
+        if !canon.starts_with(scope_root_canon) {
+            return None;
+        }
+        canon
+    };
+    let raw = fs::read_to_string(&readable).ok()?;
     Some(parse_memory_markdown(scope, slug, &raw))
 }
 
@@ -644,7 +651,16 @@ pub fn clear_memories(
     Ok(removed)
 }
 
-/// Case-insensitive AND-term search over `slug`, `title`, `summary`, and `content`.
+fn count_substring_occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return 0;
+    }
+    haystack.matches(needle).count()
+}
+
+/// Case-insensitive AND-term search over `slug`, `title`, `summary`, and `content`,
+/// ranked by field-weighted Okapi BM25 ($k_1 = 1.2, b = 0.75$) so the most relevant
+/// memories surface first while preserving exact AND-term filtering.
 pub fn search_memories(
     memory_root: &Path,
     scope: Option<MemoryScope>,
@@ -655,21 +671,98 @@ pub fn search_memories(
     let terms: Vec<String> = query
         .split_whitespace()
         .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty())
         .collect();
     let cap = limit.clamp(1, MAX_MEMORY_SEARCH_RESULTS);
     let entries = list_memories(memory_root, scope, project_key);
     if terms.is_empty() {
         return entries.into_iter().take(cap).collect();
     }
-    entries
+
+    struct PreparedDoc {
+        entry: MemoryEntry,
+        slug_l: String,
+        title_l: String,
+        summary_l: String,
+        content_l: String,
+        doc_len: f64,
+    }
+
+    let docs: Vec<PreparedDoc> = entries
         .into_iter()
-        .filter(|e| {
-            let hay =
-                format!("{} {} {} {}", e.slug, e.title, e.summary, e.content).to_ascii_lowercase();
-            terms.iter().all(|t| hay.contains(t.as_str()))
+        .map(|entry| {
+            let slug_l = entry.slug.to_ascii_lowercase();
+            let title_l = entry.title.to_ascii_lowercase();
+            let summary_l = entry.summary.to_ascii_lowercase();
+            let content_l = entry.content.to_ascii_lowercase();
+            let doc_len =
+                (slug_l.len() + title_l.len() + summary_l.len() + content_l.len()).max(1) as f64;
+            PreparedDoc {
+                entry,
+                slug_l,
+                title_l,
+                summary_l,
+                content_l,
+                doc_len,
+            }
         })
-        .take(cap)
-        .collect()
+        .collect();
+
+    let n = docs.len() as f64;
+    if docs.is_empty() {
+        return Vec::new();
+    }
+    let avgdl = (docs.iter().map(|d| d.doc_len).sum::<f64>() / n).max(1.0);
+
+    // Precompute document frequencies for BM25 IDF.
+    let idfs: Vec<f64> = terms
+        .iter()
+        .map(|t| {
+            let df = docs
+                .iter()
+                .filter(|d| {
+                    d.slug_l.contains(t.as_str())
+                        || d.title_l.contains(t.as_str())
+                        || d.summary_l.contains(t.as_str())
+                        || d.content_l.contains(t.as_str())
+                })
+                .count() as f64;
+            (((n - df + 0.5) / (df + 0.5)) + 1.0).ln()
+        })
+        .collect();
+
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+
+    let mut scored: Vec<(f64, MemoryEntry)> = Vec::new();
+    for doc in docs {
+        let mut total_score = 0.0f64;
+        let mut all_present = true;
+        for (term, &idf) in terms.iter().zip(&idfs) {
+            let t = term.as_str();
+            let tf_slug = count_substring_occurrences(&doc.slug_l, t) as f64;
+            let tf_title = count_substring_occurrences(&doc.title_l, t) as f64;
+            let tf_summary = count_substring_occurrences(&doc.summary_l, t) as f64;
+            let tf_content = count_substring_occurrences(&doc.content_l, t) as f64;
+            let weighted_tf = tf_slug * 3.5 + tf_title * 3.0 + tf_summary * 2.0 + tf_content;
+            if weighted_tf == 0.0 {
+                all_present = false;
+                break;
+            }
+            let denom = weighted_tf + K1 * (1.0 - B + B * (doc.doc_len / avgdl));
+            total_score += idf * (weighted_tf * (K1 + 1.0)) / denom;
+        }
+        if all_present {
+            scored.push((total_score, doc.entry));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.scope.cmp(&b.1.scope))
+            .then_with(|| a.1.slug.cmp(&b.1.slug))
+    });
+    scored.into_iter().take(cap).map(|(_, e)| e).collect()
 }
 
 fn escape_xml(raw: &str, escape_quotes: bool) -> String {
@@ -968,6 +1061,45 @@ mod tests {
                 .text
                 .contains(&format!("omitted=\"{}\"", capped.omitted))
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_memories_ranks_title_and_slug_matches_above_incidental_mentions() {
+        let root = temp_root("bm25");
+        save_memory(
+            &root,
+            None,
+            &MemorySaveInput {
+                scope: MemoryScope::User,
+                slug: "aaa-general-notes".into(),
+                title: "General Notes".into(),
+                summary: "Misc workspace reminders".into(),
+                content:
+                    "Various notes about formatting, testing, and one passing mention of pagerank."
+                        .into(),
+            },
+        )
+        .unwrap();
+        save_memory(
+            &root,
+            None,
+            &MemorySaveInput {
+                scope: MemoryScope::User,
+                slug: "zzz-pagerank-guide".into(),
+                title: "PageRank Tuning".into(),
+                summary: "PageRank damping and convergence rules".into(),
+                content: "Use PageRank damping 0.85 for repo map symbol graphs.".into(),
+            },
+        )
+        .unwrap();
+
+        let hits = search_memories(&root, Some(MemoryScope::User), None, "pagerank", 10);
+        assert_eq!(hits.len(), 2);
+        // Even though `aaa-general-notes` sorts first alphabetically, BM25 ranks
+        // `zzz-pagerank-guide` #1 due to title/slug/summary field weighting and term density.
+        assert_eq!(hits[0].slug, "zzz-pagerank-guide");
 
         let _ = fs::remove_dir_all(&root);
     }

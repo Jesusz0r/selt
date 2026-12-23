@@ -120,6 +120,10 @@ mod tests {
         assert!(!subagent_omits_tool("read_file", 1, false));
         assert!(!plan_turn_rejects_tool("spawn_subagent"));
         assert!(!plan_turn_rejects_tool("message_subagent"));
+        assert!(!plan_turn_rejects_tool("symbols"));
+        assert!(!read_only_rejects_tool("symbols"));
+        assert!(plan_turn_rejects_tool("patch"));
+        assert!(read_only_rejects_tool("patch"));
         assert!(read_only_rejects_tool("spawn_subagent"));
         assert!(read_only_rejects_tool("message_subagent"));
     }

@@ -684,7 +684,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         if has_observed_check(std::slice::from_ref(record)) {
             self.pending_delegated_integration_check = false;
         }
-        if !record.is_error && matches!(name, "edit" | "edit_file" | "write_file") {
+        if !record.is_error && matches!(name, "edit" | "edit_file" | "write_file" | "patch") {
             self.no_progress_hops = 0;
         }
         if !record.is_error

@@ -248,6 +248,12 @@ fn stall_failure_target(name: &str, input: &Value) -> String {
     {
         return hash_diagnostic(&json!({ "path": path }));
     }
+    if name == "patch" {
+        let targets = crate::tools::patch::extract_patch_target_paths(input);
+        if !targets.is_empty() {
+            return hash_diagnostic(&json!({ "paths": targets }));
+        }
+    }
     hash_diagnostic(input)
 }
 

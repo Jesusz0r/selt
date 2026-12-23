@@ -5,16 +5,19 @@ pub mod bash;
 pub mod browser;
 pub mod desktop;
 pub mod fs_edit;
+pub(crate) mod fs_index;
 pub(crate) mod fs_instructions;
 pub(crate) mod fs_search;
 pub mod fs_tools;
 pub mod handoff;
 pub mod memory;
 pub mod net;
+pub mod patch;
 pub mod preview;
 pub mod schedule;
 pub mod secret;
 pub mod sessions;
+pub mod symbols;
 
 pub use fs_tools::{
     FILE_TAG_ATTACH_CAP, FILE_TAG_TOTAL_CAP_BYTES, expand_file_tags, expand_file_tags_for_session,
@@ -459,6 +462,8 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                 ..Default::default()
             },
         },
+        symbols::symbols_tool_definition(),
+        patch::patch_tool_definition(),
         browser::browser_tool_definition(),
         desktop::desktop_tool_definition(),
         sessions::sessions_tool_definition(),
@@ -480,19 +485,33 @@ pub(crate) fn tool_input_path_hint(input: &Value) -> Option<String> {
     {
         return Some(p.to_string());
     }
-    let paths: Vec<&str> = input
-        .get("paths")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    match paths.as_slice() {
-        [] => None,
-        [only] => Some((*only).to_string()),
-        [first, rest @ ..] => Some(format!("{first} (+{} more)", rest.len())),
+    if let Some(arr) = input.get("paths").and_then(Value::as_array) {
+        let paths: Vec<&str> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return match paths.as_slice() {
+            [] => None,
+            [only] => Some((*only).to_string()),
+            [first, rest @ ..] => Some(format!("{first} (+{} more)", rest.len())),
+        };
     }
+    if let Some(ops) = input.get("operations").and_then(Value::as_array) {
+        let paths: Vec<&str> = ops
+            .iter()
+            .filter_map(|o| o.get("path").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return match paths.as_slice() {
+            [] => None,
+            [only] => Some((*only).to_string()),
+            [first, rest @ ..] => Some(format!("{first} (+{} more)", rest.len())),
+        };
+    }
+    None
 }
 
 /// Compact user-facing display label for TUI `ToolStart` and resumed transcripts.
@@ -537,8 +556,10 @@ pub fn execute_builtin_tool_with_progress(
         "read_files" => fs_tools::run_read_files(ctx, input),
         "edit" | "edit_file" => fs_tools::run_edit(ctx, input),
         "write_file" => fs_tools::run_write_file(ctx, input),
+        "patch" => patch::run_patch(ctx, input),
         "grep" => fs_tools::run_grep(ctx, input),
         "glob" => fs_tools::run_glob(ctx, input),
+        "symbols" => symbols::run_symbols(ctx, input),
         "bash" => bash::run_bash_with_progress(ctx, input, on_progress),
         "fetch" => net::run_fetch(ctx, input),
         "preview" => preview::run_preview(ctx, input),

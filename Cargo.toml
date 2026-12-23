@@ -44,6 +44,8 @@ libc = "0.2.189"
 uuid = { version = "1", features = ["v4"] }
 ignore = "0.4"
 globset = "0.4.22"
+memchr = "2.8"
+aho-corasick = "1.1"
 notify = "8"
 regex = "1"
 sha2 = "0.11.0"

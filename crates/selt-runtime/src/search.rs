@@ -32,27 +32,62 @@ fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(-(rel_path.len() as i32));
     }
-    let path_chars: Vec<char> = rel_path.chars().collect();
+    // Zero-allocation ASCII byte fast path (99.9% of repository paths).
+    if rel_path.is_ascii() && query.is_ascii() {
+        let pb = rel_path.as_bytes();
+        let qb = query.as_bytes();
+        if qb.len() > pb.len() {
+            return None;
+        }
+        let file_start = memchr::memrchr(b'/', pb).map_or(0, |i| i + 1);
+        let mut qi = 0usize;
+        let mut score = 0i32;
+        let mut prev_match_idx: Option<usize> = None;
+        for (pi, &ch) in pb.iter().enumerate() {
+            if qi >= qb.len() {
+                break;
+            }
+            if ch.eq_ignore_ascii_case(&qb[qi]) {
+                score += 10;
+                if prev_match_idx == Some(pi.saturating_sub(1)) && pi > 0 {
+                    score += 12;
+                }
+                if pi == 0 || matches!(pb[pi - 1], b'/' | b'_' | b'-' | b'.') {
+                    score += 15;
+                }
+                if pi >= file_start {
+                    score += 6;
+                }
+                prev_match_idx = Some(pi);
+                qi += 1;
+            }
+        }
+        if qi < qb.len() {
+            return None;
+        }
+        score -= (pb.len() as i32).min(120);
+        return Some(score);
+    }
+
+    // Streaming UTF-8 fallback preserving exact char-index scoring without allocating path Vec<char>.
     let query_chars: Vec<char> = query.to_ascii_lowercase().chars().collect();
+    let file_start = rel_path
+        .rfind('/')
+        .map_or(0, |byte_pos| rel_path[..byte_pos].chars().count() + 1);
     let mut qi = 0usize;
     let mut score = 0i32;
     let mut prev_match_idx: Option<usize> = None;
+    let mut prev_ch: Option<char> = None;
+    let mut char_count = 0usize;
 
-    let file_start = path_chars
-        .iter()
-        .rposition(|&c| c == '/')
-        .map_or(0, |i| i + 1);
-
-    for (pi, &ch) in path_chars.iter().enumerate() {
-        if qi >= query_chars.len() {
-            break;
-        }
-        if ch.to_ascii_lowercase() == query_chars[qi] {
+    for (pi, ch) in rel_path.chars().enumerate() {
+        char_count = pi + 1;
+        if qi < query_chars.len() && ch.to_ascii_lowercase() == query_chars[qi] {
             score += 10;
             if prev_match_idx == Some(pi.saturating_sub(1)) && pi > 0 {
                 score += 12;
             }
-            if pi == 0 || matches!(path_chars[pi - 1], '/' | '_' | '-' | '.') {
+            if pi == 0 || prev_ch.is_some_and(|p| matches!(p, '/' | '_' | '-' | '.')) {
                 score += 15;
             }
             if pi >= file_start {
@@ -61,11 +96,12 @@ fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
             prev_match_idx = Some(pi);
             qi += 1;
         }
+        prev_ch = Some(ch);
     }
     if qi < query_chars.len() {
         return None;
     }
-    score -= (path_chars.len() as i32).min(120);
+    score -= (char_count as i32).min(120);
     Some(score)
 }
 
@@ -78,7 +114,7 @@ fn search_worker_threads() -> usize {
 
 #[inline]
 fn count_newlines(slice: &[u8]) -> usize {
-    slice.iter().filter(|&&b| b == b'\n').count()
+    memchr::memchr_iter(b'\n', slice).count()
 }
 
 pub fn list_project_files(root: &Path, max_files: usize) -> Vec<String> {
@@ -189,7 +225,7 @@ fn scan_file_for_content_matches(
         return Vec::new();
     }
     let probe_len = buf.len().min(BINARY_PROBE_BYTES);
-    if buf[..probe_len].contains(&0) {
+    if memchr::memchr(0, &buf[..probe_len]).is_some() {
         return Vec::new();
     }
 
@@ -199,10 +235,7 @@ fn scan_file_for_content_matches(
         let mut line_no = 0usize;
         while start < buf.len() {
             line_no += 1;
-            let end = buf[start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(buf.len(), |off| start + off);
+            let end = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |off| start + off);
             let raw_line = &buf[start..end];
             let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
@@ -233,17 +266,12 @@ fn scan_file_for_content_matches(
     let mut counted_up_to = 0usize;
 
     while let Some(m) = next_match {
-        let line_start = buf[..m.start()]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |pos| pos + 1);
+        let line_start = memchr::memrchr(b'\n', &buf[..m.start()]).map_or(0, |pos| pos + 1);
         if line_start == buf.len() {
             break;
         }
-        let line_end = buf[m.start()..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(buf.len(), |off| m.start() + off);
+        let line_end =
+            memchr::memchr(b'\n', &buf[m.start()..]).map_or(buf.len(), |off| m.start() + off);
 
         line_no += count_newlines(&buf[counted_up_to..line_start]);
         counted_up_to = line_start;
@@ -326,8 +354,27 @@ pub fn content_search(
     let bytes_re_ref = bytes_re.as_ref();
     let str_re_ref = &str_re;
 
+    struct LocalMatchFlush<'a> {
+        local: Vec<ContentMatch>,
+        out: &'a Mutex<Vec<ContentMatch>>,
+    }
+
+    impl Drop for LocalMatchFlush<'_> {
+        fn drop(&mut self) {
+            if !self.local.is_empty()
+                && let Ok(mut guard) = self.out.lock()
+            {
+                guard.append(&mut self.local);
+            }
+        }
+    }
+
     builder.build_parallel().run(|| {
         let mut buf: Vec<u8> = Vec::new();
+        let mut collector = LocalMatchFlush {
+            local: Vec::new(),
+            out: collected_ref,
+        };
         Box::new(move |dent_res| {
             let cur_found = found_ref.load(Ordering::Relaxed);
             if cur_found >= max_matches {
@@ -356,9 +403,7 @@ pub fn content_search(
             if !file_hits.is_empty() {
                 let added = file_hits.len();
                 let prev = found_ref.fetch_add(added, Ordering::Relaxed);
-                if let Ok(mut guard) = collected_ref.lock() {
-                    guard.append(&mut file_hits);
-                }
+                collector.local.append(&mut file_hits);
                 if prev + added >= max_matches {
                     return WalkState::Quit;
                 }

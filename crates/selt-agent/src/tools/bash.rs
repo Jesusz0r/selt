@@ -273,45 +273,90 @@ pub fn trusted_path() -> String {
     parts.join(":")
 }
 
-/// UTF-8-safe tail-preserving ring capture (`v0.1.80:tool-output.ts` tail mode).
-/// Keeps the newest `BASH_CAP_BYTES` so build/test failure summaries at the end are preserved.
+/// True $O(1)$ UTF-8-safe circular ring buffer (`v0.1.80:tool-output.ts` tail mode).
+/// Keeps the newest `BASH_CAP_BYTES` with zero `Vec::drain` shifts so multi-MB build/test
+/// logs never pay quadratic memmove overhead.
 #[derive(Default)]
 struct TailCapture {
     buf: Vec<u8>,
+    write_pos: usize,
     truncated: bool,
     total_bytes: usize,
 }
 
 impl TailCapture {
     fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
         if chunk.len() >= BASH_CAP_BYTES {
             self.buf.clear();
+            self.buf.reserve(BASH_CAP_BYTES);
             self.buf
                 .extend_from_slice(&chunk[chunk.len() - BASH_CAP_BYTES..]);
+            self.write_pos = 0;
             self.truncated = true;
             return;
         }
-        let combined = self.buf.len().saturating_add(chunk.len());
-        if combined > BASH_CAP_BYTES {
-            let drop_n = combined - BASH_CAP_BYTES;
-            self.buf.drain(..drop_n);
+        if !self.truncated {
+            let combined = self.buf.len().saturating_add(chunk.len());
+            if combined <= BASH_CAP_BYTES {
+                self.buf.extend_from_slice(chunk);
+                return;
+            }
+            // Transition into fixed-capacity circular ring mode.
+            let mut ring = Vec::with_capacity(BASH_CAP_BYTES);
+            let keep_from = combined - BASH_CAP_BYTES;
+            if keep_from < self.buf.len() {
+                ring.extend_from_slice(&self.buf[keep_from..]);
+            }
+            ring.extend_from_slice(chunk);
+            self.buf = ring;
+            self.write_pos = 0;
             self.truncated = true;
+            return;
         }
-        self.buf.extend_from_slice(chunk);
+        // Circular overwrite in O(chunk.len()) with at most two contiguous copies.
+        let cap = self.buf.len();
+        let first = chunk.len().min(cap - self.write_pos);
+        self.buf[self.write_pos..self.write_pos + first].copy_from_slice(&chunk[..first]);
+        let rem = chunk.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&chunk[first..]);
+            self.write_pos = rem;
+        } else {
+            self.write_pos = (self.write_pos + first) % cap;
+        }
+    }
+
+    fn linearize_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        if self.buf.is_empty() {
+            return;
+        }
+        if !self.truncated || self.write_pos == 0 {
+            out.extend_from_slice(&self.buf);
+        } else {
+            out.reserve(self.buf.len());
+            out.extend_from_slice(&self.buf[self.write_pos..]);
+            out.extend_from_slice(&self.buf[..self.write_pos]);
+        }
     }
 
     fn live_tail_line(&self, max_chars: usize) -> Option<String> {
         if self.buf.is_empty() {
             return None;
         }
+        let mut linear = Vec::with_capacity(self.buf.len());
+        self.linearize_into(&mut linear);
         let mut start = 0usize;
         if self.truncated {
-            while start < self.buf.len() && (self.buf[start] & 0b1100_0000) == 0b1000_0000 {
+            while start < linear.len() && (linear[start] & 0b1100_0000) == 0b1000_0000 {
                 start += 1;
             }
         }
-        let text = String::from_utf8_lossy(&self.buf[start..]);
+        let text = String::from_utf8_lossy(&linear[start..]);
         let line = text
             .split(['\n', '\r'])
             .rev()
@@ -327,7 +372,10 @@ impl TailCapture {
         }
     }
 
-    fn into_string(self) -> (String, bool, usize) {
+    fn into_string(mut self) -> (String, bool, usize) {
+        if self.truncated && self.write_pos > 0 && !self.buf.is_empty() {
+            self.buf.rotate_left(self.write_pos);
+        }
         let mut start = 0usize;
         if self.truncated {
             while start < self.buf.len() && (self.buf[start] & 0b1100_0000) == 0b1000_0000 {
@@ -347,7 +395,7 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     sink: Arc<Mutex<TailCapture>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut tmp = [0u8; 4096];
+        let mut tmp = [0u8; 16 * 1024];
         loop {
             match reader.read(&mut tmp) {
                 Ok(0) | Err(_) => break,
@@ -577,6 +625,10 @@ pub fn run_bash_with_progress(
 
     let mut readers = [h_out, h_err];
     join_pipe_readers(&mut readers, Duration::from_millis(BASH_PIPE_DRAIN_MS));
+
+    if !crate::permissions::is_read_only_bash_command(command) {
+        crate::tools::fs_index::mark_workspace_dirty(&ctx.cwd);
+    }
 
     let (out_text, out_trunc, out_total) = stdout_cap
         .lock()
@@ -812,5 +864,20 @@ mod tests {
         assert!(bg_mode.content.contains("Stop with: kill -- -"));
         assert!(t2.elapsed() < Duration::from_millis(1_500));
         reap_background_bash_jobs();
+    }
+
+    #[test]
+    fn tail_capture_ring_buffer_preserves_exact_utf8_tail_across_multiple_wraps() {
+        let mut cap = TailCapture::default();
+        let chunk = "0123456789abcdef\n".repeat(300); // 5,100 bytes
+        for _ in 0..8 {
+            cap.push(chunk.as_bytes());
+        }
+        cap.push(b"FINAL_MARKER_OK\n");
+        let (out, trunc, total) = cap.into_string();
+        assert!(trunc);
+        assert_eq!(total, chunk.len() * 8 + "FINAL_MARKER_OK\n".len());
+        assert!(out.len() <= BASH_CAP_BYTES);
+        assert!(out.ends_with("FINAL_MARKER_OK\n"));
     }
 }

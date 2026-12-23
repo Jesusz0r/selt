@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use selt_shared::project_claims::{MAX_CLAIM_REASON_CHARS, normalize_claim_path};
 use selt_shared::session_inbox::{MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS};
 use selt_shared::session_meta::{
@@ -634,18 +635,6 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if nb.len() > hb.len() {
-        return false;
-    }
-    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
-}
-
 pub(crate) fn bound_utf8(raw: &str, max_bytes: usize) -> String {
     if raw.len() <= max_bytes {
         return raw.to_string();
@@ -1001,8 +990,26 @@ pub fn search_project_sessions(
     let prefilter_terms: Vec<&str> = terms
         .iter()
         .map(String::as_str)
-        .filter(|t| t.is_ascii() && !t.contains(['"', '\\', '[', ']']))
+        .filter(|t| !t.is_empty() && t.is_ascii() && !t.contains(['"', '\\', '[', ']']))
+        .take(64)
         .collect();
+    let prefilter_ac: Option<(AhoCorasick, u64)> = if prefilter_terms.is_empty() {
+        None
+    } else {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .build(&prefilter_terms)
+            .ok()
+            .map(|ac| {
+                let mask = if prefilter_terms.len() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << prefilter_terms.len()) - 1
+                };
+                (ac, mask)
+            })
+    };
     let discovered = discover_project_sessions(root);
     let mut hits = Vec::new();
     'outer: for s in &discovered {
@@ -1032,13 +1039,19 @@ pub fn search_project_sessions(
                     if trimmed.is_empty() {
                         return true;
                     }
-                    if !prefilter_terms.is_empty()
-                        && !trimmed.contains("\\u")
-                        && !prefilter_terms
-                            .iter()
-                            .all(|t| contains_ascii_icase(trimmed, t))
+                    if let Some((ref ac, target_mask)) = prefilter_ac
+                        && memchr::memmem::find(trimmed.as_bytes(), b"\\u").is_none()
                     {
-                        return true;
+                        let mut seen = 0u64;
+                        for m in ac.find_overlapping_iter(trimmed.as_bytes()) {
+                            seen |= 1u64 << m.pattern().as_usize();
+                            if seen == target_mask {
+                                break;
+                            }
+                        }
+                        if seen != target_mask {
+                            return true;
+                        }
                     }
                     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                         return true;

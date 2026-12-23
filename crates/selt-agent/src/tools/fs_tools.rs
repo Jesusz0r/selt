@@ -68,11 +68,11 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-pub(super) fn resolve_read_path(
+pub(super) fn resolve_read_path_with_root(
     ctx: &ToolContext,
+    root: &Path,
     raw: &str,
-) -> Result<(PathBuf, PathBuf), String> {
-    let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+) -> Result<PathBuf, String> {
     let expanded = expand_tilde_path(raw);
     let joined = if expanded.is_absolute() {
         expanded
@@ -82,7 +82,7 @@ pub(super) fn resolve_read_path(
     let canon =
         fs::canonicalize(&joined).map_err(|e| format!("error: cannot resolve '{}': {e}", raw))?;
     if is_blocked_selt_internal_path(&canon) {
-        if is_under_root(&canon, &root) || ctx.allow_paths.contains(&canon) {
+        if is_under_root(&canon, root) || ctx.allow_paths.contains(&canon) {
             return Err(format!(
                 "error: refused to read protected Selt internal path '{raw}'"
             ));
@@ -91,8 +91,8 @@ pub(super) fn resolve_read_path(
             "error: refused to read sensitive path outside project root '{raw}'"
         ));
     }
-    if is_under_root(&canon, &root) || ctx.allow_paths.contains(&canon) {
-        return Ok((root, canon));
+    if is_under_root(&canon, root) || ctx.allow_paths.contains(&canon) {
+        return Ok(canon);
     }
     if ctx.worldline_candidate {
         return Err(format!("error: path '{raw}' is outside project root"));
@@ -102,6 +102,15 @@ pub(super) fn resolve_read_path(
             "error: refused to read sensitive path outside project root '{raw}'"
         ));
     }
+    Ok(canon)
+}
+
+pub(super) fn resolve_read_path(
+    ctx: &ToolContext,
+    raw: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+    let canon = resolve_read_path_with_root(ctx, &root, raw)?;
     Ok((root, canon))
 }
 
@@ -233,7 +242,7 @@ fn read_bounded_text(
             }
             names.push(name);
         }
-        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         if names.len() > DIR_LIST_CAP {
             let extra = names.len() - DIR_LIST_CAP;
             names.truncate(DIR_LIST_CAP);
@@ -258,40 +267,99 @@ fn read_bounded_text(
         }
         let mut file = File::open(canon)
             .map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
-        let mut bytes = Vec::new();
+        let mut bytes =
+            Vec::with_capacity((meta.len() as usize).min(MAX_LINE_READ_FILE_BYTES as usize));
         file.by_ref()
             .take(MAX_LINE_READ_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
-        if bytes.contains(&0) {
+        if memchr::memchr(0, &bytes).is_some() {
             return Err(format!("error: '{}' appears to be binary", canon.display()));
         }
-        let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<&str> = text.lines().collect();
-        let total_lines = lines.len();
-        if total_lines == 0 {
+        if bytes.is_empty() {
             return Ok(format!("{display_path} is empty (0 lines)"));
         }
+        // Single-pass SIMD newline scan: when `end_line` is bounded and in range, stop scanning
+        // immediately after `end_line` instead of scanning the remainder of a multi-MiB file.
         let start = start_line.unwrap_or(1).max(1);
-        let end = end_line.unwrap_or(total_lines).min(total_lines);
-        if start > total_lines {
-            return Err(format!(
-                "error: start_line {start} is out of range ({display_path} has {total_lines} lines)"
-            ));
+        let req_end = end_line;
+        let mut start_byte: Option<usize> = (start == 1).then_some(0);
+        let mut end_byte: Option<usize> = None;
+        let mut nl_seen = 0usize;
+        let mut reached_eof = true;
+        for nl_pos in memchr::memchr_iter(b'\n', &bytes) {
+            nl_seen += 1;
+            if start_byte.is_none() && nl_seen + 1 == start {
+                start_byte = Some(nl_pos + 1);
+            }
+            if let Some(e) = req_end
+                && nl_seen == e
+            {
+                end_byte = Some(nl_pos + 1);
+                if start <= e {
+                    reached_eof = false;
+                    break;
+                }
+            }
         }
-        if start > end {
+        let (end, total_lines_opt) = if !reached_eof {
+            (req_end.unwrap_or(start), None)
+        } else {
+            let total_lines = if bytes.last() == Some(&b'\n') {
+                nl_seen
+            } else {
+                nl_seen + 1
+            };
+            let end = req_end.unwrap_or(total_lines).min(total_lines);
+            (end, Some(total_lines))
+        };
+        if let Some(total_lines) = total_lines_opt {
+            if start > total_lines {
+                return Err(format!(
+                    "error: start_line {start} is out of range ({display_path} has {total_lines} lines)"
+                ));
+            }
+            if start > end {
+                return Err(format!(
+                    "error: start_line {start} exceeds end_line {end} ({display_path} has {total_lines} lines)"
+                ));
+            }
+        } else if start > end {
+            let total_nl = memchr::memchr_iter(b'\n', &bytes).count();
+            let total_lines = if bytes.last() == Some(&b'\n') {
+                total_nl
+            } else {
+                total_nl + 1
+            };
             return Err(format!(
                 "error: start_line {start} exceeds end_line {end} ({display_path} has {total_lines} lines)"
             ));
         }
-        let mut out = format!("{display_path} lines {start}-{end}\n");
-        for line in &lines[start - 1..end] {
-            if out.len() + line.len() + 1 > READ_CAP_BYTES {
+        let mut cur_byte = start_byte.unwrap_or(bytes.len());
+        let scan_limit = end_byte.unwrap_or(bytes.len());
+        let mut out =
+            String::with_capacity(READ_CAP_BYTES.min(scan_limit.saturating_sub(cur_byte) + 64));
+        out.push_str(&format!("{display_path} lines {start}-{end}\n"));
+        for _ in start..=end {
+            if cur_byte >= scan_limit {
+                break;
+            }
+            let line_end = memchr::memchr(b'\n', &bytes[cur_byte..scan_limit])
+                .map_or(scan_limit, |off| cur_byte + off);
+            let raw_line = &bytes[cur_byte..line_end];
+            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let line_str = String::from_utf8_lossy(trimmed);
+            if out.len() + line_str.len() + 1 > READ_CAP_BYTES {
                 out.push_str("...[truncated — refine start_line/end_line]");
                 break;
             }
-            out.push_str(line);
+            out.push_str(&line_str);
             out.push('\n');
+            cur_byte = if line_end < scan_limit {
+                line_end + 1
+            } else {
+                scan_limit
+            };
         }
         return Ok(out);
     }
@@ -303,11 +371,12 @@ fn read_bounded_text(
         file.seek(SeekFrom::Start(start_off))
             .map_err(|e| format!("error: cannot seek '{}': {e}", canon.display()))?;
     }
-    let mut slice = Vec::new();
+    let remaining = (meta.len().saturating_sub(start_off) as usize).min(READ_CAP_BYTES + 1);
+    let mut slice = Vec::with_capacity(remaining);
     file.take((READ_CAP_BYTES + 1) as u64)
         .read_to_end(&mut slice)
         .map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
-    if slice.contains(&0) {
+    if memchr::memchr(0, &slice).is_some() {
         return Err(format!("error: '{}' appears to be binary", canon.display()));
     }
     if slice.len() <= READ_CAP_BYTES {
@@ -325,7 +394,7 @@ fn read_bounded_text(
     Ok(out)
 }
 
-fn gate_secret_read(ctx: &ToolContext, root: &Path, canon: &Path) -> Result<(), String> {
+pub(super) fn gate_secret_read(ctx: &ToolContext, root: &Path, canon: &Path) -> Result<(), String> {
     let rel = canon
         .strip_prefix(root)
         .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -401,17 +470,22 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     if requested_paths.is_empty() {
         return ToolExecResult::err("error: read_files.paths is required");
     }
-    let mut sections = Vec::new();
-    let mut read_targets: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    // Canonicalize `ctx.cwd` once for the whole batch and resolve/gate sequentially so
+    // any interactive approval prompt remains strictly serial.
+    let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+    enum BatchEntry<'a> {
+        Error(&'a str, String, bool),
+        Ready(&'a str, PathBuf),
+    }
+
+    let mut entries: Vec<(usize, BatchEntry<'_>)> = Vec::with_capacity(requested_paths.len());
     let mut seen_canons: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let mut total_bytes = 0usize;
-    let mut any_ok = false;
-    let mut any_refused = false;
     for (idx, &p) in requested_paths.iter().enumerate() {
-        let (root, canon) = match resolve_read_path(ctx, p) {
-            Ok(pair) => pair,
+        let canon = match resolve_read_path_with_root(ctx, &root, p) {
+            Ok(c) => c,
             Err(err) => {
-                sections.push(format!("=== {p} ===\n{err}"));
+                entries.push((idx, BatchEntry::Error(p, err, false)));
                 continue;
             }
         };
@@ -419,37 +493,94 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             continue;
         }
         if let Err(err) = gate_secret_read(ctx, &root, &canon) {
-            any_refused = true;
-            sections.push(format!("=== {p} ===\n{err}"));
+            entries.push((idx, BatchEntry::Error(p, err, true)));
             continue;
         }
-        let body = match read_bounded_text(p, &canon, None, None, None) {
-            Ok(b) => b,
-            Err(err) => {
+        entries.push((idx, BatchEntry::Ready(p, canon)));
+    }
+
+    // Read all ready files concurrently when there are 2+ targets.
+    let ready_count = entries
+        .iter()
+        .filter(|(_, e)| matches!(e, BatchEntry::Ready(_, _)))
+        .count();
+    let read_results: Vec<Option<Result<String, String>>> = if ready_count >= 2 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = entries
+                .iter()
+                .map(|(_, entry)| match entry {
+                    BatchEntry::Ready(p, canon) => {
+                        let p_ref = *p;
+                        let c_ref = canon.as_path();
+                        Some(scope.spawn(move || read_bounded_text(p_ref, c_ref, None, None, None)))
+                    }
+                    BatchEntry::Error(_, _, _) => None,
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|opt| {
+                    opt.map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("error: reader thread panicked".to_string()))
+                    })
+                })
+                .collect()
+        })
+    } else {
+        entries
+            .iter()
+            .map(|(_, entry)| match entry {
+                BatchEntry::Ready(p, canon) => Some(read_bounded_text(p, canon, None, None, None)),
+                BatchEntry::Error(_, _, _) => None,
+            })
+            .collect()
+    };
+
+    let mut sections = Vec::with_capacity(entries.len());
+    let mut read_targets: Vec<PathBuf> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut any_ok = false;
+    let mut any_refused = false;
+    for ((idx, entry), body_opt) in entries.into_iter().zip(read_results) {
+        match entry {
+            BatchEntry::Error(p, err, refused) => {
+                if refused {
+                    any_refused = true;
+                }
                 sections.push(format!("=== {p} ===\n{err}"));
-                continue;
             }
-        };
-        let sec = format!("=== {p} ===\n{body}");
-        if total_bytes + sec.len() > READ_FILES_BATCH_CAP_BYTES {
-            let omitted = requested_paths[idx..].join(", ");
-            sections.push(format!(
-                "...[omitted due to batch cap — read with read_file: {omitted}]"
-            ));
-            break;
+            BatchEntry::Ready(p, canon) => {
+                let body = match body_opt {
+                    Some(Ok(b)) => b,
+                    Some(Err(err)) => {
+                        sections.push(format!("=== {p} ===\n{err}"));
+                        continue;
+                    }
+                    None => continue,
+                };
+                let sec = format!("=== {p} ===\n{body}");
+                if total_bytes + sec.len() > READ_FILES_BATCH_CAP_BYTES {
+                    let omitted = requested_paths[idx..].join(", ");
+                    sections.push(format!(
+                        "...[omitted due to batch cap — read with read_file: {omitted}]"
+                    ));
+                    break;
+                }
+                any_ok = true;
+                total_bytes += sec.len();
+                sections.push(sec);
+                if !body.contains("...[truncated at") {
+                    mark_instruction_file_seen(ctx.current_session_id.as_deref(), &root, &canon);
+                }
+                read_targets.push(canon);
+            }
         }
-        any_ok = true;
-        total_bytes += sec.len();
-        sections.push(sec);
-        if !body.contains("...[truncated at") {
-            mark_instruction_file_seen(ctx.current_session_id.as_deref(), &root, &canon);
-        }
-        read_targets.push((root, canon));
     }
     let mut combined = sections.join("\n\n");
-    if let Some((first_root, _)) = read_targets.first() {
-        let canons: Vec<&Path> = read_targets.iter().map(|(_, c)| c.as_path()).collect();
-        attach_rule_bodies_for_files(ctx, first_root, &canons, &mut combined);
+    if !read_targets.is_empty() {
+        let canons: Vec<&Path> = read_targets.iter().map(PathBuf::as_path).collect();
+        attach_rule_bodies_for_files(ctx, &root, &canons, &mut combined);
     }
     let mut res = if any_ok {
         ToolExecResult::ok(combined)

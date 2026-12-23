@@ -258,6 +258,11 @@ pub fn extract_file_inventory(messages: &[ReplayMessage]) -> FileInventory {
                         mod_set.insert(p.to_string());
                     }
                 }
+                "patch" => {
+                    for p in crate::tools::patch::extract_patch_target_paths(input) {
+                        mod_set.insert(p);
+                    }
+                }
                 _ => {}
             }
         }
@@ -295,6 +300,11 @@ pub fn is_handoff_message(msg: &ReplayMessage) -> bool {
 fn format_tool_use_for_summary(name: &str, input: Option<&Value>) -> String {
     const MAX_INPUT_CHARS: usize = 400;
     if let Some(obj) = input.and_then(Value::as_object) {
+        if name == "patch" {
+            let paths =
+                crate::tools::patch::extract_patch_target_paths(&Value::Object(obj.clone()));
+            return format!("tool_use patch(files={}, targets={paths:?})", paths.len());
+        }
         if name == "write_file" {
             let path = obj.get("path").and_then(Value::as_str).unwrap_or("?");
             let content = obj.get("content").and_then(Value::as_str).unwrap_or("");

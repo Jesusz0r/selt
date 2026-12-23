@@ -373,8 +373,11 @@ impl StreamingReadExecutor {
             return;
         }
         match name {
-            "read_file" | "read_files" | "grep" | "glob" => {
+            "read_file" | "read_files" | "grep" | "glob" | "symbols" => {
                 self.ordered_calls.push((id.to_string(), true));
+            }
+            "memory" | "sessions" => {
+                self.ordered_calls.push((id.to_string(), false));
             }
             "bash" if self.parallel_read_only_bash && !self.plan_mode && !self.read_only => {
                 self.ordered_calls.push((id.to_string(), false));
@@ -393,7 +396,15 @@ impl StreamingReadExecutor {
             return;
         }
         let is_pure_read = match name.as_str() {
-            "read_file" | "read_files" | "grep" | "glob" => true,
+            "read_file" | "read_files" | "grep" | "glob" | "symbols" => true,
+            "memory" => matches!(
+                input.get("action").and_then(Value::as_str).map(str::trim),
+                Some("list" | "read" | "search")
+            ),
+            "sessions" => matches!(
+                input.get("action").and_then(Value::as_str).map(str::trim),
+                Some("list" | "read" | "search" | "board_read" | "claims_list")
+            ),
             "bash" => {
                 self.parallel_read_only_bash
                     && !self.plan_mode
@@ -1094,7 +1105,27 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         continue;
                     }
                 }
-                if matches!(
+                if name == "patch" {
+                    let mut denied: Option<String> = None;
+                    for target_path in crate::tools::patch::extract_patch_target_paths(&input_obj) {
+                        if let Err(err) = admit_host_mutation(
+                            self.config.subagent.events_dir.as_deref(),
+                            self.config.subagent.terminal_id.as_deref(),
+                            &self.config.cwd,
+                            name,
+                            &target_path,
+                            &tool_ctx.protected_paths,
+                            &self.config.cancel,
+                        ) {
+                            denied = Some(err);
+                            break;
+                        }
+                    }
+                    if let Some(err) = denied {
+                        exec_results[entry.index] = Some(ToolExecResult::refused(err));
+                        continue;
+                    }
+                } else if matches!(
                     name.as_str(),
                     "edit" | "write_file" | "edit_file" | "delete_file" | "rename_file"
                 ) && let Some(target_path) = input_obj.get("path").and_then(Value::as_str)
@@ -1159,7 +1190,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
             let edit_indices: Vec<usize> = runnable_builtins
                 .iter()
-                .filter(|(_, name, _)| matches!(name.as_str(), "edit" | "edit_file" | "write_file"))
+                .filter(|(_, name, _)| {
+                    matches!(name.as_str(), "edit" | "edit_file" | "write_file" | "patch")
+                })
                 .map(|(idx, _, _)| *idx)
                 .collect();
             let mut prefetched_handles = Vec::new();

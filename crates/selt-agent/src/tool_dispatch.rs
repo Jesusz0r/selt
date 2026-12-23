@@ -10,11 +10,12 @@ use crate::hash::stable_json;
 pub const TOOL_CONCURRENCY: usize = 4;
 pub const READ_TOOL_CONCURRENCY: usize = 8;
 pub const SUBAGENT_SPAWN_BATCH_CAP: usize = 4;
-pub const READ_TOOLS: [&str; 7] = [
+pub const READ_TOOLS: [&str; 8] = [
     "read_file",
     "read_files",
     "grep",
     "glob",
+    "symbols",
     "fetch",
     "sessions",
     "memory",
@@ -278,6 +279,16 @@ pub fn validate_builtin_input(name: &str, input: &Value, schema: &ToolSchema) ->
             err = Some("edit.old_text is required unless edits is provided".to_string());
         } else if !obj.get("new_text").is_some_and(|v| !v.is_null()) {
             err = Some("edit.new_text is required unless edits is provided".to_string());
+        }
+    }
+    if err.is_none()
+        && name == "patch"
+        && let Some(obj) = input.as_object()
+    {
+        let has_ops = obj.get("operations").is_some_and(|v| !v.is_null());
+        let has_diff = obj.get("unified_diff").is_some_and(|v| !v.is_null());
+        if has_ops == has_diff {
+            err = Some("patch requires exactly one of operations or unified_diff".to_string());
         }
     }
     err.map(|e| format!("error: invalid tool arguments: {e}. Use the declared tool schema; nothing was executed."))

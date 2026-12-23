@@ -35,7 +35,13 @@ fn is_file_edit(o: &ToolOutcomeRecord) -> bool {
     !o.is_error
         && matches!(
             o.tool_name.as_str(),
-            "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file" | "delegated_edit"
+            "edit"
+                | "edit_file"
+                | "write_file"
+                | "patch"
+                | "delete_file"
+                | "rename_file"
+                | "delegated_edit"
         )
 }
 

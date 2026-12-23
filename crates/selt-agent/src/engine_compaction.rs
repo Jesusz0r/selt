@@ -645,6 +645,13 @@ pub fn run_builtin_batch(
     tool_ctx: &crate::tools::ToolContext,
     batch: &[(usize, String, Value)],
 ) -> Vec<(usize, crate::tools::ToolExecResult)> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    if batch.len() == 1 {
+        let (idx, ref name, ref inp) = batch[0];
+        return vec![(idx, crate::tools::execute_builtin_tool(tool_ctx, name, inp))];
+    }
     std::thread::scope(|scope| {
         let handles: Vec<(usize, _)> = batch
             .iter()

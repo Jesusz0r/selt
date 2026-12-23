@@ -1,7 +1,17 @@
-//! Parallel, SIMD-prefiltered `grep` and `glob` filesystem search tools for `selt-agent`.
-//! Uses `ignore::WalkBuilder::build_parallel()` with zero per-file `canonicalize` on regular
-//! non-symlink files, reusable per-worker read buffers, and whole-buffer `regex::bytes::Regex`
-//! scanning while preserving every Selt confinement, secret-blocking, and budget invariant.
+//! Ultra-fast `grep` and `glob` filesystem search tools for `selt-agent`.
+//!
+//! Algorithmic layers:
+//! 1. **Single-file zero-thread-spawn fast path** for direct `grep(path="file")` queries.
+//! 2. **Always-fresh Trigram Inverted Index** (`fs_index`) with Hwang–Lin galloping intersection
+//!    and zero-staleness directory/file stamp verification.
+//! 3. **SIMD Matcher Dispatch**:
+//!    - `memchr::memmem::Finder` for single pure literal patterns,
+//!    - `aho_corasick::AhoCorasick` (SIMD Teddy) for literal alternations and ASCII case-insensitive
+//!      literals,
+//!    - whole-buffer `regex::bytes::Regex` without redundant line re-matching for single-line UTF-8
+//!      hits, with SIMD `memchr`/`memrchr`/`memchr_iter` line boundary and newline counting.
+//! 4. **Compiled `GlobSet` automata + excluded-directory pruning + lock-free thread-local worker
+//!    accumulation** for the fallback parallel `ignore::WalkBuilder` path.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -12,8 +22,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use globset::{GlobBuilder, GlobMatcher};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
+use memchr::memmem;
 use regex::bytes::RegexBuilder as BytesRegexBuilder;
 use regex::{Regex, RegexBuilder};
 use selt_shared::permissions::AgentPermissionMode;
@@ -22,6 +34,9 @@ use serde_json::Value;
 use crate::permissions::{is_blocked_selt_internal_path, is_secret_credential_read_path};
 use crate::skills::{is_under_root, is_valid_path_rule};
 use crate::stall::GREP_NO_MATCHES_PREFIX;
+use crate::tools::fs_index::{
+    extract_trigram_query, get_or_refresh_workspace_index, search_worker_threads,
+};
 use crate::tools::fs_tools::{GREP_CAP_BYTES, MAX_GREP_VISITS, confine_existing_path};
 use crate::tools::{ToolContext, ToolExecResult};
 
@@ -34,17 +49,123 @@ const MAX_GREP_GLOBS: usize = 16;
 const MAX_GREP_CONTEXT_LINES: usize = 10;
 const BINARY_PROBE_BYTES: usize = 512;
 const SEARCH_WALL_BUDGET: Duration = Duration::from_secs(2);
-
-fn search_worker_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 8)
-}
+const MAX_TEDDY_LITERALS: usize = 64;
 
 #[inline]
 fn count_newlines(slice: &[u8]) -> usize {
-    slice.iter().filter(|&&b| b == b'\n').count()
+    memchr::memchr_iter(b'\n', slice).count()
+}
+
+fn is_pure_regex_literal(s: &str) -> bool {
+    !s.is_empty()
+        && !s.bytes().any(|b| {
+            matches!(
+                b,
+                b'\\'
+                    | b'.'
+                    | b'+'
+                    | b'*'
+                    | b'?'
+                    | b'('
+                    | b')'
+                    | b'|'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'^'
+                    | b'$'
+            )
+        })
+}
+
+enum CompiledMatcher {
+    /// Single case-sensitive literal via SIMD `memchr::memmem::Finder`.
+    SingleLiteral(memmem::Finder<'static>),
+    /// Single ASCII case-insensitive literal or 2..=64 literal alternation via SIMD Teddy.
+    MultiLiteral(AhoCorasick),
+    /// General whole-buffer byte regex with line-level fallback verification only when needed.
+    WholeBufferRegex {
+        bytes_re: regex::bytes::Regex,
+        str_re: Regex,
+    },
+    /// Patterns requiring per-line evaluation (`\A`, `\z`, `(?-m`).
+    LineRegex(Regex),
+}
+
+impl CompiledMatcher {
+    fn compile(pattern: &str, case_insensitive: bool) -> Result<Self, String> {
+        // Always validate with `regex::RegexBuilder` first so invalid regex syntax produces the
+        // exact canonical error message.
+        let str_re = RegexBuilder::new(pattern)
+            .case_insensitive(case_insensitive)
+            .build()
+            .map_err(|e| format!("error: invalid regex '{pattern}': {e}"))?;
+
+        if !pattern.is_empty() && !pattern.contains('\n') && !pattern.contains('\r') {
+            if is_pure_regex_literal(pattern) {
+                if !case_insensitive {
+                    return Ok(Self::SingleLiteral(
+                        memmem::Finder::new(pattern.as_bytes()).into_owned(),
+                    ));
+                }
+                if pattern.is_ascii()
+                    && let Ok(ac) = AhoCorasickBuilder::new()
+                        .ascii_case_insensitive(true)
+                        .match_kind(MatchKind::LeftmostFirst)
+                        .build([pattern])
+                {
+                    return Ok(Self::MultiLiteral(ac));
+                }
+            } else if pattern.contains('|') {
+                let parts: Vec<&str> = pattern.split('|').collect();
+                if parts.len() >= 2
+                    && parts.len() <= MAX_TEDDY_LITERALS
+                    && parts
+                        .iter()
+                        .all(|p| is_pure_regex_literal(p) && (!case_insensitive || p.is_ascii()))
+                    && let Ok(ac) = AhoCorasickBuilder::new()
+                        .ascii_case_insensitive(case_insensitive)
+                        .match_kind(MatchKind::LeftmostFirst)
+                        .build(&parts)
+                {
+                    return Ok(Self::MultiLiteral(ac));
+                }
+            }
+        }
+
+        if pattern_needs_line_scan(pattern) {
+            return Ok(Self::LineRegex(str_re));
+        }
+
+        let bytes_re = BytesRegexBuilder::new(pattern)
+            .multi_line(true)
+            .crlf(true)
+            .case_insensitive(case_insensitive)
+            .build()
+            .map_err(|e| format!("error: invalid regex '{pattern}': {e}"))?;
+        Ok(Self::WholeBufferRegex { bytes_re, str_re })
+    }
+
+    #[inline]
+    fn find_at(&self, buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::SingleLiteral(finder) => {
+                let off = finder.find(&buf[pos..])?;
+                let start = pos + off;
+                Some((start, start + finder.needle().len()))
+            }
+            Self::MultiLiteral(ac) => {
+                let m = ac.find(&buf[pos..])?;
+                Some((pos + m.start(), pos + m.end()))
+            }
+            Self::WholeBufferRegex { bytes_re, .. } => {
+                let m = bytes_re.find_at(buf, pos)?;
+                Some((m.start(), m.end()))
+            }
+            Self::LineRegex(_) => None,
+        }
+    }
 }
 
 /// Resolve an `ignore::DirEntry` to `(readable_path, rel_to_root)` while preserving strict
@@ -88,26 +209,35 @@ fn resolve_walked_file(
     Some((p.to_path_buf(), rel))
 }
 
-fn build_confined_walker(start: &Path) -> WalkBuilder {
+fn build_confined_walker(start: &Path, pruned_dirs: Vec<PathBuf>) -> WalkBuilder {
     let mut builder = WalkBuilder::new(start);
     builder
         .hidden(false)
         .threads(search_worker_threads())
-        .filter_entry(|e| {
-            e.depth() == 0
-                || (e.file_name() != OsStr::new(".git") && !is_blocked_selt_internal_path(e.path()))
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_name() == OsStr::new(".git") || is_blocked_selt_internal_path(e.path()) {
+                return false;
+            }
+            if !pruned_dirs.is_empty() && e.file_type().is_some_and(|ft| ft.is_dir()) {
+                let p = e.path();
+                if pruned_dirs.iter().any(|dir| p == dir || p.starts_with(dir)) {
+                    return false;
+                }
+            }
+            true
         });
     builder
 }
 
-struct CompiledGlobRule {
-    matcher: GlobMatcher,
-    is_basename: bool,
-}
-
 struct GrepGlobFilter {
-    includes: Vec<CompiledGlobRule>,
-    excludes: Vec<CompiledGlobRule>,
+    inc_basename: Option<GlobSet>,
+    inc_path: Option<GlobSet>,
+    exc_basename: Option<GlobSet>,
+    exc_path: Option<GlobSet>,
+    pruned_dir_rel_prefixes: Vec<String>,
 }
 
 impl GrepGlobFilter {
@@ -115,8 +245,16 @@ impl GrepGlobFilter {
         if raw_globs.is_empty() {
             return Ok(None);
         }
-        let mut includes = Vec::new();
-        let mut excludes = Vec::new();
+        let mut inc_base_b = GlobSetBuilder::new();
+        let mut inc_path_b = GlobSetBuilder::new();
+        let mut exc_base_b = GlobSetBuilder::new();
+        let mut exc_path_b = GlobSetBuilder::new();
+        let mut has_inc_base = false;
+        let mut has_inc_path = false;
+        let mut has_exc_base = false;
+        let mut has_exc_path = false;
+        let mut pruned_dir_rel_prefixes = Vec::new();
+
         for &raw in raw_globs {
             let (negated, pattern) = match raw.strip_prefix('!') {
                 Some(inner) => (true, inner),
@@ -125,34 +263,83 @@ impl GrepGlobFilter {
             if !is_valid_path_rule(pattern) {
                 return Err("error: glob only supports * ** ?".to_string());
             }
-            let matcher = GlobBuilder::new(pattern)
+            let glob = GlobBuilder::new(pattern)
                 .literal_separator(true)
                 .build()
-                .map_err(|e| format!("error: invalid glob: {e}"))?
-                .compile_matcher();
-            let rule = CompiledGlobRule {
-                matcher,
-                is_basename: !pattern.contains('/'),
-            };
+                .map_err(|e| format!("error: invalid glob: {e}"))?;
+            let is_basename = !pattern.contains('/');
             if negated {
-                excludes.push(rule);
+                if let Some(dir_prefix) = pattern.strip_suffix("/**")
+                    && !dir_prefix.is_empty()
+                    && !dir_prefix.contains('*')
+                    && !dir_prefix.contains('?')
+                {
+                    pruned_dir_rel_prefixes.push(dir_prefix.to_string());
+                }
+                if is_basename {
+                    exc_base_b.add(glob);
+                    has_exc_base = true;
+                } else {
+                    exc_path_b.add(glob);
+                    has_exc_path = true;
+                }
+            } else if is_basename {
+                inc_base_b.add(glob);
+                has_inc_base = true;
             } else {
-                includes.push(rule);
+                inc_path_b.add(glob);
+                has_inc_path = true;
             }
         }
-        Ok(Some(Self { includes, excludes }))
+
+        let build_opt = |has: bool, b: GlobSetBuilder| -> Result<Option<GlobSet>, String> {
+            if has {
+                b.build()
+                    .map(Some)
+                    .map_err(|e| format!("error: invalid glob: {e}"))
+            } else {
+                Ok(None)
+            }
+        };
+
+        Ok(Some(Self {
+            inc_basename: build_opt(has_inc_base, inc_base_b)?,
+            inc_path: build_opt(has_inc_path, inc_path_b)?,
+            exc_basename: build_opt(has_exc_base, exc_base_b)?,
+            exc_path: build_opt(has_exc_path, exc_path_b)?,
+            pruned_dir_rel_prefixes,
+        }))
     }
 
+    #[inline]
     fn matches(&self, rel: &str) -> bool {
         let basename = rel.rsplit('/').next().unwrap_or(rel);
-        let rule_matches = |rule: &CompiledGlobRule| {
-            let target = if rule.is_basename { basename } else { rel };
-            rule.matcher.is_match(target)
-        };
-        if !self.includes.is_empty() && !self.includes.iter().any(rule_matches) {
+        if self.inc_basename.is_some() || self.inc_path.is_some() {
+            let inc_hit = self
+                .inc_basename
+                .as_ref()
+                .is_some_and(|s| s.is_match(basename))
+                || self.inc_path.as_ref().is_some_and(|s| s.is_match(rel));
+            if !inc_hit {
+                return false;
+            }
+        }
+        if self
+            .exc_basename
+            .as_ref()
+            .is_some_and(|s| s.is_match(basename))
+            || self.exc_path.as_ref().is_some_and(|s| s.is_match(rel))
+        {
             return false;
         }
-        !self.excludes.iter().any(rule_matches)
+        true
+    }
+
+    fn pruned_abs_dirs(&self, root: &Path) -> Vec<PathBuf> {
+        self.pruned_dir_rel_prefixes
+            .iter()
+            .map(|rel| root.join(rel))
+            .collect()
     }
 }
 
@@ -261,26 +448,22 @@ fn read_searchable_file(path: &Path, buf: &mut Vec<u8>) -> bool {
         return false;
     }
     let probe_len = buf.len().min(BINARY_PROBE_BYTES);
-    !buf[..probe_len].contains(&0)
+    memchr::memchr(0, &buf[..probe_len]).is_none()
 }
 
 fn find_matching_lines(
     buf: &[u8],
-    bytes_re: Option<&regex::bytes::Regex>,
-    str_re: &Regex,
+    matcher: &CompiledMatcher,
     max_matches: usize,
     collect_text: bool,
 ) -> Vec<(usize, String)> {
-    let Some(bytes_re) = bytes_re else {
+    if let CompiledMatcher::LineRegex(str_re) = matcher {
         let mut matches = Vec::new();
         let mut start = 0usize;
         let mut line_no = 0usize;
         while start < buf.len() {
             line_no += 1;
-            let end = buf[start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(buf.len(), |off| start + off);
+            let end = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |off| start + off);
             let raw_line = &buf[start..end];
             let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
@@ -299,10 +482,10 @@ fn find_matching_lines(
             start = if end < buf.len() { end + 1 } else { buf.len() };
         }
         return matches;
-    };
+    }
 
     // Fast whole-file SIMD prefilter: return immediately when the file has zero matches.
-    let Some(first) = bytes_re.find(buf) else {
+    let Some(first) = matcher.find_at(buf, 0) else {
         return Vec::new();
     };
 
@@ -311,36 +494,45 @@ fn find_matching_lines(
     let mut line_no = 1usize;
     let mut counted_up_to = 0usize;
 
-    while let Some(m) = next_match {
-        let line_start = buf[..m.start()]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |pos| pos + 1);
+    while let Some((m_start, m_end)) = next_match {
+        let line_start = memchr::memrchr(b'\n', &buf[..m_start]).map_or(0, |pos| pos + 1);
         // Never emit a phantom empty line past a trailing `\n`.
         if line_start == buf.len() {
             break;
         }
-        let line_end = buf[m.start()..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(buf.len(), |off| m.start() + off);
-
-        line_no += count_newlines(&buf[counted_up_to..line_start]);
-        counted_up_to = line_start;
+        let line_end =
+            memchr::memchr(b'\n', &buf[m_start..]).map_or(buf.len(), |off| m_start + off);
 
         let raw_line = &buf[line_start..line_end];
         let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
-            && str_re.is_match(line_str)
-        {
-            let text = if collect_text {
-                line_str.chars().take(GREP_MAX_LINE_CHARS).collect()
-            } else {
-                String::new()
+        let trimmed_end = line_start + trimmed_bytes.len();
+
+        if let Ok(line_str) = std::str::from_utf8(trimmed_bytes) {
+            let line_ok = match matcher {
+                CompiledMatcher::SingleLiteral(_) | CompiledMatcher::MultiLiteral(_) => true,
+                CompiledMatcher::WholeBufferRegex { str_re, .. } => {
+                    if m_start >= line_start && m_end <= trimmed_end {
+                        true
+                    } else {
+                        str_re.is_match(line_str)
+                    }
+                }
+                CompiledMatcher::LineRegex(_) => unreachable!(),
             };
-            matches.push((line_no, text));
-            if matches.len() >= max_matches {
-                break;
+            if line_ok {
+                if collect_text || max_matches > 1 {
+                    line_no += count_newlines(&buf[counted_up_to..line_start]);
+                    counted_up_to = line_start;
+                }
+                let text = if collect_text {
+                    line_str.chars().take(GREP_MAX_LINE_CHARS).collect()
+                } else {
+                    String::new()
+                };
+                matches.push((line_no, text));
+                if matches.len() >= max_matches {
+                    break;
+                }
             }
         }
 
@@ -349,7 +541,7 @@ fn find_matching_lines(
         } else {
             break;
         };
-        next_match = bytes_re.find_at(buf, search_from);
+        next_match = matcher.find_at(buf, search_from);
     }
 
     matches
@@ -389,10 +581,7 @@ fn format_matches_with_context(
         if line_no > max_needed_line {
             break;
         }
-        let end = buf[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(buf.len(), |off| start + off);
+        let end = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |off| start + off);
 
         while win_idx < windows.len() && line_no > windows[win_idx].1 {
             win_idx += 1;
@@ -432,8 +621,7 @@ fn format_matches_with_context(
 fn scan_file_for_grep(
     path: &Path,
     rel: &str,
-    bytes_re: Option<&regex::bytes::Regex>,
-    str_re: &Regex,
+    matcher: &CompiledMatcher,
     files_only: bool,
     context: usize,
     buf: &mut Vec<u8>,
@@ -442,7 +630,7 @@ fn scan_file_for_grep(
         return Vec::new();
     }
     if files_only {
-        let matched = find_matching_lines(buf, bytes_re, str_re, 1, false);
+        let matched = find_matching_lines(buf, matcher, 1, false);
         return if matched.is_empty() {
             Vec::new()
         } else {
@@ -450,12 +638,12 @@ fn scan_file_for_grep(
         };
     }
     if context == 0 {
-        return find_matching_lines(buf, bytes_re, str_re, GREP_MAX_HITS_PER_FILE, true)
+        return find_matching_lines(buf, matcher, GREP_MAX_HITS_PER_FILE, true)
             .into_iter()
             .map(|(line_no, clipped)| (true, format!("{rel}:{line_no}: {clipped}")))
             .collect();
     }
-    let matched = find_matching_lines(buf, bytes_re, str_re, GREP_MAX_HITS_PER_FILE, false);
+    let matched = find_matching_lines(buf, matcher, GREP_MAX_HITS_PER_FILE, false);
     if matched.is_empty() {
         return Vec::new();
     }
@@ -463,162 +651,14 @@ fn scan_file_for_grep(
     format_matches_with_context(buf, rel, &match_line_nos, context)
 }
 
-pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
-    let pattern = input.get("pattern").and_then(Value::as_str).unwrap_or("");
-    let case_insensitive = input
-        .get("case_insensitive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let files_only = input
-        .get("files_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let context = match input.get("context").filter(|v| !v.is_null()) {
-        None => 0usize,
-        Some(v) => match v.as_u64() {
-            Some(n) if n <= MAX_GREP_CONTEXT_LINES as u64 => n as usize,
-            _ => {
-                return ToolExecResult::err(format!(
-                    "error: grep.context must be an integer between 0 and {MAX_GREP_CONTEXT_LINES}"
-                ));
-            }
-        },
-    };
+type GrepFileHits = (String, Vec<(bool, String)>);
 
-    let str_re = match RegexBuilder::new(pattern)
-        .case_insensitive(case_insensitive)
-        .build()
-    {
-        Ok(r) => r,
-        Err(e) => return ToolExecResult::err(format!("error: invalid regex '{pattern}': {e}")),
-    };
-    let bytes_re = if pattern_needs_line_scan(pattern) {
-        None
-    } else {
-        match BytesRegexBuilder::new(pattern)
-            .multi_line(true)
-            .crlf(true)
-            .case_insensitive(case_insensitive)
-            .build()
-        {
-            Ok(r) => Some(r),
-            Err(e) => return ToolExecResult::err(format!("error: invalid regex '{pattern}': {e}")),
-        }
-    };
-
-    let glob_filter = match parse_grep_globs(input) {
-        Ok(f) => f,
-        Err(e) => return ToolExecResult::err(e),
-    };
-
-    let (root, search_roots) = match resolve_grep_roots(ctx, input) {
-        Ok(pair) => pair,
-        Err(e) => return ToolExecResult::err(e),
-    };
-    let Some((first_root, extra_roots)) = search_roots.split_first() else {
-        return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
-    };
-
-    let has_overlapping_roots = search_roots.len() > 1
-        && search_roots.iter().enumerate().any(|(i, a)| {
-            search_roots
-                .iter()
-                .enumerate()
-                .any(|(j, b)| i != j && b.starts_with(a))
-        });
-    let seen_files: Option<Mutex<HashSet<String>>> =
-        has_overlapping_roots.then(|| Mutex::new(HashSet::new()));
-
-    let started = Instant::now();
-    let visits = AtomicUsize::new(0);
-    let approx_bytes = AtomicUsize::new(0);
-    let truncated = AtomicBool::new(false);
-    type GrepFileHits = (String, Vec<(bool, String)>);
-    let grouped_hits: Mutex<Vec<GrepFileHits>> = Mutex::new(Vec::new());
-    let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
-
-    let mut builder = build_confined_walker(first_root);
-    for extra in extra_roots {
-        builder.add(extra);
-    }
-
-    let root_ref = &root;
-    let glob_filter_ref = glob_filter.as_ref();
-    let seen_files_ref = seen_files.as_ref();
-    let str_re_ref = &str_re;
-    let bytes_re_ref = bytes_re.as_ref();
-    let cancel_ref = &ctx.cancel;
-    let visits_ref = &visits;
-    let approx_bytes_ref = &approx_bytes;
-    let truncated_ref = &truncated;
-    let grouped_hits_ref = &grouped_hits;
-
-    builder.build_parallel().run(|| {
-        let mut buf: Vec<u8> = Vec::new();
-        Box::new(move |entry_res| {
-            if cancel_ref.load(Ordering::Relaxed) || started.elapsed() >= SEARCH_WALL_BUDGET {
-                truncated_ref.store(true, Ordering::Relaxed);
-                return WalkState::Quit;
-            }
-            if visits_ref.fetch_add(1, Ordering::Relaxed) >= MAX_GREP_VISITS {
-                truncated_ref.store(true, Ordering::Relaxed);
-                return WalkState::Quit;
-            }
-            if approx_bytes_ref.load(Ordering::Relaxed) >= GREP_CAP_BYTES {
-                truncated_ref.store(true, Ordering::Relaxed);
-                return WalkState::Quit;
-            }
-            let Ok(entry) = entry_res else {
-                return WalkState::Continue;
-            };
-            let Some((path, rel)) =
-                resolve_walked_file(&entry, root_ref, Some(MAX_GREP_FILE_BYTES))
-            else {
-                return WalkState::Continue;
-            };
-            if skip_secrets && is_secret_credential_read_path(&rel) {
-                return WalkState::Continue;
-            }
-            if let Some(filter) = glob_filter_ref
-                && !filter.matches(&rel)
-            {
-                return WalkState::Continue;
-            }
-            if let Some(seen) = seen_files_ref {
-                let is_new = seen
-                    .lock()
-                    .map(|mut guard| guard.insert(rel.clone()))
-                    .unwrap_or(true);
-                if !is_new {
-                    return WalkState::Continue;
-                }
-            }
-
-            let file_lines = scan_file_for_grep(
-                &path,
-                &rel,
-                bytes_re_ref,
-                str_re_ref,
-                files_only,
-                context,
-                &mut buf,
-            );
-            if !file_lines.is_empty() {
-                let added_bytes: usize = file_lines.iter().map(|(_, h)| h.len() + 1).sum();
-                let prev = approx_bytes_ref.fetch_add(added_bytes, Ordering::Relaxed);
-                if let Ok(mut guard) = grouped_hits_ref.lock() {
-                    guard.push((rel, file_lines));
-                }
-                if prev + added_bytes >= GREP_CAP_BYTES {
-                    truncated_ref.store(true, Ordering::Relaxed);
-                    return WalkState::Quit;
-                }
-            }
-            WalkState::Continue
-        })
-    });
-
-    let mut groups = grouped_hits.into_inner().unwrap_or_else(|e| e.into_inner());
+fn format_grep_output(
+    mut groups: Vec<GrepFileHits>,
+    pattern: &str,
+    files_only: bool,
+    was_truncated: bool,
+) -> ToolExecResult {
     groups.sort_by(|a, b| a.0.cmp(&b.0));
     groups.dedup_by(|a, b| a.0 == b.0);
 
@@ -626,7 +666,7 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let mut bytes_used = 0usize;
     let mut total_matches = 0usize;
     let mut files_with_hits = 0usize;
-    let mut is_truncated = truncated.load(Ordering::Relaxed);
+    let mut is_truncated = was_truncated;
     'assemble: for (_, file_lines) in groups {
         let file_start_len = out_lines.len();
         let mut counted_file = false;
@@ -672,6 +712,365 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let mut res = ToolExecResult::ok(out.join("\n"));
     res.repro = Some(format!("grep {pattern}"));
     res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_run_grep_indexed(
+    root: &Path,
+    search_roots: &[PathBuf],
+    pattern: &str,
+    case_insensitive: bool,
+    matcher: &CompiledMatcher,
+    glob_filter: Option<&GrepGlobFilter>,
+    files_only: bool,
+    context: usize,
+    skip_secrets: bool,
+    cancel: &AtomicBool,
+) -> Option<ToolExecResult> {
+    let index = get_or_refresh_workspace_index(root, cancel, true)?;
+    if !index.complete {
+        return None;
+    }
+
+    let started = Instant::now();
+    let tq = extract_trigram_query(pattern, case_insensitive);
+    let candidate_ids = index.query_candidates(&tq);
+    let search_all_root = search_roots.len() == 1 && search_roots[0] == root;
+
+    let mut targets: Vec<(&Path, &str)> = Vec::new();
+    let is_eligible = |doc_idx: usize| -> Option<(&Path, &str)> {
+        let doc = index.docs.get(doc_idx)?;
+        if doc.is_binary || doc.is_oversized {
+            return None;
+        }
+        if !search_all_root
+            && !search_roots
+                .iter()
+                .any(|sr| is_under_root(&doc.abs_path, sr))
+        {
+            return None;
+        }
+        if skip_secrets && is_secret_credential_read_path(&doc.rel_path) {
+            return None;
+        }
+        if let Some(filter) = glob_filter
+            && !filter.matches(&doc.rel_path)
+        {
+            return None;
+        }
+        Some((doc.abs_path.as_path(), doc.rel_path.as_str()))
+    };
+
+    match candidate_ids {
+        Some(ids) => {
+            targets.reserve(ids.len());
+            for id in ids {
+                if let Some(pair) = is_eligible(id as usize) {
+                    targets.push(pair);
+                }
+            }
+        }
+        None => {
+            targets.reserve(index.docs.len());
+            for idx in 0..index.docs.len() {
+                if let Some(pair) = is_eligible(idx) {
+                    targets.push(pair);
+                }
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Some(format_grep_output(Vec::new(), pattern, files_only, false));
+    }
+
+    let approx_bytes = AtomicUsize::new(0);
+    let truncated = AtomicBool::new(false);
+
+    // Inline fast path for narrow trigram candidate sets (zero thread-spawn overhead!).
+    let groups: Vec<GrepFileHits> = if targets.len() <= 8 {
+        let mut buf = Vec::new();
+        let mut local = Vec::new();
+        for (path, rel) in targets {
+            if cancel.load(Ordering::Relaxed) || started.elapsed() >= SEARCH_WALL_BUDGET {
+                truncated.store(true, Ordering::Relaxed);
+                break;
+            }
+            let file_lines = scan_file_for_grep(path, rel, matcher, files_only, context, &mut buf);
+            if !file_lines.is_empty() {
+                let added: usize = file_lines.iter().map(|(_, h)| h.len() + 1).sum();
+                local.push((rel.to_string(), file_lines));
+                if approx_bytes.fetch_add(added, Ordering::Relaxed) + added >= GREP_CAP_BYTES {
+                    truncated.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        local
+    } else {
+        let workers = search_worker_threads().min(targets.len());
+        let chunk_size = targets.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in targets.chunks(chunk_size) {
+                let approx_ref = &approx_bytes;
+                let trunc_ref = &truncated;
+                handles.push(scope.spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut local = Vec::new();
+                    for (i, &(path, rel)) in chunk.iter().enumerate() {
+                        if i & 31 == 0
+                            && (cancel.load(Ordering::Relaxed)
+                                || started.elapsed() >= SEARCH_WALL_BUDGET)
+                        {
+                            trunc_ref.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if approx_ref.load(Ordering::Relaxed) >= GREP_CAP_BYTES {
+                            trunc_ref.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        let file_lines =
+                            scan_file_for_grep(path, rel, matcher, files_only, context, &mut buf);
+                        if !file_lines.is_empty() {
+                            let added: usize = file_lines.iter().map(|(_, h)| h.len() + 1).sum();
+                            let prev = approx_ref.fetch_add(added, Ordering::Relaxed);
+                            local.push((rel.to_string(), file_lines));
+                            if prev + added >= GREP_CAP_BYTES {
+                                trunc_ref.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut merged = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        })
+    };
+
+    Some(format_grep_output(
+        groups,
+        pattern,
+        files_only,
+        truncated.load(Ordering::Relaxed),
+    ))
+}
+
+pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
+    let pattern = input.get("pattern").and_then(Value::as_str).unwrap_or("");
+    let case_insensitive = input
+        .get("case_insensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let files_only = input
+        .get("files_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let context = match input.get("context").filter(|v| !v.is_null()) {
+        None => 0usize,
+        Some(v) => match v.as_u64() {
+            Some(n) if n <= MAX_GREP_CONTEXT_LINES as u64 => n as usize,
+            _ => {
+                return ToolExecResult::err(format!(
+                    "error: grep.context must be an integer between 0 and {MAX_GREP_CONTEXT_LINES}"
+                ));
+            }
+        },
+    };
+
+    let matcher = match CompiledMatcher::compile(pattern, case_insensitive) {
+        Ok(m) => m,
+        Err(e) => return ToolExecResult::err(e),
+    };
+
+    let glob_filter = match parse_grep_globs(input) {
+        Ok(f) => f,
+        Err(e) => return ToolExecResult::err(e),
+    };
+
+    let (root, search_roots) = match resolve_grep_roots(ctx, input) {
+        Ok(pair) => pair,
+        Err(e) => return ToolExecResult::err(e),
+    };
+    let Some((first_root, extra_roots)) = search_roots.split_first() else {
+        return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
+    };
+
+    if ctx.cancel.load(Ordering::Relaxed) {
+        let mut res = ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
+        res.repro = Some(format!("grep {pattern}"));
+        return res;
+    }
+
+    let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
+
+    // Fast path 1: direct single-file search — zero thread-pool spawn, zero index overhead.
+    if extra_roots.is_empty() && first_root.is_file() {
+        let rel = first_root
+            .strip_prefix(&root)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| first_root.display().to_string());
+        if (skip_secrets && is_secret_credential_read_path(&rel))
+            || glob_filter.as_ref().is_some_and(|f| !f.matches(&rel))
+        {
+            return format_grep_output(Vec::new(), pattern, files_only, false);
+        }
+        let mut buf = Vec::new();
+        let file_lines =
+            scan_file_for_grep(first_root, &rel, &matcher, files_only, context, &mut buf);
+        let groups = if file_lines.is_empty() {
+            Vec::new()
+        } else {
+            vec![(rel, file_lines)]
+        };
+        return format_grep_output(groups, pattern, files_only, false);
+    }
+
+    // Fast path 2: always-fresh Trigram Inverted Index with galloping intersection.
+    if let Some(res) = try_run_grep_indexed(
+        &root,
+        &search_roots,
+        pattern,
+        case_insensitive,
+        &matcher,
+        glob_filter.as_ref(),
+        files_only,
+        context,
+        skip_secrets,
+        &ctx.cancel,
+    ) {
+        return res;
+    }
+
+    // Fallback path: streaming parallel walk for gigantic monorepos exceeding index limits.
+    let has_overlapping_roots = search_roots.len() > 1
+        && search_roots.iter().enumerate().any(|(i, a)| {
+            search_roots
+                .iter()
+                .enumerate()
+                .any(|(j, b)| i != j && b.starts_with(a))
+        });
+    let seen_files: Option<Mutex<HashSet<String>>> =
+        has_overlapping_roots.then(|| Mutex::new(HashSet::new()));
+
+    let started = Instant::now();
+    let visits = AtomicUsize::new(0);
+    let approx_bytes = AtomicUsize::new(0);
+    let truncated = AtomicBool::new(false);
+    let grouped_hits: Mutex<Vec<GrepFileHits>> = Mutex::new(Vec::new());
+
+    let pruned_dirs = glob_filter
+        .as_ref()
+        .map(|f| f.pruned_abs_dirs(&root))
+        .unwrap_or_default();
+    let mut builder = build_confined_walker(first_root, pruned_dirs);
+    for extra in extra_roots {
+        builder.add(extra);
+    }
+
+    let root_ref = &root;
+    let glob_filter_ref = glob_filter.as_ref();
+    let seen_files_ref = seen_files.as_ref();
+    let matcher_ref = &matcher;
+    let cancel_ref = &ctx.cancel;
+    let visits_ref = &visits;
+    let approx_bytes_ref = &approx_bytes;
+    let truncated_ref = &truncated;
+    let grouped_hits_ref = &grouped_hits;
+
+    struct LocalHitsFlush<'a> {
+        local: Vec<GrepFileHits>,
+        out: &'a Mutex<Vec<GrepFileHits>>,
+    }
+
+    impl Drop for LocalHitsFlush<'_> {
+        fn drop(&mut self) {
+            if !self.local.is_empty()
+                && let Ok(mut guard) = self.out.lock()
+            {
+                guard.append(&mut self.local);
+            }
+        }
+    }
+
+    builder.build_parallel().run(|| {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut local_visits = 0usize;
+        let mut collector = LocalHitsFlush {
+            local: Vec::new(),
+            out: grouped_hits_ref,
+        };
+        Box::new(move |entry_res| {
+            local_visits += 1;
+            if local_visits & 63 == 0
+                && (cancel_ref.load(Ordering::Relaxed) || started.elapsed() >= SEARCH_WALL_BUDGET)
+            {
+                truncated_ref.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            if visits_ref.fetch_add(1, Ordering::Relaxed) >= MAX_GREP_VISITS {
+                truncated_ref.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            if approx_bytes_ref.load(Ordering::Relaxed) >= GREP_CAP_BYTES {
+                truncated_ref.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry_res else {
+                return WalkState::Continue;
+            };
+            let Some((path, rel)) =
+                resolve_walked_file(&entry, root_ref, Some(MAX_GREP_FILE_BYTES))
+            else {
+                return WalkState::Continue;
+            };
+            if skip_secrets && is_secret_credential_read_path(&rel) {
+                return WalkState::Continue;
+            }
+            if let Some(filter) = glob_filter_ref
+                && !filter.matches(&rel)
+            {
+                return WalkState::Continue;
+            }
+            if let Some(seen) = seen_files_ref {
+                let is_new = seen
+                    .lock()
+                    .map(|mut guard| guard.insert(rel.clone()))
+                    .unwrap_or(true);
+                if !is_new {
+                    return WalkState::Continue;
+                }
+            }
+
+            let file_lines =
+                scan_file_for_grep(&path, &rel, matcher_ref, files_only, context, &mut buf);
+            if !file_lines.is_empty() {
+                let added_bytes: usize = file_lines.iter().map(|(_, h)| h.len() + 1).sum();
+                let prev = approx_bytes_ref.fetch_add(added_bytes, Ordering::Relaxed);
+                collector.local.push((rel, file_lines));
+                if prev + added_bytes >= GREP_CAP_BYTES {
+                    truncated_ref.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+            }
+            WalkState::Continue
+        })
+    });
+
+    let groups = grouped_hits.into_inner().unwrap_or_else(|e| e.into_inner());
+    format_grep_output(
+        groups,
+        pattern,
+        files_only,
+        truncated.load(Ordering::Relaxed),
+    )
 }
 
 fn literal_glob_prefix(pattern: &str) -> PathBuf {
@@ -722,12 +1121,44 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         }
     };
 
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
+    }
+
+    // Fast path: match in-memory against always-fresh indexed file list (directory mtime verified).
+    if let Some(index) = get_or_refresh_workspace_index(&root, &ctx.cancel, false)
+        && index.complete
+    {
+        let mut matched = Vec::new();
+        for doc in &index.docs {
+            if !is_under_root(&doc.abs_path, &walk_start) {
+                continue;
+            }
+            let Ok(rel_base) = doc.abs_path.strip_prefix(&base_dir) else {
+                continue;
+            };
+            let rel_str = rel_base.to_string_lossy().replace('\\', "/");
+            if matcher.is_match(&rel_str) {
+                matched.push(doc.rel_path.clone());
+                if matched.len() >= MAX_GLOB_RESULTS {
+                    break;
+                }
+            }
+        }
+        if matched.is_empty() {
+            return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
+        }
+        let mut res = ToolExecResult::ok(matched.join("\n"));
+        res.repro = Some(format!("glob {pattern}"));
+        return res;
+    }
+
     let started = Instant::now();
     let visits = AtomicUsize::new(0);
     let matched_count = AtomicUsize::new(0);
     let matched: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    let builder = build_confined_walker(&walk_start);
+    let builder = build_confined_walker(&walk_start, Vec::new());
 
     let root_ref = &root;
     let base_dir_ref = &base_dir;
@@ -737,9 +1168,32 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let matched_count_ref = &matched_count;
     let matched_ref = &matched;
 
+    struct LocalGlobFlush<'a> {
+        local: Vec<String>,
+        out: &'a Mutex<Vec<String>>,
+    }
+
+    impl Drop for LocalGlobFlush<'_> {
+        fn drop(&mut self) {
+            if !self.local.is_empty()
+                && let Ok(mut guard) = self.out.lock()
+            {
+                guard.append(&mut self.local);
+            }
+        }
+    }
+
     builder.build_parallel().run(|| {
+        let mut local_visits = 0usize;
+        let mut collector = LocalGlobFlush {
+            local: Vec::new(),
+            out: matched_ref,
+        };
         Box::new(move |entry_res| {
-            if cancel_ref.load(Ordering::Relaxed) || started.elapsed() >= SEARCH_WALL_BUDGET {
+            local_visits += 1;
+            if local_visits & 63 == 0
+                && (cancel_ref.load(Ordering::Relaxed) || started.elapsed() >= SEARCH_WALL_BUDGET)
+            {
                 return WalkState::Quit;
             }
             if visits_ref.fetch_add(1, Ordering::Relaxed) >= MAX_GREP_VISITS {
@@ -761,9 +1215,7 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             if matcher_ref.is_match(&rel_str) {
                 let prev = matched_count_ref.fetch_add(1, Ordering::Relaxed);
                 if prev < MAX_GLOB_RESULTS {
-                    if let Ok(mut guard) = matched_ref.lock() {
-                        guard.push(rel_root);
-                    }
+                    collector.local.push(rel_root);
                     if prev + 1 >= MAX_GLOB_RESULTS {
                         return WalkState::Quit;
                     }
@@ -1078,6 +1530,42 @@ mod tests {
             }),
         );
         assert!(bad_ctx.is_error);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trigram_index_stays_fresh_across_external_edits_and_new_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-fs-search-fresh-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), "fn alpha_original() {}\n").unwrap();
+
+        let ctx = test_ctx(dir.clone(), Arc::new(AtomicBool::new(false)));
+
+        // Warm the workspace index.
+        let r1 = run_grep(&ctx, &serde_json::json!({ "pattern": "alpha_original" }));
+        assert!(r1.content.contains("src/a.rs:1:"));
+
+        // External in-place edit (different length) is immediately observed.
+        fs::write(dir.join("src/a.rs"), "fn alpha_mutated_token() {}\n").unwrap();
+        let r2 = run_grep(
+            &ctx,
+            &serde_json::json!({ "pattern": "alpha_mutated_token" }),
+        );
+        assert!(r2.content.contains("src/a.rs:1:"), "{}", r2.content);
+        let r3 = run_grep(&ctx, &serde_json::json!({ "pattern": "alpha_original" }));
+        assert!(r3.content.starts_with(GREP_NO_MATCHES_PREFIX));
+
+        // Brand-new file created externally is immediately observed by both grep and glob.
+        fs::write(dir.join("src/b.rs"), "fn brand_new_symbol() {}\n").unwrap();
+        let r4 = run_grep(&ctx, &serde_json::json!({ "pattern": "brand_new_symbol" }));
+        assert!(r4.content.contains("src/b.rs:1:"), "{}", r4.content);
+        let g1 = run_glob(&ctx, &serde_json::json!({ "pattern": "src/*.rs" }));
+        assert!(g1.content.contains("src/a.rs"));
+        assert!(g1.content.contains("src/b.rs"));
 
         let _ = fs::remove_dir_all(&dir);
     }

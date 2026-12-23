@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
+aho-corasick = { workspace = true }
 ignore = { workspace = true }
 libc = { workspace = true }
+memchr = { workspace = true }
 notify = { workspace = true }
 png = { workspace = true }
 portable-pty = { workspace = true }

@@ -3615,9 +3615,11 @@ dependencies = [
 name = "selt-agent"
 version = "0.3.29"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "globset",
  "ignore",
+ "memchr",
  "regex",
  "selt-shared",
  "serde",
@@ -3670,10 +3672,12 @@ dependencies = [
 name = "selt-runtime"
 version = "0.3.29"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "block2",
  "ignore",
  "libc",
+ "memchr",
  "notify",
  "objc2",
  "objc2-app-kit",

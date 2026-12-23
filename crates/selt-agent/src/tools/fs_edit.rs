@@ -1,39 +1,64 @@
-//! Atomic file editing and writing (`v0.1.80:main/file-ops.ts`), with CRLF preservation,
-//! whitespace-tolerant fuzzy matching, near-miss diagnostics, atomic batch edits,
-//! subagent claim isolation, and host-protected (`mine`) path enforcement.
+//! Atomic file editing and writing (`v0.1.80:main/file-ops.ts`), with:
+//! - SIMD-accelerated exact substring search (`memchr::memmem::find_iter`)
+//! - Anchored 64-bit FxHash rarest-line fuzzy span matching ($O(N)$ vs $O(N \cdot M)$)
+//! - Myers' bit-parallel Levenshtein distance ($O(|T|)$ bitwise DP) for near-miss diagnostics
+//! - Single-pass linear-time $O(N)$ batch edit assembly
+//! - CRLF preservation, subagent claim isolation, host-protected (`mine`) path enforcement,
+//!   and instant incremental `fs_index` updates.
 
 use std::fs;
 use std::path::Path;
 
+use memchr::memmem;
 use selt_shared::durable_write::durable_atomic_write;
 use serde_json::Value;
 
 use crate::permissions::is_sensitive_path;
 use crate::subagents::claims::{project_claims_mutation_block, subagent_mutation_block};
+use crate::tools::fs_index::{fx_hash_bytes, notify_file_mutated};
 use crate::tools::fs_tools::{attach_rule_bodies, confine_existing_path, confine_write_path};
 use crate::tools::{ToolContext, ToolExecResult};
 
-fn write_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn read_unix_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
-    let existing_mode = {
+    {
         use std::os::unix::fs::PermissionsExt as _;
         fs::metadata(path)
             .ok()
             .map(|m| m.permissions().mode() & 0o7777)
-    };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(super) fn write_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    explicit_mode: Option<u32>,
+) -> Result<(), String> {
+    let target_mode = explicit_mode.or_else(|| read_unix_mode(path));
 
     durable_atomic_write(path, bytes)
         .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
 
     #[cfg(unix)]
-    if let Some(mode) = existing_mode {
+    if let Some(mode) = target_mode {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
+    #[cfg(not(unix))]
+    let _ = target_mode;
     Ok(())
 }
 
-fn check_mutation_guards(ctx: &ToolContext, target: &Path) -> Result<(), String> {
+pub(super) fn write_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_with_mode(path, bytes, None)
+}
+
+pub(super) fn check_mutation_guards(ctx: &ToolContext, target: &Path) -> Result<(), String> {
     if ctx.protected_paths.contains(target) {
         return Err(format!(
             "error: refusing mutation of host-protected file '{}'",
@@ -56,7 +81,7 @@ fn check_mutation_guards(ctx: &ToolContext, target: &Path) -> Result<(), String>
 
 /// Normalize CRLF to LF for matching, returning whether the original used CRLF.
 fn normalize_crlf(raw: &str) -> (String, bool) {
-    if raw.contains("\r\n") {
+    if memmem::find(raw.as_bytes(), b"\r\n").is_some() {
         (raw.replace("\r\n", "\n"), true)
     } else {
         (raw.to_string(), false)
@@ -142,44 +167,116 @@ fn safe_fuzzy_replacement(file_span: &str, old_text: &str, new_text: &str) -> Op
 }
 
 /// Locate a single whitespace/indent-tolerant span matching `old` line-by-line (trimmed).
-/// Returns `(start_byte, end_byte, safe_replacement)` in `content` only when the fuzzy match
-/// is unique and preserves indentation cleanly without whitespace corruption.
+/// Uses an anchored 64-bit FxHash on the longest trimmed needle line to run in $O(N)$ expected
+/// time instead of $O(N \cdot M)$ string comparisons.
 fn find_fuzzy_edit_span(content: &str, old: &str, new: &str) -> Option<(usize, usize, String)> {
     let old_lines: Vec<&str> = old.split('\n').map(str::trim).collect();
     if old_lines.is_empty() || old_lines.iter().all(|l| l.is_empty()) {
         return None;
     }
-    let mut line_spans: Vec<(usize, usize, &str)> = Vec::new();
+    let old_hashes: Vec<u64> = old_lines
+        .iter()
+        .map(|l| fx_hash_bytes(l.as_bytes()))
+        .collect();
+    // Anchor on the longest trimmed line (highest entropy, fewest hash hits).
+    let (anchor_idx, _) = old_lines.iter().enumerate().max_by_key(|(_, l)| l.len())?;
+    let anchor_hash = old_hashes[anchor_idx];
+
+    let mut line_spans: Vec<(usize, usize, &str, u64)> = Vec::new();
     let mut offset = 0usize;
     for raw_line in content.split('\n') {
         let end = offset + raw_line.len();
-        line_spans.push((offset, end, raw_line.trim()));
+        let trimmed = raw_line.trim();
+        line_spans.push((offset, end, trimmed, fx_hash_bytes(trimmed.as_bytes())));
         offset = end + 1;
     }
     if old_lines.len() > line_spans.len() {
         return None;
     }
-    let mut matches = Vec::new();
-    for start_idx in 0..=(line_spans.len() - old_lines.len()) {
-        let all_match = old_lines
-            .iter()
-            .enumerate()
-            .all(|(k, want)| line_spans[start_idx + k].2 == *want);
+
+    let mut matched_span: Option<(usize, usize)> = None;
+    let max_start = line_spans.len() - old_lines.len();
+    for start_idx in 0..=max_start {
+        if line_spans[start_idx + anchor_idx].3 != anchor_hash {
+            continue;
+        }
+        let all_match = old_lines.iter().enumerate().all(|(k, &want)| {
+            line_spans[start_idx + k].3 == old_hashes[k] && line_spans[start_idx + k].2 == want
+        });
         if all_match {
-            let b_start = line_spans[start_idx].0;
-            let b_end = line_spans[start_idx + old_lines.len() - 1].1;
-            matches.push((b_start, b_end));
-            if matches.len() > 1 {
+            if matched_span.is_some() {
                 return None;
             }
+            let b_start = line_spans[start_idx].0;
+            let b_end = line_spans[start_idx + old_lines.len() - 1].1;
+            matched_span = Some((b_start, b_end));
         }
     }
-    let (b_start, b_end) = matches.into_iter().next()?;
+    let (b_start, b_end) = matched_span?;
     let adjusted = safe_fuzzy_replacement(&content[b_start..b_end], old, new)?;
     Some((b_start, b_end, adjusted))
 }
 
+/// Myers' 1999 bit-parallel Levenshtein edit distance (ASCII case-insensitive) for patterns
+/// up to 64 bytes: computes exact edit distance in $O(|text|)$ bitwise CPU instructions
+/// (64 DP cells per cycle, zero heap allocations).
+pub(crate) fn myers_levenshtein_ascii_icase(pattern: &[u8], text: &[u8]) -> usize {
+    let m = pattern.len().min(64);
+    if m == 0 {
+        return text.len();
+    }
+    if text.is_empty() {
+        return m;
+    }
+    let mut peq = [0u64; 256];
+    for (i, &b) in pattern[..m].iter().enumerate() {
+        peq[b.to_ascii_lowercase() as usize] |= 1u64 << i;
+    }
+
+    let mut pv: u64 = !0u64;
+    let mut mv: u64 = 0u64;
+    let mut score = m;
+    let high_bit = 1u64 << (m - 1);
+
+    for &raw in text {
+        let eq = peq[raw.to_ascii_lowercase() as usize];
+        let xv = eq | mv;
+        let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
+
+        let mut ph = mv | !(xh | pv);
+        let mut mh = pv & xh;
+
+        if (ph & high_bit) != 0 {
+            score += 1;
+        } else if (mh & high_bit) != 0 {
+            score -= 1;
+        }
+
+        ph = (ph << 1) | 1;
+        mh <<= 1;
+
+        pv = mh | !(xv | ph);
+        mv = ph & xv;
+    }
+    score
+}
+
+#[inline]
+fn contains_ascii_icase_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Build a concise near-miss hint showing the closest matching line and ±2-line context window.
+/// Uses zero per-line heap allocations, combining ASCII case-insensitive substring matching,
+/// token overlap, and Myers' bit-parallel Levenshtein similarity.
 fn edit_miss_diagnostic(content: &str, old: &str) -> String {
     let all_lines: Vec<&str> = content.lines().collect();
     let total_lines = all_lines.len();
@@ -191,18 +288,42 @@ fn edit_miss_diagnostic(content: &str, old: &str) -> String {
     if needle.is_empty() {
         return "old_text not found in file".to_string();
     }
-    let needle_lower = needle.to_ascii_lowercase();
+    let needle_bytes = needle.as_bytes();
+    let needle_words: Vec<&[u8]> = needle
+        .split_whitespace()
+        .filter(|w| w.len() >= 3)
+        .map(str::as_bytes)
+        .collect();
+    let myers_needle = &needle_bytes[..needle_bytes.len().min(64)];
+
     let mut best: Option<(usize, usize, &str)> = None;
     for (idx, line) in all_lines.iter().enumerate() {
         let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let score = if lower.contains(&needle_lower) || needle_lower.contains(&lower) {
-            trimmed.len().min(needle.len()) * 2
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tb = trimmed.as_bytes();
+        let score = if contains_ascii_icase_bytes(tb, needle_bytes)
+            || contains_ascii_icase_bytes(needle_bytes, tb)
+        {
+            trimmed.len().min(needle.len()) * 4 + 32
         } else {
-            needle_lower
-                .split_whitespace()
-                .filter(|w| w.len() >= 3 && lower.contains(*w))
-                .count()
+            let word_hits = needle_words
+                .iter()
+                .filter(|w| contains_ascii_icase_bytes(tb, w))
+                .count();
+            let myers_score = if tb.len() <= 160 && myers_needle.len() >= 4 {
+                let dist = myers_levenshtein_ascii_icase(myers_needle, tb);
+                let max_len = myers_needle.len().max(tb.len());
+                if dist * 3 <= max_len * 2 {
+                    (max_len - dist) * 2
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            word_hits * 8 + myers_score
         };
         if score > 0 && best.is_none_or(|(bs, _, _)| score > bs) {
             best = Some((score, idx + 1, trimmed));
@@ -244,9 +365,10 @@ fn find_edit_spans(
     if spec.old.is_empty() {
         return Err("old_text cannot be empty".to_string());
     }
-    let exact: Vec<(usize, usize)> = content
-        .match_indices(spec.old)
-        .map(|(s, m)| (s, s + m.len()))
+    let old_bytes = spec.old.as_bytes();
+    let content_bytes = content.as_bytes();
+    let exact: Vec<(usize, usize)> = memmem::find_iter(content_bytes, old_bytes)
+        .map(|s| (s, s + old_bytes.len()))
         .collect();
     if exact.len() == 1 || (exact.len() > 1 && spec.replace_all) {
         return Ok(exact
@@ -255,11 +377,14 @@ fn find_edit_spans(
             .collect());
     }
     if exact.len() > 1 {
-        let line_nums: Vec<String> = exact
-            .iter()
-            .take(5)
-            .map(|(s, _)| (content[..*s].bytes().filter(|&b| b == b'\n').count() + 1).to_string())
-            .collect();
+        let mut line_nums = Vec::with_capacity(exact.len().min(5));
+        let mut prev_pos = 0usize;
+        let mut line_no = 1usize;
+        for &(s, _) in exact.iter().take(5) {
+            line_no += memchr::memchr_iter(b'\n', &content_bytes[prev_pos..s]).count();
+            prev_pos = s;
+            line_nums.push(line_no.to_string());
+        }
         let more = if exact.len() > 5 { ", …" } else { "" };
         return Err(format!(
             "old_text matched {} times (lines {}{more}); provide more context or set replace_all=true",
@@ -275,7 +400,8 @@ fn find_edit_spans(
     Err(edit_miss_diagnostic(content, spec.old))
 }
 
-/// Apply one or more edits atomically against the original content, rejecting overlapping spans.
+/// Apply one or more edits atomically against the original content in a single $O(N)$ linear pass,
+/// rejecting overlapping spans.
 pub fn apply_atomic_edits(
     raw_content: &str,
     specs: &[(&str, &str, bool)],
@@ -316,10 +442,19 @@ pub fn apply_atomic_edits(
             ));
         }
     }
-    let mut updated = lf_content;
-    for (start, end, replacement, _) in replacements.into_iter().rev() {
-        updated.replace_range(start..end, &replacement);
+
+    // Single-pass linear-time assembly (avoids O(K * N) shifting in `String::replace_range`).
+    let removed_total: usize = replacements.iter().map(|(s, e, _, _)| e - s).sum();
+    let inserted_total: usize = replacements.iter().map(|(_, _, r, _)| r.len()).sum();
+    let final_len = lf_content.len().saturating_sub(removed_total) + inserted_total;
+    let mut updated = String::with_capacity(final_len);
+    let mut cursor = 0usize;
+    for (start, end, replacement, _) in replacements {
+        updated.push_str(&lf_content[cursor..start]);
+        updated.push_str(&replacement);
+        cursor = end;
     }
+    updated.push_str(&lf_content[cursor..]);
     Ok(restore_crlf(&updated, was_crlf))
 }
 
@@ -380,6 +515,7 @@ pub fn run_edit(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     if let Err(e) = write_atomic_preserving_mode(&canon, updated.as_bytes()) {
         return ToolExecResult::err(format!("error: {e}"));
     }
+    notify_file_mutated(&root, &canon);
     let mut msg = format!("Updated {path}");
     attach_rule_bodies(ctx, &root, &canon, &mut msg);
     let mut res = ToolExecResult::ok(msg);
@@ -408,7 +544,10 @@ pub fn run_write_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     }
     let mut msg = format!("Wrote {} ({} bytes)", path, content.len());
     if let Ok(canon) = fs::canonicalize(&target) {
+        notify_file_mutated(&root, &canon);
         attach_rule_bodies(ctx, &root, &canon, &mut msg);
+    } else {
+        notify_file_mutated(&root, &target);
     }
     let mut res = ToolExecResult::ok(msg);
     res.touched_path = Some(target.display().to_string());
@@ -473,5 +612,31 @@ mod tests {
         let err = apply_atomic_edits(src, &[("foo", "bar", false)]).unwrap_err();
         assert!(err.contains("matched 2 times"));
         assert!(err.contains("lines 2, 4"));
+    }
+
+    #[test]
+    fn myers_bit_parallel_levenshtein_matches_exact_edit_distance() {
+        assert_eq!(myers_levenshtein_ascii_icase(b"kitten", b"sitting"), 3);
+        assert_eq!(
+            myers_levenshtein_ascii_icase(b"ToolContext", b"toolcontext"),
+            0
+        );
+        assert_eq!(myers_levenshtein_ascii_icase(b"run_grep", b"run_gerp"), 2);
+        assert_eq!(myers_levenshtein_ascii_icase(b"", b"abc"), 3);
+        assert_eq!(myers_levenshtein_ascii_icase(b"abc", b""), 3);
+    }
+
+    #[test]
+    fn batch_linear_assembly_handles_multiple_non_overlapping_edits() {
+        let src = "let a = 1;\nlet b = 2;\nlet c = 3;\n";
+        let out = apply_atomic_edits(
+            src,
+            &[
+                ("let c = 3;", "let c = 300;", false),
+                ("let a = 1;", "let a = 10;", false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out, "let a = 10;\nlet b = 2;\nlet c = 300;\n");
     }
 }
