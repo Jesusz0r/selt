@@ -428,6 +428,30 @@ impl StreamingReadExecutor {
             self.halted = true;
             return;
         }
+        // Skip speculative execution of credential-file reads when interactive approval may be
+        // required (keeps `injected_path_rules` clean and avoids auto-refusal without prompting).
+        if self.tool_ctx.permission_mode != AgentPermissionMode::Always {
+            let touches_secret = match name.as_str() {
+                "read_file" | "symbols" => input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(crate::permissions::is_secret_credential_read_path),
+                "read_files" => input
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .any(crate::permissions::is_secret_credential_read_path)
+                    }),
+                _ => false,
+            };
+            if touches_secret {
+                return;
+            }
+        }
         // Mark this call verified in start order, and refuse to speculate if any earlier
         // started `bash` call has not yet been proven read-only.
         if let Some(pos) = self.ordered_calls.iter().position(|(cid, _)| cid == &id) {
@@ -895,7 +919,22 @@ impl<T: ProviderTransport> AgentEngine<T> {
         } else {
             vec![None; tool_uses.len()]
         };
-        let (mut tool_ctx, subagent_claims_ctx) = self.build_turn_tool_context();
+        let (mut tool_ctx, subagent_claims_ctx) = if let Some(exec) = streaming_exec.as_deref() {
+            self.sync_live_permission_mode();
+            let mut ctx = (*exec.tool_ctx).clone();
+            ctx.permission_mode = self.config.permission_mode;
+            ctx.permission_rules = self.config.permission_rules.clone();
+            ctx.approve_bash = self.config.approve_bash.clone();
+            let claims = ctx.subagent_claims_ctx.clone();
+            // Refresh host-protected ("Mine") paths after model streaming so user edits
+            // made while the turn streamed are enforced identically to `build_turn_tool_context`.
+            if let Some((ref dir, ref tid, _)) = claims {
+                ctx.protected_paths = read_protected_paths(dir, tid);
+            }
+            (ctx, claims)
+        } else {
+            self.build_turn_tool_context()
+        };
 
         let mut steered_now: Vec<String> = Vec::new();
         let mut ui_halted = false;
@@ -1199,6 +1238,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             if wave_idx == 0
                 && let Some(exec) = streaming_exec.as_deref_mut()
             {
+                let mode_unchanged = tool_ctx.permission_mode == exec.tool_ctx.permission_mode;
                 let mut remaining = Vec::with_capacity(runnable_builtins.len());
                 for (idx, name, inp) in runnable_builtins {
                     let call_id = &tool_uses[idx].0;
@@ -1214,10 +1254,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
                                         cmd,
                                     ) == crate::permissions::PermissionDecision::Allow
                                 }));
-                    if bash_still_allowed
+                    // Never reuse a speculative handle if the live permission mode changed
+                    // while streaming (e.g. tightened `Always` -> `Ask`).
+                    if mode_unchanged
+                        && bash_still_allowed
                         && let Some(handle) = exec.take_prefetched(call_id, &name, &inp)
                     {
-                        prefetched_handles.push((idx, handle));
+                        prefetched_handles.push((idx, name, inp, handle));
                     } else {
                         remaining.push((idx, name, inp));
                     }
@@ -1251,10 +1294,23 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 emit_tool_completion_preview(on_event, &tool_uses[idx], &res);
                 exec_results[idx] = Some(res);
             }
-            for (idx, handle) in prefetched_handles {
-                let res = handle
+            for (idx, name, inp, handle) in prefetched_handles {
+                let mut res = handle
                     .join()
                     .unwrap_or_else(|_| ToolExecResult::err("error: worker panicked"));
+                // Speculative execution ran with `approve_bash: None`; if any credential read
+                // (e.g. via symlink inside `read_file`, `read_files`, or `symbols`) was
+                // auto-refused while an interactive approval hook is present, re-run with
+                // `tool_ctx` so the user gets prompted cleanly.
+                if res.secret_approval_refused && tool_ctx.approve_bash.is_some() {
+                    if matches!(name.as_str(), "read_file" | "read_files") {
+                        crate::tools::fs_tools::clear_injected_path_rules(
+                            tool_ctx.current_session_id.as_deref(),
+                            Some(&tool_ctx.cwd),
+                        );
+                    }
+                    res = execute_builtin_tool_with_progress(&tool_ctx, &name, &inp, None);
+                }
                 emit_tool_completion_preview(on_event, &tool_uses[idx], &res);
                 exec_results[idx] = Some(res);
             }
@@ -1271,17 +1327,19 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 self.no_progress_hops = 0;
             }
 
-            for (idx, name, inp) in runnable_mcp {
-                let res = self.mcp_session.call(&name, &inp);
-                exec_results[idx] = Some(ToolExecResult {
-                    content: res.content,
-                    images: Vec::new(),
-                    is_error: res.is_error,
-                    executed: true,
-                    exit_code: None,
-                    touched_path: None,
-                    repro: None,
-                });
+            if !runnable_mcp.is_empty() {
+                for (idx, res) in self.mcp_session.call_batch(&runnable_mcp) {
+                    exec_results[idx] = Some(ToolExecResult {
+                        content: res.content,
+                        images: Vec::new(),
+                        is_error: res.is_error,
+                        executed: true,
+                        exit_code: None,
+                        touched_path: None,
+                        repro: None,
+                        secret_approval_refused: false,
+                    });
+                }
             }
 
             if !runnable_spawns.is_empty() {

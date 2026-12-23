@@ -18,8 +18,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -35,9 +35,11 @@ use crate::permissions::{is_blocked_selt_internal_path, is_secret_credential_rea
 use crate::skills::{is_under_root, is_valid_path_rule};
 use crate::stall::GREP_NO_MATCHES_PREFIX;
 use crate::tools::fs_index::{
-    extract_trigram_query, get_or_refresh_workspace_index, search_worker_threads,
+    RefreshMode, extract_trigram_query, get_or_refresh_workspace_index, search_worker_threads,
 };
-use crate::tools::fs_tools::{GREP_CAP_BYTES, MAX_GREP_VISITS, confine_existing_path};
+use crate::tools::fs_tools::{
+    GREP_CAP_BYTES, MAX_GREP_VISITS, confine_existing_path, confine_existing_path_with_root,
+};
 use crate::tools::{ToolContext, ToolExecResult};
 
 const MAX_GLOB_RESULTS: usize = 200;
@@ -84,10 +86,13 @@ enum CompiledMatcher {
     SingleLiteral(Box<memmem::Finder<'static>>),
     /// Single ASCII case-insensitive literal or 2..=64 literal alternation via SIMD Teddy.
     MultiLiteral(AhoCorasick),
-    /// General whole-buffer byte regex with line-level fallback verification only when needed.
+    /// General whole-buffer byte regex with lazily compiled line-level fallback verification only
+    /// if a match spans across a newline boundary.
     WholeBufferRegex {
         bytes_re: regex::bytes::Regex,
-        str_re: Regex,
+        pattern: String,
+        case_insensitive: bool,
+        str_re: OnceLock<Option<Regex>>,
     },
     /// Patterns requiring per-line evaluation (`\A`, `\z`, `(?-m`).
     LineRegex(Regex),
@@ -95,13 +100,8 @@ enum CompiledMatcher {
 
 impl CompiledMatcher {
     fn compile(pattern: &str, case_insensitive: bool) -> Result<Self, String> {
-        // Always validate with `regex::RegexBuilder` first so invalid regex syntax produces the
-        // exact canonical error message.
-        let str_re = RegexBuilder::new(pattern)
-            .case_insensitive(case_insensitive)
-            .build()
-            .map_err(|e| format!("error: invalid regex '{pattern}': {e}"))?;
-
+        // Pure literals and pure-literal alternations are always valid regex syntax, so skip
+        // compiling and immediately discarding a `regex::Regex` for the common fast path.
         if !pattern.is_empty() && !pattern.contains('\n') && !pattern.contains('\r') {
             if is_pure_regex_literal(pattern) {
                 if !case_insensitive {
@@ -135,6 +135,10 @@ impl CompiledMatcher {
         }
 
         if pattern_needs_line_scan(pattern) {
+            let str_re = RegexBuilder::new(pattern)
+                .case_insensitive(case_insensitive)
+                .build()
+                .map_err(|e| format!("error: invalid regex '{pattern}': {e}"))?;
             return Ok(Self::LineRegex(str_re));
         }
 
@@ -144,7 +148,12 @@ impl CompiledMatcher {
             .case_insensitive(case_insensitive)
             .build()
             .map_err(|e| format!("error: invalid regex '{pattern}': {e}"))?;
-        Ok(Self::WholeBufferRegex { bytes_re, str_re })
+        Ok(Self::WholeBufferRegex {
+            bytes_re,
+            pattern: pattern.to_string(),
+            case_insensitive,
+            str_re: OnceLock::new(),
+        })
     }
 
     #[inline]
@@ -379,20 +388,15 @@ fn resolve_grep_roots(ctx: &ToolContext, input: &Value) -> Result<(PathBuf, Vec<
         vec!["."]
     };
 
-    let mut workspace_root: Option<PathBuf> = None;
+    let workspace_root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
     let mut search_roots: Vec<PathBuf> = Vec::with_capacity(raw_paths.len());
     for raw in raw_paths {
-        let (root, canon) = confine_existing_path(ctx, raw, false)?;
-        if workspace_root.is_none() {
-            workspace_root = Some(root);
-        }
+        let canon = confine_existing_path_with_root(ctx, &workspace_root, raw, false)?;
         if !search_roots.contains(&canon) {
             search_roots.push(canon);
         }
     }
-    let root = workspace_root
-        .unwrap_or_else(|| fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone()));
-    Ok((root, search_roots))
+    Ok((workspace_root, search_roots))
 }
 
 fn parse_grep_globs(input: &Value) -> Result<Option<GrepGlobFilter>, String> {
@@ -426,7 +430,7 @@ fn parse_grep_globs(input: &Value) -> Result<Option<GrepGlobFilter>, String> {
 }
 
 fn pattern_needs_line_scan(pattern: &str) -> bool {
-    pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("(?-m")
+    crate::tools::fs_index::pattern_disables_multiline(pattern)
 }
 
 fn read_searchable_file(path: &Path, buf: &mut Vec<u8>) -> bool {
@@ -510,11 +514,24 @@ fn find_matching_lines(
         if let Ok(line_str) = std::str::from_utf8(trimmed_bytes) {
             let line_ok = match matcher {
                 CompiledMatcher::SingleLiteral(_) | CompiledMatcher::MultiLiteral(_) => true,
-                CompiledMatcher::WholeBufferRegex { str_re, .. } => {
+                CompiledMatcher::WholeBufferRegex {
+                    pattern,
+                    case_insensitive,
+                    str_re,
+                    ..
+                } => {
                     if m_start >= line_start && m_end <= trimmed_end {
                         true
                     } else {
-                        str_re.is_match(line_str)
+                        str_re
+                            .get_or_init(|| {
+                                RegexBuilder::new(pattern)
+                                    .case_insensitive(*case_insensitive)
+                                    .build()
+                                    .ok()
+                            })
+                            .as_ref()
+                            .is_some_and(|re| re.is_match(line_str))
                     }
                 }
                 CompiledMatcher::LineRegex(_) => unreachable!(),
@@ -727,7 +744,8 @@ fn try_run_grep_indexed(
     skip_secrets: bool,
     cancel: &AtomicBool,
 ) -> Option<ToolExecResult> {
-    let index = get_or_refresh_workspace_index(root, cancel, true)?;
+    let index_lock = get_or_refresh_workspace_index(root, cancel, RefreshMode::TrigramsFresh)?;
+    let index = index_lock.read().ok()?;
     if !index.complete {
         return None;
     }
@@ -771,8 +789,13 @@ fn try_run_grep_indexed(
             }
         }
         None => {
-            targets.reserve(index.docs.len());
-            for idx in 0..index.docs.len() {
+            let range = if search_roots.len() == 1 {
+                index.doc_range_for_target(&search_roots[0])
+            } else {
+                0..index.docs.len()
+            };
+            targets.reserve(range.len());
+            for idx in range {
                 if let Some(pair) = is_eligible(idx) {
                     targets.push(pair);
                 }
@@ -809,17 +832,20 @@ fn try_run_grep_indexed(
         local
     } else {
         let workers = search_worker_threads().min(targets.len());
-        let chunk_size = targets.len().div_ceil(workers);
+        let cursor = AtomicUsize::new(0);
+        let targets_ref = &targets;
+        let cursor_ref = &cursor;
+        let approx_ref = &approx_bytes;
+        let trunc_ref = &truncated;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
-            for chunk in targets.chunks(chunk_size) {
-                let approx_ref = &approx_bytes;
-                let trunc_ref = &truncated;
+            for _ in 0..workers {
                 handles.push(scope.spawn(move || {
                     let mut buf = Vec::new();
                     let mut local = Vec::new();
-                    for (i, &(path, rel)) in chunk.iter().enumerate() {
-                        if i & 31 == 0
+                    let mut iter_count = 0usize;
+                    loop {
+                        if iter_count & 15 == 0
                             && (cancel.load(Ordering::Relaxed)
                                 || started.elapsed() >= SEARCH_WALL_BUDGET)
                         {
@@ -830,6 +856,11 @@ fn try_run_grep_indexed(
                             trunc_ref.store(true, Ordering::Relaxed);
                             break;
                         }
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(path, rel)) = targets_ref.get(idx) else {
+                            break;
+                        };
+                        iter_count += 1;
                         let file_lines =
                             scan_file_for_grep(path, rel, matcher, files_only, context, &mut buf);
                         if !file_lines.is_empty() {
@@ -1125,20 +1156,39 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
     }
 
-    // Fast path: match in-memory against always-fresh indexed file list (directory mtime verified).
-    if let Some(index) = get_or_refresh_workspace_index(&root, &ctx.cancel, false)
+    // Fast path: match in-memory against always-fresh indexed file list (paths-only, zero file
+    // reads or trigram extraction on cold workspaces, zero String allocations when base_dir == root).
+    if let Some(index_lock) =
+        get_or_refresh_workspace_index(&root, &ctx.cancel, RefreshMode::PathsOnly)
+        && let Ok(index) = index_lock.read()
         && index.complete
     {
+        let base_is_root = base_dir == root;
+        let base_rel_prefix: Option<String> = if base_is_root {
+            None
+        } else {
+            base_dir.strip_prefix(&root).ok().map(|r| {
+                let mut s = r.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() && !s.ends_with('/') {
+                    s.push('/');
+                }
+                s
+            })
+        };
+        let range = index.doc_range_for_target(&walk_start);
+        let docs_slice = &index.docs[range];
+
         let mut matched = Vec::new();
-        for doc in &index.docs {
-            if !is_under_root(&doc.abs_path, &walk_start) {
-                continue;
-            }
-            let Ok(rel_base) = doc.abs_path.strip_prefix(&base_dir) else {
-                continue;
+        for doc in docs_slice {
+            let rel_for_match: &str = if let Some(ref bp) = base_rel_prefix {
+                let Some(stripped) = doc.rel_path.strip_prefix(bp.as_str()) else {
+                    continue;
+                };
+                stripped
+            } else {
+                doc.rel_path.as_str()
             };
-            let rel_str = rel_base.to_string_lossy().replace('\\', "/");
-            if matcher.is_match(&rel_str) {
+            if matcher.is_match(rel_for_match) {
                 matched.push(doc.rel_path.clone());
                 if matched.len() >= MAX_GLOB_RESULTS {
                     break;
@@ -1566,6 +1616,19 @@ mod tests {
         let g1 = run_glob(&ctx, &serde_json::json!({ "pattern": "src/*.rs" }));
         assert!(g1.content.contains("src/a.rs"));
         assert!(g1.content.contains("src/b.rs"));
+
+        // Exact literal file paths (no wildcards) must also match via `run_glob`.
+        let g_exact = run_glob(&ctx, &serde_json::json!({ "pattern": "src/a.rs" }));
+        assert!(g_exact.content.contains("src/a.rs"), "{}", g_exact.content);
+
+        // Combined inline `(?i-m)^...` must scan per-line, matching line 2.
+        fs::write(dir.join("src/lines.txt"), "first\nFOO_LINE\n").unwrap();
+        let r_im = run_grep(&ctx, &serde_json::json!({ "pattern": "(?i-m)^foo_line" }));
+        assert!(
+            r_im.content.contains("src/lines.txt:2:"),
+            "expected (?i-m)^foo_line to match line 2: {}",
+            r_im.content
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -6,17 +6,20 @@
 //! - CRLF preservation, subagent claim isolation, host-protected (`mine`) path enforcement,
 //!   and instant incremental `fs_index` updates.
 
+use std::borrow::Cow;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use memchr::memmem;
-use selt_shared::durable_write::durable_atomic_write;
+use selt_shared::durable_write::durable_atomic_write_with_mode;
 use serde_json::Value;
 
 use crate::permissions::is_sensitive_path;
 use crate::subagents::claims::{project_claims_mutation_block, subagent_mutation_block};
 use crate::tools::fs_index::{fx_hash_bytes, notify_file_mutated};
-use crate::tools::fs_tools::{attach_rule_bodies, confine_existing_path, confine_write_path};
+use crate::tools::fs_tools::{
+    attach_rule_bodies, confine_existing_path_with_root, confine_write_path,
+};
 use crate::tools::{ToolContext, ToolExecResult};
 
 pub(super) fn read_unix_mode(path: &Path) -> Option<u32> {
@@ -25,7 +28,7 @@ pub(super) fn read_unix_mode(path: &Path) -> Option<u32> {
         use std::os::unix::fs::PermissionsExt as _;
         fs::metadata(path)
             .ok()
-            .map(|m| m.permissions().mode() & 0o7777)
+            .map(|m| m.permissions().mode() & 0o777)
     }
     #[cfg(not(unix))]
     {
@@ -38,24 +41,39 @@ pub(super) fn write_atomic_with_mode(
     path: &Path,
     bytes: &[u8],
     explicit_mode: Option<u32>,
+    sync_parent: bool,
 ) -> Result<(), String> {
     let target_mode = explicit_mode.or_else(|| read_unix_mode(path));
-
-    durable_atomic_write(path, bytes)
-        .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
-
-    #[cfg(unix)]
-    if let Some(mode) = target_mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-    }
-    #[cfg(not(unix))]
-    let _ = target_mode;
-    Ok(())
+    durable_atomic_write_with_mode(path, bytes, target_mode, sync_parent)
+        .map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
 pub(super) fn write_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_atomic_with_mode(path, bytes, None)
+    write_atomic_with_mode(path, bytes, None, true)
+}
+
+/// Canonical confinement + regular-file + sensitive-path + mutation-guard check for existing
+/// mutable targets (shared by `edit` and `patch`). Rejects FIFOs/devices/directories before read.
+pub(super) fn check_existing_mutable_file(
+    ctx: &ToolContext,
+    root: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, (bool, String)> {
+    let canon =
+        confine_existing_path_with_root(ctx, root, raw_path, false).map_err(|e| (false, e))?;
+    if !fs::metadata(&canon).is_ok_and(|m| m.is_file()) {
+        return Err((false, format!("error: '{raw_path}' is not a regular file")));
+    }
+    if let Ok(rel) = canon.strip_prefix(root)
+        && is_sensitive_path(&rel.to_string_lossy())
+    {
+        return Err((
+            true,
+            format!("error: refusing edit to sensitive path '{}'", rel.display()),
+        ));
+    }
+    check_mutation_guards(ctx, &canon).map_err(|e| (true, e))?;
+    Ok(canon)
 }
 
 pub(super) fn check_mutation_guards(ctx: &ToolContext, target: &Path) -> Result<(), String> {
@@ -79,20 +97,20 @@ pub(super) fn check_mutation_guards(ctx: &ToolContext, target: &Path) -> Result<
     Ok(())
 }
 
-/// Normalize CRLF to LF for matching, returning whether the original used CRLF.
-fn normalize_crlf(raw: &str) -> (String, bool) {
+/// Normalize CRLF to LF for matching without cloning LF-only files.
+fn normalize_crlf(raw: &str) -> (Cow<'_, str>, bool) {
     if memmem::find(raw.as_bytes(), b"\r\n").is_some() {
-        (raw.replace("\r\n", "\n"), true)
+        (Cow::Owned(raw.replace("\r\n", "\n")), true)
     } else {
-        (raw.to_string(), false)
+        (Cow::Borrowed(raw), false)
     }
 }
 
-fn restore_crlf(lf_text: &str, was_crlf: bool) -> String {
+fn restore_crlf(lf_text: String, was_crlf: bool) -> String {
     if was_crlf {
         lf_text.replace('\n', "\r\n")
     } else {
-        lf_text.to_string()
+        lf_text
     }
 }
 
@@ -217,22 +235,23 @@ fn find_fuzzy_edit_span(content: &str, old: &str, new: &str) -> Option<(usize, u
     Some((b_start, b_end, adjusted))
 }
 
-/// Myers' 1999 bit-parallel Levenshtein edit distance (ASCII case-insensitive) for patterns
-/// up to 64 bytes: computes exact edit distance in $O(|text|)$ bitwise CPU instructions
-/// (64 DP cells per cycle, zero heap allocations).
-pub(crate) fn myers_levenshtein_ascii_icase(pattern: &[u8], text: &[u8]) -> usize {
+fn build_myers_peq(pattern: &[u8]) -> ([u64; 256], usize) {
     let m = pattern.len().min(64);
+    let mut peq = [0u64; 256];
+    for (i, &b) in pattern[..m].iter().enumerate() {
+        peq[b.to_ascii_lowercase() as usize] |= 1u64 << i;
+    }
+    (peq, m)
+}
+
+#[inline]
+fn myers_levenshtein_with_peq(peq: &[u64; 256], m: usize, text: &[u8]) -> usize {
     if m == 0 {
         return text.len();
     }
     if text.is_empty() {
         return m;
     }
-    let mut peq = [0u64; 256];
-    for (i, &b) in pattern[..m].iter().enumerate() {
-        peq[b.to_ascii_lowercase() as usize] |= 1u64 << i;
-    }
-
     let mut pv: u64 = !0u64;
     let mut mv: u64 = 0u64;
     let mut score = m;
@@ -259,6 +278,15 @@ pub(crate) fn myers_levenshtein_ascii_icase(pattern: &[u8], text: &[u8]) -> usiz
         mv = ph & xv;
     }
     score
+}
+
+/// Myers' 1999 bit-parallel Levenshtein edit distance (ASCII case-insensitive) for patterns
+/// up to 64 bytes: computes exact edit distance in $O(|text|)$ bitwise CPU instructions
+/// (64 DP cells per cycle, zero heap allocations).
+#[cfg(test)]
+pub(crate) fn myers_levenshtein_ascii_icase(pattern: &[u8], text: &[u8]) -> usize {
+    let (peq, m) = build_myers_peq(pattern);
+    myers_levenshtein_with_peq(&peq, m, text)
 }
 
 #[inline]
@@ -295,6 +323,7 @@ fn edit_miss_diagnostic(content: &str, old: &str) -> String {
         .map(str::as_bytes)
         .collect();
     let myers_needle = &needle_bytes[..needle_bytes.len().min(64)];
+    let (myers_peq, myers_m) = build_myers_peq(myers_needle);
 
     let mut best: Option<(usize, usize, &str)> = None;
     for (idx, line) in all_lines.iter().enumerate() {
@@ -312,9 +341,9 @@ fn edit_miss_diagnostic(content: &str, old: &str) -> String {
                 .iter()
                 .filter(|w| contains_ascii_icase_bytes(tb, w))
                 .count();
-            let myers_score = if tb.len() <= 160 && myers_needle.len() >= 4 {
-                let dist = myers_levenshtein_ascii_icase(myers_needle, tb);
-                let max_len = myers_needle.len().max(tb.len());
+            let myers_score = if tb.len() <= 160 && myers_m >= 4 {
+                let dist = myers_levenshtein_with_peq(&myers_peq, myers_m, tb);
+                let max_len = myers_m.max(tb.len());
                 if dist * 3 <= max_len * 2 {
                     (max_len - dist) * 2
                 } else {
@@ -455,7 +484,7 @@ pub fn apply_atomic_edits(
         cursor = end;
     }
     updated.push_str(&lf_content[cursor..]);
-    Ok(restore_crlf(&updated, was_crlf))
+    Ok(restore_crlf(updated, was_crlf))
 }
 
 pub fn run_edit(ctx: &ToolContext, input: &Value) -> ToolExecResult {
@@ -465,21 +494,15 @@ pub fn run_edit(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let (root, canon) = match confine_existing_path(ctx, path, false) {
-        Ok(pair) => pair,
-        Err(e) => return ToolExecResult::err(e),
+    let root = match fs::canonicalize(&ctx.cwd) {
+        Ok(r) => r,
+        Err(e) => return ToolExecResult::err(format!("error: cannot resolve workspace: {e}")),
     };
-    if let Ok(rel) = canon.strip_prefix(&root)
-        && is_sensitive_path(&rel.to_string_lossy())
-    {
-        return ToolExecResult::refused(format!(
-            "error: refusing edit to sensitive path '{}'",
-            rel.display()
-        ));
-    }
-    if let Err(e) = check_mutation_guards(ctx, &canon) {
-        return ToolExecResult::refused(e);
-    }
+    let canon = match check_existing_mutable_file(ctx, &root, path) {
+        Ok(c) => c,
+        Err((true, e)) => return ToolExecResult::refused(e),
+        Err((false, e)) => return ToolExecResult::err(e),
+    };
 
     let content = match fs::read_to_string(&canon) {
         Ok(c) => c,

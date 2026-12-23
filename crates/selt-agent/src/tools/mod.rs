@@ -41,11 +41,11 @@ pub type BashApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 /// True when a parent environment variable must be stripped from spawned child processes
 /// (bash, MCP stdio servers, bounded browser/desktop CLIs) to preserve process isolation.
 pub fn is_stripped_child_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.starts_with("PI_")
-        || upper.starts_with("SELT_CLI_")
-        || upper.starts_with("SELT_EXTERNAL_HOOK_")
-        || upper == "SELT_INITIAL_PROMPT"
+    let b = key.as_bytes();
+    (b.len() >= 3 && b[..3].eq_ignore_ascii_case(b"PI_"))
+        || (b.len() >= 9 && b[..9].eq_ignore_ascii_case(b"SELT_CLI_"))
+        || (b.len() >= 19 && b[..19].eq_ignore_ascii_case(b"SELT_EXTERNAL_HOOK_"))
+        || key.eq_ignore_ascii_case("SELT_INITIAL_PROMPT")
 }
 
 #[derive(Clone)]
@@ -76,6 +76,9 @@ pub struct ToolExecResult {
     pub exit_code: Option<i32>,
     pub touched_path: Option<String>,
     pub repro: Option<String>,
+    /// True when at least one target in this call was refused by `gate_secret_read`
+    /// because interactive approval was absent or denied.
+    pub(crate) secret_approval_refused: bool,
 }
 
 impl ToolExecResult {
@@ -88,6 +91,7 @@ impl ToolExecResult {
             exit_code: None,
             touched_path: None,
             repro: None,
+            secret_approval_refused: false,
         }
     }
 
@@ -100,6 +104,7 @@ impl ToolExecResult {
             exit_code: None,
             touched_path: None,
             repro: None,
+            secret_approval_refused: false,
         }
     }
 
@@ -112,6 +117,7 @@ impl ToolExecResult {
             exit_code: None,
             touched_path: None,
             repro: None,
+            secret_approval_refused: false,
         }
     }
 }

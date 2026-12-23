@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -695,77 +695,6 @@ pub fn bang_command_context(command: &str, output: &str) -> String {
     )
 }
 
-#[derive(Default)]
-struct BangTailCapture {
-    buf: Vec<u8>,
-    truncated: bool,
-}
-
-impl BangTailCapture {
-    fn push(&mut self, chunk: &[u8]) {
-        if chunk.len() >= BANG_OUTPUT_CAP_BYTES {
-            self.buf.clear();
-            self.buf
-                .extend_from_slice(&chunk[chunk.len() - BANG_OUTPUT_CAP_BYTES..]);
-            self.truncated = true;
-            return;
-        }
-        let combined = self.buf.len().saturating_add(chunk.len());
-        if combined > BANG_OUTPUT_CAP_BYTES {
-            let drop_n = combined - BANG_OUTPUT_CAP_BYTES;
-            self.buf.drain(..drop_n);
-            self.truncated = true;
-        }
-        self.buf.extend_from_slice(chunk);
-    }
-
-    fn into_string(self) -> (String, bool) {
-        let mut start = 0usize;
-        if self.truncated {
-            while start < self.buf.len() && (self.buf[start] & 0b1100_0000) == 0b1000_0000 {
-                start += 1;
-            }
-        }
-        (
-            String::from_utf8_lossy(&self.buf[start..]).into_owned(),
-            self.truncated,
-        )
-    }
-}
-
-fn spawn_bang_reader<R: std::io::Read + Send + 'static>(
-    mut pipe: R,
-    sink: Arc<Mutex<BangTailCapture>>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 4096];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if let Ok(mut guard) = sink.lock() {
-                        guard.push(&chunk[..n]);
-                    }
-                }
-            }
-        }
-    })
-}
-
-#[cfg(unix)]
-fn kill_bang_process_group(child: &mut Child) {
-    let pid = child.id();
-    if pid > 1 {
-        let _ = selt_shared::kill_process_group(pid, true);
-    }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_bang_process_group(child: &mut Child) {
-    let _ = child.kill();
-}
-
 pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> (bool, String) {
     let mut builder = Command::new("/bin/sh");
     builder
@@ -774,13 +703,8 @@ pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> 
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_clear();
-    for (k, v) in std::env::vars() {
-        if !crate::tools::is_stripped_child_env_key(&k) {
-            builder.env(k, v);
-        }
-    }
+        .stderr(Stdio::piped());
+    crate::tools::bash::strip_sensitive_env(&mut builder);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -790,23 +714,37 @@ pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> 
         Ok(c) => c,
         Err(err) => return (false, format!("failed to run `{cmd}`: {err}")),
     };
-    let stdout_cap = Arc::new(Mutex::new(BangTailCapture::default()));
-    let stderr_cap = Arc::new(Mutex::new(BangTailCapture::default()));
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|pipe| spawn_bang_reader(pipe, Arc::clone(&stdout_cap)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|pipe| spawn_bang_reader(pipe, Arc::clone(&stderr_cap)));
+    let stdout_cap = Arc::new(Mutex::new(crate::tools::bash::TailCapture::with_cap(
+        BANG_OUTPUT_CAP_BYTES,
+    )));
+    let stderr_cap = Arc::new(Mutex::new(crate::tools::bash::TailCapture::with_cap(
+        BANG_OUTPUT_CAP_BYTES,
+    )));
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let reader_count = usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
+    let pipe_signal = crate::tools::bash::PipeDrainSignal::new(reader_count);
+    let stdout_handle = stdout_pipe.map(|pipe| {
+        crate::tools::bash::spawn_pipe_reader(
+            pipe,
+            Arc::clone(&stdout_cap),
+            Arc::clone(&pipe_signal),
+        )
+    });
+    let stderr_handle = stderr_pipe.map(|pipe| {
+        crate::tools::bash::spawn_pipe_reader(
+            pipe,
+            Arc::clone(&stderr_cap),
+            Arc::clone(&pipe_signal),
+        )
+    });
     let mut poll_ms = 1u64;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            kill_bang_process_group(&mut child);
+            crate::tools::bash::kill_process_group(&mut child);
             let _ = child.wait();
             let mut readers = [stdout_handle, stderr_handle];
-            crate::tools::bash::join_pipe_readers(&mut readers, Duration::from_millis(250));
+            pipe_signal.wait_and_join(&mut readers, Duration::from_millis(250));
             return (false, "[command cancelled]".to_string());
         }
         match child.try_wait() {
@@ -816,23 +754,33 @@ pub fn run_bang_command_blocking(cmd: &str, cwd: &Path, cancel: &AtomicBool) -> 
                 poll_ms = (poll_ms * 2).min(15);
             }
             Err(e) => {
-                kill_bang_process_group(&mut child);
+                crate::tools::bash::kill_process_group(&mut child);
                 let _ = child.wait();
                 break Err(e);
             }
         }
     };
     let mut readers = [stdout_handle, stderr_handle];
-    crate::tools::bash::join_pipe_readers(&mut readers, Duration::from_millis(250));
-    let (stdout_str, stdout_trunc) = stdout_cap
+    pipe_signal.wait_and_join(&mut readers, Duration::from_millis(250));
+    let (stdout_str, stdout_trunc, _) = stdout_cap
         .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default()
+        .map(|mut g| {
+            std::mem::replace(
+                &mut *g,
+                crate::tools::bash::TailCapture::with_cap(BANG_OUTPUT_CAP_BYTES),
+            )
+        })
+        .unwrap_or_else(|_| crate::tools::bash::TailCapture::with_cap(BANG_OUTPUT_CAP_BYTES))
         .into_string();
-    let (stderr_str, stderr_trunc) = stderr_cap
+    let (stderr_str, stderr_trunc, _) = stderr_cap
         .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default()
+        .map(|mut g| {
+            std::mem::replace(
+                &mut *g,
+                crate::tools::bash::TailCapture::with_cap(BANG_OUTPUT_CAP_BYTES),
+            )
+        })
+        .unwrap_or_else(|_| crate::tools::bash::TailCapture::with_cap(BANG_OUTPUT_CAP_BYTES))
         .into_string();
     let (ok, mut output) = match status {
         Ok(st) => {

@@ -31,12 +31,12 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn canonical_claim(root: &Path, raw: &str) -> String {
+fn canonical_claim_with_root(canon_root: &Path, raw: &str) -> String {
     let raw_path = Path::new(raw);
     let joined = if raw_path.is_absolute() {
         raw_path.to_path_buf()
     } else {
-        canonicalize_best_effort(root).join(raw_path)
+        canon_root.join(raw_path)
     };
     canonicalize_best_effort(&joined)
         .to_string_lossy()
@@ -88,9 +88,14 @@ pub fn subagent_mutation_block(
         Ok(Some(r)) => r,
         Err(e) => return Some(format!("error: {e}; write refused")),
     };
+    let siblings = sibling_paths(&runs, self_run_id);
+    if siblings.is_empty() {
+        return None;
+    }
+    let canon_root = canonicalize_best_effort(project_root);
     let target = canonical_abs(abs_path);
-    for claim in sibling_paths(&runs, self_run_id) {
-        let resolved = canonical_claim(project_root, &claim);
+    for claim in siblings {
+        let resolved = canonical_claim_with_root(&canon_root, &claim);
         if paths_overlap(&target, &resolved) {
             return Some(format!(
                 "error: path overlaps a sibling subagent claim ({resolved})"
@@ -113,14 +118,17 @@ pub fn project_claims_mutation_block(
         Ok(Some(c)) => c,
         Err(e) => return Some(format!("error: {e}; write refused")),
     };
-    let target = canonical_abs(abs_path);
+    let mut target: Option<String> = None;
+    let mut canon_root: Option<PathBuf> = None;
     for claim in claims {
-        if claim.owner_terminal_id == self_tid {
+        if claim.owner_terminal_id == self_tid || claim.paths.is_empty() {
             continue;
         }
+        let target_str = target.get_or_insert_with(|| canonical_abs(abs_path));
+        let root_buf = canon_root.get_or_insert_with(|| canonicalize_best_effort(project_root));
         for claim_path in &claim.paths {
-            let resolved = canonical_claim(project_root, claim_path);
-            if paths_overlap(&target, &resolved) {
+            let resolved = canonical_claim_with_root(root_buf, claim_path);
+            if paths_overlap(target_str, &resolved) {
                 return Some(format!(
                     "error: path overlaps file claim held by '{}' ({}) on '{}'; coordinate via sessions(action=\"send\") or use a Worldline for isolated edits",
                     claim.owner_title, claim.owner_terminal_id, claim_path
@@ -170,10 +178,17 @@ pub fn combined_bash_sandbox(
         Ok(Some(r)) => r,
         Err(e) => return Err(format!("error: {e}; bash refused")),
     };
-    let sibling_claims: Vec<String> = sibling_paths(&sibling_runs, self_run_id)
-        .into_iter()
-        .map(|p| canonical_claim(project_root, &p))
-        .collect();
+    let raw_siblings = sibling_paths(&sibling_runs, self_run_id);
+    let mut canon_root: Option<PathBuf> = None;
+    let sibling_claims: Vec<String> = if raw_siblings.is_empty() {
+        Vec::new()
+    } else {
+        let root_buf = canon_root.get_or_insert_with(|| canonicalize_best_effort(project_root));
+        raw_siblings
+            .into_iter()
+            .map(|p| canonical_claim_with_root(root_buf, &p))
+            .collect()
+    };
     let has_sibling_claims = !sibling_claims.is_empty();
 
     let mut project_claims_paths: Vec<String> = Vec::new();
@@ -185,14 +200,15 @@ pub fn combined_bash_sandbox(
             Err(e) => return Err(format!("error: {e}; bash refused")),
         };
         for claim in project_claims {
-            if claim.owner_terminal_id == parent_tid {
+            if claim.owner_terminal_id == parent_tid || claim.paths.is_empty() {
                 continue;
             }
-            if !claim.auto_acquired && !claim.paths.is_empty() {
+            if !claim.auto_acquired {
                 has_explicit_project_claim = true;
             }
+            let root_buf = canon_root.get_or_insert_with(|| canonicalize_best_effort(project_root));
             for p in &claim.paths {
-                let resolved = canonical_claim(project_root, p);
+                let resolved = canonical_claim_with_root(root_buf, p);
                 if !project_claims_paths.contains(&resolved) {
                     project_claims_paths.push(resolved);
                 }

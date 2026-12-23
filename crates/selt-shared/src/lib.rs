@@ -37,12 +37,296 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+/// Returns a byte offset `<= limit.min(bytes.len())` that does not split a valid UTF-8
+/// multi-byte sequence, while bounding continuation-byte backtracking to at most 3 bytes
+/// so non-UTF-8 binary/Latin-1 runs (`0x80..=0xBF`) never rewind to `0` and stall pagination.
+pub fn utf8_truncation_boundary(bytes: &[u8], limit: usize) -> usize {
+    let cap = limit.min(bytes.len());
+    if cap == 0 || cap == bytes.len() {
+        return cap;
+    }
+    let mut cut = cap;
+    let min_cut = cap.saturating_sub(3);
+    while cut > min_cut && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        cut -= 1;
+    }
+    if (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        // Long run of invalid continuation bytes: keep `cap` for guaranteed forward progress.
+        cap
+    } else {
+        cut
+    }
+}
+
+/// Canonical wall-clock epoch timestamp in seconds.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Canonical wall-clock epoch timestamp in milliseconds.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Canonical file/directory freshness stamp `(mtime, len, Unix dev+ino)` for all Selt caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub len: u64,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+impl FileStamp {
+    /// Sentinel stamp guaranteed not to match real files, forcing a retry on the next refresh.
+    pub const INVALID: Self = Self {
+        mtime_secs: u64::MAX,
+        mtime_nanos: u32::MAX,
+        len: u64::MAX,
+        #[cfg(unix)]
+        dev: u64::MAX,
+        #[cfg(unix)]
+        ino: u64::MAX,
+    };
+
+    /// Build a freshness stamp from already-fetched filesystem metadata (zero extra syscalls).
+    pub fn from_meta(meta: &std::fs::Metadata) -> Self {
+        let dur = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        Self {
+            mtime_secs: dur.as_secs(),
+            mtime_nanos: dur.subsec_nanos(),
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.dev()
+            },
+            #[cfg(unix)]
+            ino: {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.ino()
+            },
+        }
+    }
+
+    /// Fetch freshness stamp for a regular file (following symlinks via `fs::metadata`).
+    pub fn for_file(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_file().then(|| Self::from_meta(&meta))
+    }
+
+    /// Fetch freshness stamp for a directory (following symlinks via `fs::metadata`).
+    pub fn for_dir(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_dir().then(|| Self::from_meta(&meta))
+    }
+
+    /// Returns `true` if the stamp comes from a coarse-granularity (1s, `mtime_nanos == 0`)
+    /// filesystem within 2 seconds of `now_secs`, where same-length overwrites could share a stamp.
+    #[inline]
+    pub fn is_coarse_recent(self, now_secs: u64) -> bool {
+        self.mtime_nanos == 0 && now_secs.saturating_sub(self.mtime_secs) <= 2
+    }
+
+    /// Convert modification time to epoch milliseconds.
+    #[inline]
+    pub fn mtime_ms(self) -> u64 {
+        self.mtime_secs
+            .saturating_mul(1_000)
+            .saturating_add((self.mtime_nanos / 1_000_000) as u64)
+    }
+}
+
+/// Advance past a Rust `regex` character class starting at `bytes[open_idx] == b'['`,
+/// properly handling escapes (`\]`), leading `]` / `^]`, POSIX classes (`[:digit:]`),
+/// and nested set classes (`[[a-z]...]`, `[a-z--[e]]`). Returns the byte index immediately
+/// after the matching `]` (or `bytes.len()` if unclosed).
+pub fn skip_regex_char_class(bytes: &[u8], open_idx: usize) -> usize {
+    if bytes.get(open_idx) != Some(&b'[') {
+        return open_idx;
+    }
+    let mut j = open_idx + 1;
+    let mut depth = 1usize;
+    let mut prev_was_range_start = false;
+    let mut after_range_hyphen = false;
+    if bytes.get(j) == Some(&b'^') {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b']') {
+        // Leading `]` in `[...]` / `[^...]` is pushed directly and cannot start a range.
+        j += 1;
+    }
+    while j < bytes.len() && depth > 0 {
+        match bytes[j] {
+            b'\\' => {
+                let esc = bytes.get(j + 1).copied().unwrap_or(0);
+                let next_j = if matches!(esc, b'p' | b'P') {
+                    if bytes.get(j + 2) == Some(&b'{') {
+                        bytes[j + 3..]
+                            .iter()
+                            .position(|&c| c == b'}')
+                            .map_or(bytes.len(), |off| j + 3 + off + 1)
+                    } else {
+                        (j + 3).min(bytes.len())
+                    }
+                } else if matches!(esc, b'N' | b'o') && bytes.get(j + 2) == Some(&b'{') {
+                    bytes[j + 3..]
+                        .iter()
+                        .position(|&c| c == b'}')
+                        .map_or(bytes.len(), |off| j + 3 + off + 1)
+                } else if matches!(esc, b'x' | b'u' | b'U') {
+                    if bytes.get(j + 2) == Some(&b'{') {
+                        bytes[j + 3..]
+                            .iter()
+                            .position(|&c| c == b'}')
+                            .map_or(bytes.len(), |off| j + 3 + off + 1)
+                    } else {
+                        let digits = match esc {
+                            b'x' => 2,
+                            b'u' => 4,
+                            _ => 8,
+                        };
+                        (j + 2 + digits).min(bytes.len())
+                    }
+                } else {
+                    (j + 2).min(bytes.len())
+                };
+                let is_class_escape =
+                    matches!(esc, b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'p' | b'P');
+                prev_was_range_start = !after_range_hyphen && !is_class_escape;
+                after_range_hyphen = false;
+                j = next_j;
+            }
+            b'-' if !after_range_hyphen => {
+                if bytes.get(j + 1) == Some(&b'-') {
+                    // `--` set difference operator inside class.
+                    j += 2;
+                    prev_was_range_start = false;
+                    after_range_hyphen = false;
+                } else if prev_was_range_start && bytes.get(j + 1) != Some(&b']') {
+                    // Range hyphen `a-b` where next item (including `[` as in `[A-[]`) is endpoint.
+                    after_range_hyphen = true;
+                    prev_was_range_start = false;
+                    j += 1;
+                } else {
+                    // Literal `-` (leading or after a completed range).
+                    prev_was_range_start = true;
+                    after_range_hyphen = false;
+                    j += 1;
+                }
+            }
+            b'&' if !after_range_hyphen && bytes.get(j + 1) == Some(&b'&') => {
+                j += 2;
+                prev_was_range_start = false;
+            }
+            b'~' if !after_range_hyphen && bytes.get(j + 1) == Some(&b'~') => {
+                j += 2;
+                prev_was_range_start = false;
+            }
+            b'[' => {
+                if after_range_hyphen {
+                    // Unescaped `[` as character-range endpoint (e.g. `[A-[]`), NOT a nested class.
+                    after_range_hyphen = false;
+                    prev_was_range_start = false;
+                    j += 1;
+                } else {
+                    // Both valid POSIX classes (`[:digit:]`, `[:^alpha:]`) and non-POSIX nested
+                    // set classes (`[[a-z]...]`, `[[:a]]`, `[a-z--[e]]`) balance `[` / `]` via `depth`.
+                    depth += 1;
+                    j += 1;
+                    prev_was_range_start = false;
+                    if bytes.get(j) == Some(&b'^') {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b']') {
+                        j += 1;
+                    }
+                }
+            }
+            b']' => {
+                depth -= 1;
+                j += 1;
+                prev_was_range_start = false;
+                after_range_hyphen = false;
+            }
+            _ => {
+                // Consume a complete UTF-8 scalar as one atom so continuation bytes of a
+                // multi-byte range endpoint (e.g. `[a-é-[b]]`) never re-arm `prev_was_range_start`.
+                j += 1;
+                while j < bytes.len() && (bytes[j] & 0b1100_0000) == 0b1000_0000 {
+                    j += 1;
+                }
+                prev_was_range_start = !after_range_hyphen;
+                after_range_hyphen = false;
+            }
+        }
+    }
+    j
+}
+
+/// Returns `true` if `pattern` contains an inline regex flag group `(?...)` setting `flag`
+/// (or negating it when `want_negated` is true), ignoring escapes and (possibly nested) `[...]`.
+pub fn regex_has_inline_flag(pattern: &str, flag: u8, want_negated: bool) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'[' => {
+                i = skip_regex_char_class(bytes, i);
+                continue;
+            }
+            b'(' if bytes.get(i + 1) == Some(&b'?') => {
+                let mut j = i + 2;
+                let mut negated = false;
+                let mut valid_flags = true;
+                let mut saw_flag = false;
+                while j < bytes.len() && !matches!(bytes[j], b':' | b')') {
+                    match bytes[j] {
+                        b'-' => negated = true,
+                        b'i' | b'm' | b's' | b'U' | b'u' | b'x' | b'R' => {
+                            if bytes[j] == flag && negated == want_negated {
+                                saw_flag = true;
+                            }
+                        }
+                        _ => {
+                            valid_flags = false;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if valid_flags && saw_flag && matches!(bytes.get(j), Some(b':' | b')')) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` if `pattern` uses `\A`, `\z`, or inline `(?-m)` / `(?i-m)` that disable
+/// multiline mode, requiring line-by-line scanning instead of whole-buffer multiline regex matching.
+pub fn regex_disables_multiline(pattern: &str) -> bool {
+    pattern.contains("\\A") || pattern.contains("\\z") || regex_has_inline_flag(pattern, b'm', true)
 }
 
 /// Overwrites every byte in `bytes` with zero using volatile writes and a

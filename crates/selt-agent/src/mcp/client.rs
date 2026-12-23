@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -95,7 +96,8 @@ impl McpStdioConn {
                         break;
                     }
                     Ok(_) => {
-                        if lines_tx.send(Some(line.clone())).is_err() {
+                        let owned = std::mem::take(&mut line);
+                        if lines_tx.send(Some(owned)).is_err() {
                             break;
                         }
                     }
@@ -184,12 +186,21 @@ impl Drop for McpStdioConn {
 
 struct McpHttpConn {
     url: String,
+    host: String,
+    port: u16,
+    /// Persistent connection-pooled HTTP agent preserving TCP + TLS 1.3 keep-alive sessions
+    /// across MCP JSON-RPC calls (avoids per-RPC TLS root cert reloads and handshakes).
+    agent: Agent,
     extra_headers: BTreeMap<String, String>,
     allow_loopback: bool,
     auth_path: Option<PathBuf>,
-    session_id: String,
-    protocol_version: String,
-    next_id: u64,
+    session_id: RwLock<String>,
+    protocol_version: RwLock<String>,
+    /// Single-flight guard serializing OAuth 2.1 refresh-token rotation across concurrent
+    /// read-only RPCs (`call_batch`) so parallel calls never replay a consumed refresh token
+    /// and trigger RFC 9700 token-family revocation.
+    refresh_lock: Mutex<()>,
+    next_id: AtomicU64,
 }
 
 fn parse_sse_rpc(text: &str, id: u64) -> Result<Value, String> {
@@ -235,14 +246,25 @@ impl McpHttpConn {
         if resolved_host_error(host, port, allow_loopback).is_some() {
             return Err("MCP_HOST_UNAVAILABLE".to_string());
         }
+        let agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_connect(Some(Duration::from_millis(MCP_HANDSHAKE_MS)))
+            .timeout_recv_body(Some(Duration::from_millis(MCP_CALL_MS)))
+            .build()
+            .new_agent();
         Ok(Self {
             url: url.to_string(),
+            host: host.to_string(),
+            port,
+            agent,
             extra_headers: parse_header_map(Some(&json!(cfg.headers))),
             allow_loopback,
             auth_path: auth_path.map(Path::to_path_buf),
-            session_id: String::new(),
-            protocol_version: String::new(),
-            next_id: 1,
+            session_id: RwLock::new(String::new()),
+            protocol_version: RwLock::new(String::new()),
+            refresh_lock: Mutex::new(()),
+            next_id: AtomicU64::new(1),
         })
     }
 
@@ -253,21 +275,17 @@ impl McpHttpConn {
     }
 
     fn send_once(
-        &mut self,
+        &self,
         body_bytes: &[u8],
         oauth_token: Option<&str>,
         timeout_ms: u64,
     ) -> Result<(u16, String, Vec<u8>), String> {
-        let agent: Agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_millis(timeout_ms)))
-            .timeout_recv_body(Some(Duration::from_millis(timeout_ms)))
-            .build()
-            .new_agent();
-
-        let mut req = agent
+        let mut req = self
+            .agent
             .post(&self.url)
+            .config()
+            .timeout_global(Some(Duration::from_millis(timeout_ms)))
+            .build()
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream");
         for (k, v) in &self.extra_headers {
@@ -278,25 +296,38 @@ impl McpHttpConn {
         {
             req = req.header("authorization", &format!("Bearer {tok}"));
         }
-        if !self.protocol_version.is_empty() {
-            req = req.header("mcp-protocol-version", &self.protocol_version);
+        if let Ok(pv) = self.protocol_version.read()
+            && !pv.is_empty()
+        {
+            req = req.header("mcp-protocol-version", pv.as_str());
         }
-        if !self.session_id.is_empty() {
-            req = req.header("mcp-session-id", &self.session_id);
+        if let Ok(sid) = self.session_id.read()
+            && !sid.is_empty()
+        {
+            req = req.header("mcp-session-id", sid.as_str());
         }
 
         let resp = req
             .send(body_bytes)
             .map_err(|e| format!("MCP_CONNECT_FAILED:{e}"))?;
         let status = resp.status().as_u16();
-        if let Some(sid) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
+        if (200..300).contains(&status)
+            && let Some(sid) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
             && !sid.is_empty()
             && sid.len() <= 1024
         {
-            self.session_id = sid.to_string();
+            let unchanged = self
+                .session_id
+                .read()
+                .ok()
+                .is_some_and(|g| g.as_str() == sid);
+            if !unchanged && let Ok(mut guard) = self.session_id.write() {
+                guard.clear();
+                guard.push_str(sid);
+            }
         }
         let ctype = resp
             .headers()
@@ -320,22 +351,25 @@ impl McpHttpConn {
     }
 
     fn post_rpc(
-        &mut self,
+        &self,
         payload: &Value,
         timeout_ms: u64,
         expected_id: Option<u64>,
     ) -> Result<(u16, Value), String> {
-        if let Ok(parsed) = Url::parse(&self.url)
-            && let (Some(h), Some(p)) = (parsed.host_str(), parsed.port_or_known_default())
-            && resolved_host_error(h, p, self.allow_loopback).is_some()
-        {
+        if resolved_host_error(&self.host, self.port, self.allow_loopback).is_some() {
             return Err("MCP_HOST_UNAVAILABLE".to_string());
         }
         let body_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-        let oauth_tok = (!self.has_explicit_auth_header())
-            .then_some(self.auth_path.as_deref())
-            .flatten()
-            .and_then(|p| mcp_oauth_token_for_request(p, &self.url, self.allow_loopback, false));
+        let oauth_tok = if !self.has_explicit_auth_header()
+            && let Some(auth_path) = self.auth_path.as_deref()
+        {
+            // Serialize OAuth lookup/expiry-refresh so concurrent read calls don't race
+            // a single-use OAuth 2.1 refresh token.
+            let _refresh_guard = self.refresh_lock.lock().ok();
+            mcp_oauth_token_for_request(auth_path, &self.url, self.allow_loopback, false)
+        } else {
+            None
+        };
 
         let (mut status, mut ctype, mut buf) =
             self.send_once(&body_bytes, oauth_tok.as_deref(), timeout_ms)?;
@@ -343,11 +377,24 @@ impl McpHttpConn {
         if status == 401
             && oauth_tok.is_some()
             && let Some(ref auth_path) = self.auth_path
-            && let Some(refreshed) =
-                mcp_oauth_token_for_request(auth_path, &self.url, self.allow_loopback, true)
-            && Some(&refreshed) != oauth_tok.as_ref()
         {
-            (status, ctype, buf) = self.send_once(&body_bytes, Some(&refreshed), timeout_ms)?;
+            let refreshed = {
+                let _refresh_guard = self.refresh_lock.lock().ok();
+                // First check whether a sibling thread already rotated and persisted a newer token.
+                let latest =
+                    mcp_oauth_token_for_request(auth_path, &self.url, self.allow_loopback, false);
+                if latest.is_some() && latest != oauth_tok {
+                    latest
+                } else {
+                    mcp_oauth_token_for_request(auth_path, &self.url, self.allow_loopback, true)
+                }
+            };
+            if let Some(refreshed_tok) = refreshed
+                && Some(&refreshed_tok) != oauth_tok.as_ref()
+            {
+                (status, ctype, buf) =
+                    self.send_once(&body_bytes, Some(&refreshed_tok), timeout_ms)?;
+            }
         }
 
         if status == 401 || status == 403 {
@@ -375,9 +422,8 @@ impl McpHttpConn {
         Ok((status, msg.get("result").cloned().unwrap_or(Value::Null)))
     }
 
-    fn request(&mut self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
+    fn request(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -391,12 +437,15 @@ impl McpHttpConn {
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty() && v.len() <= 64)
                 .unwrap_or(MCP_PROTOCOL);
-            self.protocol_version = negotiated.to_string();
+            if let Ok(mut guard) = self.protocol_version.write() {
+                guard.clear();
+                guard.push_str(negotiated);
+            }
         }
         Ok(result)
     }
 
-    fn notify(&mut self, method: &str, params: Value) {
+    fn notify(&self, method: &str, params: Value) {
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -407,24 +456,80 @@ impl McpHttpConn {
 }
 
 enum McpConn {
-    Stdio(McpStdioConn),
-    Http(McpHttpConn),
+    Stdio(Mutex<McpStdioConn>),
+    Http(Arc<McpHttpConn>),
 }
 
 impl McpConn {
-    fn request(&mut self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
+    fn request(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
         match self {
-            Self::Stdio(s) => s.request(method, params, timeout_ms),
+            Self::Stdio(s) => s
+                .lock()
+                .map_err(|_| "MCP_CONNECT_FAILED".to_string())?
+                .request(method, params, timeout_ms),
             Self::Http(h) => h.request(method, params, timeout_ms),
         }
     }
 
-    fn notify(&mut self, method: &str, params: Value) {
+    fn notify(&self, method: &str, params: Value) {
         match self {
-            Self::Stdio(s) => s.notify(method, params),
+            Self::Stdio(s) => {
+                if let Ok(mut guard) = s.lock() {
+                    guard.notify(method, params);
+                }
+            }
             Self::Http(h) => h.notify(method, params),
         }
     }
+}
+
+type ServerConnectOutcome<'a> = (
+    &'a McpServerConfig,
+    Result<(McpConn, Vec<McpClientTool>), String>,
+);
+
+fn connect_one_server(
+    cfg: &McpServerConfig,
+    project_root: &Path,
+    allow_loopback: bool,
+    auth_path: Option<&Path>,
+) -> Result<(McpConn, Vec<McpClientTool>), String> {
+    let conn = if cfg.url.is_some() {
+        McpHttpConn::new(cfg, allow_loopback, auth_path).map(|h| McpConn::Http(Arc::new(h)))?
+    } else {
+        McpStdioConn::spawn(cfg, project_root).map(|s| McpConn::Stdio(Mutex::new(s)))?
+    };
+
+    let init_params = json!({
+        "protocolVersion": MCP_PROTOCOL,
+        "capabilities": {},
+        "clientInfo": { "name": "selt", "version": env!("CARGO_PKG_VERSION") }
+    });
+    conn.request("initialize", init_params, MCP_HANDSHAKE_MS)?;
+    conn.notify("notifications/initialized", json!({}));
+
+    let mut raw_tools: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..16 {
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let list_res = conn.request("tools/list", params, MCP_HANDSHAKE_MS)?;
+        if let Some(arr) = list_res.get("tools").and_then(Value::as_array) {
+            raw_tools.extend(arr.iter().cloned());
+        }
+        cursor = list_res
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if cursor.is_none() || raw_tools.len() >= MAX_MCP_TOOLS {
+            break;
+        }
+    }
+    let discovered = normalize_mcp_discovery(&cfg.name, &raw_tools);
+    Ok((conn, discovered))
 }
 
 #[derive(Default)]
@@ -456,17 +561,68 @@ impl McpSession {
         allow_loopback: bool,
         auth_path: Option<&Path>,
     ) {
+        // Deduplicate & filter already-connected servers while preserving config order.
+        let mut pending: Vec<&McpServerConfig> = Vec::new();
+        let mut seen_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for cfg in configs {
-            if self.conns.contains_key(&cfg.name) {
-                continue;
+            if !self.conns.contains_key(&cfg.name) && seen_names.insert(cfg.name.as_str()) {
+                pending.push(cfg);
             }
-            let conn_res = if cfg.url.is_some() {
-                McpHttpConn::new(cfg, allow_loopback, auth_path).map(McpConn::Http)
-            } else {
-                McpStdioConn::spawn(cfg, project_root).map(McpConn::Stdio)
-            };
-            let mut conn = match conn_res {
-                Ok(c) => c,
+        }
+        if pending.is_empty() {
+            return;
+        }
+
+        // Connect multiple MCP servers concurrently so total handshake latency is max(t_i)
+        // instead of sum(t_i).
+        let results: Vec<ServerConnectOutcome<'_>> = if pending.len() == 1 {
+            let cfg = pending[0];
+            vec![(
+                cfg,
+                connect_one_server(cfg, project_root, allow_loopback, auth_path),
+            )]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = pending
+                    .into_iter()
+                    .map(|cfg| {
+                        (
+                            cfg,
+                            scope.spawn(move || {
+                                connect_one_server(cfg, project_root, allow_loopback, auth_path)
+                            }),
+                        )
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(cfg, h)| {
+                        let res = h
+                            .join()
+                            .unwrap_or_else(|_| Err("MCP_CONNECT_PANICKED".to_string()));
+                        (cfg, res)
+                    })
+                    .collect()
+            })
+        };
+
+        for (cfg, res) in results {
+            match res {
+                Ok((conn, discovered_all)) => {
+                    let remaining = MAX_MCP_TOOLS.saturating_sub(self.tools.len());
+                    let discovered: Vec<McpClientTool> =
+                        discovered_all.into_iter().take(remaining).collect();
+                    let count = discovered.len();
+                    self.tools.extend(discovered);
+                    self.conns.insert(cfg.name.clone(), conn);
+                    self.servers.retain(|s| s.name != cfg.name);
+                    self.servers.push(McpServerReport {
+                        name: cfg.name.clone(),
+                        tools: count,
+                        state: McpServerState::Connected,
+                        error_code: None,
+                    });
+                }
                 Err(code) => {
                     let needs_auth = code == "HTTP_401" || code == "HTTP_403";
                     self.servers.retain(|s| s.name != cfg.name);
@@ -481,108 +637,20 @@ impl McpSession {
                         error_code: Some(code.clone()),
                     });
                     self.notes.push(format!("{}: {code}", cfg.name));
-                    continue;
-                }
-            };
-
-            let init_params = json!({
-                "protocolVersion": MCP_PROTOCOL,
-                "capabilities": {},
-                "clientInfo": { "name": "selt", "version": env!("CARGO_PKG_VERSION") }
-            });
-            if let Err(err) = conn.request("initialize", init_params, MCP_HANDSHAKE_MS) {
-                let needs_auth = err == "HTTP_401" || err == "HTTP_403";
-                self.servers.retain(|s| s.name != cfg.name);
-                self.servers.push(McpServerReport {
-                    name: cfg.name.clone(),
-                    tools: 0,
-                    state: if needs_auth {
-                        McpServerState::NeedsAuthentication
-                    } else {
-                        McpServerState::Failed
-                    },
-                    error_code: Some(err.clone()),
-                });
-                self.notes.push(format!("{}: {err}", cfg.name));
-                continue;
-            }
-            conn.notify("notifications/initialized", json!({}));
-
-            let mut raw_tools: Vec<Value> = Vec::new();
-            let mut cursor: Option<String> = None;
-            let mut list_err: Option<String> = None;
-            for _ in 0..16 {
-                let params = match &cursor {
-                    Some(c) => json!({ "cursor": c }),
-                    None => json!({}),
-                };
-                match conn.request("tools/list", params, MCP_HANDSHAKE_MS) {
-                    Ok(list_res) => {
-                        if let Some(arr) = list_res.get("tools").and_then(Value::as_array) {
-                            raw_tools.extend(arr.iter().cloned());
-                        }
-                        cursor = list_res
-                            .get("nextCursor")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        if cursor.is_none() || raw_tools.len() >= MAX_MCP_TOOLS {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        list_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            match list_err {
-                None => {
-                    let remaining = MAX_MCP_TOOLS.saturating_sub(self.tools.len());
-                    let discovered: Vec<McpClientTool> =
-                        normalize_mcp_discovery(&cfg.name, &raw_tools)
-                            .into_iter()
-                            .take(remaining)
-                            .collect();
-                    let count = discovered.len();
-                    self.tools.extend(discovered);
-                    self.conns.insert(cfg.name.clone(), conn);
-                    self.servers.retain(|s| s.name != cfg.name);
-                    self.servers.push(McpServerReport {
-                        name: cfg.name.clone(),
-                        tools: count,
-                        state: McpServerState::Connected,
-                        error_code: None,
-                    });
-                }
-                Some(err) => {
-                    self.servers.retain(|s| s.name != cfg.name);
-                    self.servers.push(McpServerReport {
-                        name: cfg.name.clone(),
-                        tools: 0,
-                        state: McpServerState::Failed,
-                        error_code: Some(err.clone()),
-                    });
-                    self.notes.push(format!("{}: {err}", cfg.name));
                 }
             }
         }
     }
 
-    pub fn call(&mut self, qualified_name: &str, args: &Value) -> McpCallResult {
-        let Some(tool) = self
-            .tools
-            .iter()
-            .find(|t| t.name == qualified_name)
-            .cloned()
-        else {
+    pub fn call(&self, qualified_name: &str, args: &Value) -> McpCallResult {
+        let Some(tool) = self.tools.iter().find(|t| t.name == qualified_name) else {
             return McpCallResult {
                 content: format!("error: unknown MCP tool '{qualified_name}'"),
                 is_error: true,
                 truncated: false,
             };
         };
-        let Some(conn) = self.conns.get_mut(&tool.server) else {
+        let Some(conn) = self.conns.get(&tool.server) else {
             return McpCallResult {
                 content: format!("error: MCP server '{}' is not connected", tool.server),
                 is_error: true,
@@ -590,7 +658,7 @@ impl McpSession {
             };
         };
         let params = json!({
-            "name": tool.original,
+            "name": tool.original.as_str(),
             "arguments": if args.is_object() { args.clone() } else { json!({}) },
         });
         match conn.request("tools/call", params, MCP_CALL_MS) {
@@ -601,6 +669,39 @@ impl McpSession {
                 truncated: false,
             },
         }
+    }
+
+    /// Execute a wave of 2+ read-only MCP calls concurrently (HTTP servers run in parallel over
+    /// keep-alive connections; distinct stdio servers run in parallel while calls to the same
+    /// stdio server serialize safely on its per-server mutex).
+    pub fn call_batch(&self, calls: &[(usize, String, Value)]) -> Vec<(usize, McpCallResult)> {
+        if calls.len() <= 1 {
+            return calls
+                .iter()
+                .map(|(idx, name, args)| (*idx, self.call(name, args)))
+                .collect();
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = calls
+                .iter()
+                .map(|(idx, name, args)| {
+                    let idx = *idx;
+                    let name = name.as_str();
+                    (idx, scope.spawn(move || self.call(name, args)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(idx, h)| {
+                    let res = h.join().unwrap_or_else(|_| McpCallResult {
+                        content: "error: MCP worker panicked".to_string(),
+                        is_error: true,
+                        truncated: false,
+                    });
+                    (idx, res)
+                })
+                .collect()
+        })
     }
 
     pub fn shutdown(&mut self) {

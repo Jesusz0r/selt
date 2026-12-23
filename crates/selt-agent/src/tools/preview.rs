@@ -732,13 +732,19 @@ pub fn send_cli_request_with_cancel(
         UnixStream::connect(&target.socket_path).map_err(|e| format!("CLI connect failed: {e}"))?;
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let body = serde_json::to_string(&json!({
-        "token": target.token,
-        "command": command,
-    }))
+    #[derive(serde::Serialize)]
+    struct CliWireRequest<'a> {
+        token: &'a str,
+        command: &'a Value,
+    }
+    let mut wire = serde_json::to_vec(&CliWireRequest {
+        token: &target.token,
+        command,
+    })
     .map_err(|e| e.to_string())?;
+    wire.push(b'\n');
     stream
-        .write_all(format!("{body}\n").as_bytes())
+        .write_all(&wire)
         .map_err(|e| format!("CLI write failed: {e}"))?;
     stream
         .flush()
@@ -1034,7 +1040,11 @@ impl Drop for TempFileGuard {
 
 fn read_bounded_screenshot(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
+    let cap_hint = file
+        .metadata()
+        .map(|m| m.len().min((MAX_SCREENSHOT_BYTES + 1) as u64) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap_hint);
     file.take((MAX_SCREENSHOT_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     Ok(bytes)

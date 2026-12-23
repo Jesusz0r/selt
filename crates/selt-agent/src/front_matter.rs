@@ -113,23 +113,10 @@ pub(crate) fn read_bounded_instruction(
             InstructionLoad::Loaded,
         ));
     }
-    let mut cut = read_limit;
-    while cut > 0 && !bytes.is_char_boundary_lossy(cut) {
-        cut -= 1;
-    }
+    let cut = selt_shared::utf8_truncation_boundary(&bytes, read_limit);
     let mut text = String::from_utf8_lossy(&bytes[..cut]).into_owned();
     text.push_str("\n[truncated — overflow-recoverable with read_file]");
     Some((text, InstructionLoad::Truncated))
-}
-
-trait ByteSliceBoundaryExt {
-    fn is_char_boundary_lossy(&self, idx: usize) -> bool;
-}
-
-impl ByteSliceBoundaryExt for [u8] {
-    fn is_char_boundary_lossy(&self, idx: usize) -> bool {
-        idx == 0 || idx >= self.len() || (self[idx] & 0b1100_0000) != 0b1000_0000
-    }
 }
 
 /// Deterministic UTC date formatted as `YYYY-MM-DD`.
@@ -399,26 +386,35 @@ pub fn discover_nested_agents_files(project_root: &Path, target: &Path) -> Vec<P
     let Ok(canon_target) = fs::canonicalize(target) else {
         return Vec::new();
     };
-    if !is_under_root(&canon_target, &canon_root) {
+    discover_nested_agents_files_canonical(&canon_root, &canon_target)
+}
+
+/// Fast canonical variant of `discover_nested_agents_files` when both `canon_root` and
+/// `canon_target` are already canonicalized by the caller.
+pub(crate) fn discover_nested_agents_files_canonical(
+    canon_root: &Path,
+    canon_target: &Path,
+) -> Vec<PathBuf> {
+    if !is_under_root(canon_target, canon_root) {
         return Vec::new();
     }
     let target_dir = if canon_target.is_dir() {
-        canon_target.as_path()
+        canon_target
     } else {
         let Some(parent) = canon_target.parent() else {
             return Vec::new();
         };
         parent
     };
-    let Ok(rel_dir) = target_dir.strip_prefix(&canon_root) else {
+    let Ok(rel_dir) = target_dir.strip_prefix(canon_root) else {
         return Vec::new();
     };
     if rel_dir.as_os_str().is_empty() {
         return Vec::new();
     }
 
-    let root_agents_canon = fs::canonicalize(canon_root.join("AGENTS.md")).ok();
-    let mut cur = canon_root.clone();
+    let mut root_agents_canon: Option<Option<PathBuf>> = None;
+    let mut cur = canon_root.to_path_buf();
     let mut seen = BTreeSet::new();
     let mut found = Vec::new();
 
@@ -428,25 +424,32 @@ pub fn discover_nested_agents_files(project_root: &Path, target: &Path) -> Vec<P
         };
         cur.push(seg);
         let candidate = cur.join("AGENTS.md");
+        // Cheap `lstat` filter skips `canonicalize` on the 99% miss path, while canonicalizing
+        // hits preserves case-insensitive APFS self-echo suppression and root-symlink dedup.
+        if fs::symlink_metadata(&candidate).is_err() {
+            continue;
+        }
         let Ok(canon_agents) = fs::canonicalize(&candidate) else {
             continue;
         };
-        if !is_under_root(&canon_agents, &canon_root) {
+        if !is_under_root(&canon_agents, canon_root) {
             continue;
         }
-        if crate::permissions::is_blocked_selt_internal_path(&canon_agents) {
-            continue;
-        }
-        if root_agents_canon.as_ref() == Some(&canon_agents) {
-            continue;
-        }
-        if canon_agents == canon_target {
+        let root_agents = root_agents_canon
+            .get_or_insert_with(|| fs::canonicalize(canon_root.join("AGENTS.md")).ok());
+        if root_agents.as_ref() == Some(&canon_agents) {
             continue;
         }
         let Ok(meta) = fs::metadata(&canon_agents) else {
             continue;
         };
         if !meta.is_file() {
+            continue;
+        }
+        if crate::permissions::is_blocked_selt_internal_path(&canon_agents) {
+            continue;
+        }
+        if canon_agents == canon_target {
             continue;
         }
         if seen.insert(canon_agents.clone()) {

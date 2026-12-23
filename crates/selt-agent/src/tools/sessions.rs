@@ -1,12 +1,13 @@
 //! `sessions` tool allowing the agent to list, search, read, or message
 //! Selt sessions belonging to the current project.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use selt_shared::project_claims::{MAX_CLAIM_REASON_CHARS, normalize_claim_path};
@@ -18,7 +19,9 @@ use selt_shared::subagent_wire::is_valid_terminal_id;
 use serde_json::{Value, json};
 
 use crate::session::{MessageRole, ReplayContent, ReplayMessage, SessionBundle};
+use crate::skills::FileStamp;
 use crate::tool_dispatch::{SchemaType, ToolSchema};
+use crate::tools::fs_index::search_worker_threads;
 use crate::tools::preview::{CliDiscoveryTarget, discover_cli_target, send_cli_request};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
 
@@ -472,6 +475,7 @@ struct DiscoveredSession {
     session_id: String,
     bundle_dir: PathBuf,
     segments: Vec<PathBuf>,
+    segment_stamps: Vec<(PathBuf, FileStamp)>,
     mtime_ms: u64,
     is_bundle_dir: bool,
 }
@@ -487,29 +491,8 @@ fn is_valid_session_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
-fn mtime_ms_of(path: &Path) -> u64 {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn is_non_symlink_under(path: &Path, canon_root: &Path) -> bool {
-    if fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return false;
-    }
-    fs::canonicalize(path)
-        .map(|c| c.starts_with(canon_root))
-        .unwrap_or(false)
-}
-
 fn read_jsonl_lines_lossy(file: File, max_lines: usize, mut on_line: impl FnMut(&str) -> bool) {
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut buf = Vec::new();
     let mut count = 0usize;
     while count < max_lines {
@@ -544,6 +527,99 @@ fn tool_result_text(block: &Value) -> String {
     }
 }
 
+/// Inspect one direct child of canonical `canon_root` (either bundle dir or flat `.jsonl`)
+/// using single `lstat` calls and zero redundant `fs::canonicalize` on non-symlinks.
+fn inspect_session_entry(
+    canon_root: &Path,
+    path: PathBuf,
+    name: &str,
+) -> Option<DiscoveredSession> {
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !path.starts_with(canon_root) {
+        return None;
+    }
+    if meta.is_dir() {
+        if !is_valid_session_id(name) {
+            return None;
+        }
+        let current_dir = path.join("current");
+        let scan_dir = match fs::symlink_metadata(&current_dir) {
+            Ok(cm) => {
+                if cm.file_type().is_symlink() || !cm.is_dir() {
+                    return None;
+                }
+                current_dir
+            }
+            Err(_) => path.clone(),
+        };
+        let segs_rd = fs::read_dir(&scan_dir).ok()?;
+        let mut stamped: Vec<(PathBuf, FileStamp)> = Vec::new();
+        for item in segs_rd.flatten() {
+            let p = item.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(sm) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if sm.file_type().is_symlink() || !sm.is_file() {
+                continue;
+            }
+            stamped.push((p, FileStamp::from_meta(&sm)));
+        }
+        if stamped.is_empty() {
+            return None;
+        }
+        stamped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let newest = stamped
+            .iter()
+            .map(|(_, st)| st.mtime_ms())
+            .max()
+            .unwrap_or(0);
+        let segments = stamped.iter().map(|(p, _)| p.clone()).collect();
+        Some(DiscoveredSession {
+            session_id: name.to_string(),
+            bundle_dir: path,
+            segments,
+            segment_stamps: stamped,
+            mtime_ms: newest,
+            is_bundle_dir: true,
+        })
+    } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        let sid = name.strip_suffix(".jsonl").unwrap_or(name);
+        if !is_valid_session_id(sid) {
+            return None;
+        }
+        let st = FileStamp::from_meta(&meta);
+        let mtime = st.mtime_ms();
+        Some(DiscoveredSession {
+            session_id: sid.to_string(),
+            bundle_dir: path.clone(),
+            segments: vec![path.clone()],
+            segment_stamps: vec![(path, st)],
+            mtime_ms: mtime,
+            is_bundle_dir: false,
+        })
+    } else {
+        None
+    }
+}
+
+/// Direct $O(1)$ lookup for a single session by `sid` without scanning the whole sessions directory.
+fn discover_single_session(root: &Path, sid: &str) -> Option<DiscoveredSession> {
+    if !is_valid_session_id(sid) || !root.is_dir() {
+        return None;
+    }
+    let canon_root = fs::canonicalize(root).ok()?;
+    let bundle_path = canon_root.join(sid);
+    if let Some(found) = inspect_session_entry(&canon_root, bundle_path, sid) {
+        return Some(found);
+    }
+    let flat_name = format!("{sid}.jsonl");
+    let flat_path = canon_root.join(&flat_name);
+    inspect_session_entry(&canon_root, flat_path, &flat_name)
+}
+
 fn discover_project_sessions(root: &Path) -> Vec<DiscoveredSession> {
     if !root.is_dir() {
         return Vec::new();
@@ -551,69 +627,18 @@ fn discover_project_sessions(root: &Path) -> Vec<DiscoveredSession> {
     let Ok(canon_root) = fs::canonicalize(root) else {
         return Vec::new();
     };
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(entries) = fs::read_dir(&canon_root) else {
         return Vec::new();
     };
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !is_non_symlink_under(&path, &canon_root) {
-            continue;
-        }
         let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() {
-            if !is_valid_session_id(&name) {
-                continue;
-            }
-            let current_dir = path.join("current");
-            let scan_dir = if current_dir.exists() {
-                if !is_non_symlink_under(&current_dir, &canon_root) || !current_dir.is_dir() {
-                    continue;
-                }
-                current_dir
-            } else {
-                path.clone()
-            };
-            let Ok(segs_rd) = fs::read_dir(&scan_dir) else {
-                continue;
-            };
-            let mut segments: Vec<PathBuf> = segs_rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    is_non_symlink_under(p, &canon_root)
-                        && p.is_file()
-                        && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                })
-                .collect();
-            if segments.is_empty() {
-                continue;
-            }
-            segments.sort();
-            let newest = segments.iter().map(|p| mtime_ms_of(p)).max().unwrap_or(0);
-            found.push(DiscoveredSession {
-                session_id: name,
-                bundle_dir: path,
-                segments,
-                mtime_ms: newest,
-                is_bundle_dir: true,
-            });
-        } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-            let sid = name.strip_suffix(".jsonl").unwrap_or(&name).to_string();
-            if !is_valid_session_id(&sid) {
-                continue;
-            }
-            let mtime = mtime_ms_of(&path);
-            found.push(DiscoveredSession {
-                session_id: sid,
-                bundle_dir: path.clone(),
-                segments: vec![path],
-                mtime_ms: mtime,
-                is_bundle_dir: false,
-            });
+        if let Some(sess) = inspect_session_entry(&canon_root, path, &name) {
+            found.push(sess);
         }
     }
-    found.sort_by(|a, b| {
+    found.sort_unstable_by(|a, b| {
         b.mtime_ms
             .cmp(&a.mtime_ms)
             .then_with(|| a.session_id.cmp(&b.session_id))
@@ -639,11 +664,10 @@ pub(crate) fn bound_utf8(raw: &str, max_bytes: usize) -> String {
     if raw.len() <= max_bytes {
         return raw.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[truncated session output]", &raw[..end])
+    format!(
+        "{}\n[truncated session output]",
+        selt_shared::truncate_utf8(raw, max_bytes)
+    )
 }
 
 fn extract_record_text(record: &Value) -> Option<(String, String, u64)> {
@@ -715,20 +739,77 @@ fn extract_record_text(record: &Value) -> Option<(String, String, u64)> {
     }
 }
 
+#[derive(Clone)]
+struct CachedSessionSummary {
+    segment_stamps: Vec<(PathBuf, FileStamp)>,
+    model: Option<String>,
+    effort: Option<String>,
+    msg_count: usize,
+    first_user: String,
+}
+
+const MAX_CACHED_SESSION_SUMMARIES: usize = 512;
+
+fn session_summary_cache() -> &'static RwLock<HashMap<PathBuf, CachedSessionSummary>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedSessionSummary>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Zero-allocation predicate checking whether `val` would produce non-empty text from
+/// `extract_record_text` (used once `first_user` has already been captured during `list`).
+/// Mirrors `extract_record_text` for both wrapped `{"message": ...}` and flat legacy records.
+fn has_non_empty_record_text(val: &Value) -> bool {
+    let msg = val.get("message").unwrap_or(val);
+    let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+    if role.is_empty() {
+        return false;
+    }
+    match msg.get("content") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+            let ty = b.get("type").and_then(Value::as_str).unwrap_or("");
+            match ty {
+                "text" => b.get("text").and_then(Value::as_str).is_some_and(|t| {
+                    !t.trim().is_empty() && !t.trim_start().starts_with("[meter] ")
+                }),
+                "tool_use" => true,
+                "tool_result" => !tool_result_text(b).trim().is_empty(),
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
+}
+
 fn summarize_session_meta(
     s: &DiscoveredSession,
 ) -> (Option<String>, Option<String>, usize, String) {
+    let now_secs = selt_shared::now_secs();
+    let any_coarse_recent = s
+        .segment_stamps
+        .iter()
+        .any(|(_, st)| st.is_coarse_recent(now_secs));
+    if !any_coarse_recent
+        && let Ok(guard) = session_summary_cache().read()
+        && let Some(hit) = guard.get(&s.bundle_dir)
+        && hit.segment_stamps == s.segment_stamps
+    {
+        return (
+            hit.model.clone(),
+            hit.effort.clone(),
+            hit.msg_count,
+            hit.first_user.clone(),
+        );
+    }
+
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
     let mut msg_count = 0usize;
     let mut first_user = String::new();
     let mut lines_read = 0usize;
 
-    for seg in &s.segments {
-        if fs::metadata(seg)
-            .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
-            .unwrap_or(true)
-        {
+    for (seg, stamp) in &s.segment_stamps {
+        if stamp.len > MAX_SEARCH_FILE_BYTES {
             continue;
         }
         let Ok(file) = File::open(seg) else {
@@ -738,6 +819,12 @@ fn summarize_session_meta(
             lines_read += 1;
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                return true;
+            }
+            let tb = trimmed.as_bytes();
+            let maybe_msg = memchr::memmem::find(tb, b"\"message\"").is_some();
+            let maybe_set = !maybe_msg && memchr::memmem::find(tb, b"\"settings\"").is_some();
+            if !maybe_msg && !maybe_set {
                 return true;
             }
             let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
@@ -751,40 +838,62 @@ fn summarize_session_meta(
                 if let Some(e) = val.get("effort").and_then(Value::as_str) {
                     effort = Some(e.to_string());
                 }
-            } else if ty == "message"
-                && let Some((role, text, _)) = extract_record_text(&val)
-            {
-                msg_count += 1;
-                if first_user.is_empty() && role == "user" {
-                    first_user = truncate_chars(&text, 140);
+            } else if ty == "message" {
+                if first_user.is_empty() {
+                    if let Some((role, text, _)) = extract_record_text(&val) {
+                        msg_count += 1;
+                        if role == "user" {
+                            first_user = truncate_chars(&text, 140);
+                        }
+                    }
+                } else if has_non_empty_record_text(&val) {
+                    msg_count += 1;
                 }
             }
             true
         });
     }
+
+    if let Ok(mut guard) = session_summary_cache().write() {
+        if guard.len() >= MAX_CACHED_SESSION_SUMMARIES && !guard.contains_key(&s.bundle_dir) {
+            guard.clear();
+        }
+        guard.insert(
+            s.bundle_dir.clone(),
+            CachedSessionSummary {
+                segment_stamps: s.segment_stamps.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                msg_count,
+                first_user: first_user.clone(),
+            },
+        );
+    }
+
     (model, effort, msg_count, first_user)
 }
 
-fn centered_snippet(haystack: &str, needle_lower: &str) -> String {
-    let lower = haystack.to_lowercase();
+fn centered_snippet_with_lower(haystack: &str, lower: &str, needle_lower: &str) -> String {
     let Some(byte_idx) = lower.find(needle_lower) else {
         return truncate_chars(haystack, SNIPPET_CHARS);
     };
     let char_idx = lower[..byte_idx].chars().count();
-    let chars: Vec<char> = haystack.chars().collect();
-    if chars.len() <= SNIPPET_CHARS {
+    let total_chars = haystack.chars().count();
+    if total_chars <= SNIPPET_CHARS {
         return haystack.to_string();
     }
     let half = SNIPPET_CHARS / 2;
     let start = char_idx.saturating_sub(half);
-    let end = (start + SNIPPET_CHARS).min(chars.len());
+    let end = (start + SNIPPET_CHARS).min(total_chars);
     let start = end.saturating_sub(SNIPPET_CHARS);
-    let mut out = String::new();
+    let mut out = String::with_capacity(SNIPPET_CHARS + 8);
     if start > 0 {
         out.push('…');
     }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
+    for ch in haystack.chars().skip(start).take(end - start) {
+        out.push(ch);
+    }
+    if end < total_chars {
         out.push('…');
     }
     out
@@ -964,6 +1073,103 @@ pub struct SessionReadOutput {
     pub text: String,
 }
 
+fn search_one_discovered_session(
+    s: &DiscoveredSession,
+    terms: &[String],
+    prefilter_ac: Option<&(AhoCorasick, u64)>,
+    max_hits: usize,
+) -> Vec<Value> {
+    let mut local_hits = Vec::new();
+    let mut lines_scanned = 0usize;
+    let mut session_name = s
+        .is_bundle_dir
+        .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
+        .flatten();
+    let mut matched_session = false;
+    for (seg, stamp) in &s.segment_stamps {
+        if stamp.len > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        let Ok(file) = File::open(seg) else {
+            continue;
+        };
+        let mut hit_limit = false;
+        read_jsonl_lines_lossy(
+            file,
+            MAX_SEARCH_LINES.saturating_sub(lines_scanned),
+            |line| {
+                lines_scanned += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return true;
+                }
+                if let Some((ac, target_mask)) = prefilter_ac
+                    && memchr::memmem::find(trimmed.as_bytes(), b"\\u").is_none()
+                {
+                    let mut seen = 0u64;
+                    for m in ac.find_overlapping_iter(trimmed.as_bytes()) {
+                        seen |= 1u64 << m.pattern().as_usize();
+                        if seen == *target_mask {
+                            break;
+                        }
+                    }
+                    if seen != *target_mask {
+                        return true;
+                    }
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    return true;
+                };
+                let Some((role, text, seq)) = extract_record_text(&val) else {
+                    return true;
+                };
+                let lower = text.to_lowercase();
+                if terms.iter().all(|t| lower.contains(t.as_str())) {
+                    if session_name.is_none() {
+                        session_name = read_first_user_prompt_from_bundle(&s.bundle_dir)
+                            .and_then(|p| derive_session_name_from_prompt(&p));
+                    }
+                    matched_session = true;
+                    local_hits.push(json!({
+                        "session_id": s.session_id,
+                        "name": session_name,
+                        "storage_seq": seq,
+                        "role": role,
+                        "updated_at_ms": s.mtime_ms,
+                        "snippet": centered_snippet_with_lower(&text, &lower, &terms[0]),
+                    }));
+                    if local_hits.len() >= max_hits {
+                        hit_limit = true;
+                        return false;
+                    }
+                }
+                true
+            },
+        );
+        if hit_limit {
+            break;
+        }
+    }
+    if !matched_session
+        && local_hits.len() < max_hits
+        && let Some(ref name) = session_name
+        && {
+            let lower_name = name.to_lowercase();
+            terms.iter().all(|t| lower_name.contains(t.as_str()))
+        }
+    {
+        local_hits.push(json!({
+            "session_id": s.session_id,
+            "name": name,
+            "storage_seq": 0,
+            "role": "session",
+            "updated_at_ms": s.mtime_ms,
+            "snippet": name,
+        }));
+    }
+    local_hits
+}
+
 /// Search saved Selt agent session transcripts under `sessions_root`.
 pub fn search_project_sessions(
     root: &Path,
@@ -990,7 +1196,7 @@ pub fn search_project_sessions(
     let prefilter_terms: Vec<&str> = terms
         .iter()
         .map(String::as_str)
-        .filter(|t| !t.is_empty() && t.is_ascii() && !t.contains(['"', '\\', '[', ']']))
+        .filter(|t| !t.is_empty() && t.is_ascii() && !t.contains(['"', '\\', '/', '[', ']']))
         .take(64)
         .collect();
     let prefilter_ac: Option<(AhoCorasick, u64)> = if prefilter_terms.is_empty() {
@@ -1012,97 +1218,56 @@ pub fn search_project_sessions(
     };
     let discovered = discover_project_sessions(root);
     let mut hits = Vec::new();
-    'outer: for s in &discovered {
-        let mut lines_scanned = 0usize;
-        let mut session_name = s
-            .is_bundle_dir
-            .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
-            .flatten();
-        let mut matched_session = false;
-        for seg in &s.segments {
-            if fs::metadata(seg)
-                .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
-                .unwrap_or(true)
-            {
-                continue;
+    if discovered.len() <= 2 {
+        for s in &discovered {
+            let rem = limit.saturating_sub(hits.len());
+            if rem == 0 {
+                break;
             }
-            let Ok(file) = File::open(seg) else {
-                continue;
-            };
-            let mut hit_limit = false;
-            read_jsonl_lines_lossy(
-                file,
-                MAX_SEARCH_LINES.saturating_sub(lines_scanned),
-                |line| {
-                    lines_scanned += 1;
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        return true;
-                    }
-                    if let Some((ref ac, target_mask)) = prefilter_ac
-                        && memchr::memmem::find(trimmed.as_bytes(), b"\\u").is_none()
-                    {
-                        let mut seen = 0u64;
-                        for m in ac.find_overlapping_iter(trimmed.as_bytes()) {
-                            seen |= 1u64 << m.pattern().as_usize();
-                            if seen == target_mask {
-                                break;
-                            }
-                        }
-                        if seen != target_mask {
-                            return true;
-                        }
-                    }
-                    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                        return true;
-                    };
-                    let Some((role, text, seq)) = extract_record_text(&val) else {
-                        return true;
-                    };
-                    let lower = text.to_lowercase();
-                    if terms.iter().all(|t| lower.contains(t.as_str())) {
-                        if session_name.is_none() {
-                            session_name = read_first_user_prompt_from_bundle(&s.bundle_dir)
-                                .and_then(|p| derive_session_name_from_prompt(&p));
-                        }
-                        matched_session = true;
-                        hits.push(json!({
-                            "session_id": s.session_id,
-                            "name": session_name,
-                            "storage_seq": seq,
-                            "role": role,
-                            "updated_at_ms": s.mtime_ms,
-                            "snippet": centered_snippet(&text, &terms[0]),
-                        }));
-                        if hits.len() >= limit {
-                            hit_limit = true;
-                            return false;
-                        }
-                    }
-                    true
-                },
-            );
-            if hit_limit {
-                break 'outer;
-            }
+            hits.extend(search_one_discovered_session(
+                s,
+                &terms,
+                prefilter_ac.as_ref(),
+                rem,
+            ));
         }
-        if !matched_session
-            && let Some(ref name) = session_name
-            && {
-                let lower_name = name.to_lowercase();
-                terms.iter().all(|t| lower_name.contains(t.as_str()))
+    } else {
+        // Scan sessions in parallel wave batches preserving exact newest-first order and
+        // exiting as soon as `limit` hits are collected.
+        let batch_size = search_worker_threads().min(discovered.len());
+        let terms_ref = &terms;
+        let ac_ref = prefilter_ac.as_ref();
+        for batch in discovered.chunks(batch_size) {
+            let rem = limit.saturating_sub(hits.len());
+            if rem == 0 {
+                break;
             }
-        {
-            hits.push(json!({
-                "session_id": s.session_id,
-                "name": name,
-                "storage_seq": 0,
-                "role": "session",
-                "updated_at_ms": s.mtime_ms,
-                "snippet": name,
-            }));
+            let batch_results: Vec<Vec<Value>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|s| {
+                        scope
+                            .spawn(move || search_one_discovered_session(s, terms_ref, ac_ref, rem))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            for part in batch_results {
+                for h in part {
+                    hits.push(h);
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+                if hits.len() >= limit {
+                    break;
+                }
+            }
             if hits.len() >= limit {
-                break 'outer;
+                break;
             }
         }
     }
@@ -1110,6 +1275,147 @@ pub fn search_project_sessions(
         "query": capped_q,
         "hits": hits,
     }))
+}
+
+struct WindowedSessionRead {
+    model: Option<String>,
+    effort: Option<String>,
+    total: usize,
+    start: usize,
+    end: usize,
+    messages: Vec<ReplayMessage>,
+}
+
+/// Fast windowed transcript reader when segments have no `"revision"` records and no trailing
+/// orphan `tool_use` recovery needed: scans byte spans without JSON-parsing non-window messages,
+/// and parses ONLY the `limit` messages inside `start..end` plus the latest `settings` record.
+fn try_read_windowed_session(
+    target: &DiscoveredSession,
+    offset: Option<usize>,
+    limit: usize,
+) -> Option<WindowedSessionRead> {
+    let mut raw_segs: Vec<Vec<u8>> = Vec::with_capacity(target.segment_stamps.len());
+    let mut msg_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut settings_spans: Vec<(usize, usize, usize)> = Vec::new();
+
+    for (seg_idx, (seg_path, stamp)) in target.segment_stamps.iter().enumerate() {
+        if stamp.len > MAX_SEARCH_FILE_BYTES {
+            return None;
+        }
+        let bytes = fs::read(seg_path).ok()?;
+        // Any revision record (`Prune`/`Truncate`/`Summarize`) must replay in full for exactness.
+        if memchr::memmem::find(&bytes, b"\"revision\"").is_some() {
+            return None;
+        }
+        #[derive(serde::Deserialize)]
+        struct TopLevelRecordType<'a> {
+            #[serde(rename = "type", default)]
+            ty: Option<&'a str>,
+        }
+
+        let mut line_start = 0usize;
+        while line_start < bytes.len() {
+            let line_end = memchr::memchr(b'\n', &bytes[line_start..])
+                .map_or(bytes.len(), |off| line_start + off);
+            let trimmed = bytes[line_start..line_end].trim_ascii();
+            if !trimmed.is_empty() {
+                if !trimmed.ends_with(b"}") {
+                    // Truncated/corrupt trailing line: fall back to full replay.
+                    return None;
+                }
+                // Fast O(1) prefix classification for canonical `StoredSessionRecord` JSONL
+                // (`#[serde(tag = "type")]` serializes `"type"` first); falls back to exact
+                // top-level `"type"` deserialization for arbitrary key orderings (never fooled
+                // by nested `"type":"message"` fields).
+                if trimmed.starts_with(b"{\"type\":\"message\",")
+                    || trimmed.starts_with(b"{\"type\": \"message\",")
+                {
+                    msg_spans.push((seg_idx, line_start, line_end));
+                } else if trimmed.starts_with(b"{\"type\":\"settings\",")
+                    || trimmed.starts_with(b"{\"type\": \"settings\",")
+                {
+                    settings_spans.push((seg_idx, line_start, line_end));
+                } else if trimmed.starts_with(b"{\"type\":\"checkpoint\"")
+                    || trimmed.starts_with(b"{\"type\": \"checkpoint\"")
+                    || trimmed.starts_with(b"{\"type\":\"usage\"")
+                    || trimmed.starts_with(b"{\"type\": \"usage\"")
+                {
+                    // Known non-message metadata record; safe to skip.
+                } else {
+                    let parsed: TopLevelRecordType<'_> = serde_json::from_slice(trimmed).ok()?;
+                    match parsed.ty {
+                        Some("message") => msg_spans.push((seg_idx, line_start, line_end)),
+                        Some("settings") => settings_spans.push((seg_idx, line_start, line_end)),
+                        Some("checkpoint" | "usage") => {}
+                        _ => return None,
+                    }
+                }
+            }
+            line_start = if line_end < bytes.len() {
+                line_end + 1
+            } else {
+                bytes.len()
+            };
+        }
+        raw_segs.push(bytes);
+    }
+
+    // If the final message may carry trailing orphan `tool_use` blocks (crashed turn), fall back
+    // to full `replay_without_blobs` so synthetic orphan `tool_result` recovery runs identically.
+    if target.is_bundle_dir
+        && let Some(&(seg_idx, ls, le)) = msg_spans.last()
+        && memchr::memmem::find(&raw_segs[seg_idx][ls..le], b"\"tool_use\"").is_some()
+    {
+        return None;
+    }
+
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    for &(seg_idx, ls, le) in &settings_spans {
+        if let Ok(line) = std::str::from_utf8(&raw_segs[seg_idx][ls..le])
+            && let Ok(val) = serde_json::from_str::<Value>(line.trim())
+            && val.get("type").and_then(Value::as_str) == Some("settings")
+        {
+            if let Some(m) = val.get("model").and_then(Value::as_str) {
+                model = Some(m.to_string());
+            }
+            if let Some(e) = val.get("effort").and_then(Value::as_str) {
+                effort = Some(e.to_string());
+            }
+        }
+    }
+
+    let total = msg_spans.len();
+    let start = match offset {
+        Some(off) => off.min(total),
+        None => total.saturating_sub(limit),
+    };
+    let end = (start + limit).min(total);
+
+    let mut window_msgs = Vec::with_capacity(end.saturating_sub(start));
+    for &(seg_idx, ls, le) in &msg_spans[start..end] {
+        let line = std::str::from_utf8(&raw_segs[seg_idx][ls..le]).ok()?;
+        let val: Value = serde_json::from_str(line.trim()).ok()?;
+        if val.get("type").and_then(Value::as_str) != Some("message") {
+            return None;
+        }
+        let seq = val.get("storageSeq").and_then(Value::as_u64).unwrap_or(0);
+        let msg_val = val.get("message")?;
+        let mut msg: ReplayMessage = serde_json::from_value(msg_val.clone()).ok()?;
+        if seq > 0 {
+            msg.sseq = seq;
+        }
+        window_msgs.push(msg);
+    }
+
+    Some(WindowedSessionRead {
+        model,
+        effort,
+        total,
+        start,
+        end,
+        messages: window_msgs,
+    })
 }
 
 /// Read a saved Selt agent session transcript under `sessions_root`.
@@ -1124,8 +1430,7 @@ pub fn read_project_session(
     if !is_valid_session_id(sid) {
         return Err("error: invalid or missing session_id".to_string());
     }
-    let discovered = discover_project_sessions(root);
-    let Some(target) = discovered.into_iter().find(|s| s.session_id == sid) else {
+    let Some(target) = discover_single_session(root, sid) else {
         return Err(format!(
             "error: session '{sid}' not found in current project"
         ));
@@ -1134,26 +1439,51 @@ pub fn read_project_session(
         .map(|n| n.clamp(1, MAX_READ_MESSAGES))
         .unwrap_or(DEFAULT_READ_LIMIT);
 
-    let (model, effort, messages) = if target.is_bundle_dir {
-        match SessionBundle::new(&target.bundle_dir).replay(None) {
-            Ok(replayed) => (replayed.model, replayed.effort, replayed.messages),
-            Err(_) => {
-                let (m, e, _, _) = summarize_session_meta(&target);
-                (m, e, load_messages_fallback(&target.segments))
-            }
-        }
+    let WindowedSessionRead {
+        model,
+        effort,
+        total,
+        start,
+        end,
+        messages: window_msgs,
+    } = if let Some(fast) = try_read_windowed_session(&target, offset, limit) {
+        fast
     } else {
-        let (m, e, _, _) = summarize_session_meta(&target);
-        (m, e, load_messages_fallback(&target.segments))
+        let (model, effort, messages) = if target.is_bundle_dir {
+            match SessionBundle::new(&target.bundle_dir).replay_without_blobs(None) {
+                Ok(replayed)
+                    if !(replayed.messages.is_empty()
+                        && replayed.last_seq == 0
+                        && !target.segments.is_empty()) =>
+                {
+                    (replayed.model, replayed.effort, replayed.messages)
+                }
+                _ => {
+                    let (m, e, _, _) = summarize_session_meta(&target);
+                    (m, e, load_messages_fallback(&target.segments))
+                }
+            }
+        } else {
+            let (m, e, _, _) = summarize_session_meta(&target);
+            (m, e, load_messages_fallback(&target.segments))
+        };
+        let total = messages.len();
+        let start = match offset {
+            Some(off) => off.min(total),
+            None => total.saturating_sub(limit),
+        };
+        let end = (start + limit).min(total);
+        WindowedSessionRead {
+            model,
+            effort,
+            total,
+            start,
+            end,
+            messages: messages[start..end].to_vec(),
+        }
     };
 
-    let total = messages.len();
-    let start = match offset {
-        Some(off) => off.min(total),
-        None => total.saturating_sub(limit),
-    };
-    let end = (start + limit).min(total);
-    let formatted: Vec<String> = messages[start..end]
+    let formatted: Vec<String> = window_msgs
         .iter()
         .filter_map(|m| format_replay_message(m, include_tool_results))
         .collect();
@@ -1388,8 +1718,33 @@ fn run_sessions_with_options(
                 items.push(item);
             }
 
-            for s in discovered.iter().take(limit.saturating_sub(items.len())) {
-                let (model, effort, msg_count, preview) = summarize_session_meta(s);
+            let disk_slice = &discovered[..discovered.len().min(limit.saturating_sub(items.len()))];
+            let summaries: Vec<(Option<String>, Option<String>, usize, String)> =
+                if disk_slice.len() >= 4 {
+                    let workers = search_worker_threads().min(disk_slice.len());
+                    let chunk_size = disk_slice.len().div_ceil(workers);
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = disk_slice
+                            .chunks(chunk_size)
+                            .map(|chunk| {
+                                scope.spawn(move || {
+                                    chunk.iter().map(summarize_session_meta).collect::<Vec<_>>()
+                                })
+                            })
+                            .collect();
+                        let mut all = Vec::with_capacity(disk_slice.len());
+                        for h in handles {
+                            if let Ok(part) = h.join() {
+                                all.extend(part);
+                            }
+                        }
+                        all
+                    })
+                } else {
+                    disk_slice.iter().map(summarize_session_meta).collect()
+                };
+
+            for (s, (model, effort, msg_count, preview)) in disk_slice.iter().zip(summaries) {
                 let name = s
                     .is_bundle_dir
                     .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
@@ -1644,6 +1999,49 @@ pub(crate) fn bound_board_read_json(raw: &str, max_bytes: usize) -> String {
         return bound_utf8(raw, max_bytes);
     };
 
+    // Check compact serialized size first so pretty-printed JSON that already fits is never truncated.
+    let compact = serde_json::to_string(&val).unwrap_or_default();
+    if compact.len() <= max_bytes {
+        return compact;
+    }
+
+    // Estimate excess bytes in O(N) once and drain the oldest prefix in a single shift
+    // instead of O(N^2) `notes.remove(0)` + full `serde_json::to_string` per dropped note.
+    let obj = if in_data {
+        val.get_mut("data").and_then(Value::as_object_mut)
+    } else {
+        val.as_object_mut()
+    };
+    if let Some(obj) = obj {
+        let overhead = if obj.contains_key("truncatedNotes") {
+            0
+        } else {
+            22
+        };
+        let excess = compact
+            .len()
+            .saturating_sub(max_bytes)
+            .saturating_add(overhead);
+        if let Some(notes) = obj.get_mut("notes").and_then(Value::as_array_mut)
+            && !notes.is_empty()
+        {
+            let mut drop_count = 0usize;
+            let mut freed = 0usize;
+            for note in notes.iter() {
+                if freed >= excess {
+                    break;
+                }
+                freed += serde_json::to_string(note).map_or(0, |s| s.len() + 1);
+                drop_count += 1;
+            }
+            if drop_count > 0 {
+                notes.drain(0..drop_count);
+                obj.insert("truncatedNotes".into(), json!(true));
+            }
+        }
+    }
+
+    // Fine-tune if serialized framing differed by a few bytes (at most 1-2 iterations).
     loop {
         let serialized = serde_json::to_string(&val).unwrap_or_default();
         if serialized.len() <= max_bytes {
@@ -4227,6 +4625,95 @@ mod tests {
             env_bp["command"]["notifyTerminals"],
             json!(["term-2", "term-3"])
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windowed_session_read_preserves_multi_settings_and_handles_false_positives_and_board_cap() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-sessions-window-edge-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cur = root.join("sess-multi").join("current");
+        std::fs::create_dir_all(&cur).unwrap();
+        let seg = cur.join("session.jsonl");
+        let lines = [
+            json!({"type": "settings", "model": "claude-sonnet-4-5", "effort": "medium"}),
+            json!({"type": "settings", "model": Value::Null, "effort": "high"}),
+            json!({"type": "message", "storageSeq": 1, "message": {"role": "user", "content": "first message"}}),
+            json!({"type": "message", "storageSeq": 2, "message": {"role": "assistant", "content": "second message"}}),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&seg, &body).unwrap();
+
+        let out = read_project_session(&root, "sess-multi", None, Some(10), false).unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(out.effort.as_deref(), Some("high"));
+        assert_eq!(out.total_messages, 2);
+        assert!(out.text.contains("first message"));
+        assert!(out.text.contains("second message"));
+
+        // Non-message record containing a nested `{"type":"message"}` object OUTSIDE the
+        // requested tail window (`limit=1` on 3 messages) must never skew `total_messages` or offsets.
+        let cur_fp = root.join("sess-fp").join("current");
+        std::fs::create_dir_all(&cur_fp).unwrap();
+        let seg_fp = cur_fp.join("session.jsonl");
+        let fp_body = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({"type": "meta", "nested": {"type": "message"}}),
+            json!({"type": "message", "storageSeq": 1, "message": {"role": "user", "content": "msg one"}}),
+            json!({"type": "message", "storageSeq": 2, "message": {"role": "assistant", "content": "msg two"}}),
+            json!({"type": "message", "storageSeq": 3, "message": {"role": "user", "content": "msg three"}}),
+        );
+        std::fs::write(&seg_fp, fp_body).unwrap();
+        let out_fp = read_project_session(&root, "sess-fp", None, Some(1), false).unwrap();
+        assert_eq!(out_fp.total_messages, 3);
+        assert!(out_fp.text.contains("msg three"));
+        assert!(!out_fp.text.contains("msg two"));
+
+        // Pretty-printed board JSON whose compact form already fits must not be truncated.
+        let pretty_board = serde_json::to_string_pretty(&json!({
+            "notes": [{"id": "n-1", "body": "short"}]
+        }))
+        .unwrap();
+        let compact_len = serde_json::to_string(&json!({
+            "notes": [{"id": "n-1", "body": "short"}]
+        }))
+        .unwrap()
+        .len();
+        assert!(pretty_board.len() > compact_len);
+        let kept_pretty = bound_board_read_json(&pretty_board, compact_len + 2);
+        let kept_parsed: Value = serde_json::from_str(&kept_pretty).unwrap();
+        assert!(kept_parsed.get("truncatedNotes").is_none());
+        assert_eq!(kept_parsed["notes"].as_array().unwrap().len(), 1);
+
+        // `bound_board_read_json` must drop oldest notes in O(N) and set `truncated: true`.
+        let notes: Vec<Value> = (0..200)
+            .map(|i| {
+                json!({
+                    "id": format!("n-{i:03}"),
+                    "topic": "general",
+                    "body": format!("note payload #{i} {}", "x".repeat(80)),
+                })
+            })
+            .collect();
+        let raw_board = serde_json::to_string(&json!({ "notes": notes })).unwrap();
+        let bounded = bound_board_read_json(&raw_board, 2_048);
+        assert!(bounded.len() <= 2_048);
+        let parsed: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(parsed["truncatedNotes"], json!(true));
+        let kept = parsed["notes"].as_array().unwrap();
+        assert!(!kept.is_empty());
+        assert_eq!(kept.last().unwrap()["id"], json!("n-199"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -28,49 +28,49 @@ pub struct ContentMatch {
     pub preview: String,
 }
 
-fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
-    if query.is_empty() {
-        return Some(-(rel_path.len() as i32));
+fn fuzzy_score_ascii(pb: &[u8], qb: &[u8]) -> Option<i32> {
+    if qb.len() > pb.len() {
+        return None;
     }
-    // Zero-allocation ASCII byte fast path (99.9% of repository paths).
-    if rel_path.is_ascii() && query.is_ascii() {
-        let pb = rel_path.as_bytes();
-        let qb = query.as_bytes();
-        if qb.len() > pb.len() {
-            return None;
-        }
-        let file_start = memchr::memrchr(b'/', pb).map_or(0, |i| i + 1);
-        let mut qi = 0usize;
-        let mut score = 0i32;
-        let mut prev_match_idx: Option<usize> = None;
-        for (pi, &ch) in pb.iter().enumerate() {
-            if qi >= qb.len() {
-                break;
-            }
-            if ch.eq_ignore_ascii_case(&qb[qi]) {
-                score += 10;
-                if prev_match_idx == Some(pi.saturating_sub(1)) && pi > 0 {
-                    score += 12;
-                }
-                if pi == 0 || matches!(pb[pi - 1], b'/' | b'_' | b'-' | b'.') {
-                    score += 15;
-                }
-                if pi >= file_start {
-                    score += 6;
-                }
-                prev_match_idx = Some(pi);
-                qi += 1;
-            }
-        }
-        if qi < qb.len() {
-            return None;
-        }
-        score -= (pb.len() as i32).min(120);
-        return Some(score);
+    let b0 = qb[0];
+    let first = memchr::memchr2(b0.to_ascii_lowercase(), b0.to_ascii_uppercase(), pb)?;
+    let file_start = memchr::memrchr(b'/', pb).map_or(0, |i| i + 1);
+    let mut score = 10i32;
+    if first == 0 || matches!(pb[first - 1], b'/' | b'_' | b'-' | b'.') {
+        score += 15;
     }
+    if first >= file_start {
+        score += 6;
+    }
+    let mut prev_match_idx = first;
+    let mut pos = first + 1;
+    for &q in &qb[1..] {
+        let lo = q.to_ascii_lowercase();
+        let hi = q.to_ascii_uppercase();
+        let rel = if lo == hi {
+            memchr::memchr(lo, &pb[pos..])?
+        } else {
+            memchr::memchr2(lo, hi, &pb[pos..])?
+        };
+        let pi = pos + rel;
+        score += 10;
+        if pi == prev_match_idx + 1 {
+            score += 12;
+        }
+        if matches!(pb[pi - 1], b'/' | b'_' | b'-' | b'.') {
+            score += 15;
+        }
+        if pi >= file_start {
+            score += 6;
+        }
+        prev_match_idx = pi;
+        pos = pi + 1;
+    }
+    score -= (pb.len() as i32).min(120);
+    Some(score)
+}
 
-    // Streaming UTF-8 fallback preserving exact char-index scoring without allocating path Vec<char>.
-    let query_chars: Vec<char> = query.to_ascii_lowercase().chars().collect();
+fn fuzzy_score_utf8(rel_path: &str, query_chars: &[char]) -> Option<i32> {
     let file_start = rel_path
         .rfind('/')
         .map_or(0, |byte_pos| rel_path[..byte_pos].chars().count() + 1);
@@ -105,6 +105,18 @@ fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
     Some(score)
 }
 
+#[cfg(test)]
+fn fuzzy_score(rel_path: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(-(rel_path.len() as i32));
+    }
+    if rel_path.is_ascii() && query.is_ascii() {
+        return fuzzy_score_ascii(rel_path.as_bytes(), query.as_bytes());
+    }
+    let query_chars: Vec<char> = query.to_ascii_lowercase().chars().collect();
+    fuzzy_score_utf8(rel_path, &query_chars)
+}
+
 fn search_worker_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -121,28 +133,69 @@ pub fn list_project_files(root: &Path, max_files: usize) -> Vec<String> {
     if max_files == 0 {
         return Vec::new();
     }
-    let walker = WalkBuilder::new(root)
+    let collected: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let seen = AtomicUsize::new(0);
+    let collected_ref = &collected;
+    let seen_ref = &seen;
+
+    struct LocalFileFlush<'a> {
+        local: Vec<String>,
+        out: &'a Mutex<Vec<String>>,
+    }
+
+    impl Drop for LocalFileFlush<'_> {
+        fn drop(&mut self) {
+            if !self.local.is_empty()
+                && let Ok(mut guard) = self.out.lock()
+            {
+                guard.append(&mut self.local);
+            }
+        }
+    }
+
+    WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
+        .threads(search_worker_threads())
         .filter_entry(|e| e.file_name() != ".git")
-        .build();
+        .build_parallel()
+        .run(|| {
+            let mut acc = LocalFileFlush {
+                local: Vec::new(),
+                out: collected_ref,
+            };
+            Box::new(move |dent_res| {
+                if seen_ref.load(Ordering::Relaxed) >= max_files {
+                    return WalkState::Quit;
+                }
+                let Ok(dent) = dent_res else {
+                    return WalkState::Continue;
+                };
+                if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+                    return WalkState::Continue;
+                }
+                let Ok(rel) = dent.path().strip_prefix(root) else {
+                    return WalkState::Continue;
+                };
+                let rel_cow = rel.to_string_lossy();
+                let rel_str = if memchr::memchr(b'\\', rel_cow.as_bytes()).is_some() {
+                    rel_cow.replace('\\', "/")
+                } else {
+                    rel_cow.into_owned()
+                };
+                acc.local.push(rel_str);
+                if seen_ref.fetch_add(1, Ordering::Relaxed) + 1 >= max_files {
+                    return WalkState::Quit;
+                }
+                WalkState::Continue
+            })
+        });
 
-    let mut files = Vec::new();
-    for dent in walker.flatten() {
-        if !dent.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let Ok(rel) = dent.path().strip_prefix(root) else {
-            continue;
-        };
-        files.push(rel.to_string_lossy().replace('\\', "/"));
-        if files.len() >= max_files {
-            break;
-        }
-    }
-    files.sort();
+    let mut files = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    files.sort_unstable();
+    files.truncate(max_files);
     files
 }
 
@@ -151,24 +204,55 @@ pub fn score_project_files(
     query: &str,
     max_results: usize,
 ) -> Vec<QuickOpenMatch> {
+    if max_results == 0 || files.is_empty() {
+        return Vec::new();
+    }
     let trimmed = query.trim();
-    let mut matches: Vec<QuickOpenMatch> = files
-        .iter()
-        .filter_map(|rel_path| {
-            fuzzy_score(rel_path, trimmed).map(|score| QuickOpenMatch {
-                rel_path: rel_path.clone(),
-                score,
-            })
-        })
-        .collect();
+    let query_is_ascii = trimmed.is_ascii();
+    let query_chars: Vec<char> = if trimmed.is_empty() || query_is_ascii {
+        Vec::new()
+    } else {
+        trimmed.to_ascii_lowercase().chars().collect()
+    };
+    let mut query_chars_lazy: Option<Vec<char>> = None;
 
-    matches.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
-    });
-    matches.truncate(max_results);
-    matches
+    let mut scored: Vec<(i32, usize)> = Vec::new();
+    for (idx, rel_path) in files.iter().enumerate() {
+        let score = if trimmed.is_empty() {
+            Some(-(rel_path.len() as i32))
+        } else if query_is_ascii && rel_path.is_ascii() {
+            fuzzy_score_ascii(rel_path.as_bytes(), trimmed.as_bytes())
+        } else {
+            let qc = if !query_chars.is_empty() {
+                query_chars.as_slice()
+            } else {
+                query_chars_lazy
+                    .get_or_insert_with(|| trimmed.to_ascii_lowercase().chars().collect())
+                    .as_slice()
+            };
+            fuzzy_score_utf8(rel_path, qc)
+        };
+        if let Some(s) = score {
+            scored.push((s, idx));
+        }
+    }
+
+    let cmp = |a: &(i32, usize), b: &(i32, usize)| {
+        b.0.cmp(&a.0).then_with(|| files[a.1].cmp(&files[b.1]))
+    };
+    if scored.len() > max_results {
+        scored.select_nth_unstable_by(max_results, cmp);
+        scored.truncate(max_results);
+    }
+    scored.sort_unstable_by(cmp);
+
+    scored
+        .into_iter()
+        .map(|(score, idx)| QuickOpenMatch {
+            rel_path: files[idx].clone(),
+            score,
+        })
+        .collect()
 }
 
 pub fn quick_open_search(root: &Path, query: &str, max_results: usize) -> Vec<QuickOpenMatch> {
@@ -190,47 +274,92 @@ fn truncate_preview(line: &str) -> String {
 }
 
 fn pattern_needs_line_scan(pattern: &str) -> bool {
-    pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("(?-m")
+    selt_shared::regex_disables_multiline(pattern)
 }
 
 fn scan_file_for_content_matches(
     path: &Path,
-    rel_path: &str,
+    rel: &Path,
     bytes_re: Option<&regex::bytes::Regex>,
-    str_re: &Regex,
+    str_re: Option<&Regex>,
     max_file_hits: usize,
     buf: &mut Vec<u8>,
 ) -> Vec<ContentMatch> {
     if max_file_hits == 0 {
         return Vec::new();
     }
-    let Ok(file) = File::open(path) else {
+    let Ok(mut file) = File::open(path) else {
         return Vec::new();
     };
+    let len_hint = match file.metadata() {
+        Ok(meta) => {
+            let len = meta.len();
+            if len == 0 || len > MAX_SEARCH_FILE_BYTES {
+                return Vec::new();
+            }
+            Some(len as usize)
+        }
+        Err(_) => None,
+    };
+
     buf.clear();
-    if let Ok(meta) = file.metadata() {
-        let len = meta.len();
-        if len == 0 || len > MAX_SEARCH_FILE_BYTES {
+    // Probe the first 8 KiB before reading a multi-hundred-KiB binary file into memory.
+    if len_hint.is_some_and(|l| l > BINARY_PROBE_BYTES) {
+        let mut probe = [0u8; BINARY_PROBE_BYTES];
+        let mut probed = 0usize;
+        while probed < BINARY_PROBE_BYTES {
+            match file.read(&mut probe[probed..]) {
+                Ok(0) => break,
+                Ok(n) => probed += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Vec::new(),
+            }
+        }
+        if probed == 0 || memchr::memchr(0, &probe[..probed]).is_some() {
             return Vec::new();
         }
-        buf.reserve((len as usize).min(MAX_SEARCH_FILE_BYTES as usize));
-    }
-    if file
-        .take(MAX_SEARCH_FILE_BYTES + 1)
-        .read_to_end(buf)
-        .is_err()
-        || buf.is_empty()
-        || buf.len() as u64 > MAX_SEARCH_FILE_BYTES
-    {
-        return Vec::new();
-    }
-    let probe_len = buf.len().min(BINARY_PROBE_BYTES);
-    if memchr::memchr(0, &buf[..probe_len]).is_some() {
-        return Vec::new();
+        buf.reserve(len_hint.unwrap().min(MAX_SEARCH_FILE_BYTES as usize));
+        buf.extend_from_slice(&probe[..probed]);
+        let rem = (MAX_SEARCH_FILE_BYTES as usize + 1).saturating_sub(probed);
+        if file.take(rem as u64).read_to_end(buf).is_err()
+            || buf.len() as u64 > MAX_SEARCH_FILE_BYTES
+        {
+            return Vec::new();
+        }
+    } else {
+        if let Some(l) = len_hint {
+            buf.reserve(l);
+        }
+        if file
+            .take(MAX_SEARCH_FILE_BYTES + 1)
+            .read_to_end(buf)
+            .is_err()
+            || buf.is_empty()
+            || buf.len() as u64 > MAX_SEARCH_FILE_BYTES
+        {
+            return Vec::new();
+        }
+        let probe_len = buf.len().min(BINARY_PROBE_BYTES);
+        if memchr::memchr(0, &buf[..probe_len]).is_some() {
+            return Vec::new();
+        }
     }
 
+    let make_rel = || {
+        let cow = rel.to_string_lossy();
+        if memchr::memchr(b'\\', cow.as_bytes()).is_some() {
+            cow.replace('\\', "/")
+        } else {
+            cow.into_owned()
+        }
+    };
+
     let Some(bytes_re) = bytes_re else {
+        let Some(str_re) = str_re else {
+            return Vec::new();
+        };
         let mut hits = Vec::new();
+        let mut rel_path: Option<String> = None;
         let mut start = 0usize;
         let mut line_no = 0usize;
         while start < buf.len() {
@@ -241,8 +370,9 @@ fn scan_file_for_content_matches(
             if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
                 && let Some(lm) = str_re.find(line_str)
             {
+                let rp = rel_path.get_or_insert_with(make_rel);
                 hits.push(ContentMatch {
-                    rel_path: rel_path.to_string(),
+                    rel_path: rp.clone(),
                     line: line_no,
                     col: lm.start() + 1,
                     preview: truncate_preview(line_str),
@@ -260,6 +390,7 @@ fn scan_file_for_content_matches(
         return Vec::new();
     };
 
+    let rel_path = make_rel();
     let mut hits = Vec::new();
     let mut next_match = Some(first);
     let mut line_no = 1usize;
@@ -278,17 +409,25 @@ fn scan_file_for_content_matches(
 
         let raw_line = &buf[line_start..line_end];
         let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
-            && let Some(lm) = str_re.find(line_str)
-        {
-            hits.push(ContentMatch {
-                rel_path: rel_path.to_string(),
-                line: line_no,
-                col: lm.start() + 1,
-                preview: truncate_preview(line_str),
-            });
-            if hits.len() >= max_file_hits {
-                break;
+        let trimmed_end = line_start + trimmed_bytes.len();
+        if let Ok(line_str) = std::str::from_utf8(trimmed_bytes) {
+            let col_opt = match str_re {
+                None if m.start() >= line_start && m.end() <= trimmed_end => {
+                    Some(m.start() - line_start + 1)
+                }
+                Some(re) => re.find(line_str).map(|lm| lm.start() + 1),
+                None => None,
+            };
+            if let Some(col) = col_opt {
+                hits.push(ContentMatch {
+                    rel_path: rel_path.clone(),
+                    line: line_no,
+                    col,
+                    preview: truncate_preview(line_str),
+                });
+                if hits.len() >= max_file_hits {
+                    break;
+                }
             }
         }
 
@@ -319,11 +458,18 @@ pub fn content_search(
     } else {
         regex::escape(trimmed)
     };
-    let str_re = RegexBuilder::new(&pattern)
-        .case_insensitive(true)
-        .size_limit(1024 * 1024)
-        .build()
-        .map_err(|e| format!("invalid regex: {e}"))?;
+    let single_line_literal = !use_regex && !trimmed.contains(['\n', '\r']);
+    let str_re = if single_line_literal {
+        None
+    } else {
+        Some(
+            RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .size_limit(1024 * 1024)
+                .build()
+                .map_err(|e| format!("invalid regex: {e}"))?,
+        )
+    };
     let bytes_re = if use_regex && pattern_needs_line_scan(&pattern) {
         None
     } else {
@@ -352,7 +498,7 @@ pub fn content_search(
     let collected_ref = &collected;
     let found_ref = &found;
     let bytes_re_ref = bytes_re.as_ref();
-    let str_re_ref = &str_re;
+    let str_re_ref = str_re.as_ref();
 
     struct LocalMatchFlush<'a> {
         local: Vec<ContentMatch>,
@@ -390,11 +536,10 @@ pub fn content_search(
             let Ok(rel) = path.strip_prefix(root) else {
                 return WalkState::Continue;
             };
-            let rel_path = rel.to_string_lossy().replace('\\', "/");
             let remaining = max_matches.saturating_sub(cur_found);
             let mut file_hits = scan_file_for_content_matches(
                 path,
-                &rel_path,
+                rel,
                 bytes_re_ref,
                 str_re_ref,
                 remaining,
@@ -413,7 +558,7 @@ pub fn content_search(
     });
 
     let mut out = collected.into_inner().unwrap_or_else(|e| e.into_inner());
-    out.sort_by(|a, b| {
+    out.sort_unstable_by(|a, b| {
         a.rel_path
             .cmp(&b.rel_path)
             .then_with(|| a.line.cmp(&b.line))

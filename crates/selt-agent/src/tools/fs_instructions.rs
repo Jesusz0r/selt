@@ -5,17 +5,17 @@
 //! so Zone 1 stays frozen for prompt caching while compaction/prune/clear reset both together.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::front_matter::{
-    NESTED_AGENTS_CALL_CAP_BYTES, NESTED_AGENTS_FILE_CAP_BYTES, discover_nested_agents_files,
-    read_bounded_instruction,
+    NESTED_AGENTS_CALL_CAP_BYTES, NESTED_AGENTS_FILE_CAP_BYTES,
+    discover_nested_agents_files_canonical, read_bounded_instruction,
 };
 use crate::skills::{
-    ATTACHED_RULES_CAP_BYTES, FileStamp, file_freshness_stamp, is_under_root, match_path_rules,
+    ATTACHED_RULES_CAP_BYTES, FileStamp, SkillIndexSkill, file_freshness_stamp, is_under_root,
+    match_path_rule_skills_canonical, read_rule_body_arc,
 };
 use crate::tools::ToolContext;
 use crate::tools::fs_tools::xml_escape;
@@ -49,24 +49,36 @@ pub fn clear_injected_path_rules(session_id: Option<&str>, project_root: Option<
     }
 }
 
+fn is_agents_md_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("AGENTS.md"))
+}
+
 /// Record a directly read nested `AGENTS.md` as already seen in this session so subsequent reads
 /// inside its subtree do not re-inject it until it changes or context is cleared.
-pub(super) fn mark_instruction_file_seen(session_id: Option<&str>, root: &Path, canon_file: &Path) {
-    if canon_file.file_name() != Some(OsStr::new("AGENTS.md")) {
+pub(super) fn mark_instruction_file_seen(
+    session_id: Option<&str>,
+    canon_root: &Path,
+    canon_file: &Path,
+) {
+    if !is_agents_md_filename(canon_file) {
         return;
     }
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if !is_under_root(canon_file, &canon_root) {
+    if !is_under_root(canon_file, canon_root) {
         return;
     }
-    if fs::canonicalize(canon_root.join("AGENTS.md"))
+    if canon_file.parent() == Some(canon_root) {
+        return;
+    }
+    if std::fs::canonicalize(canon_root.join("AGENTS.md"))
         .ok()
         .as_deref()
         == Some(canon_file)
     {
         return;
     }
-    let dedup_key = (session_id.map(str::to_string), canon_root);
+    let dedup_key = (session_id.map(str::to_string), canon_root.to_path_buf());
     let stamp = file_freshness_stamp(canon_file);
     let Ok(mut guard) = injected_path_rules().lock() else {
         return;
@@ -84,20 +96,35 @@ pub(super) fn mark_instruction_file_seen(session_id: Option<&str>, root: &Path, 
 /// ordered top-down from shallowest directory to deepest.
 pub(super) fn attach_nested_agents_for_files(
     session_id: Option<&str>,
-    root: &Path,
+    canon_root: &Path,
     canon_files: &[&Path],
     output: &mut String,
 ) {
     if canon_files.is_empty() {
         return;
     }
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut seen_candidates: HashSet<PathBuf> = HashSet::new();
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for &canon in canon_files {
-        for nested in discover_nested_agents_files(&canon_root, canon) {
-            if seen_candidates.insert(nested.clone()) {
-                candidates.push(nested);
+    if canon_files.len() == 1 {
+        candidates = discover_nested_agents_files_canonical(canon_root, canon_files[0]);
+    } else {
+        let mut seen_target_dirs: HashSet<&Path> = HashSet::new();
+        for &canon in canon_files {
+            // Skip repeated ancestor walks only when multiple non-AGENTS.md entries resolve to
+            // the exact same target directory (a directory target walks into itself, not its parent).
+            let is_agents = is_agents_md_filename(canon);
+            let target_dir = if canon.is_dir() {
+                canon
+            } else {
+                canon.parent().unwrap_or(canon)
+            };
+            if !is_agents && !seen_target_dirs.insert(target_dir) {
+                continue;
+            }
+            for nested in discover_nested_agents_files_canonical(canon_root, canon) {
+                if seen_candidates.insert(nested.clone()) {
+                    candidates.push(nested);
+                }
             }
         }
     }
@@ -105,7 +132,43 @@ pub(super) fn attach_nested_agents_for_files(
         return;
     }
 
-    let dedup_key = (session_id.map(str::to_string), canon_root.clone());
+    let dedup_key = (session_id.map(str::to_string), canon_root.to_path_buf());
+    let stamped: Vec<(PathBuf, Option<FileStamp>)> = candidates
+        .into_iter()
+        .map(|p| {
+            let s = file_freshness_stamp(&p);
+            (p, s)
+        })
+        .collect();
+
+    // Fast check under lock without doing disk reads: skip candidates already seen with the same stamp.
+    let mut pending: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
+    {
+        let Ok(guard) = injected_path_rules().lock() else {
+            return;
+        };
+        let existing = guard.get(&dedup_key);
+        for (p, s) in stamped {
+            if existing.and_then(|m| m.get(&p).copied()) == Some(s) {
+                continue;
+            }
+            pending.push((p, s));
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+
+    // Read unseen/updated instruction bodies off-lock so parallel read waves never block on disk I/O.
+    let loaded: Vec<(PathBuf, Option<FileStamp>, Option<String>)> = pending
+        .into_iter()
+        .map(|(p, s)| {
+            let body = read_bounded_instruction(&p, NESTED_AGENTS_FILE_CAP_BYTES)
+                .map(|(text, _load)| text);
+            (p, s, body)
+        })
+        .collect();
+
     let mut used_bytes = 0usize;
     let mut truncated = false;
     let mut omitted_paths: Vec<String> = Vec::new();
@@ -118,14 +181,11 @@ pub(super) fn attach_nested_agents_for_files(
     }
     let entry = guard.entry(dedup_key).or_default();
 
-    for canon_agents in candidates {
-        let stamp = file_freshness_stamp(&canon_agents);
+    for (canon_agents, stamp, body_opt) in loaded {
         if entry.get(&canon_agents).copied() == Some(stamp) {
             continue;
         }
-        let Some((text, _load)) =
-            read_bounded_instruction(&canon_agents, NESTED_AGENTS_FILE_CAP_BYTES)
-        else {
+        let Some(text) = body_opt else {
             continue;
         };
         let trimmed = text.trim();
@@ -134,7 +194,7 @@ pub(super) fn attach_nested_agents_for_files(
             continue;
         }
         let rel_display = canon_agents
-            .strip_prefix(&canon_root)
+            .strip_prefix(canon_root)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| canon_agents.display().to_string());
         if used_bytes + trimmed.len() > NESTED_AGENTS_CALL_CAP_BYTES {
@@ -165,37 +225,98 @@ pub(super) fn attach_nested_agents_for_files(
 
 pub(super) fn attach_rule_bodies(
     ctx: &ToolContext,
-    root: &Path,
+    canon_root: &Path,
     canon: &Path,
     output: &mut String,
 ) {
-    attach_rule_bodies_for_files(ctx, root, &[canon], output);
+    attach_rule_bodies_for_files(ctx, canon_root, &[canon], output);
 }
 
 pub(super) fn attach_rule_bodies_for_files(
     ctx: &ToolContext,
-    root: &Path,
+    canon_root: &Path,
     canon_files: &[&Path],
     output: &mut String,
 ) {
     if canon_files.is_empty() {
         return;
     }
-    attach_nested_agents_for_files(ctx.current_session_id.as_deref(), root, canon_files, output);
+    attach_nested_agents_for_files(
+        ctx.current_session_id.as_deref(),
+        canon_root,
+        canon_files,
+        output,
+    );
     if ctx.skills.is_empty() {
         return;
     }
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let dedup_key = (ctx.current_session_id.clone(), canon_root);
 
-    let mut seen_in_call: HashSet<PathBuf> = HashSet::new();
+    // Match path globs without reading or cloning any rule bodies yet.
+    let mut seen_skill_paths: HashSet<&Path> = HashSet::new();
+    let mut matched_skills: Vec<&SkillIndexSkill> = Vec::new();
+    for &canon in canon_files {
+        for skill in match_path_rule_skills_canonical(&ctx.skills, canon_root, canon) {
+            if seen_skill_paths.insert(skill.abs_path.as_path()) {
+                matched_skills.push(skill);
+            }
+        }
+    }
+    if matched_skills.is_empty() {
+        return;
+    }
+
+    let dedup_key = (ctx.current_session_id.clone(), canon_root.to_path_buf());
+    let stamped_skills: Vec<(&SkillIndexSkill, Option<FileStamp>)> = matched_skills
+        .into_iter()
+        .map(|s| {
+            let stamp = file_freshness_stamp(&s.abs_path);
+            (s, stamp)
+        })
+        .collect();
+
+    // Session dedup fast path BEFORE reading/cloning any rule bodies.
+    let mut pending_skills: Vec<(&SkillIndexSkill, Option<FileStamp>)> = Vec::new();
+    {
+        let Ok(guard) = injected_path_rules().lock() else {
+            return;
+        };
+        let existing = guard.get(&dedup_key);
+        for (skill, stamp) in stamped_skills {
+            if existing.and_then(|m| m.get(&skill.abs_path).copied()) == Some(stamp) {
+                continue;
+            }
+            pending_skills.push((skill, stamp));
+        }
+    }
+    if pending_skills.is_empty() {
+        return;
+    }
+
+    // Read unseen/updated rule bodies off-lock via Arc-backed cache.
+    struct LoadedRule<'a> {
+        skill: &'a SkillIndexSkill,
+        stamp: Option<FileStamp>,
+        body: Option<std::sync::Arc<str>>,
+    }
+    let loaded: Vec<LoadedRule<'_>> = pending_skills
+        .into_iter()
+        .map(|(skill, _)| match read_rule_body_arc(&skill.abs_path) {
+            Some((stamp, body)) => LoadedRule {
+                skill,
+                stamp: Some(stamp),
+                body: Some(body),
+            },
+            None => LoadedRule {
+                skill,
+                stamp: None,
+                body: None,
+            },
+        })
+        .collect();
+
     let mut used_bytes = 0usize;
     let mut truncated = false;
     let mut omitted_paths: Vec<PathBuf> = Vec::new();
-    let mut matched_batches = Vec::with_capacity(canon_files.len());
-    for &canon in canon_files {
-        matched_batches.push(match_path_rules(&ctx.skills, root, canon));
-    }
 
     let Ok(mut guard) = injected_path_rules().lock() else {
         return;
@@ -205,43 +326,33 @@ pub(super) fn attach_rule_bodies_for_files(
     }
     let entry = guard.entry(dedup_key).or_default();
 
-    for matched in matched_batches {
-        for rule in matched.rules {
-            if !seen_in_call.insert(rule.abs_path.clone()) {
-                continue;
-            }
-            let stamp = file_freshness_stamp(&rule.abs_path);
-            if entry.get(&rule.abs_path).copied() == Some(stamp) {
-                continue;
-            }
-            if used_bytes + rule.content.len() > ATTACHED_RULES_CAP_BYTES {
-                truncated = true;
-                if !omitted_paths.contains(&rule.abs_path) {
-                    omitted_paths.push(rule.abs_path);
-                }
-                continue;
-            }
-            used_bytes += rule.content.len();
-            output.push_str(&format!(
-                "\n\n<path_rule name=\"{}\" path=\"{}\">\n{}\n</path_rule>",
-                rule.name,
-                rule.abs_path.display(),
-                rule.content.trim()
-            ));
-            entry.insert(rule.abs_path, stamp);
+    for LoadedRule {
+        skill,
+        stamp,
+        body: body_opt,
+    } in loaded
+    {
+        if entry.get(&skill.abs_path).copied() == Some(stamp) {
+            continue;
         }
-        if matched.truncated {
-            for p in matched.omitted_paths {
-                let stamp = file_freshness_stamp(&p);
-                if entry.get(&p).copied() == Some(stamp) {
-                    continue;
-                }
-                truncated = true;
-                if !omitted_paths.contains(&p) {
-                    omitted_paths.push(p);
-                }
+        let Some(body) = body_opt else {
+            continue;
+        };
+        if used_bytes + body.len() > ATTACHED_RULES_CAP_BYTES {
+            truncated = true;
+            if !omitted_paths.contains(&skill.abs_path) {
+                omitted_paths.push(skill.abs_path.clone());
             }
+            continue;
         }
+        used_bytes += body.len();
+        output.push_str(&format!(
+            "\n\n<path_rule name=\"{}\" path=\"{}\">\n{}\n</path_rule>",
+            xml_escape(&skill.name),
+            xml_escape(&skill.abs_path.display().to_string()),
+            body.trim()
+        ));
+        entry.insert(skill.abs_path.clone(), stamp);
     }
     drop(guard);
 

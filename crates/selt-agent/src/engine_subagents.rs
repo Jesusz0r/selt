@@ -18,7 +18,7 @@ use crate::session::{MessageRole, ReplayContent, ReplayMessage, StoredSessionRec
 use crate::subagents::claims::{project_unconfined_tool_block, subagent_unconfined_tool_block};
 use crate::subagents::protocol::{
     append_subagent_inbox_message, append_subagent_outbox_message, read_subagent_inbox,
-    rewind_subagent_inbox_message, take_subagent_outbox_lines,
+    rewind_subagent_inbox_message, take_subagent_outbox_lines_cached,
 };
 use crate::subagents::{
     SubagentDecisionRead, SubagentOutcome, SubagentParent, SubagentRegistry, SubagentRunState,
@@ -545,10 +545,27 @@ pub(crate) fn wait_and_fan_in_subagents(
         })
         .unwrap_or(DEFAULT_FAN_IN_TIMEOUT_MS);
     let mut last_progress: BTreeMap<String, String> = BTreeMap::new();
+    let mut outbox_stamps: std::collections::HashMap<String, crate::skills::FileStamp> =
+        std::collections::HashMap::new();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut poll_ms = 25u64;
     while !registry.active_runs().is_empty() && Instant::now() < deadline {
+        let prev_active = registry.active_runs().len();
+        let tracked_ids: Vec<String> = registry
+            .active_runs()
+            .into_iter()
+            .map(|r| r.id.clone())
+            .collect();
         reconcile_subagent_runs(dir, tid, registry);
-        for line in take_subagent_outbox_lines(dir, tid, outbox_seen) {
+        let mut had_activity = registry.active_runs().len() != prev_active;
+        for line in take_subagent_outbox_lines_cached(
+            dir,
+            tid,
+            Some(&tracked_ids),
+            outbox_seen,
+            &mut outbox_stamps,
+        ) {
+            had_activity = true;
             if let Some(rest) = line.strip_prefix('[')
                 && let Some((rid, note)) = rest.split_once("] ")
             {
@@ -562,10 +579,19 @@ pub(crate) fn wait_and_fan_in_subagents(
         {
             break;
         }
-        std::thread::sleep(Duration::from_millis(35));
+        if had_activity {
+            poll_ms = 25;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(poll_ms)));
+        poll_ms = (poll_ms * 2).min(150);
     }
     reconcile_subagent_runs(dir, tid, registry);
-    for line in take_subagent_outbox_lines(dir, tid, outbox_seen) {
+    let mut final_stamps = std::collections::HashMap::new();
+    for line in take_subagent_outbox_lines_cached(dir, tid, None, outbox_seen, &mut final_stamps) {
         if let Some(rest) = line.strip_prefix('[')
             && let Some((rid, note)) = rest.split_once("] ")
         {

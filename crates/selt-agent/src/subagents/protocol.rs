@@ -167,30 +167,65 @@ pub fn take_subagent_outbox_lines(
     parent_tid: &str,
     seen: &mut std::collections::BTreeMap<String, u64>,
 ) -> Vec<String> {
+    let mut stamps = std::collections::HashMap::new();
+    take_subagent_outbox_lines_cached(events_dir, parent_tid, None, seen, &mut stamps)
+}
+
+/// Read newly appended subagent outbox progress lines without re-scanning `events_dir` when
+/// `known_run_ids` is supplied, and without opening/JSON-parsing unchanged `.outbox.json` files
+/// (verified via `FileStamp`).
+pub(crate) fn take_subagent_outbox_lines_cached(
+    events_dir: &Path,
+    parent_tid: &str,
+    known_run_ids: Option<&[String]>,
+    seen: &mut std::collections::BTreeMap<String, u64>,
+    stamp_cache: &mut std::collections::HashMap<String, crate::skills::FileStamp>,
+) -> Vec<String> {
     if !is_valid_terminal_id(parent_tid) {
         return Vec::new();
     }
-    let Ok(entries) = fs::read_dir(events_dir) else {
-        return Vec::new();
+
+    let mut run_ids: Vec<(u64, String)> = if let Some(ids) = known_run_ids {
+        ids.iter()
+            .filter_map(|run_id| {
+                let num: u64 = run_id.strip_prefix("bg-")?.parse().ok()?;
+                Some((num, run_id.clone()))
+            })
+            .collect()
+    } else {
+        let Ok(entries) = fs::read_dir(events_dir) else {
+            return Vec::new();
+        };
+        let prefix = format!("subagent-{parent_tid}-");
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let rest = name.strip_prefix(&prefix)?;
+                let run_id = rest.strip_suffix(".outbox.json")?;
+                let num: u64 = run_id.strip_prefix("bg-")?.parse().ok()?;
+                Some((num, run_id.to_string()))
+            })
+            .collect()
     };
-    let prefix = format!("subagent-{parent_tid}-");
-    let mut run_ids: Vec<(u64, String)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let rest = name.strip_prefix(&prefix)?;
-            let run_id = rest.strip_suffix(".outbox.json")?;
-            let num: u64 = run_id.strip_prefix("bg-")?.parse().ok()?;
-            Some((num, run_id.to_string()))
-        })
-        .collect();
-    run_ids.sort_by_key(|(n, _)| *n);
+    run_ids.sort_unstable_by_key(|(n, _)| *n);
 
     let mut lines = Vec::new();
     for (_, run_id) in run_ids {
-        let Ok(Some(q)) = read_subagent_outbox(events_dir, parent_tid, &run_id) else {
+        let Some(fname) = subagent_outbox_file_name(parent_tid, &run_id) else {
             continue;
         };
+        let path = events_dir.join(&fname);
+        let Some(stamp) = crate::skills::file_freshness_stamp(&path) else {
+            continue;
+        };
+        if stamp_cache.get(&run_id).copied() == Some(stamp) {
+            continue;
+        }
+        let Ok(Some(q)) = read_queue(events_dir, Some(&fname), &run_id, "outbox") else {
+            continue;
+        };
+        stamp_cache.insert(run_id.clone(), stamp);
         let last_seen = seen.get(&run_id).copied().unwrap_or(0);
         for msg in q.messages {
             if msg.seq <= last_seen {

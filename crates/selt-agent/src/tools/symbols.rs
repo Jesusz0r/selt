@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use globset::{GlobBuilder, GlobMatcher};
 use selt_shared::permissions::AgentPermissionMode;
@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 use crate::permissions::is_secret_credential_read_path;
 use crate::skills::{FileStamp, is_under_root, is_valid_path_rule};
 use crate::tool_dispatch::{SchemaType, ToolSchema};
-use crate::tools::fs_index::{FxHashMap, get_or_refresh_workspace_index, search_worker_threads};
+use crate::tools::fs_index::{
+    FxHashMap, RefreshMode, get_or_refresh_workspace_index, search_worker_threads,
+};
 use crate::tools::fs_tools::{confine_existing_path, gate_secret_read, resolve_read_path};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
 
@@ -54,18 +56,48 @@ enum Language {
 
 impl Language {
     fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "rs" => Some(Self::Rust),
-            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => Some(Self::TypeScript),
-            "py" | "pyi" => Some(Self::Python),
-            "go" => Some(Self::Go),
-            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::CFamily),
-            "java" | "kt" | "kts" | "cs" | "swift" => Some(Self::JvmDotNetSwift),
-            "rb" => Some(Self::Ruby),
-            "blood" => Some(Self::Blood),
-            "md" | "mdx" => Some(Self::Markdown),
-            _ => None,
+        let ext = path.extension()?.to_str()?;
+        if ext.eq_ignore_ascii_case("rs") {
+            Some(Self::Rust)
+        } else if ext.eq_ignore_ascii_case("ts")
+            || ext.eq_ignore_ascii_case("tsx")
+            || ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("jsx")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+            || ext.eq_ignore_ascii_case("mts")
+            || ext.eq_ignore_ascii_case("cts")
+        {
+            Some(Self::TypeScript)
+        } else if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi") {
+            Some(Self::Python)
+        } else if ext.eq_ignore_ascii_case("go") {
+            Some(Self::Go)
+        } else if ext.eq_ignore_ascii_case("c")
+            || ext.eq_ignore_ascii_case("h")
+            || ext.eq_ignore_ascii_case("cc")
+            || ext.eq_ignore_ascii_case("cpp")
+            || ext.eq_ignore_ascii_case("cxx")
+            || ext.eq_ignore_ascii_case("hpp")
+            || ext.eq_ignore_ascii_case("hh")
+            || ext.eq_ignore_ascii_case("hxx")
+        {
+            Some(Self::CFamily)
+        } else if ext.eq_ignore_ascii_case("java")
+            || ext.eq_ignore_ascii_case("kt")
+            || ext.eq_ignore_ascii_case("kts")
+            || ext.eq_ignore_ascii_case("cs")
+            || ext.eq_ignore_ascii_case("swift")
+        {
+            Some(Self::JvmDotNetSwift)
+        } else if ext.eq_ignore_ascii_case("rb") {
+            Some(Self::Ruby)
+        } else if ext.eq_ignore_ascii_case("blood") {
+            Some(Self::Blood)
+        } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("mdx") {
+            Some(Self::Markdown)
+        } else {
+            None
         }
     }
 
@@ -220,10 +252,10 @@ impl LineLexState {
         }
     }
 
-    /// Scan `line` and return `(code_portion_without_comments, open_braces, close_braces)`.
-    fn scan_line(&mut self, line: &str) -> (String, usize, usize) {
+    /// Scan `line` into caller-reused `out`, returning `(brace_opens, brace_closes)`.
+    fn scan_line_into(&mut self, line: &str, out: &mut String) -> (usize, usize) {
+        out.clear();
         let bytes = line.as_bytes();
-        let mut out = String::with_capacity(bytes.len());
         let mut i = 0usize;
         let mut opens = 0usize;
         let mut closes = 0usize;
@@ -359,22 +391,38 @@ impl LineLexState {
                     continue;
                 }
             }
-            if b == b'{' {
-                opens += 1;
-            } else if b == b'}' {
-                closes += 1;
+
+            // Bulk-copy contiguous plain-code spans (including UTF-8) until next special byte.
+            let seg_start = i;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'{' {
+                    opens += 1;
+                    i += 1;
+                } else if c == b'}' {
+                    closes += 1;
+                    i += 1;
+                } else if c == b'"'
+                    || c == b'\''
+                    || (self.hash_comments && c == b'#')
+                    || (!self.hash_comments && c == b'/')
+                    || (self.backtick_multiline && c == b'`')
+                    || (self.nested_block_comments && c == b'r')
+                {
+                    break;
+                } else {
+                    i += 1;
+                }
             }
-            if b.is_ascii() {
-                out.push(b as char);
+            if i > seg_start {
+                out.push_str(&line[seg_start..i]);
+            } else if i < bytes.len() {
+                // Single special byte that didn't open a comment/string (e.g., standalone `/` or `r`).
+                out.push(bytes[i] as char);
                 i += 1;
-            } else if let Some(ch) = line[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
             }
         }
-        (out, opens, closes)
+        (opens, closes)
     }
 }
 
@@ -587,22 +635,23 @@ fn parse_go_line(code: &str) -> Option<(&'static str, String, bool)> {
             return Some(("fn", name.to_string(), false));
         }
     }
-    if let Some(rest) = s.strip_prefix("type ")
-        && let Some(name) = take_ident(rest)
-    {
-        let after = rest[name.len()..].trim_start();
-        let kind = if after.starts_with("struct") {
-            "struct"
-        } else if after.starts_with("interface") {
-            "interface"
-        } else {
-            "type"
-        };
-        return Some((
-            kind,
-            name.to_string(),
-            matches!(kind, "struct" | "interface"),
-        ));
+    if let Some(rest) = s.strip_prefix("type ") {
+        let rest = rest.trim_start();
+        if let Some(name) = take_ident(rest) {
+            let after = rest[name.len()..].trim_start();
+            let kind = if after.starts_with("struct") {
+                "struct"
+            } else if after.starts_with("interface") {
+                "interface"
+            } else {
+                "type"
+            };
+            return Some((
+                kind,
+                name.to_string(),
+                matches!(kind, "struct" | "interface"),
+            ));
+        }
     }
     None
 }
@@ -695,11 +744,12 @@ fn extract_python_symbols(content: &str) -> Vec<ExtractedSymbol> {
     let mut symbols: Vec<ExtractedSymbol> = Vec::new();
     let mut stack: Vec<(usize, usize, String, bool)> = Vec::new(); // (sym_idx, indent, name, is_class)
     let mut total_lines = 0usize;
+    let mut code = String::with_capacity(256);
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
         total_lines = line_no;
-        let (code, _, _) = state.scan_line(raw_line);
+        let _ = state.scan_line_into(raw_line, &mut code);
         let trimmed = code.trim();
         if trimmed.is_empty() {
             continue;
@@ -758,9 +808,10 @@ fn extract_ruby_symbols(content: &str) -> Vec<ExtractedSymbol> {
     let mut state = LineLexState::for_lang(Language::Ruby);
     let mut symbols = Vec::new();
     let mut containers: Vec<String> = Vec::new();
+    let mut code = String::with_capacity(256);
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
-        let (code, _, _) = state.scan_line(raw_line);
+        let _ = state.scan_line_into(raw_line, &mut code);
         let trimmed = code.trim();
         if trimmed == "end" {
             containers.pop();
@@ -853,10 +904,11 @@ fn extract_brace_language_symbols(content: &str, lang: Language) -> Vec<Extracte
     // Active symbol spans: (sym_idx, depth_before_body_open, container_name_if_any, awaiting_open_brace)
     let mut active: Vec<(usize, usize, Option<String>, bool)> = Vec::new();
     let mut brace_depth = 0usize;
+    let mut code = String::with_capacity(256);
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
-        let (code, opens, closes) = state.scan_line(raw_line);
+        let (opens, closes) = state.scan_line_into(raw_line, &mut code);
         let depth_at_start = brace_depth;
 
         let parsed = match lang {
@@ -1008,17 +1060,95 @@ pub fn fuzzy_symbol_score(name: &str, query: &str) -> Option<i32> {
     Some(score)
 }
 
-#[derive(Clone)]
 struct CachedFileSymbols {
     stamp: FileStamp,
+    is_binary: bool,
     symbols: Vec<ExtractedSymbol>,
-    /// Unique identifier tokens (len >= 3) appearing in the file for PageRank reference edges.
+    has_refs: bool,
+    /// Unique non-keyword identifier tokens (len >= 3) appearing in the file for PageRank edges.
     ref_counts: Vec<(String, u16)>,
 }
 
-fn symbol_cache() -> &'static Mutex<FxHashMap<PathBuf, CachedFileSymbols>> {
-    static CACHE: OnceLock<Mutex<FxHashMap<PathBuf, CachedFileSymbols>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
+fn symbol_cache() -> &'static RwLock<FxHashMap<PathBuf, Arc<CachedFileSymbols>>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<PathBuf, Arc<CachedFileSymbols>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+#[inline]
+fn is_common_code_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "let"
+            | "mut"
+            | "pub"
+            | "use"
+            | "mod"
+            | "for"
+            | "while"
+            | "loop"
+            | "match"
+            | "else"
+            | "return"
+            | "self"
+            | "Self"
+            | "super"
+            | "crate"
+            | "where"
+            | "impl"
+            | "trait"
+            | "struct"
+            | "enum"
+            | "type"
+            | "const"
+            | "static"
+            | "async"
+            | "await"
+            | "move"
+            | "ref"
+            | "true"
+            | "false"
+            | "Some"
+            | "None"
+            | "Err"
+            | "str"
+            | "usize"
+            | "isize"
+            | "bool"
+            | "var"
+            | "function"
+            | "class"
+            | "import"
+            | "export"
+            | "from"
+            | "default"
+            | "new"
+            | "this"
+            | "null"
+            | "undefined"
+            | "void"
+            | "def"
+            | "elif"
+            | "pass"
+            | "with"
+            | "try"
+            | "except"
+            | "finally"
+            | "raise"
+            | "yield"
+            | "lambda"
+            | "not"
+            | "and"
+            | "func"
+            | "package"
+            | "interface"
+            | "defer"
+            | "range"
+            | "switch"
+            | "case"
+            | "break"
+            | "continue"
+            | "end"
+    )
 }
 
 fn extract_identifier_counts(content: &str) -> Vec<(String, u16)> {
@@ -1035,6 +1165,7 @@ fn extract_identifier_counts(content: &str) -> Vec<(String, u16)> {
             let len = i - start;
             if (3..=64).contains(&len)
                 && let Ok(tok) = std::str::from_utf8(&bytes[start..i])
+                && !is_common_code_keyword(tok)
             {
                 let entry = counts.entry(tok).or_insert(0);
                 *entry = entry.saturating_add(1);
@@ -1053,13 +1184,15 @@ fn load_cached_file_symbols(
     path: &Path,
     stamp: FileStamp,
     need_refs: bool,
-) -> Option<CachedFileSymbols> {
-    if let Ok(guard) = symbol_cache().lock()
+    now_secs: u64,
+) -> Option<Arc<CachedFileSymbols>> {
+    if !stamp.is_coarse_recent(now_secs)
+        && let Ok(guard) = symbol_cache().read()
         && let Some(hit) = guard.get(path)
         && hit.stamp == stamp
-        && (!need_refs || !hit.ref_counts.is_empty() || hit.symbols.is_empty())
+        && (hit.is_binary || !need_refs || hit.has_refs)
     {
-        return Some(hit.clone());
+        return (!hit.is_binary).then(|| Arc::clone(hit));
     }
 
     if stamp.len == 0 || stamp.len > MAX_SYMBOL_FILE_BYTES {
@@ -1071,9 +1204,23 @@ fn load_cached_file_symbols(
         .take(MAX_SYMBOL_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.len() as u64 > MAX_SYMBOL_FILE_BYTES
-        || memchr::memchr(0, &buf[..buf.len().min(512)]).is_some()
-    {
+    if buf.len() as u64 > MAX_SYMBOL_FILE_BYTES {
+        return None;
+    }
+    if memchr::memchr(0, &buf[..buf.len().min(512)]).is_some() {
+        let entry = Arc::new(CachedFileSymbols {
+            stamp,
+            is_binary: true,
+            symbols: Vec::new(),
+            has_refs: true,
+            ref_counts: Vec::new(),
+        });
+        if let Ok(mut guard) = symbol_cache().write() {
+            if guard.len() >= MAX_CACHED_SYMBOL_FILES && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), entry);
+        }
         return None;
     }
     let text = String::from_utf8_lossy(&buf);
@@ -1083,17 +1230,19 @@ fn load_cached_file_symbols(
     } else {
         Vec::new()
     };
-    let entry = CachedFileSymbols {
+    let entry = Arc::new(CachedFileSymbols {
         stamp,
+        is_binary: false,
         symbols,
+        has_refs: need_refs,
         ref_counts,
-    };
+    });
 
-    if let Ok(mut guard) = symbol_cache().lock() {
+    if let Ok(mut guard) = symbol_cache().write() {
         if guard.len() >= MAX_CACHED_SYMBOL_FILES && !guard.contains_key(path) {
             guard.clear();
         }
-        guard.insert(path.to_path_buf(), entry.clone());
+        guard.insert(path.to_path_buf(), Arc::clone(&entry));
     }
     Some(entry)
 }
@@ -1142,9 +1291,12 @@ pub fn compute_personalized_pagerank(
     if n == 0 {
         return Vec::new();
     }
-    let out_sums: Vec<f64> = outgoing
+    let inv_out_sums: Vec<f64> = outgoing
         .iter()
-        .map(|edges| edges.iter().map(|(_, w)| *w).sum::<f64>())
+        .map(|edges| {
+            let s: f64 = edges.iter().map(|(_, w)| *w).sum();
+            if s > 0.0 { PAGERANK_DAMPING / s } else { 0.0 }
+        })
         .collect();
 
     let mut rank = personalization.to_vec();
@@ -1152,21 +1304,21 @@ pub fn compute_personalized_pagerank(
 
     for _ in 0..PAGERANK_MAX_ITERS {
         let mut dangling_mass = 0.0f64;
-        for (u, &sum) in out_sums.iter().enumerate() {
-            if sum <= 0.0 {
+        for (u, &inv) in inv_out_sums.iter().enumerate() {
+            if inv == 0.0 {
                 dangling_mass += rank[u];
             }
         }
-        let base_dangling = PAGERANK_DAMPING * dangling_mass;
+        let base_factor = 1.0 - PAGERANK_DAMPING + PAGERANK_DAMPING * dangling_mass;
         for (i, slot) in next.iter_mut().enumerate() {
-            *slot = (1.0 - PAGERANK_DAMPING + base_dangling) * personalization[i];
+            *slot = base_factor * personalization[i];
         }
         for (u, edges) in outgoing.iter().enumerate() {
-            let sum = out_sums[u];
-            if sum <= 0.0 || rank[u] == 0.0 {
+            let inv = inv_out_sums[u];
+            if inv == 0.0 || rank[u] == 0.0 {
                 continue;
             }
-            let contrib = PAGERANK_DAMPING * rank[u] / sum;
+            let contrib = rank[u] * inv;
             for &(v, w) in edges {
                 next[v] += contrib * w;
             }
@@ -1211,7 +1363,9 @@ fn run_outline(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Err(e) => return ToolExecResult::err(e),
     };
     if let Err(e) = gate_secret_read(ctx, &root, &canon) {
-        return ToolExecResult::refused(e);
+        let mut res = ToolExecResult::refused(e);
+        res.secret_approval_refused = true;
+        return res;
     }
     let meta = match fs::metadata(&canon) {
         Ok(m) => m,
@@ -1225,17 +1379,7 @@ fn run_outline(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             "error: '{raw_path}' exceeds 1 MiB symbol outline cap"
         ));
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    if let Err(e) =
-        File::open(&canon).and_then(|f| f.take(MAX_SYMBOL_FILE_BYTES + 1).read_to_end(&mut bytes))
-    {
-        return ToolExecResult::err(format!("error: cannot read '{raw_path}': {e}"));
-    }
-    if memchr::memchr(0, &bytes[..bytes.len().min(512)]).is_some() {
-        return ToolExecResult::err(format!("error: '{raw_path}' appears to be binary"));
-    }
 
-    let text = String::from_utf8_lossy(&bytes);
     let kind_filter = input
         .get("kind")
         .and_then(Value::as_str)
@@ -1255,8 +1399,33 @@ fn run_outline(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .map(|n| (n as usize).clamp(1, 500))
         .unwrap_or(200);
 
-    let symbols: Vec<ExtractedSymbol> = extract_symbols_for_path(&canon, &text)
-        .into_iter()
+    if meta.len() == 0 {
+        return ToolExecResult::ok(format!("{raw_path}: no symbols found"));
+    }
+    let stamp = FileStamp::from_meta(&meta);
+    let now_secs = selt_shared::now_secs();
+    let cached = match load_cached_file_symbols(&canon, stamp, false, now_secs) {
+        Some(c) => c,
+        None => {
+            // Confirm whether it's binary vs unreadable so we return the exact canonical error.
+            let mut probe = [0u8; 512];
+            match File::open(&canon).and_then(|mut f| f.read(&mut probe)) {
+                Ok(n) if memchr::memchr(0, &probe[..n]).is_some() => {
+                    return ToolExecResult::err(format!(
+                        "error: '{raw_path}' appears to be binary"
+                    ));
+                }
+                Ok(_) => return ToolExecResult::ok(format!("{raw_path}: no symbols found")),
+                Err(e) => {
+                    return ToolExecResult::err(format!("error: cannot read '{raw_path}': {e}"));
+                }
+            }
+        }
+    };
+
+    let symbols: Vec<&ExtractedSymbol> = cached
+        .symbols
+        .iter()
         .filter(|s| {
             kind_filter
                 .as_deref()
@@ -1274,7 +1443,7 @@ fn run_outline(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let mut out = format!("{raw_path} ({total} symbols)\n");
     let mut emitted = 0usize;
     for sym in symbols.into_iter().take(limit) {
-        let line = format_symbol_line(&sym);
+        let line = format_symbol_line(sym);
         if out.len() + line.len() + 1 > MAX_OUTLINE_BYTES {
             out.push_str("...[truncated — narrow with kind/start_line/end_line]");
             break;
@@ -1323,7 +1492,12 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .unwrap_or(DEFAULT_SEARCH_LIMIT);
     let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
 
-    let Some(index) = get_or_refresh_workspace_index(&root, &ctx.cancel, true) else {
+    let Some(index_lock) =
+        get_or_refresh_workspace_index(&root, &ctx.cancel, RefreshMode::StampsFresh)
+    else {
+        return ToolExecResult::err("error: workspace symbol index unavailable or cancelled");
+    };
+    let Ok(index) = index_lock.read() else {
         return ToolExecResult::err("error: workspace symbol index unavailable or cancelled");
     };
 
@@ -1340,39 +1514,45 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
 
     struct ScoredHit {
         score: i32,
-        rel_path: String,
-        sym: ExtractedSymbol,
+        target_idx: usize,
+        cached: Arc<CachedFileSymbols>,
+        sym_idx: usize,
     }
 
-    let scan_chunk = |chunk: &[(&Path, &str, FileStamp)]| -> Vec<ScoredHit> {
+    let now_secs = selt_shared::now_secs();
+    let scan_chunk = |base: usize, chunk: &[(&Path, &str, FileStamp)]| -> Vec<ScoredHit> {
         let mut local = Vec::new();
         let kind_ref = kind_filter.as_deref();
-        for &(path, rel, stamp) in chunk {
+        let mut qual_buf = String::with_capacity(128);
+        for (off, &(path, _rel, stamp)) in chunk.iter().enumerate() {
             if ctx.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let Some(cached) = load_cached_file_symbols(path, stamp, false) else {
+            let Some(cached) = load_cached_file_symbols(path, stamp, false, now_secs) else {
                 continue;
             };
-            for sym in cached.symbols {
+            for (sym_idx, sym) in cached.symbols.iter().enumerate() {
                 if let Some(kf) = kind_ref
                     && !sym.kind.eq_ignore_ascii_case(kf)
                 {
                     continue;
                 }
-                let full_name = match &sym.parent {
-                    Some(p) => format!("{p}::{}", sym.name),
-                    None => sym.name.clone(),
-                };
-                let best_score = fuzzy_symbol_score(&sym.name, query)
-                    .into_iter()
-                    .chain(fuzzy_symbol_score(&full_name, query))
-                    .max();
+                let mut best_score = fuzzy_symbol_score(&sym.name, query);
+                if let Some(ref p) = sym.parent {
+                    qual_buf.clear();
+                    qual_buf.push_str(p);
+                    qual_buf.push_str("::");
+                    qual_buf.push_str(&sym.name);
+                    if let Some(qs) = fuzzy_symbol_score(&qual_buf, query) {
+                        best_score = Some(best_score.map_or(qs, |s| s.max(qs)));
+                    }
+                }
                 if let Some(score) = best_score {
                     local.push(ScoredHit {
                         score,
-                        rel_path: rel.to_string(),
-                        sym,
+                        target_idx: base + off,
+                        cached: Arc::clone(&cached),
+                        sym_idx,
                     });
                 }
             }
@@ -1383,14 +1563,15 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let workers = search_worker_threads().min(targets.len().max(1));
 
     let mut hits: Vec<ScoredHit> = if targets.len() <= 16 {
-        scan_chunk(&targets)
+        scan_chunk(0, &targets)
     } else {
         let chunk_size = targets.len().div_ceil(workers);
         std::thread::scope(|scope| {
             let scan_ref = &scan_chunk;
             let mut handles = Vec::with_capacity(workers);
-            for chunk in targets.chunks(chunk_size) {
-                handles.push(scope.spawn(move || scan_ref(chunk)));
+            for (ci, chunk) in targets.chunks(chunk_size).enumerate() {
+                let base = ci * chunk_size;
+                handles.push(scope.spawn(move || scan_ref(base, chunk)));
             }
             let mut merged = Vec::new();
             for h in handles {
@@ -1406,14 +1587,22 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         return ToolExecResult::ok(format!("No symbol definitions matched '{query}'"));
     }
 
-    hits.sort_by(|a, b| {
+    let total = hits.len();
+    let cmp_hit = |a: &ScoredHit, b: &ScoredHit| {
         b.score
             .cmp(&a.score)
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
-            .then_with(|| a.sym.start_line.cmp(&b.sym.start_line))
-    });
-    let total = hits.len();
-    hits.truncate(limit);
+            .then_with(|| targets[a.target_idx].1.cmp(targets[b.target_idx].1))
+            .then_with(|| {
+                a.cached.symbols[a.sym_idx]
+                    .start_line
+                    .cmp(&b.cached.symbols[b.sym_idx].start_line)
+            })
+    };
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, cmp_hit);
+        hits.truncate(limit);
+    }
+    hits.sort_unstable_by(cmp_hit);
 
     let mut out = format!(
         "{} symbol hits (showing {} of {total})\n",
@@ -1421,13 +1610,15 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         hits.len()
     );
     for h in hits {
-        let qualified = match &h.sym.parent {
-            Some(p) => format!("{p}::{}", h.sym.name),
-            None => h.sym.name,
+        let sym = &h.cached.symbols[h.sym_idx];
+        let rel_path = targets[h.target_idx].1;
+        let qualified = match &sym.parent {
+            Some(p) => format!("{p}::{}", sym.name),
+            None => sym.name.clone(),
         };
         let line = format!(
             "{}:{:<5} {:<9} {qualified}  |  {}",
-            h.rel_path, h.sym.start_line, h.sym.kind, h.sym.signature
+            rel_path, sym.start_line, sym.kind, sym.signature
         );
         if out.len() + line.len() + 1 > MAX_OUTLINE_BYTES {
             out.push_str("...[truncated]");
@@ -1475,7 +1666,12 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .unwrap_or_default();
     let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
 
-    let Some(index) = get_or_refresh_workspace_index(&root, &ctx.cancel, true) else {
+    let Some(index_lock) =
+        get_or_refresh_workspace_index(&root, &ctx.cancel, RefreshMode::StampsFresh)
+    else {
+        return ToolExecResult::err("error: workspace symbol index unavailable or cancelled");
+    };
+    let Ok(index) = index_lock.read() else {
         return ToolExecResult::err("error: workspace symbol index unavailable or cancelled");
     };
 
@@ -1494,43 +1690,50 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         return ToolExecResult::ok("No source files found for repo_map");
     }
 
-    // Parallel extraction of symbols and identifier reference counts.
+    // Parallel extraction of symbols and identifier reference counts (Arc-backed, zero clone on hit).
+    let now_secs = selt_shared::now_secs();
     let workers = search_worker_threads().min(files.len());
     let chunk_size = files.len().div_ceil(workers);
-    let extracted: Vec<Option<CachedFileSymbols>> = std::thread::scope(|scope| {
+    let extracted: Vec<Option<Arc<CachedFileSymbols>>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for chunk in files.chunks(chunk_size) {
             let cancel_ref = &ctx.cancel;
-            handles.push(scope.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|&(p, _, st)| {
-                        if cancel_ref.load(Ordering::Relaxed) {
-                            None
-                        } else {
-                            load_cached_file_symbols(p, st, true)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            }));
+            let chunk_len = chunk.len();
+            handles.push((
+                chunk_len,
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&(p, _, st)| {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                None
+                            } else {
+                                load_cached_file_symbols(p, st, true, now_secs)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            ));
         }
         let mut all = Vec::with_capacity(files.len());
-        for h in handles {
-            if let Ok(part) = h.join() {
-                all.extend(part);
+        for (chunk_len, h) in handles {
+            match h.join() {
+                Ok(part) => all.extend(part),
+                Err(_) => all.resize_with(all.len() + chunk_len, || None),
             }
         }
         all
     });
 
     let n = files.len();
-    // Map symbol_name -> defining file indices (skip ultra-generic names defined in > 8 files).
+    // Map symbol_name -> defining file indices; prune ultra-generic names defined in > 8 files once.
     let mut defs_by_name: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    let mut seen_in_file: HashSet<&str> = HashSet::new();
     for (file_idx, entry) in extracted.iter().enumerate() {
         let Some(c) = entry else {
             continue;
         };
-        let mut seen_in_file: HashSet<&str> = HashSet::new();
+        seen_in_file.clear();
         for sym in &c.symbols {
             if sym.name.len() >= 3 && seen_in_file.insert(sym.name.as_str()) {
                 defs_by_name
@@ -1540,33 +1743,36 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             }
         }
     }
+    defs_by_name.retain(|_, v| v.len() <= 8);
+
+    // Precompute exact IDF / df weights for df in 1..=8 (eliminates `f64::ln()` from inner loop).
+    let n_f64 = n as f64;
+    let mut idf_div_df = [0.0f64; 9];
+    for (df, slot) in idf_div_df.iter_mut().enumerate().skip(1) {
+        *slot = (((n_f64 + 1.0) / (df as f64 + 1.0)).ln() + 1.0) / (df as f64);
+    }
 
     // Build IDF-weighted directed reference graph: edge u -> v when file u references a symbol
-    // defined in file v (v != u).
-    let n_f64 = n as f64;
+    // defined in file v (v != u). Reuse `edge_weights` across iterations.
     let mut outgoing: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut edge_weights: FxHashMap<usize, f64> = FxHashMap::default();
     for (u, entry) in extracted.iter().enumerate() {
         let Some(c) = entry else {
             continue;
         };
-        let mut edge_weights: FxHashMap<usize, f64> = FxHashMap::default();
+        edge_weights.clear();
         for (ident, count) in &c.ref_counts {
             let Some(definers) = defs_by_name.get(ident.as_str()) else {
                 continue;
             };
-            if definers.len() > 8 {
-                continue;
-            }
-            let idf = ((n_f64 + 1.0) / (definers.len() as f64 + 1.0)).ln() + 1.0;
-            let tf_capped = (*count).min(4) as f64;
-            let w = (idf * tf_capped) / (definers.len() as f64);
+            let w = idf_div_df[definers.len()] * ((*count).min(4) as f64);
             for &v in definers {
                 if v != u {
                     *edge_weights.entry(v).or_insert(0.0) += w;
                 }
             }
         }
-        let mut edges: Vec<(usize, f64)> = edge_weights.into_iter().collect();
+        let mut edges: Vec<(usize, f64)> = edge_weights.iter().map(|(&v, &w)| (v, w)).collect();
         edges.sort_unstable_by_key(|(v, _)| *v);
         outgoing[u] = edges;
     }
@@ -1627,7 +1833,9 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             let line = format!("  L{:<4} {:<8} {qualified}\n", sym.start_line, sym.kind);
             if out.len() + line.len() > max_bytes {
                 out.push_str("  ...[truncated at byte budget]\n");
-                return ToolExecResult::ok(out.trim_end().to_string());
+                let mut res = ToolExecResult::ok(out.trim_end().to_string());
+                res.repro = Some("symbols repo_map".to_string());
+                return res;
             }
             out.push_str(&line);
         }
@@ -1816,6 +2024,32 @@ def helper():
             core_pos < app_pos,
             "hub src/core.rs should outrank leaf src/app.rs:\n{}",
             map.content
+        );
+
+        // Editing src/core.rs must immediately invalidate the cached outline.
+        fs::write(
+            dir.join("src/core.rs"),
+            "pub struct CoreGraph {}\nimpl CoreGraph {\n    pub fn compute_rank_v2(&self) -> f64 { 2.0 }\n}\n",
+        )
+        .unwrap();
+        let updated_outline =
+            run_symbols(&ctx, &json!({ "action": "outline", "path": "src/core.rs" }));
+        assert!(!updated_outline.is_error, "{}", updated_outline.content);
+        assert!(
+            updated_outline
+                .content
+                .contains("CoreGraph::compute_rank_v2")
+        );
+        assert!(!updated_outline.content.contains("compute_rank("));
+
+        // Go type parser must handle leading Unicode whitespace and multiple spaces safely.
+        assert_eq!(
+            parse_go_line("type \u{00A0}T struct {}"),
+            Some(("struct", "T".to_string(), true))
+        );
+        assert_eq!(
+            parse_go_line("type  Foo struct {}"),
+            Some(("struct", "Foo".to_string(), true))
         );
 
         let _ = fs::remove_dir_all(&dir);

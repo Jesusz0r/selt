@@ -5,7 +5,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -211,6 +211,7 @@ fn run_bash_background(
             exit_code,
             touched_path: None,
             repro: Some(command.to_string()),
+            secret_approval_refused: false,
         };
     }
 
@@ -238,6 +239,7 @@ fn run_bash_background(
         exit_code: None,
         touched_path: None,
         repro: Some(command.to_string()),
+        secret_approval_refused: false,
     }
 }
 
@@ -274,40 +276,57 @@ pub fn trusted_path() -> String {
 }
 
 /// True $O(1)$ UTF-8-safe circular ring buffer (`v0.1.80:tool-output.ts` tail mode).
-/// Keeps the newest `BASH_CAP_BYTES` with zero `Vec::drain` shifts so multi-MB build/test
-/// logs never pay quadratic memmove overhead.
-#[derive(Default)]
-struct TailCapture {
+/// Keeps the newest `cap` bytes (defaults to `BASH_CAP_BYTES`) with zero `Vec::drain` shifts
+/// so multi-MB build/test logs never pay quadratic memmove overhead.
+pub(crate) struct TailCapture {
     buf: Vec<u8>,
+    cap: usize,
     write_pos: usize,
     truncated: bool,
     total_bytes: usize,
 }
 
+impl Default for TailCapture {
+    fn default() -> Self {
+        Self::with_cap(BASH_CAP_BYTES)
+    }
+}
+
 impl TailCapture {
-    fn push(&mut self, chunk: &[u8]) {
+    pub(crate) fn with_cap(cap: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            cap: cap.max(1),
+            write_pos: 0,
+            truncated: false,
+            total_bytes: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
-        if chunk.len() >= BASH_CAP_BYTES {
+        let max_cap = self.cap;
+        if chunk.len() >= max_cap {
+            let had_prior = !self.buf.is_empty();
             self.buf.clear();
-            self.buf.reserve(BASH_CAP_BYTES);
-            self.buf
-                .extend_from_slice(&chunk[chunk.len() - BASH_CAP_BYTES..]);
+            self.buf.reserve(max_cap);
+            self.buf.extend_from_slice(&chunk[chunk.len() - max_cap..]);
             self.write_pos = 0;
-            self.truncated = true;
+            self.truncated = self.truncated || had_prior || chunk.len() > max_cap;
             return;
         }
         if !self.truncated {
             let combined = self.buf.len().saturating_add(chunk.len());
-            if combined <= BASH_CAP_BYTES {
+            if combined <= max_cap {
                 self.buf.extend_from_slice(chunk);
                 return;
             }
             // Transition into fixed-capacity circular ring mode.
-            let mut ring = Vec::with_capacity(BASH_CAP_BYTES);
-            let keep_from = combined - BASH_CAP_BYTES;
+            let mut ring = Vec::with_capacity(max_cap);
+            let keep_from = combined - max_cap;
             if keep_from < self.buf.len() {
                 ring.extend_from_slice(&self.buf[keep_from..]);
             }
@@ -330,28 +349,30 @@ impl TailCapture {
         }
     }
 
-    fn linearize_into(&self, out: &mut Vec<u8>) {
-        out.clear();
-        if self.buf.is_empty() {
-            return;
-        }
-        if !self.truncated || self.write_pos == 0 {
-            out.extend_from_slice(&self.buf);
-        } else {
-            out.reserve(self.buf.len());
-            out.extend_from_slice(&self.buf[self.write_pos..]);
-            out.extend_from_slice(&self.buf[..self.write_pos]);
-        }
-    }
-
     fn live_tail_line(&self, max_chars: usize) -> Option<String> {
         if self.buf.is_empty() {
             return None;
         }
-        let mut linear = Vec::with_capacity(self.buf.len());
-        self.linearize_into(&mut linear);
+        // Only inspect the trailing 4 KiB of the ring buffer (avoids copying/decoding the full
+        // 20 KiB ring under mutex every 100ms).
+        const TAIL_SCAN_WINDOW: usize = 4 * 1024;
+        let len = self.buf.len();
+        let take = len.min(TAIL_SCAN_WINDOW);
+        let mut linear = Vec::with_capacity(take);
+        if self.truncated && self.write_pos > 0 {
+            let head_len = self.write_pos;
+            if take <= head_len {
+                linear.extend_from_slice(&self.buf[head_len - take..head_len]);
+            } else {
+                let tail_take = take - head_len;
+                linear.extend_from_slice(&self.buf[len - tail_take..]);
+                linear.extend_from_slice(&self.buf[..head_len]);
+            }
+        } else {
+            linear.extend_from_slice(&self.buf[len - take..]);
+        }
         let mut start = 0usize;
-        if self.truncated {
+        if self.truncated || take < len {
             while start < linear.len() && (linear[start] & 0b1100_0000) == 0b1000_0000 {
                 start += 1;
             }
@@ -372,7 +393,7 @@ impl TailCapture {
         }
     }
 
-    fn into_string(mut self) -> (String, bool, usize) {
+    pub(crate) fn into_string(mut self) -> (String, bool, usize) {
         if self.truncated && self.write_pos > 0 && !self.buf.is_empty() {
             self.buf.rotate_left(self.write_pos);
         }
@@ -390,11 +411,95 @@ impl TailCapture {
     }
 }
 
-fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
+/// Event-driven pipe-drain coordinator shared by `bash` and `browser`/`desktop` CLI runners.
+/// Wakes immediately on pipe EOF via `Condvar` (zero polling sleep penalty on fast commands)
+/// while still enforcing a single shared wall-clock deadline when lingering grandchildren hold
+/// stdio FDs open.
+pub(crate) struct PipeDrainSignal {
+    pending: Mutex<usize>,
+    cvar: Condvar,
+}
+
+/// RAII guard guaranteeing `PipeDrainSignal::notify_done` fires even if a reader thread panics.
+pub(crate) struct PipeDrainGuard(Arc<PipeDrainSignal>);
+
+impl Drop for PipeDrainGuard {
+    fn drop(&mut self) {
+        self.0.notify_done();
+    }
+}
+
+impl PipeDrainSignal {
+    pub(crate) fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(count),
+            cvar: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn guard(self: &Arc<Self>) -> PipeDrainGuard {
+        PipeDrainGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn notify_done(&self) {
+        if let Ok(mut guard) = self.pending.lock() {
+            *guard = guard.saturating_sub(1);
+            if *guard == 0 {
+                self.cvar.notify_all();
+            }
+        }
+    }
+
+    pub(crate) fn wait_and_join(
+        &self,
+        handles: &mut [Option<std::thread::JoinHandle<()>>],
+        budget: Duration,
+    ) {
+        let deadline = Instant::now() + budget;
+        let mut all_drained = false;
+        if let Ok(mut guard) = self.pending.lock() {
+            loop {
+                if *guard == 0 {
+                    all_drained = true;
+                    break;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let Ok((g, wait_res)) = self.cvar.wait_timeout(guard, rem) else {
+                    break;
+                };
+                guard = g;
+                if *guard == 0 {
+                    all_drained = true;
+                    break;
+                }
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+        }
+        for slot in handles.iter_mut() {
+            if let Some(h) = slot.as_ref()
+                && (all_drained || h.is_finished())
+                && let Some(done) = slot.take()
+            {
+                let _ = done.join();
+            }
+        }
+    }
+}
+
+pub(crate) fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     mut reader: R,
     sink: Arc<Mutex<TailCapture>>,
+    signal: Arc<PipeDrainSignal>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        let _done = signal.guard();
         let mut tmp = [0u8; 16 * 1024];
         loop {
             match reader.read(&mut tmp) {
@@ -409,67 +514,38 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     })
 }
 
-/// Drain one or more pipe reader threads concurrently under a single shared deadline.
-/// Exits immediately once all readers reach EOF, and bounds lingering open-fd grandchildren
-/// to `budget` total instead of multiplying the wait per stream.
-pub(crate) fn join_pipe_readers(
-    handles: &mut [Option<std::thread::JoinHandle<()>>],
-    budget: Duration,
-) {
-    let deadline = Instant::now() + budget;
-    let mut sleep_ms = 1u64;
-    loop {
-        let mut pending = false;
-        for slot in handles.iter_mut() {
-            if let Some(h) = slot.as_ref() {
-                if h.is_finished() {
-                    if let Some(done) = slot.take() {
-                        let _ = done.join();
-                    }
-                } else {
-                    pending = true;
-                }
-            }
-        }
-        if !pending {
-            return;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return;
-        };
-        if remaining.is_zero() {
-            return;
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(sleep_ms)));
-        sleep_ms = (sleep_ms * 2).min(8);
-    }
-}
-
 fn format_live_bash_progress(
     elapsed: Duration,
+    last_progress_bytes: usize,
     stdout_cap: &Arc<Mutex<TailCapture>>,
     stderr_cap: &Arc<Mutex<TailCapture>>,
-) -> (usize, String) {
-    let (out_bytes, out_line) = stdout_cap
-        .lock()
-        .map(|g| (g.total_bytes, g.live_tail_line(BASH_LIVE_PREVIEW_CHARS)))
-        .unwrap_or((0, None));
-    let (err_bytes, err_line) = stderr_cap
-        .lock()
-        .map(|g| (g.total_bytes, g.live_tail_line(BASH_LIVE_PREVIEW_CHARS)))
-        .unwrap_or((0, None));
+) -> Option<(usize, String)> {
+    let out_bytes = stdout_cap.lock().map(|g| g.total_bytes).unwrap_or(0);
+    let err_bytes = stderr_cap.lock().map(|g| g.total_bytes).unwrap_or(0);
     let total = out_bytes.saturating_add(err_bytes);
+    if total == last_progress_bytes && elapsed < Duration::from_secs(1) {
+        return None;
+    }
+    let out_line = stdout_cap
+        .lock()
+        .ok()
+        .and_then(|g| g.live_tail_line(BASH_LIVE_PREVIEW_CHARS));
+    let line = out_line.or_else(|| {
+        stderr_cap
+            .lock()
+            .ok()
+            .and_then(|g| g.live_tail_line(BASH_LIVE_PREVIEW_CHARS))
+    });
     let secs = elapsed.as_secs_f64();
-    let line = out_line.or(err_line);
     let label = match line {
         Some(tail) if secs >= 0.5 => format!("{secs:.1}s · {tail}"),
         Some(tail) => tail,
         None => format!("running ({secs:.1}s)..."),
     };
-    (total, label)
+    Some((total, label))
 }
 
-fn kill_process_group(child: &mut Child) {
+pub(crate) fn kill_process_group(child: &mut Child) {
     let _ = selt_shared::kill_process_group(child.id(), true);
     let _ = child.kill();
 }
@@ -575,14 +651,14 @@ pub fn run_bash_with_progress(
 
     let stdout_cap = Arc::new(Mutex::new(TailCapture::default()));
     let stderr_cap = Arc::new(Mutex::new(TailCapture::default()));
-    let h_out = child
-        .stdout
-        .take()
-        .map(|out| spawn_pipe_reader(out, Arc::clone(&stdout_cap)));
-    let h_err = child
-        .stderr
-        .take()
-        .map(|err| spawn_pipe_reader(err, Arc::clone(&stderr_cap)));
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let reader_count = usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
+    let pipe_signal = PipeDrainSignal::new(reader_count);
+    let h_out = stdout_pipe
+        .map(|out| spawn_pipe_reader(out, Arc::clone(&stdout_cap), Arc::clone(&pipe_signal)));
+    let h_err = stderr_pipe
+        .map(|err| spawn_pipe_reader(err, Arc::clone(&stderr_cap), Arc::clone(&pipe_signal)));
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -608,9 +684,12 @@ pub fn run_bash_with_progress(
                 if let Some(cb) = on_progress.as_deref_mut()
                     && last_progress_at.elapsed() >= BASH_PROGRESS_INTERVAL
                 {
-                    let (total_bytes, label) =
-                        format_live_bash_progress(elapsed, &stdout_cap, &stderr_cap);
-                    if total_bytes != last_progress_bytes || elapsed >= Duration::from_secs(1) {
+                    if let Some((total_bytes, label)) = format_live_bash_progress(
+                        elapsed,
+                        last_progress_bytes,
+                        &stdout_cap,
+                        &stderr_cap,
+                    ) {
                         last_progress_bytes = total_bytes;
                         cb(&label);
                     }
@@ -624,7 +703,7 @@ pub fn run_bash_with_progress(
     };
 
     let mut readers = [h_out, h_err];
-    join_pipe_readers(&mut readers, Duration::from_millis(BASH_PIPE_DRAIN_MS));
+    pipe_signal.wait_and_join(&mut readers, Duration::from_millis(BASH_PIPE_DRAIN_MS));
 
     if !crate::permissions::is_read_only_bash_command(command) {
         crate::tools::fs_index::mark_workspace_dirty(&ctx.cwd);
@@ -641,29 +720,33 @@ pub fn run_bash_with_progress(
         .unwrap_or_default()
         .into_string();
 
-    let mut sections = Vec::new();
-    if !out_text.is_empty() {
-        if out_trunc {
-            sections.push(format!(
-                "...[stdout tail: kept last {BASH_CAP_BYTES} of {out_total} bytes]\n{out_text}"
-            ));
-        } else {
-            sections.push(out_text);
+    let text = if err_text.is_empty() && !out_trunc {
+        out_text
+    } else {
+        let mut sections = Vec::with_capacity(2);
+        if !out_text.is_empty() {
+            if out_trunc {
+                sections.push(format!(
+                    "...[stdout tail: kept last {BASH_CAP_BYTES} of {out_total} bytes]\n{out_text}"
+                ));
+            } else {
+                sections.push(out_text);
+            }
         }
-    }
-    if !err_text.is_empty() {
-        let prefix = if err_trunc {
-            format!("...[stderr tail: kept last {BASH_CAP_BYTES} of {err_total} bytes]\n")
-        } else {
-            String::new()
-        };
-        if sections.is_empty() {
-            sections.push(format!("{prefix}{err_text}"));
-        } else {
-            sections.push(format!("[stderr]\n{prefix}{err_text}"));
+        if !err_text.is_empty() {
+            let prefix = if err_trunc {
+                format!("...[stderr tail: kept last {BASH_CAP_BYTES} of {err_total} bytes]\n")
+            } else {
+                String::new()
+            };
+            if sections.is_empty() {
+                sections.push(format!("{prefix}{err_text}"));
+            } else {
+                sections.push(format!("[stderr]\n{prefix}{err_text}"));
+            }
         }
-    }
-    let text = sections.join("\n");
+        sections.join("\n")
+    };
 
     let exit_code = exit_status.and_then(|s| s.code());
     if cancelled {
@@ -679,6 +762,7 @@ pub fn run_bash_with_progress(
             exit_code,
             touched_path: None,
             repro: Some(command.to_string()),
+            secret_approval_refused: false,
         }
     } else if timed_out {
         ToolExecResult {
@@ -689,6 +773,7 @@ pub fn run_bash_with_progress(
             exit_code,
             touched_path: None,
             repro: Some(command.to_string()),
+            secret_approval_refused: false,
         }
     } else {
         let ok = exit_status.is_some_and(|s| s.success());
@@ -711,6 +796,7 @@ pub fn run_bash_with_progress(
             exit_code,
             touched_path: None,
             repro: Some(command.to_string()),
+            secret_approval_refused: false,
         }
     }
 }
@@ -879,5 +965,23 @@ mod tests {
         assert_eq!(total, chunk.len() * 8 + "FINAL_MARKER_OK\n".len());
         assert!(out.len() <= BASH_CAP_BYTES);
         assert!(out.ends_with("FINAL_MARKER_OK\n"));
+
+        // Exact-cap single push on an empty buffer must not falsely report truncation,
+        // and any subsequent byte must cleanly transition to circular truncated mode.
+        let mut exact = TailCapture::with_cap(16 * 1024);
+        exact.push(&vec![b'a'; 16 * 1024]);
+        let (s1, t1, n1) = exact.into_string();
+        assert!(!t1);
+        assert_eq!(n1, 16 * 1024);
+        assert_eq!(s1.len(), 16 * 1024);
+
+        let mut over = TailCapture::with_cap(16 * 1024);
+        over.push(&vec![b'a'; 16 * 1024]);
+        over.push(b"Z");
+        let (s2, t2, n2) = over.into_string();
+        assert!(t2);
+        assert_eq!(n2, 16 * 1024 + 1);
+        assert_eq!(s2.len(), 16 * 1024);
+        assert!(s2.ends_with('Z'));
     }
 }

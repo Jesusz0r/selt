@@ -749,6 +749,23 @@ impl SessionBundle {
     }
 
     pub fn replay(&self, through_seq: Option<u64>) -> Result<ReplayedSession, String> {
+        self.replay_impl(through_seq, true)
+    }
+
+    /// Replay a session bundle without reading externalized base64 image blobs off disk
+    /// (used by text-only transcript readers like `sessions(action="read")`).
+    pub(crate) fn replay_without_blobs(
+        &self,
+        through_seq: Option<u64>,
+    ) -> Result<ReplayedSession, String> {
+        self.replay_impl(through_seq, false)
+    }
+
+    fn replay_impl(
+        &self,
+        through_seq: Option<u64>,
+        rehydrate_blobs: bool,
+    ) -> Result<ReplayedSession, String> {
         let mut messages: Vec<ReplayMessage> = Vec::new();
         let mut seen_revisions: BTreeSet<String> = BTreeSet::new();
         let mut effort: Option<String> = None;
@@ -792,25 +809,45 @@ impl SessionBundle {
                     }
                     StoredSessionRecord::Message { mut message, .. } => {
                         message.sseq = seq;
-                        self.rehydrate_message_blobs(&mut message);
+                        if rehydrate_blobs {
+                            self.rehydrate_message_blobs(&mut message);
+                        }
                         messages.push(message);
                     }
                     StoredSessionRecord::Revision { mut revision, .. } => {
                         if let SessionRevisionKind::Prune {
-                            ref revision_id, ..
+                            ref revision_id,
+                            ref targets,
                         } = revision
-                            && !seen_revisions.insert(revision_id.clone())
                         {
-                            return Err("duplicate recovery revision".to_string());
+                            if !seen_revisions.insert(revision_id.clone()) {
+                                return Err("duplicate recovery revision".to_string());
+                            }
+                            // When skipping full blob rehydration, selectively rehydrate only
+                            // blocks targeted by a `Prune` revision so `session_block_metrics`
+                            // verifies the exact original `(bytes, chars, sha256)` hash.
+                            if !rehydrate_blobs {
+                                for target in targets {
+                                    if let Some(msg) =
+                                        messages.iter_mut().find(|m| m.sseq == target.sseq)
+                                        && let ReplayContent::Blocks(blocks) = &mut msg.content
+                                        && let Some(block) = blocks.get_mut(target.block_index)
+                                    {
+                                        self.rehydrate_block_blobs(block);
+                                    }
+                                }
+                            }
                         }
-                        match &mut revision {
-                            SessionRevisionKind::Truncate {
-                                message: Some(m), ..
+                        if rehydrate_blobs {
+                            match &mut revision {
+                                SessionRevisionKind::Truncate {
+                                    message: Some(m), ..
+                                }
+                                | SessionRevisionKind::Summarize { message: m, .. } => {
+                                    self.rehydrate_message_blobs(m);
+                                }
+                                _ => {}
                             }
-                            | SessionRevisionKind::Summarize { message: m, .. } => {
-                                self.rehydrate_message_blobs(m);
-                            }
-                            _ => {}
                         }
                         apply_revision_in_memory(&mut messages, seq, &revision)?;
                     }

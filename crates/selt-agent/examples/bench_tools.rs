@@ -14,10 +14,17 @@ use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
+use selt_agent::mcp::tools::normalize_mcp_discovery;
+use selt_agent::permissions::{is_blocked_selt_internal_path, is_secret_credential_read_path};
+use selt_agent::skills::SkillIndexSkill;
+use selt_agent::tool_dispatch::{ToolDispatchCall, plan_tool_waves, validate_builtin_input};
+use selt_agent::tools::browser::run_bounded_cli;
 use selt_agent::tools::fs_edit::apply_atomic_edits;
 use selt_agent::tools::net::strip_html_boilerplate;
-use selt_agent::tools::{ToolContext, execute_builtin_tool};
-use selt_shared::memory::{MemorySaveInput, MemoryScope, save_memory, search_memories};
+use selt_agent::tools::{ToolContext, builtin_tool_definitions, execute_builtin_tool};
+use selt_shared::memory::{
+    MemorySaveInput, MemoryScope, list_memories, save_memory, search_memories,
+};
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::json;
 
@@ -392,10 +399,56 @@ fn main() {
         black_box(r.content.len());
     });
     println!(
-        "  glob('crates/**/*.rs'): median={}  p95={}  min={}\n",
+        "  glob('crates/**/*.rs'): median={}  p95={}  min={}",
         fmt_dur(glob_fast.median),
         fmt_dur(glob_fast.p95),
         fmt_dur(glob_fast.min)
+    );
+
+    // Cold glob + 1-file edit -> warm grep delta refresh on synthetic 300-file repo.
+    let tmp_repo = std::env::temp_dir().join(format!("selt-bench-repo-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(tmp_repo.join("src")).unwrap();
+    for i in 0..300 {
+        fs::write(
+            tmp_repo.join(format!("src/mod_{i:03}.rs")),
+            format!(
+                "pub struct Component{i} {{ pub value: usize }}\npub fn compute_{i}(x: usize) -> usize {{ x * {i} + 42 }}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let repo_ctx = make_ctx(tmp_repo.clone());
+    let t_glob_cold = Instant::now();
+    let r_glob_cold = execute_builtin_tool(&repo_ctx, "glob", &json!({ "pattern": "src/*.rs" }));
+    let glob_cold_dur = t_glob_cold.elapsed();
+    assert!(!r_glob_cold.is_error);
+
+    // Prime trigram index on tmp_repo, then benchmark 1-file edit -> grep refresh.
+    let _ = execute_builtin_tool(&repo_ctx, "grep", &json!({ "pattern": "compute_150" }));
+    let mut edit_toggle = false;
+    let delta_refresh = measure(1, 15, || {
+        edit_toggle = !edit_toggle;
+        let (old_s, new_s) = if edit_toggle {
+            ("x * 150 + 42", "x * 150 + 43")
+        } else {
+            ("x * 150 + 43", "x * 150 + 42")
+        };
+        let er = execute_builtin_tool(
+            &repo_ctx,
+            "edit",
+            &json!({ "path": "src/mod_150.rs", "old_text": old_s, "new_text": new_s }),
+        );
+        assert!(!er.is_error, "{}", er.content);
+        let gr = execute_builtin_tool(&repo_ctx, "grep", &json!({ "pattern": new_s }));
+        assert!(!gr.is_error);
+        black_box(gr.content.len());
+    });
+    let _ = fs::remove_dir_all(&tmp_repo);
+    println!("  Cold glob (300 files):  {}", fmt_dur(glob_cold_dur));
+    println!(
+        "  1-file edit + grep delta (300 files): median={}  p95={}\n",
+        fmt_dur(delta_refresh.median),
+        fmt_dur(delta_refresh.p95)
     );
 
     // -------------------------------------------------------------------------
@@ -499,6 +552,69 @@ fn main() {
         black_box(r.content.len());
     });
 
+    let read_head_fast = measure(5, 50, || {
+        let r = execute_builtin_tool(
+            &ctx,
+            "read_file",
+            &json!({
+                "path": "crates/selt-agent/src/tools/sessions.rs",
+                "start_line": 1,
+                "end_line": 40
+            }),
+        );
+        assert!(!r.is_error);
+        black_box(r.content.len());
+    });
+
+    // read_file with 20 active path-rule skills (measures fs_instructions + skills dedup path).
+    let tmp_skills =
+        std::env::temp_dir().join(format!("selt-bench-skills-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(tmp_skills.join("rules")).unwrap();
+    let mut bench_skills = Vec::new();
+    for i in 0..20 {
+        let sp = tmp_skills.join(format!("rules/skill-{i}/SKILL.md"));
+        fs::create_dir_all(sp.parent().unwrap()).unwrap();
+        let body = format!(
+            "---\nname: skill-{i}\ndescription: rule {i}\npaths:\n  - \"crates/**/*.rs\"\n---\n{}",
+            "Follow strict rule details. ".repeat(120)
+        );
+        fs::write(&sp, body).unwrap();
+        bench_skills.push(SkillIndexSkill {
+            name: format!("skill-{i}"),
+            description: format!("rule {i}"),
+            abs_path: sp,
+            root_dir: tmp_skills.join("rules"),
+            rel_path: format!("skill-{i}/SKILL.md"),
+            paths: vec!["crates/**/*.rs".to_string()],
+        });
+    }
+    let mut ctx_with_skills = make_ctx(repo_root.clone());
+    ctx_with_skills.skills = bench_skills;
+    let read_with_rules = measure(3, 40, || {
+        let r = execute_builtin_tool(
+            &ctx_with_skills,
+            "read_file",
+            &json!({
+                "path": "crates/selt-agent/src/tools/sessions.rs",
+                "start_line": 1,
+                "end_line": 40
+            }),
+        );
+        assert!(!r.is_error);
+        black_box(r.content.len());
+    });
+    let _ = fs::remove_dir_all(&tmp_skills);
+
+    println!(
+        "  read_file lines 1-40 (152KB):      Selt={} (p95={})",
+        fmt_dur(read_head_fast.median),
+        fmt_dur(read_head_fast.p95)
+    );
+    println!(
+        "  read_file + 20 path_rules (warm):  Selt={} (p95={})",
+        fmt_dur(read_with_rules.median),
+        fmt_dur(read_with_rules.p95)
+    );
     println!(
         "  read_file lines 3500-3560 (152KB): baseline={}  ->  Selt={}  [{:.2}x faster]",
         fmt_dur(read_line_base.median),
@@ -710,12 +826,22 @@ fn main() {
         )
         .unwrap();
     }
+    let mem_list = measure(3, 30, || {
+        let entries = list_memories(&tmp_mem, Some(MemoryScope::User), None);
+        assert_eq!(entries.len(), 50);
+        black_box(entries.len());
+    });
     let mem_bm25 = measure(3, 30, || {
         let hits = search_memories(&tmp_mem, Some(MemoryScope::User), None, "trigram", 10);
         assert_eq!(hits[0].slug, "mem-37-note");
         black_box(hits.len());
     });
     let _ = fs::remove_dir_all(&tmp_mem);
+    println!(
+        "  list_memories(50 files):          median={}  p95={}",
+        fmt_dur(mem_list.median),
+        fmt_dur(mem_list.p95)
+    );
     println!(
         "  search_memories(50 files, BM25):  median={}  p95={}\n",
         fmt_dur(mem_bm25.median),
@@ -799,6 +925,242 @@ fn main() {
         fmt_dur(sess_naive.median),
         fmt_dur(sess_simd.median),
         speedup(sess_naive.median, sess_simd.median)
+    );
+
+    // End-to-end sessions tool benchmarks (20 realistic bundle dirs on disk).
+    let tmp_sess = std::env::temp_dir().join(format!("selt-bench-sess-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&tmp_sess).unwrap();
+    for s in 0..20 {
+        let sid = format!("bench-sess-{s:02}");
+        let bdir = tmp_sess.join(&sid);
+        fs::create_dir_all(&bdir).unwrap();
+        let mut buf = String::with_capacity(64 * 1024);
+        buf.push_str(
+            "{\"type\":\"settings\",\"storageSeq\":1,\"model\":\"claude-sonnet-4-6\",\"effort\":\"medium\"}\n",
+        );
+        let msg_count = if s == 0 { 1000 } else { 200 };
+        for m in 0..msg_count {
+            let role = if m % 2 == 0 { "user" } else { "assistant" };
+            let txt = if s == 17 && m == 150 {
+                "Investigated oauth pkce token refresh regression in detail".to_string()
+            } else {
+                format!("Turn {m} in session {s}: inspecting module state and running checks")
+            };
+            buf.push_str(&format!(
+                "{{\"type\":\"message\",\"storageSeq\":{},\"message\":{{\"role\":\"{role}\",\"content\":[{{\"type\":\"text\",\"text\":\"{txt}\"}}]}}}}\n",
+                m + 2
+            ));
+        }
+        fs::write(bdir.join("000001.jsonl"), buf).unwrap();
+    }
+    let mut sess_ctx = make_ctx(repo_root.clone());
+    sess_ctx.sessions_root = Some(tmp_sess.clone());
+
+    let sess_list = measure(1, 10, || {
+        let r = execute_builtin_tool(
+            &sess_ctx,
+            "sessions",
+            &json!({ "action": "list", "limit": 20 }),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        black_box(r.content.len());
+    });
+    let sess_read = measure(2, 15, || {
+        let r = execute_builtin_tool(
+            &sess_ctx,
+            "sessions",
+            &json!({ "action": "read", "session_id": "bench-sess-00", "limit": 20 }),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        black_box(r.content.len());
+    });
+    let sess_search_e2e = measure(2, 15, || {
+        let r = execute_builtin_tool(
+            &sess_ctx,
+            "sessions",
+            &json!({ "action": "search", "query": "oauth pkce" }),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        black_box(r.content.len());
+    });
+    let _ = fs::remove_dir_all(&tmp_sess);
+    println!(
+        "  sessions list (20 bundles):       median={}  p95={}",
+        fmt_dur(sess_list.median),
+        fmt_dur(sess_list.p95)
+    );
+    println!(
+        "  sessions read (last 20 of 1000):  median={}  p95={}",
+        fmt_dur(sess_read.median),
+        fmt_dur(sess_read.p95)
+    );
+    println!(
+        "  sessions search (20 bundles):     median={}  p95={}\n",
+        fmt_dur(sess_search_e2e.median),
+        fmt_dur(sess_search_e2e.p95)
+    );
+
+    // -------------------------------------------------------------------------
+    // 10. PERMISSIONS PATH CHECKS (10,000 paths)
+    // -------------------------------------------------------------------------
+    println!("10. PERMISSIONS HOT PATH (10,000 path security checks)");
+    let sample_paths: Vec<PathBuf> = (0..10_000)
+        .map(|i| {
+            PathBuf::from(format!(
+                "/workspace/project/crates/selt-agent/src/tools/mod_{i}.rs"
+            ))
+        })
+        .collect();
+    let sample_rels: Vec<String> = (0..10_000)
+        .map(|i| format!("crates/selt-agent/src/tools/mod_{i}.rs"))
+        .collect();
+    let perm_internal = measure(3, 30, || {
+        let mut blocked = 0usize;
+        for p in &sample_paths {
+            if is_blocked_selt_internal_path(p) {
+                blocked += 1;
+            }
+        }
+        black_box(blocked);
+    });
+    let perm_secret = measure(3, 30, || {
+        let mut sec = 0usize;
+        for r in &sample_rels {
+            if is_secret_credential_read_path(r) {
+                sec += 1;
+            }
+        }
+        black_box(sec);
+    });
+    println!(
+        "  is_blocked_selt_internal_path x10k:  median={}  p95={}",
+        fmt_dur(perm_internal.median),
+        fmt_dur(perm_internal.p95)
+    );
+    println!(
+        "  is_secret_credential_read_path x10k: median={}  p95={}\n",
+        fmt_dur(perm_secret.median),
+        fmt_dur(perm_secret.p95)
+    );
+
+    // -------------------------------------------------------------------------
+    // 11. CLI / BASH SPAWN + WAIT LATENCY
+    // -------------------------------------------------------------------------
+    println!("11. CLI / BASH SPAWN + WAIT LATENCY");
+    let cancel_flag = AtomicBool::new(false);
+    let cli_echo = measure(2, 15, || {
+        let r = run_bounded_cli(
+            Path::new("/bin/echo"),
+            &["hello-selt".to_string()],
+            &repo_root,
+            5_000,
+            32 * 1024,
+            &cancel_flag,
+        );
+        assert!(!r.is_error, "{}", r.content);
+        black_box(r.content.len());
+    });
+    let bash_echo = measure(2, 15, || {
+        let r = execute_builtin_tool(&ctx, "bash", &json!({ "command": "echo hello-selt" }));
+        assert!(!r.is_error, "{}", r.content);
+        black_box(r.content.len());
+    });
+    println!(
+        "  run_bounded_cli (/bin/echo):      median={}  p95={}  min={}",
+        fmt_dur(cli_echo.median),
+        fmt_dur(cli_echo.p95),
+        fmt_dur(cli_echo.min)
+    );
+    println!(
+        "  bash ('echo hello-selt'):         median={}  p95={}  min={}\n",
+        fmt_dur(bash_echo.median),
+        fmt_dur(bash_echo.p95),
+        fmt_dur(bash_echo.min)
+    );
+
+    // -------------------------------------------------------------------------
+    // 12. MCP DISCOVERY NORMALIZATION (200 tool schemas)
+    // -------------------------------------------------------------------------
+    println!("12. MCP DISCOVERY NORMALIZATION (200 tool schemas)");
+    let raw_mcp_tools: Vec<serde_json::Value> = (0..200)
+        .map(|i| {
+            json!({
+                "name": format!("query_resource_{i}"),
+                "description": format!("Query resource {i} with filters and pagination options."),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1 },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                        "filters": {
+                            "type": "object",
+                            "properties": {
+                                "status": { "type": "string" },
+                                "tags": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    }
+                },
+                "annotations": { "readOnlyHint": true }
+            })
+        })
+        .collect();
+    let mcp_disc = measure(3, 30, || {
+        let norm = normalize_mcp_discovery("bench-server", &raw_mcp_tools);
+        assert_eq!(norm.len(), 200);
+        black_box(norm.len());
+    });
+    println!(
+        "  normalize_mcp_discovery (200 tools): median={}  p95={}\n",
+        fmt_dur(mcp_disc.median),
+        fmt_dur(mcp_disc.p95)
+    );
+
+    // -------------------------------------------------------------------------
+    // 13. TOOL DISPATCH: WAVE PLANNING + SCHEMA VALIDATION (150 KiB payloads)
+    // -------------------------------------------------------------------------
+    println!("13. TOOL DISPATCH & SCHEMA VALIDATION (8 reads + 2x 150 KiB writes)");
+    let defs = builtin_tool_definitions();
+    let write_schema = &defs.iter().find(|d| d.name == "write_file").unwrap().schema;
+    let big_payload = "fn generated_line() -> usize { 42 }\n".repeat(4200); // ~151 KiB
+    let write_input_a = json!({ "path": "src/a.rs", "content": &big_payload });
+    let write_input_b = json!({ "path": "src/b.rs", "content": &big_payload });
+    let mut wave_calls = Vec::with_capacity(10);
+    for i in 0..8 {
+        wave_calls.push(ToolDispatchCall {
+            id: format!("r{i}"),
+            name: "read_file".to_string(),
+            input: json!({ "path": format!("crates/selt-agent/src/file_{i}.rs") }),
+        });
+    }
+    wave_calls.push(ToolDispatchCall {
+        id: "w1".to_string(),
+        name: "write_file".to_string(),
+        input: write_input_a.clone(),
+    });
+    wave_calls.push(ToolDispatchCall {
+        id: "w2".to_string(),
+        name: "write_file".to_string(),
+        input: write_input_b,
+    });
+    let dispatch_waves = measure(5, 50, || {
+        let waves = plan_tool_waves(&wave_calls).unwrap();
+        black_box(waves.len());
+    });
+    let validate_big = measure(5, 50, || {
+        assert!(validate_builtin_input("write_file", &write_input_a, write_schema).is_none());
+        black_box(1);
+    });
+    println!(
+        "  plan_tool_waves (8 reads + 2x150KB):  median={}  p95={}",
+        fmt_dur(dispatch_waves.median),
+        fmt_dur(dispatch_waves.p95)
+    );
+    println!(
+        "  validate_builtin_input (150KB write): median={}  p95={}",
+        fmt_dur(validate_big.median),
+        fmt_dur(validate_big.p95)
     );
     println!("\n==========================================================================");
 }

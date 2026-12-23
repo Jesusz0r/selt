@@ -1525,6 +1525,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             let waves = if truncated_turn {
                 Vec::new()
             } else {
+                self.sync_live_permission_mode();
                 let parallel_ro_bash = self.config.permission_mode != AgentPermissionMode::Ask;
                 plan_tool_waves_with_options(&dispatch_calls, &read_only_mcp, parallel_ro_bash)?
             };

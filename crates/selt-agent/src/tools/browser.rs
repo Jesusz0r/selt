@@ -6,7 +6,7 @@
 
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -366,23 +366,6 @@ pub fn is_browser_available() -> bool {
     resolve_binary("SELT_AGENT_BROWSER_BIN", "agent-browser").is_some()
 }
 
-fn kill_process_group(child: &mut Child) {
-    let _ = selt_shared::kill_process_group(child.id(), true);
-    let _ = child.kill();
-}
-
-fn join_with_budget<T>(handle: std::thread::JoinHandle<T>, budget: Duration) -> Option<T> {
-    let deadline = Instant::now() + budget;
-    while !handle.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if handle.is_finished() {
-        handle.join().ok()
-    } else {
-        None
-    }
-}
-
 pub fn run_bounded_cli(
     bin: &std::path::Path,
     args: &[String],
@@ -411,79 +394,93 @@ pub fn run_bounded_cli(
         }
     };
 
-    // Drain stdout and stderr concurrently into shared sinks so large outputs (> 64 KiB) never
-    // deadlock the pipe and captured bytes survive even if a daemon grandchild holds pipes open.
+    // Drain stdout and stderr concurrently using `bash::PipeDrainSignal` (Condvar wakeup on EOF,
+    // single shared 250ms deadline if a daemon grandchild holds pipes open) and track `captured`
+    // locally so the mutex is never touched once the output cap is reached.
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let reader_count = usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
+    let pipe_signal = crate::tools::bash::PipeDrainSignal::new(reader_count);
     let out_cap = max_output.saturating_add(1);
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let stdout_sink = Arc::clone(&stdout_buf);
-    let stdout_reader = std::thread::spawn(move || {
-        if let Some(mut pipe) = stdout_pipe {
-            let mut chunk = [0u8; 8192];
+
+    let stdout_reader = stdout_pipe.map(|mut pipe| {
+        let stdout_sink = Arc::clone(&stdout_buf);
+        let sig = Arc::clone(&pipe_signal);
+        std::thread::spawn(move || {
+            let _done = sig.guard();
+            let mut chunk = [0u8; 16 * 1024];
+            let mut captured = 0usize;
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if let Ok(mut buf) = stdout_sink.lock()
-                    && buf.len() < out_cap
-                {
-                    let take = n.min(out_cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
+                if captured < out_cap {
+                    let take = n.min(out_cap - captured);
+                    if let Ok(mut buf) = stdout_sink.lock() {
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    captured += take;
                 }
             }
-        }
-    });
-    let stderr_sink = Arc::clone(&stderr_buf);
-    let stderr_reader = std::thread::spawn(move || {
-        if let Some(mut pipe) = stderr_pipe {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut buf) = stderr_sink.lock()
-                    && buf.len() < 4096
-                {
-                    let take = n.min(4096 - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-        }
+        })
     });
 
+    let stderr_reader = stderr_pipe.map(|mut pipe| {
+        let stderr_sink = Arc::clone(&stderr_buf);
+        let sig = Arc::clone(&pipe_signal);
+        std::thread::spawn(move || {
+            let _done = sig.guard();
+            let mut chunk = [0u8; 4096];
+            let mut captured = 0usize;
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if captured < 4096 {
+                    let take = n.min(4096 - captured);
+                    if let Ok(mut buf) = stderr_sink.lock() {
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    captured += take;
+                }
+            }
+        })
+    });
+
+    let mut readers = [stdout_reader, stderr_reader];
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut poll_ms = 1u64;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            kill_process_group(&mut child);
+            crate::tools::bash::kill_process_group(&mut child);
             let _ = child.wait();
-            let _ = join_with_budget(stdout_reader, Duration::from_millis(250));
-            let _ = join_with_budget(stderr_reader, Duration::from_millis(250));
+            pipe_signal.wait_and_join(&mut readers, Duration::from_millis(250));
             return ToolExecResult::refused("error: tool execution cancelled by user");
         }
         if Instant::now() >= deadline {
-            kill_process_group(&mut child);
+            crate::tools::bash::kill_process_group(&mut child);
             let _ = child.wait();
-            let _ = join_with_budget(stdout_reader, Duration::from_millis(250));
-            let _ = join_with_budget(stderr_reader, Duration::from_millis(250));
+            pipe_signal.wait_and_join(&mut readers, Duration::from_millis(250));
             return ToolExecResult::err(format!("error: command timed out after {timeout_ms}ms"));
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(15);
+            }
             Err(e) => {
-                kill_process_group(&mut child);
+                crate::tools::bash::kill_process_group(&mut child);
                 let _ = child.wait();
-                let _ = join_with_budget(stdout_reader, Duration::from_millis(250));
-                let _ = join_with_budget(stderr_reader, Duration::from_millis(250));
+                pipe_signal.wait_and_join(&mut readers, Duration::from_millis(250));
                 return ToolExecResult::err(format!("error: wait failed: {e}"));
             }
         }
     };
 
-    let _ = join_with_budget(stdout_reader, Duration::from_millis(1_500));
-    let _ = join_with_budget(stderr_reader, Duration::from_millis(1_500));
+    pipe_signal.wait_and_join(&mut readers, Duration::from_millis(250));
     let mut out = stdout_buf
         .lock()
         .map(|mut g| std::mem::take(&mut *g))

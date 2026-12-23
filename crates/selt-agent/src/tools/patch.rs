@@ -15,15 +15,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::permissions::is_sensitive_path;
 use crate::tool_dispatch::{SchemaType, ToolSchema};
 use crate::tools::fs_edit::{
-    apply_atomic_edits, check_mutation_guards, read_unix_mode, write_atomic_with_mode,
+    apply_atomic_edits, check_existing_mutable_file, check_mutation_guards, read_unix_mode,
+    write_atomic_with_mode,
 };
 use crate::tools::fs_index::{mark_workspace_dirty, notify_file_mutated};
-use crate::tools::fs_tools::{
-    attach_rule_bodies_for_files, confine_existing_path, confine_write_path,
-};
+use crate::tools::fs_tools::{attach_rule_bodies_for_files, confine_write_path_with_root};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
 
 pub const PATCH_TOOL_NAME: &str = "patch";
@@ -239,10 +237,10 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<ParsedPatchOp>, String> {
         let new_header = lines[i][4..].trim();
         i += 1;
 
-        let is_create = old_header == "/dev/null";
-        let is_delete = new_header == "/dev/null";
         let old_path = strip_diff_prefix(old_header);
         let new_path = strip_diff_prefix(new_header);
+        let is_create = old_path == "/dev/null";
+        let is_delete = new_path == "/dev/null";
 
         let mut hunks: Vec<(String, String)> = Vec::new();
         let mut created_lines: Vec<&str> = Vec::new();
@@ -498,7 +496,7 @@ fn rollback_applied(undo_steps: Vec<UndoStep>) -> Result<usize, String> {
     for step in undo_steps.into_iter().rev() {
         match step {
             UndoStep::RestoreFile { path, bytes, mode } => {
-                if let Err(e) = write_atomic_with_mode(&path, &bytes, mode) {
+                if let Err(e) = write_atomic_with_mode(&path, &bytes, mode, true) {
                     errors.push(format!("restore {}: {e}", path.display()));
                 }
             }
@@ -538,28 +536,20 @@ fn reject_direct_symlink(root: &Path, raw_path: &str, op: &str) -> Result<(), St
 
 fn check_existing_mutable(
     ctx: &ToolContext,
+    root: &Path,
     raw_path: &str,
-) -> Result<(PathBuf, PathBuf), (bool, String)> {
-    let (root, canon) = confine_existing_path(ctx, raw_path, false).map_err(|e| (false, e))?;
-    if let Ok(rel) = canon.strip_prefix(&root)
-        && is_sensitive_path(&rel.to_string_lossy())
-    {
-        return Err((
-            true,
-            format!("error: refusing edit to sensitive path '{}'", rel.display()),
-        ));
-    }
-    check_mutation_guards(ctx, &canon).map_err(|e| (true, e))?;
-    Ok((root, canon))
+) -> Result<PathBuf, (bool, String)> {
+    check_existing_mutable_file(ctx, root, raw_path)
 }
 
 fn check_write_target(
     ctx: &ToolContext,
+    root: &Path,
     raw_path: &str,
-) -> Result<(PathBuf, PathBuf), (bool, String)> {
-    let (root, target) = confine_write_path(ctx, raw_path).map_err(|e| (true, e))?;
+) -> Result<PathBuf, (bool, String)> {
+    let target = confine_write_path_with_root(root, raw_path).map_err(|e| (true, e))?;
     check_mutation_guards(ctx, &target).map_err(|e| (true, e))?;
-    Ok((root, target))
+    Ok(target)
 }
 
 /// Extract every target file path referenced by a `patch` tool call for host-lease admission
@@ -651,7 +641,8 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         },
     }
 
-    let mut workspace_root: Option<PathBuf> = None;
+    // Canonicalize `ctx.cwd` once for the entire transaction instead of up to 64x.
+    let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
     let mut touched_paths: HashSet<PathBuf> = HashSet::new();
     let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(parsed_ops.len());
 
@@ -667,22 +658,19 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     for op in parsed_ops {
         match op {
             ParsedPatchOp::Update { path, edits } => {
-                let (root, canon) = match check_existing_mutable(ctx, &path) {
-                    Ok(pair) => pair,
+                let canon = match check_existing_mutable(ctx, &root, &path) {
+                    Ok(c) => c,
                     Err((true, e)) => return ToolExecResult::refused(e),
                     Err((false, e)) => return ToolExecResult::err(e),
                 };
-                if workspace_root.is_none() {
-                    workspace_root = Some(root);
-                }
                 if let Err(e) = register_target(&canon, &path) {
                     return ToolExecResult::err(e);
                 }
                 resolved.push(ResolvedOp::Update { path, canon, edits });
             }
             ParsedPatchOp::Create { path, content } => {
-                let (root, target) = match check_write_target(ctx, &path) {
-                    Ok(pair) => pair,
+                let target = match check_write_target(ctx, &root, &path) {
+                    Ok(t) => t,
                     Err((true, e)) => return ToolExecResult::refused(e),
                     Err((false, e)) => return ToolExecResult::err(e),
                 };
@@ -690,9 +678,6 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                     return ToolExecResult::err(format!(
                         "error: patch create target '{path}' is an existing directory"
                     ));
-                }
-                if workspace_root.is_none() {
-                    workspace_root = Some(root);
                 }
                 if let Err(e) = register_target(&target, &path) {
                     return ToolExecResult::err(e);
@@ -704,8 +689,8 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 });
             }
             ParsedPatchOp::Delete { path } => {
-                let (root, canon) = match check_existing_mutable(ctx, &path) {
-                    Ok(pair) => pair,
+                let canon = match check_existing_mutable(ctx, &root, &path) {
+                    Ok(c) => c,
                     Err((true, e)) => return ToolExecResult::refused(e),
                     Err((false, e)) => return ToolExecResult::err(e),
                 };
@@ -717,9 +702,6 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                         "error: patch delete target '{path}' is not a regular file"
                     ));
                 }
-                if workspace_root.is_none() {
-                    workspace_root = Some(root);
-                }
                 if let Err(e) = register_target(&canon, &path) {
                     return ToolExecResult::err(e);
                 }
@@ -730,16 +712,16 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 to_path,
                 edits,
             } => {
-                let (root, src) = match check_existing_mutable(ctx, &path) {
-                    Ok(pair) => pair,
+                let src = match check_existing_mutable(ctx, &root, &path) {
+                    Ok(c) => c,
                     Err((true, e)) => return ToolExecResult::refused(e),
                     Err((false, e)) => return ToolExecResult::err(e),
                 };
                 if let Err(e) = reject_direct_symlink(&root, &path, "move") {
                     return ToolExecResult::refused(e);
                 }
-                let (_, dst) = match check_write_target(ctx, &to_path) {
-                    Ok(pair) => pair,
+                let dst = match check_write_target(ctx, &root, &to_path) {
+                    Ok(t) => t,
                     Err((true, e)) => return ToolExecResult::refused(e),
                     Err((false, e)) => return ToolExecResult::err(e),
                 };
@@ -752,9 +734,6 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                     return ToolExecResult::err(format!(
                         "error: patch move source '{path}' is not a regular file"
                     ));
-                }
-                if workspace_root.is_none() {
-                    workspace_root = Some(root);
                 }
                 if let Err(e) = register_target(&src, &path) {
                     return ToolExecResult::err(e);
@@ -965,11 +944,11 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         }
     }
 
-    // Phase 2: Commit all validated changes, rolling back prior steps on any mid-commit I/O error.
-    let root = workspace_root
-        .unwrap_or_else(|| fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone()));
+    // Phase 2: Commit all validated changes, deferring parent-directory fsyncs so each unique
+    // parent directory is synced once instead of once per file.
     let mut summary = Vec::with_capacity(commits.len());
     let mut rule_targets: Vec<PathBuf> = Vec::new();
+    let mut dirs_to_sync: HashSet<PathBuf> = HashSet::new();
     let mut structure_changed = false;
     let mut applied_undo: Vec<UndoStep> = Vec::with_capacity(commits.len() * 2);
 
@@ -998,15 +977,16 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 prior_mode,
                 verb,
             } => {
-                if let Some(parent) = target.parent()
-                    && let Err(e) = fs::create_dir_all(parent)
-                {
-                    return fail_with_rollback(
-                        format!("cannot create parent dir for '{display}': {e}"),
-                        applied_undo,
-                    );
+                if let Some(parent) = target.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        return fail_with_rollback(
+                            format!("cannot create parent dir for '{display}': {e}"),
+                            applied_undo,
+                        );
+                    }
+                    dirs_to_sync.insert(parent.to_path_buf());
                 }
-                if let Err(e) = write_atomic_with_mode(&target, &bytes, None) {
+                if let Err(e) = write_atomic_with_mode(&target, &bytes, prior_mode, false) {
                     return fail_with_rollback(e, applied_undo);
                 }
                 applied_undo.push(match prior_bytes {
@@ -1022,9 +1002,8 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 if verb == "Created" {
                     structure_changed = true;
                 }
-                let canon = fs::canonicalize(&target).unwrap_or(target);
-                notify_file_mutated(&root, &canon);
-                rule_targets.push(canon);
+                notify_file_mutated(&root, &target);
+                rule_targets.push(target);
                 summary.push(format!("{verb} {display}"));
             }
             PlannedCommit::Delete {
@@ -1033,6 +1012,9 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 original_bytes,
                 original_mode,
             } => {
+                if let Some(parent) = target.parent() {
+                    dirs_to_sync.insert(parent.to_path_buf());
+                }
                 if let Err(e) = fs::remove_file(&target) {
                     return fail_with_rollback(
                         format!("cannot delete '{display}': {e}"),
@@ -1058,15 +1040,19 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 prior_dst_bytes,
                 prior_dst_mode,
             } => {
-                if let Some(parent) = dst.parent()
-                    && let Err(e) = fs::create_dir_all(parent)
-                {
-                    return fail_with_rollback(
-                        format!("cannot create parent dir for '{display_to}': {e}"),
-                        applied_undo,
-                    );
+                if let Some(parent) = dst.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        return fail_with_rollback(
+                            format!("cannot create parent dir for '{display_to}': {e}"),
+                            applied_undo,
+                        );
+                    }
+                    dirs_to_sync.insert(parent.to_path_buf());
                 }
-                if let Err(e) = write_atomic_with_mode(&dst, &bytes, src_mode) {
+                if let Some(parent) = src.parent() {
+                    dirs_to_sync.insert(parent.to_path_buf());
+                }
+                if let Err(e) = write_atomic_with_mode(&dst, &bytes, src_mode, false) {
                     return fail_with_rollback(e, applied_undo);
                 }
                 applied_undo.push(match prior_dst_bytes {
@@ -1089,10 +1075,18 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                     mode: src_mode,
                 });
                 structure_changed = true;
-                let canon_dst = fs::canonicalize(&dst).unwrap_or(dst);
-                rule_targets.push(canon_dst);
+                rule_targets.push(dst);
                 summary.push(format!("Moved {display_from} -> {display_to}"));
             }
+        }
+    }
+
+    for dir in dirs_to_sync {
+        if let Err(e) = selt_shared::fsync::sync_directory(&dir) {
+            return fail_with_rollback(
+                format!("failed to fsync directory '{}': {e}", dir.display()),
+                applied_undo,
+            );
         }
     }
 

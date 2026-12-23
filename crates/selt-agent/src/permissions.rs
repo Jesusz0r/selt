@@ -479,58 +479,91 @@ pub fn evaluate_bash_permission(
     }
 }
 
-fn is_secret_credential_basename(base: &str) -> bool {
-    if matches!(
-        base,
-        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
-    ) {
-        return false;
-    }
-    base == ".env" || base.starts_with(".env.") || base == ".npmrc" || base == ".netrc"
+#[inline]
+fn starts_with_ascii_icase(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-fn has_path_segment(lower_norm: &str, seg: &str) -> bool {
-    lower_norm == seg
-        || lower_norm.starts_with(&format!("{seg}/"))
-        || lower_norm.contains(&format!("/{seg}/"))
-        || lower_norm.ends_with(&format!("/{seg}"))
+fn is_secret_credential_basename_icase(base: &str) -> bool {
+    if base.eq_ignore_ascii_case(".env.example")
+        || base.eq_ignore_ascii_case(".env.sample")
+        || base.eq_ignore_ascii_case(".env.template")
+        || base.eq_ignore_ascii_case(".env.dist")
+    {
+        return false;
+    }
+    base.eq_ignore_ascii_case(".env")
+        || starts_with_ascii_icase(base, ".env.")
+        || base.eq_ignore_ascii_case(".npmrc")
+        || base.eq_ignore_ascii_case(".netrc")
+}
+
+#[inline]
+fn ends_with_ascii_icase(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// True when a project-relative path touches sensitive configuration or credential directories
 /// (used to guard writes/edits and in-project `@file` auto-attachments).
 pub fn is_sensitive_path(rel_path: &str) -> bool {
-    let norm = rel_path.replace('\\', "/");
-    let lower = norm.trim_start_matches("./").to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    has_path_segment(&lower, ".git")
-        || base == ".gitmodules"
-        || has_path_segment(&lower, ".husky")
-        || base == ".env"
-        || base.starts_with(".env.")
-        || base == ".npmrc"
-        || base == ".netrc"
-        || has_path_segment(&lower, ".ssh")
-        || has_path_segment(&lower, ".aws")
+    let mut base = "";
+    for seg in rel_path.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        base = seg;
+        if seg.eq_ignore_ascii_case(".git")
+            || seg.eq_ignore_ascii_case(".husky")
+            || seg.eq_ignore_ascii_case(".ssh")
+            || seg.eq_ignore_ascii_case(".aws")
+        {
+            return true;
+        }
+    }
+    base.eq_ignore_ascii_case(".gitmodules")
+        || base.eq_ignore_ascii_case(".env")
+        || starts_with_ascii_icase(base, ".env.")
+        || base.eq_ignore_ascii_case(".npmrc")
+        || base.eq_ignore_ascii_case(".netrc")
 }
 
 /// True when a project-relative path points to a credential/env file that requires explicit
 /// approval before reading or grepping (allows non-secret `.env.example`/`.sample`/`.template`/`.dist`).
 pub fn is_secret_credential_read_path(rel_path: &str) -> bool {
-    let norm = rel_path.replace('\\', "/");
-    let lower = norm.trim_start_matches("./").to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    is_secret_credential_basename(base)
-        || has_path_segment(&lower, ".ssh")
-        || has_path_segment(&lower, ".aws")
+    let mut base = "";
+    for seg in rel_path.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        base = seg;
+        if seg.eq_ignore_ascii_case(".ssh") || seg.eq_ignore_ascii_case(".aws") {
+            return true;
+        }
+    }
+    is_secret_credential_basename_icase(base)
 }
 
-fn is_under_selt_state_dir(canon: &Path, lower_norm: &str) -> bool {
-    if has_path_segment(lower_norm, ".selt")
-        || has_path_segment(lower_norm, "library/application support/selt")
-        || has_path_segment(lower_norm, ".local/share/selt")
-        || has_path_segment(lower_norm, ".config/selt")
-    {
-        return true;
+fn is_under_selt_state_dir(canon: &Path, path_str: &str) -> bool {
+    let mut prev2 = "";
+    let mut prev1 = "";
+    for seg in path_str.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.eq_ignore_ascii_case(".selt") {
+            return true;
+        }
+        if seg.eq_ignore_ascii_case("selt")
+            && (prev1.eq_ignore_ascii_case(".config")
+                || (prev2.eq_ignore_ascii_case(".local") && prev1.eq_ignore_ascii_case("share"))
+                || (prev2.eq_ignore_ascii_case("library")
+                    && prev1.eq_ignore_ascii_case("application support")))
+        {
+            return true;
+        }
+        prev2 = prev1;
+        prev1 = seg;
     }
     for var in ["SELT_DATA_DIR", "SELT_AGENT_DIR"] {
         if let Some(val) = std::env::var_os(var)
@@ -550,20 +583,31 @@ fn is_under_selt_state_dir(canon: &Path, lower_norm: &str) -> bool {
 /// Enforced before `is_under_root` so even opening `~/.selt` or `/tmp` as a workspace
 /// cannot expose live IPC sockets/tokens, auth stores, vault secrets, or preview profiles.
 pub fn is_blocked_selt_internal_path(canon: &Path) -> bool {
-    let norm = canon.to_string_lossy().replace('\\', "/");
-    let lower = norm.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or("");
-    if matches!(base, "cli-control.json" | "mcp-auth.json")
-        || has_path_segment(&lower, "cef-profiles")
-        || has_path_segment(&lower, "preview-profiles")
-        || has_path_segment(&lower, "preview-shots")
-        || has_path_segment(&lower, "selt-preview")
-        || has_path_segment(&lower, "selt-preview-profiles")
-    {
+    let path_str = canon.to_string_lossy();
+    let mut base = "";
+    let mut has_secrets = false;
+    for seg in path_str.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        base = seg;
+        if seg.eq_ignore_ascii_case("cef-profiles")
+            || seg.eq_ignore_ascii_case("preview-profiles")
+            || seg.eq_ignore_ascii_case("preview-shots")
+            || seg.eq_ignore_ascii_case("selt-preview")
+            || seg.eq_ignore_ascii_case("selt-preview-profiles")
+        {
+            return true;
+        }
+        if seg.eq_ignore_ascii_case("secrets") {
+            has_secrets = true;
+        }
+    }
+    if base.eq_ignore_ascii_case("cli-control.json") || base.eq_ignore_ascii_case("mcp-auth.json") {
         return true;
     }
-    (base == "auth.json" || has_path_segment(&lower, "secrets"))
-        && is_under_selt_state_dir(canon, &lower)
+    (base.eq_ignore_ascii_case("auth.json") || has_secrets)
+        && is_under_selt_state_dir(canon, &path_str)
 }
 
 /// Fail-closed sensitive credential/secret locations hard-blocked for reads outside project root
@@ -572,52 +616,70 @@ pub fn is_blocked_external_read_path(canon: &Path) -> bool {
     if is_blocked_selt_internal_path(canon) {
         return true;
     }
-    let norm = canon.to_string_lossy().replace('\\', "/");
-    let lower = norm.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or("");
-
-    let blocked_dir = has_path_segment(&lower, ".ssh")
-        || has_path_segment(&lower, ".aws")
-        || has_path_segment(&lower, ".gnupg")
-        || has_path_segment(&lower, ".kube")
-        || has_path_segment(&lower, ".password-store")
-        || has_path_segment(&lower, ".azure")
-        || has_path_segment(&lower, "library/keychains")
-        || has_path_segment(&lower, ".config/gcloud");
-    if blocked_dir {
-        return true;
+    let path_str = canon.to_string_lossy();
+    let is_rooted = path_str.starts_with(['/', '\\']);
+    let mut prev2 = "";
+    let mut prev1 = "";
+    let mut base = "";
+    let mut seg_count = 0usize;
+    for seg in path_str.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        seg_count += 1;
+        prev2 = prev1;
+        prev1 = base;
+        base = seg;
+        if seg.eq_ignore_ascii_case(".ssh")
+            || seg.eq_ignore_ascii_case(".aws")
+            || seg.eq_ignore_ascii_case(".gnupg")
+            || seg.eq_ignore_ascii_case(".kube")
+            || seg.eq_ignore_ascii_case(".password-store")
+            || seg.eq_ignore_ascii_case(".azure")
+            || (prev1.eq_ignore_ascii_case("library") && seg.eq_ignore_ascii_case("keychains"))
+            || (prev1.eq_ignore_ascii_case(".config") && seg.eq_ignore_ascii_case("gcloud"))
+        {
+            return true;
+        }
     }
 
-    let blocked_file = lower.ends_with("/.docker/config.json")
-        || lower.ends_with("/.config/gh/hosts.yml")
-        || lower == "/etc/shadow"
-        || lower == "/etc/gshadow"
-        || lower == "/etc/master.passwd";
+    let is_etc_passwd_file = is_rooted
+        && ((seg_count == 2 && prev1.eq_ignore_ascii_case("etc"))
+            || (seg_count == 3
+                && prev2.eq_ignore_ascii_case("private")
+                && prev1.eq_ignore_ascii_case("etc")))
+        && (base.eq_ignore_ascii_case("shadow")
+            || base.eq_ignore_ascii_case("gshadow")
+            || base.eq_ignore_ascii_case("master.passwd"));
+    let blocked_file = (prev1.eq_ignore_ascii_case(".docker")
+        && base.eq_ignore_ascii_case("config.json"))
+        || (prev2.eq_ignore_ascii_case(".config")
+            && prev1.eq_ignore_ascii_case("gh")
+            && base.eq_ignore_ascii_case("hosts.yml"))
+        || is_etc_passwd_file;
     if blocked_file {
         return true;
     }
 
-    if is_secret_credential_basename(base) {
+    if is_secret_credential_basename_icase(base) {
         return true;
     }
 
-    matches!(
-        base,
-        ".pypirc"
-            | ".git-credentials"
-            | ".vault-token"
-            | "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-    ) || base.ends_with(".pem")
-        || base.ends_with(".key")
-        || base.ends_with(".p8")
-        || base.ends_with(".p12")
-        || base.ends_with(".pfx")
-        || base.ends_with(".jks")
-        || base.ends_with(".keystore")
-        || base.ends_with(".kdbx")
+    base.eq_ignore_ascii_case(".pypirc")
+        || base.eq_ignore_ascii_case(".git-credentials")
+        || base.eq_ignore_ascii_case(".vault-token")
+        || base.eq_ignore_ascii_case("id_rsa")
+        || base.eq_ignore_ascii_case("id_ed25519")
+        || base.eq_ignore_ascii_case("id_ecdsa")
+        || base.eq_ignore_ascii_case("id_dsa")
+        || ends_with_ascii_icase(base, ".pem")
+        || ends_with_ascii_icase(base, ".key")
+        || ends_with_ascii_icase(base, ".p8")
+        || ends_with_ascii_icase(base, ".p12")
+        || ends_with_ascii_icase(base, ".pfx")
+        || ends_with_ascii_icase(base, ".jks")
+        || ends_with_ascii_icase(base, ".keystore")
+        || ends_with_ascii_icase(base, ".kdbx")
 }
 
 #[cfg(test)]
@@ -796,5 +858,40 @@ mod tests {
                 "expected non-read-only: {mutating}"
             );
         }
+    }
+
+    #[test]
+    fn path_security_guards_reject_dot_env_dot_trailing_and_repeated_slashes() {
+        assert!(is_sensitive_path(".env."));
+        assert!(is_sensitive_path(".env/"));
+        assert!(is_secret_credential_read_path(".env."));
+        assert!(is_secret_credential_read_path(".env/"));
+        assert!(!is_secret_credential_read_path(".env.example"));
+
+        assert!(is_blocked_selt_internal_path(Path::new(
+            "/tmp/cli-control.json/"
+        )));
+        assert!(is_blocked_selt_internal_path(Path::new(
+            "/Users/u/Library//Application Support/selt/auth.json"
+        )));
+        assert!(is_blocked_external_read_path(Path::new("/etc/shadow/")));
+        assert!(is_blocked_external_read_path(Path::new("//etc//shadow")));
+        assert!(is_blocked_external_read_path(Path::new(
+            "/private/etc/master.passwd"
+        )));
+        assert!(!is_blocked_external_read_path(Path::new("etc/shadow")));
+        assert!(is_blocked_external_read_path(Path::new(
+            "/home/u/.docker/config.json/"
+        )));
+        assert!(is_blocked_external_read_path(Path::new(
+            "/home/u/.docker//config.json"
+        )));
+        assert!(is_blocked_external_read_path(Path::new(
+            "/home/u/.config//gh/hosts.yml"
+        )));
+        assert!(is_blocked_external_read_path(Path::new(
+            "/Users/u/Library//Keychains/login.keychain"
+        )));
+        assert!(is_blocked_external_read_path(Path::new("/tmp/.env./")));
     }
 }

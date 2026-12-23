@@ -1,11 +1,12 @@
 //! Local tool argument decoding, built-in schema validation, admission checks,
 //! and bounded concurrent batch planning (`READ_TOOLS` cap = 4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hasher as _;
 
 use serde_json::Value;
 
-use crate::hash::stable_json;
+use crate::tools::fs_index::{FxBuildHasher, FxHasher};
 
 pub const TOOL_CONCURRENCY: usize = 4;
 pub const READ_TOOL_CONCURRENCY: usize = 8;
@@ -68,28 +69,29 @@ pub fn decode_tool_call_arguments(
     json_encoded: bool,
     allow_repair: bool,
 ) -> Result<serde_json::Map<String, Value>, &'static str> {
-    let parsed: Value = if json_encoded {
-        let Some(text) = raw.as_str() else {
-            return Err(TOOL_CALL_ARGUMENT_ERROR);
-        };
-        match serde_json::from_str::<Value>(text) {
-            Ok(v) => v,
-            Err(_) => {
-                if !allow_repair {
-                    return Err(TOOL_CALL_ARGUMENT_ERROR);
-                }
-                let repaired = strip_trailing_commas(text);
-                if repaired == text {
-                    return Err(TOOL_CALL_ARGUMENT_ERROR);
-                }
-                serde_json::from_str::<Value>(&repaired).map_err(|_| TOOL_CALL_ARGUMENT_ERROR)?
-            }
-        }
-    } else {
-        raw.clone()
+    if !json_encoded {
+        return raw.as_object().cloned().ok_or(TOOL_CALL_ARGUMENT_ERROR);
+    }
+    let Some(text) = raw.as_str() else {
+        return Err(TOOL_CALL_ARGUMENT_ERROR);
     };
-
-    parsed.as_object().cloned().ok_or(TOOL_CALL_ARGUMENT_ERROR)
+    let parsed: Value = match serde_json::from_str::<Value>(text) {
+        Ok(v) => v,
+        Err(_) => {
+            if !allow_repair {
+                return Err(TOOL_CALL_ARGUMENT_ERROR);
+            }
+            let repaired = strip_trailing_commas(text);
+            if repaired == text {
+                return Err(TOOL_CALL_ARGUMENT_ERROR);
+            }
+            serde_json::from_str::<Value>(&repaired).map_err(|_| TOOL_CALL_ARGUMENT_ERROR)?
+        }
+    };
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(TOOL_CALL_ARGUMENT_ERROR),
+    }
 }
 
 /// Provider-to-kernel admission invariant on raw `tool_use` blocks.
@@ -191,17 +193,25 @@ fn check_schema_value(value: &Value, schema: &ToolSchema, path: &str) -> Option<
         }
     }
 
-    if let Some(s) = value.as_str() {
-        let len = s.chars().count();
-        if let Some(min) = schema.min_length
-            && len < min
-        {
-            return Some(format!("{path} must contain at least {min} characters"));
-        }
-        if let Some(max) = schema.max_length
-            && len > max
-        {
-            return Some(format!("{path} must contain at most {max} characters"));
+    if let Some(s) = value.as_str()
+        && (schema.min_length.is_some() || schema.max_length.is_some())
+    {
+        if schema.min_length == Some(1) && schema.max_length.is_none() {
+            if s.is_empty() {
+                return Some(format!("{path} must contain at least 1 characters"));
+            }
+        } else {
+            let len = s.chars().count();
+            if let Some(min) = schema.min_length
+                && len < min
+            {
+                return Some(format!("{path} must contain at least {min} characters"));
+            }
+            if let Some(max) = schema.max_length
+                && len > max
+            {
+                return Some(format!("{path} must contain at most {max} characters"));
+            }
         }
     }
 
@@ -324,6 +334,70 @@ pub fn plan_tool_waves_with_read_only(
     plan_tool_waves_with_options(calls, extra_read_only, true)
 }
 
+/// Zero-allocation, key-order-independent deterministic hash over a JSON `Value`.
+/// Used with exact `==` confirmation to deduplicate read calls without serializing full JSON strings.
+fn hash_tool_call(name: &str, input: &Value) -> u64 {
+    fn feed_value(h: &mut FxHasher, v: &Value) {
+        match v {
+            Value::Null => h.write_u8(0),
+            Value::Bool(b) => {
+                h.write_u8(1);
+                h.write_u8(u8::from(*b));
+            }
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    h.write_u8(20);
+                    h.write_u64(u);
+                } else if let Some(i) = n.as_i64() {
+                    h.write_u8(21);
+                    h.write_i64(i);
+                } else if let Some(f) = n.as_f64() {
+                    h.write_u8(22);
+                    // Normalize `-0.0` to `+0.0` so Hash matches `Value::PartialEq` (`-0.0 == 0.0`).
+                    let bits = if f == 0.0 {
+                        0.0_f64.to_bits()
+                    } else {
+                        f.to_bits()
+                    };
+                    h.write_u64(bits);
+                }
+            }
+            Value::String(s) => {
+                h.write_u8(3);
+                h.write_usize(s.len());
+                h.write(s.as_bytes());
+            }
+            Value::Array(arr) => {
+                h.write_u8(4);
+                h.write_usize(arr.len());
+                for item in arr {
+                    feed_value(h, item);
+                }
+            }
+            Value::Object(map) => {
+                h.write_u8(5);
+                h.write_usize(map.len());
+                // Order-independent commutative sum over per-entry hashes so dedup remains sound
+                // even if `serde_json/preserve_order` is ever enabled via Cargo feature unification.
+                let mut acc = 0u64;
+                for (k, val) in map {
+                    let mut eh = FxHasher::default();
+                    eh.write_usize(k.len());
+                    eh.write(k.as_bytes());
+                    feed_value(&mut eh, val);
+                    acc = acc.wrapping_add(eh.finish());
+                }
+                h.write_u64(acc);
+            }
+        }
+    }
+    let mut h = FxHasher::default();
+    h.write_usize(name.len());
+    h.write(name.as_bytes());
+    feed_value(&mut h, input);
+    h.finish()
+}
+
 /// Same as `plan_tool_waves_with_read_only`, with an explicit toggle for batching
 /// verified read-only `bash` commands in read waves (disabled in `Ask` permission mode
 /// so interactive bash approval prompts stay strictly serial).
@@ -347,12 +421,12 @@ pub fn plan_tool_waves_with_options(
 
     let mut waves: Vec<Vec<ToolExecutionEntry>> = Vec::new();
     let mut reads: Vec<ToolExecutionEntry> = Vec::new();
-    let mut read_keys: BTreeMap<String, usize> = BTreeMap::new();
+    let mut read_buckets: HashMap<u64, Vec<usize>, FxBuildHasher> =
+        HashMap::with_hasher(FxBuildHasher);
     let mut writes: Vec<ToolExecutionEntry> = Vec::new();
     let mut write_targets: BTreeSet<String> = BTreeSet::new();
     let mut spawns: Vec<ToolExecutionEntry> = Vec::new();
-    let mut previous_action_key: Option<String> = None;
-    let mut previous_action_index: usize = 0;
+    let mut previous_action_index: Option<usize> = None;
 
     let flush_reads = |reads: &mut Vec<ToolExecutionEntry>,
                        waves: &mut Vec<Vec<ToolExecutionEntry>>| {
@@ -376,7 +450,6 @@ pub fn plan_tool_waves_with_options(
     };
 
     for (index, call) in calls.iter().enumerate() {
-        let key = format!("{}:{}", call.name, stable_json(&call.input));
         let is_sessions_mutating = call.name == "sessions"
             && matches!(
                 call.input
@@ -422,8 +495,14 @@ pub fn plan_tool_waves_with_options(
         if is_read {
             flush_writes(&mut writes, &mut write_targets, &mut waves);
             flush_spawns(&mut spawns, &mut waves);
-            previous_action_key = None;
-            if let Some(&first_idx) = read_keys.get(&key) {
+            previous_action_index = None;
+            let h = hash_tool_call(&call.name, &call.input);
+            let existing = read_buckets.get(&h).and_then(|bucket| {
+                bucket.iter().copied().find(|&prev_idx| {
+                    calls[prev_idx].name == call.name && calls[prev_idx].input == call.input
+                })
+            });
+            if let Some(first_idx) = existing {
                 reads.push(ToolExecutionEntry {
                     index,
                     duplicate_of: Some(first_idx),
@@ -439,17 +518,20 @@ pub fn plan_tool_waves_with_options(
                     duplicate_of: None,
                     reuse_result: false,
                 });
-                read_keys.insert(key, index);
+                read_buckets.entry(h).or_default().push(index);
             }
         } else if FILE_WRITE_TOOLS.contains(&call.name.as_str()) {
             flush_reads(&mut reads, &mut waves);
             flush_spawns(&mut spawns, &mut waves);
-            read_keys.clear();
-            if previous_action_key.as_ref() == Some(&key) {
+            read_buckets.clear();
+            let same_as_prev = previous_action_index.filter(|&prev_idx| {
+                calls[prev_idx].name == call.name && calls[prev_idx].input == call.input
+            });
+            if let Some(prev_idx) = same_as_prev {
                 flush_writes(&mut writes, &mut write_targets, &mut waves);
                 waves.push(vec![ToolExecutionEntry {
                     index,
-                    duplicate_of: Some(previous_action_index),
+                    duplicate_of: Some(prev_idx),
                     reuse_result: false,
                 }]);
             } else {
@@ -480,18 +562,20 @@ pub fn plan_tool_waves_with_options(
                         write_targets.insert(path);
                     }
                 }
-                previous_action_key = Some(key);
-                previous_action_index = index;
+                previous_action_index = Some(index);
             }
         } else if call.name == "spawn_subagent" {
             flush_reads(&mut reads, &mut waves);
             flush_writes(&mut writes, &mut write_targets, &mut waves);
-            read_keys.clear();
-            if previous_action_key.as_ref() == Some(&key) {
+            read_buckets.clear();
+            let same_as_prev = previous_action_index.filter(|&prev_idx| {
+                calls[prev_idx].name == call.name && calls[prev_idx].input == call.input
+            });
+            if let Some(prev_idx) = same_as_prev {
                 flush_spawns(&mut spawns, &mut waves);
                 waves.push(vec![ToolExecutionEntry {
                     index,
-                    duplicate_of: Some(previous_action_index),
+                    duplicate_of: Some(prev_idx),
                     reuse_result: false,
                 }]);
             } else {
@@ -503,27 +587,23 @@ pub fn plan_tool_waves_with_options(
                     duplicate_of: None,
                     reuse_result: false,
                 });
-                previous_action_key = Some(key);
-                previous_action_index = index;
+                previous_action_index = Some(index);
             }
         } else {
             flush_reads(&mut reads, &mut waves);
             flush_writes(&mut writes, &mut write_targets, &mut waves);
             flush_spawns(&mut spawns, &mut waves);
-            read_keys.clear();
-            let dup = if previous_action_key.as_ref() == Some(&key) {
-                Some(previous_action_index)
-            } else {
-                None
-            };
+            read_buckets.clear();
+            let dup = previous_action_index.filter(|&prev_idx| {
+                calls[prev_idx].name == call.name && calls[prev_idx].input == call.input
+            });
             waves.push(vec![ToolExecutionEntry {
                 index,
                 duplicate_of: dup,
                 reuse_result: false,
             }]);
-            previous_action_key = Some(key);
             if dup.is_none() {
-                previous_action_index = index;
+                previous_action_index = Some(index);
             }
         }
     }
@@ -773,5 +853,55 @@ mod tests {
 
         let serial = plan_tool_waves_with_options(&calls, &BTreeSet::new(), false).unwrap();
         assert_eq!(serial.len(), 5);
+    }
+
+    #[test]
+    fn hash_backed_wave_dedup_matches_key_order_independently_and_rejects_adjacent_writes() {
+        let calls = vec![
+            ToolDispatchCall {
+                id: "r1".into(),
+                name: "grep".into(),
+                input: json!({ "pattern": "foo", "path": "src" }),
+            },
+            ToolDispatchCall {
+                id: "r2".into(),
+                name: "grep".into(),
+                input: json!({ "path": "src", "pattern": "foo" }),
+            },
+            ToolDispatchCall {
+                id: "w1".into(),
+                name: "write_file".into(),
+                input: json!({ "path": "a.rs", "content": "x".repeat(4096) }),
+            },
+            ToolDispatchCall {
+                id: "w2".into(),
+                name: "write_file".into(),
+                input: json!({ "content": "x".repeat(4096), "path": "a.rs" }),
+            },
+        ];
+        let waves = plan_tool_waves(&calls).unwrap();
+        assert_eq!(waves.len(), 3);
+        assert_eq!(waves[0].len(), 2);
+        assert_eq!(waves[0][1].duplicate_of, Some(0));
+        assert!(waves[0][1].reuse_result);
+        assert_eq!(waves[2][0].duplicate_of, Some(2));
+        assert!(!waves[2][0].reuse_result);
+
+        // `-0.0` and `0.0` compare equal under `serde_json::Value` and must hash identically.
+        let float_calls = vec![
+            ToolDispatchCall {
+                id: "f1".into(),
+                name: "grep".into(),
+                input: json!({ "pattern": "x", "context": 0.0 }),
+            },
+            ToolDispatchCall {
+                id: "f2".into(),
+                name: "grep".into(),
+                input: json!({ "context": -0.0, "pattern": "x" }),
+            },
+        ];
+        let float_waves = plan_tool_waves(&float_calls).unwrap();
+        assert_eq!(float_waves.len(), 1);
+        assert_eq!(float_waves[0][1].duplicate_of, Some(0));
     }
 }

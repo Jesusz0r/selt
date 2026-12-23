@@ -7,8 +7,10 @@
 //! Reuses `durable_atomic_write`, `reap_write_temps`, and `FileLockGuard` from
 //! `selt-shared` so concurrent tabs/sessions serialize writes safely.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -159,14 +161,34 @@ fn ensure_dir_no_symlinks(memory_root: &Path, dir: &Path) -> Result<(), String> 
 }
 
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    cleaned.chars().take(max_chars).collect()
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(2)));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count >= max_chars {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
 }
 
 fn current_utc_iso8601() -> String {
@@ -396,16 +418,47 @@ fn parse_memory_markdown(scope: MemoryScope, slug: &str, raw: &str) -> MemoryEnt
     }
 }
 
-fn read_entry_file(
+struct CachedMemoryDoc {
+    stamp: crate::FileStamp,
+    entry: MemoryEntry,
+    title_l: String,
+    summary_l: String,
+    content_l: String,
+    doc_len: f64,
+}
+
+const MAX_CACHED_MEMORY_DOCS: usize = 512;
+const MAX_MEMORY_QUERY_CHARS: usize = 256;
+const MAX_MEMORY_QUERY_TERMS: usize = 32;
+
+fn memory_doc_cache() -> &'static RwLock<HashMap<PathBuf, Arc<CachedMemoryDoc>>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<CachedMemoryDoc>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn evict_cached_doc(path: &Path) {
+    if let Ok(mut guard) = memory_doc_cache().write() {
+        guard.remove(path);
+    }
+}
+
+fn evict_cached_dir(dir: &Path) {
+    if let Ok(mut guard) = memory_doc_cache().write() {
+        guard.retain(|k, _| !k.starts_with(dir));
+    }
+}
+
+fn read_cached_doc(
     scope_root_canon: &Path,
     path: &Path,
     scope: MemoryScope,
     slug: &str,
-) -> Option<MemoryEntry> {
+) -> Option<Arc<CachedMemoryDoc>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_READ_FILE_BYTES {
         return None;
     }
+    let stamp = crate::FileStamp::from_meta(&meta);
     // `path` is a verified non-symlink file directly under canonical `scope_root_canon`,
     // so skip redundant `fs::canonicalize` syscall when parent matches `scope_root_canon`.
     let readable = if path.parent() == Some(scope_root_canon) {
@@ -417,15 +470,75 @@ fn read_entry_file(
         }
         canon
     };
-    let raw = fs::read_to_string(&readable).ok()?;
-    Some(parse_memory_markdown(scope, slug, &raw))
+    let coarse_recent = stamp.is_coarse_recent(crate::now_secs());
+    if !coarse_recent
+        && let Ok(guard) = memory_doc_cache().read()
+        && let Some(hit) = guard.get(&readable)
+        && hit.stamp == stamp
+        && hit.entry.scope == scope
+        && hit.entry.slug == slug
+    {
+        return Some(Arc::clone(hit));
+    }
+    let file = fs::File::open(&readable).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > MAX_READ_FILE_BYTES {
+        return None;
+    }
+    let fd_stamp = crate::FileStamp::from_meta(&fmeta);
+    #[cfg(unix)]
+    if fd_stamp.dev != stamp.dev || fd_stamp.ino != stamp.ino {
+        return None;
+    }
+    let mut raw_bytes =
+        Vec::with_capacity((fmeta.len() as usize).min(MAX_READ_FILE_BYTES as usize));
+    if std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_READ_FILE_BYTES + 1),
+        &mut raw_bytes,
+    )
+    .is_err()
+        || raw_bytes.len() as u64 > MAX_READ_FILE_BYTES
+    {
+        return None;
+    }
+    let raw = String::from_utf8(raw_bytes).ok()?;
+    let entry = parse_memory_markdown(scope, slug, &raw);
+    let title_l = entry.title.to_lowercase();
+    let summary_l = entry.summary.to_lowercase();
+    let content_l = entry.content.to_lowercase();
+    let doc_len =
+        (entry.slug.len() + title_l.len() + summary_l.len() + content_l.len()).max(1) as f64;
+    let doc = Arc::new(CachedMemoryDoc {
+        stamp: fd_stamp,
+        entry,
+        title_l,
+        summary_l,
+        content_l,
+        doc_len,
+    });
+    if let Ok(mut guard) = memory_doc_cache().write() {
+        if guard.len() >= MAX_CACHED_MEMORY_DOCS && !guard.contains_key(&readable) {
+            guard.clear();
+        }
+        guard.insert(readable, Arc::clone(&doc));
+    }
+    Some(doc)
 }
 
-fn list_scope_entries(
+fn read_entry_file(
+    scope_root_canon: &Path,
+    path: &Path,
+    scope: MemoryScope,
+    slug: &str,
+) -> Option<MemoryEntry> {
+    read_cached_doc(scope_root_canon, path, scope, slug).map(|d| d.entry.clone())
+}
+
+fn list_scope_docs(
     memory_root: &Path,
     scope: MemoryScope,
     project_key: Option<&str>,
-) -> Vec<MemoryEntry> {
+) -> Vec<Arc<CachedMemoryDoc>> {
     let Ok(dir) = scope_dir(memory_root, scope, project_key) else {
         return Vec::new();
     };
@@ -438,7 +551,7 @@ fn list_scope_entries(
     let Ok(rd) = fs::read_dir(&dir_canon) else {
         return Vec::new();
     };
-    let mut entries = Vec::new();
+    let mut docs = Vec::new();
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
@@ -450,12 +563,31 @@ fn list_scope_entries(
         if !is_valid_slug(slug) {
             continue;
         }
-        if let Some(entry) = read_entry_file(&dir_canon, &item.path(), scope, slug) {
-            entries.push(entry);
+        if let Some(doc) = read_cached_doc(&dir_canon, &item.path(), scope, slug) {
+            docs.push(doc);
         }
     }
-    entries.sort_by(|a, b| a.slug.cmp(&b.slug));
-    entries
+    docs.sort_unstable_by(|a, b| a.entry.slug.cmp(&b.entry.slug));
+    docs
+}
+
+fn list_all_docs(
+    memory_root: &Path,
+    scope: Option<MemoryScope>,
+    project_key: Option<&str>,
+) -> Vec<Arc<CachedMemoryDoc>> {
+    let mut out = Vec::new();
+    if scope.is_none() || scope == Some(MemoryScope::User) {
+        out.extend(list_scope_docs(memory_root, MemoryScope::User, None));
+    }
+    if scope.is_none() || scope == Some(MemoryScope::Project) {
+        out.extend(list_scope_docs(
+            memory_root,
+            MemoryScope::Project,
+            project_key,
+        ));
+    }
+    out
 }
 
 /// List saved memories ordered deterministically: `User` (slug asc), then `Project` (slug asc).
@@ -464,18 +596,10 @@ pub fn list_memories(
     scope: Option<MemoryScope>,
     project_key: Option<&str>,
 ) -> Vec<MemoryEntry> {
-    let mut out = Vec::new();
-    if scope.is_none() || scope == Some(MemoryScope::User) {
-        out.extend(list_scope_entries(memory_root, MemoryScope::User, None));
-    }
-    if scope.is_none() || scope == Some(MemoryScope::Project) {
-        out.extend(list_scope_entries(
-            memory_root,
-            MemoryScope::Project,
-            project_key,
-        ));
-    }
-    out
+    list_all_docs(memory_root, scope, project_key)
+        .into_iter()
+        .map(|d| d.entry.clone())
+        .collect()
 }
 
 /// Read one saved memory by scope and slug.
@@ -580,6 +704,7 @@ pub fn save_memory(
     reap_write_temps(&target);
     durable_atomic_write(&target, payload.as_bytes())
         .map_err(|e| format!("write memory failed: {}", e.source))?;
+    evict_cached_doc(&target);
     Ok(entry)
 }
 
@@ -606,8 +731,14 @@ pub fn delete_memory(
     let target = dir_canon.join(format!("{slug}.md"));
     ensure_not_symlink(&target)?;
     match fs::remove_file(&target) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(()) => {
+            evict_cached_doc(&target);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            evict_cached_doc(&target);
+            Ok(false)
+        }
         Err(e) => Err(format!("delete memory failed: {e}")),
     }
 }
@@ -648,6 +779,7 @@ pub fn clear_memories(
             removed += 1;
         }
     }
+    evict_cached_dir(&dir_canon);
     Ok(removed)
 }
 
@@ -668,101 +800,94 @@ pub fn search_memories(
     query: &str,
     limit: usize,
 ) -> Vec<MemoryEntry> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .filter(|t| !t.is_empty())
-        .collect();
-    let cap = limit.clamp(1, MAX_MEMORY_SEARCH_RESULTS);
-    let entries = list_memories(memory_root, scope, project_key);
-    if terms.is_empty() {
-        return entries.into_iter().take(cap).collect();
-    }
-
-    struct PreparedDoc {
-        entry: MemoryEntry,
-        slug_l: String,
-        title_l: String,
-        summary_l: String,
-        content_l: String,
-        doc_len: f64,
-    }
-
-    let docs: Vec<PreparedDoc> = entries
-        .into_iter()
-        .map(|entry| {
-            let slug_l = entry.slug.to_ascii_lowercase();
-            let title_l = entry.title.to_ascii_lowercase();
-            let summary_l = entry.summary.to_ascii_lowercase();
-            let content_l = entry.content.to_ascii_lowercase();
-            let doc_len =
-                (slug_l.len() + title_l.len() + summary_l.len() + content_l.len()).max(1) as f64;
-            PreparedDoc {
-                entry,
-                slug_l,
-                title_l,
-                summary_l,
-                content_l,
-                doc_len,
+    let capped_query: String = query.chars().take(MAX_MEMORY_QUERY_CHARS).collect();
+    let mut terms: Vec<String> = Vec::new();
+    for raw_t in capped_query.split_whitespace() {
+        let t = raw_t.to_lowercase();
+        if !t.is_empty() && !terms.contains(&t) {
+            terms.push(t);
+            if terms.len() >= MAX_MEMORY_QUERY_TERMS {
+                break;
             }
-        })
-        .collect();
-
-    let n = docs.len() as f64;
+        }
+    }
+    let cap = limit.clamp(1, MAX_MEMORY_SEARCH_RESULTS);
+    let docs = list_all_docs(memory_root, scope, project_key);
     if docs.is_empty() {
         return Vec::new();
     }
-    let avgdl = (docs.iter().map(|d| d.doc_len).sum::<f64>() / n).max(1.0);
+    if terms.is_empty() {
+        return docs
+            .into_iter()
+            .take(cap)
+            .map(|d| d.entry.clone())
+            .collect();
+    }
 
-    // Precompute document frequencies for BM25 IDF.
-    let idfs: Vec<f64> = terms
+    let n = docs.len() as f64;
+    let avgdl = (docs.iter().map(|d| d.doc_len).sum::<f64>() / n).max(1.0);
+    let num_terms = terms.len();
+
+    // Single-pass DF + TF accumulation: computes exact weighted_tf once per (doc, term)
+    // and accumulates `df[ti]` simultaneously (halves substring scanning, zero lowercase allocs).
+    let mut dfs = vec![0usize; num_terms];
+    let mut doc_tfs = vec![0.0f64; docs.len() * num_terms];
+    let mut all_present_flags = vec![true; docs.len()];
+
+    for (di, doc) in docs.iter().enumerate() {
+        let base = di * num_terms;
+        for (ti, term) in terms.iter().enumerate() {
+            let t = term.as_str();
+            let tf_slug = count_substring_occurrences(&doc.entry.slug, t) as f64;
+            let tf_title = count_substring_occurrences(&doc.title_l, t) as f64;
+            let tf_summary = count_substring_occurrences(&doc.summary_l, t) as f64;
+            let tf_content = count_substring_occurrences(&doc.content_l, t) as f64;
+            let weighted_tf = tf_slug * 3.5 + tf_title * 3.0 + tf_summary * 2.0 + tf_content;
+            if weighted_tf > 0.0 {
+                dfs[ti] += 1;
+                doc_tfs[base + ti] = weighted_tf;
+            } else {
+                all_present_flags[di] = false;
+            }
+        }
+    }
+
+    let idfs: Vec<f64> = dfs
         .iter()
-        .map(|t| {
-            let df = docs
-                .iter()
-                .filter(|d| {
-                    d.slug_l.contains(t.as_str())
-                        || d.title_l.contains(t.as_str())
-                        || d.summary_l.contains(t.as_str())
-                        || d.content_l.contains(t.as_str())
-                })
-                .count() as f64;
-            (((n - df + 0.5) / (df + 0.5)) + 1.0).ln()
+        .map(|&df| {
+            let df_f = df as f64;
+            (((n - df_f + 0.5) / (df_f + 0.5)) + 1.0).ln()
         })
         .collect();
 
     const K1: f64 = 1.2;
     const B: f64 = 0.75;
 
-    let mut scored: Vec<(f64, MemoryEntry)> = Vec::new();
-    for doc in docs {
+    let mut scored: Vec<(f64, usize)> = Vec::new();
+    for (di, doc) in docs.iter().enumerate() {
+        if !all_present_flags[di] {
+            continue;
+        }
+        let base = di * num_terms;
+        let norm_factor = K1 * (1.0 - B + B * (doc.doc_len / avgdl));
         let mut total_score = 0.0f64;
-        let mut all_present = true;
-        for (term, &idf) in terms.iter().zip(&idfs) {
-            let t = term.as_str();
-            let tf_slug = count_substring_occurrences(&doc.slug_l, t) as f64;
-            let tf_title = count_substring_occurrences(&doc.title_l, t) as f64;
-            let tf_summary = count_substring_occurrences(&doc.summary_l, t) as f64;
-            let tf_content = count_substring_occurrences(&doc.content_l, t) as f64;
-            let weighted_tf = tf_slug * 3.5 + tf_title * 3.0 + tf_summary * 2.0 + tf_content;
-            if weighted_tf == 0.0 {
-                all_present = false;
-                break;
-            }
-            let denom = weighted_tf + K1 * (1.0 - B + B * (doc.doc_len / avgdl));
-            total_score += idf * (weighted_tf * (K1 + 1.0)) / denom;
+        for ti in 0..num_terms {
+            let wtf = doc_tfs[base + ti];
+            total_score += idfs[ti] * (wtf * (K1 + 1.0)) / (wtf + norm_factor);
         }
-        if all_present {
-            scored.push((total_score, doc.entry));
-        }
+        scored.push((total_score, di));
     }
 
-    scored.sort_by(|a, b| {
+    scored.sort_unstable_by(|a, b| {
         b.0.total_cmp(&a.0)
-            .then_with(|| a.1.scope.cmp(&b.1.scope))
-            .then_with(|| a.1.slug.cmp(&b.1.slug))
+            .then_with(|| docs[a.1].entry.scope.cmp(&docs[b.1].entry.scope))
+            .then_with(|| docs[a.1].entry.slug.cmp(&docs[b.1].entry.slug))
     });
-    scored.into_iter().take(cap).map(|(_, e)| e).collect()
+    scored
+        .into_iter()
+        .take(cap)
+        .map(|(_, di)| docs[di].entry.clone())
+        .collect()
 }
 
 fn escape_xml(raw: &str, escape_quotes: bool) -> String {
@@ -1100,6 +1225,60 @@ mod tests {
         // Even though `aaa-general-notes` sorts first alphabetically, BM25 ranks
         // `zzz-pagerank-guide` #1 due to title/slug/summary field weighting and term density.
         assert_eq!(hits[0].slug, "zzz-pagerank-guide");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_cache_invalidates_immediately_on_external_overwrite() {
+        let root = temp_root("cache-inv");
+        save_memory(
+            &root,
+            None,
+            &MemorySaveInput {
+                scope: MemoryScope::User,
+                slug: "cache-note".into(),
+                title: "Before Edit".into(),
+                summary: "Original summary".into(),
+                content: "Alpha token present.".into(),
+            },
+        )
+        .unwrap();
+        let before = search_memories(&root, Some(MemoryScope::User), None, "alpha", 5);
+        assert_eq!(before.len(), 1);
+
+        // External overwrite replaces file on disk.
+        let file = root.join("user/cache-note.md");
+        fs::write(
+            &file,
+            "---\ntitle: After Edit\nsummary: Updated summary\nupdated_at: 2026-12-23T00:00:00Z\n---\nBeta token only.\n",
+        )
+        .unwrap();
+
+        let after_alpha = search_memories(&root, Some(MemoryScope::User), None, "alpha", 5);
+        assert!(after_alpha.is_empty());
+        let after_beta = search_memories(&root, Some(MemoryScope::User), None, "beta", 5);
+        assert_eq!(after_beta.len(), 1);
+        assert_eq!(after_beta[0].title, "After Edit");
+
+        // Unicode case-insensitive search and cache eviction on delete.
+        save_memory(
+            &root,
+            None,
+            &MemorySaveInput {
+                scope: MemoryScope::User,
+                slug: "unicode-note".into(),
+                title: "Migración de Sesión".into(),
+                summary: "Guía práctica".into(),
+                content: "Configuración en español.".into(),
+            },
+        )
+        .unwrap();
+        let uni = search_memories(&root, Some(MemoryScope::User), None, "sesión sesión", 5);
+        assert_eq!(uni.len(), 1);
+        assert_eq!(uni[0].slug, "unicode-note");
+        assert!(delete_memory(&root, MemoryScope::User, None, "unicode-note").unwrap());
+        assert!(search_memories(&root, Some(MemoryScope::User), None, "sesión", 5).is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,10 +1,10 @@
 //! MCP tool naming, schema normalization, discovery budget, and bounded call results
 //! (`v0.1.80:agent-core/mcp/{tools,results}.ts`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use selt_shared::permissions::{AgentPermissionMode, normalize_mcp_rule};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::mcp::config::{
     MAX_MCP_TOOL_BYTES, MAX_MCP_TOOLS, MCP_RESULT_BYTES, SCHEMA_CAP, SCHEMA_MAX_DEPTH,
@@ -132,51 +132,79 @@ pub fn mcp_tool_name(server: &str, tool: &str) -> String {
     out
 }
 
-fn canonicalize_value(val: &Value, depth: usize) -> Result<Value, String> {
+/// Zero-allocation byte counter for measuring serialized JSON size without allocating a `String`.
+struct ByteCountWriter {
+    len: usize,
+    cap: usize,
+}
+
+impl std::io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        if self.len > self.cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "schema cap exceeded",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_len_bounded(val: &Value, cap: usize) -> Result<usize, ()> {
+    let mut counter = ByteCountWriter { len: 0, cap };
+    serde_json::to_writer(&mut counter, val).map_err(|_| ())?;
+    Ok(counter.len)
+}
+
+fn check_schema_depth(val: &Value, depth: usize) -> Result<(), String> {
     if depth > SCHEMA_MAX_DEPTH {
         return Err("mcp schema is too deep".to_string());
     }
     match val {
-        Value::Null | Value::Bool(_) | Value::String(_) => Ok(val.clone()),
-        Value::Number(n) => Ok(Value::Number(n.clone())),
         Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                out.push(canonicalize_value(item, depth + 1)?);
+                check_schema_depth(item, depth + 1)?;
             }
-            Ok(Value::Array(out))
         }
         Value::Object(obj) => {
-            let sorted: BTreeMap<&String, &Value> = obj.iter().collect();
-            let mut out = Map::new();
-            for (k, v) in sorted {
-                out.insert(k.clone(), canonicalize_value(v, depth + 1)?);
+            for v in obj.values() {
+                check_schema_depth(v, depth + 1)?;
             }
-            Ok(Value::Object(out))
         }
+        _ => {}
     }
+    Ok(())
 }
 
-pub fn normalize_input_schema(raw: &Value) -> Result<Value, String> {
+fn normalize_input_schema_with_len(raw: &Value) -> Result<(Value, usize), String> {
     let Some(obj) = raw.as_object() else {
         return Err("inputSchema must be a JSON object".to_string());
     };
+    check_schema_depth(raw, 0)?;
     let mut normalized = obj.clone();
     if normalized.get("type").and_then(Value::as_str) != Some("object") {
         normalized.insert("type".into(), Value::String("object".into()));
     }
-    let canon = canonicalize_value(&Value::Object(normalized), 0)?;
-    let encoded = serde_json::to_string(&canon).map_err(|e| e.to_string())?;
-    if encoded.len() > SCHEMA_CAP {
-        return Err(format!("inputSchema exceeds {SCHEMA_CAP} bytes"));
-    }
-    Ok(canon)
+    let canon = Value::Object(normalized);
+    let encoded_len = json_serialized_len_bounded(&canon, SCHEMA_CAP)
+        .map_err(|()| format!("inputSchema exceeds {SCHEMA_CAP} bytes"))?;
+    Ok((canon, encoded_len))
+}
+
+pub fn normalize_input_schema(raw: &Value) -> Result<Value, String> {
+    normalize_input_schema_with_len(raw).map(|(v, _)| v)
 }
 
 pub fn normalize_mcp_discovery(server: &str, raw_tools: &[Value]) -> Vec<McpClientTool> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
+    let default_schema = json!({"type": "object", "properties": {}});
 
     for raw in raw_tools {
         if out.len() >= MAX_MCP_TOOLS {
@@ -197,21 +225,19 @@ pub fn normalize_mcp_discovery(server: &str, raw_tools: &[Value]) -> Vec<McpClie
         if KERNEL_TOOL_NAMES.contains(&name.as_str()) || !seen.insert(name.clone()) {
             continue;
         }
-        let schema_val = obj
+        let schema_ref = obj
             .get("inputSchema")
             .or_else(|| obj.get("input_schema"))
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-        let Ok(input_schema) = normalize_input_schema(&schema_val) else {
+            .unwrap_or(&default_schema);
+        let Ok((input_schema, schema_len)) = normalize_input_schema_with_len(schema_ref) else {
             continue;
         };
-        let desc = obj
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .take(4096)
-            .collect::<String>();
+        let desc_raw = obj.get("description").and_then(Value::as_str).unwrap_or("");
+        let desc = if desc_raw.len() <= 4096 {
+            desc_raw.to_string()
+        } else {
+            desc_raw.chars().take(4096).collect::<String>()
+        };
         let annotations =
             obj.get("annotations")
                 .and_then(Value::as_object)
@@ -221,11 +247,7 @@ pub fn normalize_mcp_discovery(server: &str, raw_tools: &[Value]) -> Vec<McpClie
                     idempotent_hint: a.get("idempotentHint").and_then(Value::as_bool),
                     open_world_hint: a.get("openWorldHint").and_then(Value::as_bool),
                 });
-        let row_bytes = name.len()
-            + desc.len()
-            + serde_json::to_string(&input_schema)
-                .map(|s| s.len())
-                .unwrap_or(0);
+        let row_bytes = name.len() + desc.len() + schema_len;
         if total_bytes + row_bytes > MAX_MCP_TOOL_BYTES {
             break;
         }
@@ -243,8 +265,8 @@ pub fn normalize_mcp_discovery(server: &str, raw_tools: &[Value]) -> Vec<McpClie
 }
 
 fn stable_output_json(val: &Value) -> Result<String, &'static str> {
-    let canon = canonicalize_value(val, 0).map_err(|_| "invalid json")?;
-    let s = serde_json::to_string(&canon).map_err(|_| "invalid json")?;
+    check_schema_depth(val, 0).map_err(|_| "invalid json")?;
+    let s = serde_json::to_string(val).map_err(|_| "invalid json")?;
     if s.len() > MCP_RESULT_BYTES {
         Err("too-large")
     } else {

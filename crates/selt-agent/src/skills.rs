@@ -4,8 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
@@ -363,6 +362,17 @@ fn walk_skill_files(canon_root: &Path) -> (Vec<PathBuf>, bool) {
                 break;
             }
             let cand = canon_dir.join(&name);
+            let Ok(lmeta) = fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            if !lmeta.file_type().is_symlink() {
+                if lmeta.is_dir() {
+                    stack.push(cand);
+                } else if lmeta.is_file() && name == "SKILL.md" {
+                    found.push(cand);
+                }
+                continue;
+            }
             let Ok(canon_cand) = fs::canonicalize(&cand) else {
                 continue;
             };
@@ -663,33 +673,15 @@ pub fn format_skill_index_prioritized(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct FileStamp {
-    pub mtime_secs: u64,
-    pub mtime_nanos: u32,
-    pub len: u64,
-}
+pub(crate) use selt_shared::FileStamp;
 
 pub(crate) fn file_freshness_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let dur = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .unwrap_or_default();
-    Some(FileStamp {
-        mtime_secs: dur.as_secs(),
-        mtime_nanos: dur.subsec_nanos(),
-        len: meta.len(),
-    })
+    FileStamp::for_file(path)
 }
 
 struct CachedRuleBody {
     stamp: FileStamp,
-    body: String,
+    body: Arc<str>,
 }
 
 #[derive(Default)]
@@ -701,53 +693,124 @@ struct PathRuleCache {
 const MAX_CACHED_GLOBS: usize = 1_024;
 const MAX_CACHED_RULE_BODIES: usize = 256;
 
-fn path_rule_cache() -> &'static Mutex<PathRuleCache> {
-    static CACHE: OnceLock<Mutex<PathRuleCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(PathRuleCache::default()))
+fn path_rule_cache() -> &'static RwLock<PathRuleCache> {
+    static CACHE: OnceLock<RwLock<PathRuleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(PathRuleCache::default()))
 }
 
-fn glob_matches_cached(pattern: &str, rel_str: &str) -> bool {
-    if !is_valid_path_rule(pattern) {
-        return false;
+fn compile_and_match_missing_globs(missing: &[&str], rel_str: &str) -> bool {
+    let mut compiled_entries: Vec<(String, Option<GlobMatcher>)> =
+        Vec::with_capacity(missing.len());
+    let mut any_match = false;
+    for &pat in missing {
+        let compiled = GlobBuilder::new(pat)
+            .literal_separator(true)
+            .build()
+            .ok()
+            .map(|g| g.compile_matcher());
+        if compiled.as_ref().is_some_and(|m| m.is_match(rel_str)) {
+            any_match = true;
+        }
+        compiled_entries.push((pat.to_string(), compiled));
     }
-    let mut guard = match path_rule_cache().lock() {
+    let mut guard = match path_rule_cache().write() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some(entry) = guard.globs.get(pattern) {
-        return entry.as_ref().is_some_and(|m| m.is_match(rel_str));
-    }
-    if guard.globs.len() >= MAX_CACHED_GLOBS {
+    if guard.globs.len() + compiled_entries.len() > MAX_CACHED_GLOBS {
         guard.globs.clear();
     }
-    let compiled = GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .build()
-        .ok()
-        .map(|g| g.compile_matcher());
-    let matched = compiled.as_ref().is_some_and(|m| m.is_match(rel_str));
-    guard.globs.insert(pattern.to_string(), compiled);
-    matched
+    for (pat, compiled) in compiled_entries {
+        guard.globs.insert(pat, compiled);
+    }
+    any_match
 }
 
-fn read_rule_body_cached(path: &Path) -> Option<String> {
+pub(crate) fn match_path_rule_skills_canonical<'a>(
+    skills: &'a [SkillIndexSkill],
+    canon_root: &Path,
+    canon_file: &Path,
+) -> Vec<&'a SkillIndexSkill> {
+    if skills.is_empty() || !is_under_root(canon_file, canon_root) {
+        return Vec::new();
+    }
+    let Ok(rel) = canon_file.strip_prefix(canon_root) else {
+        return Vec::new();
+    };
+    let rel_cow = rel.to_string_lossy();
+    let rel_str: std::borrow::Cow<'_, str> = if rel_cow.as_bytes().contains(&b'\\') {
+        std::borrow::Cow::Owned(rel_cow.replace('\\', "/"))
+    } else {
+        rel_cow
+    };
+
+    // Fast path: match all cached globs under a single shared read lock.
+    let mut matched: Vec<(usize, &'a SkillIndexSkill)> = Vec::new();
+    let mut uncached_skills: Vec<(usize, &'a SkillIndexSkill, Vec<&str>)> = Vec::new();
+    {
+        let guard = match path_rule_cache().read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (idx, skill) in skills.iter().enumerate() {
+            if skill.paths.is_empty() {
+                continue;
+            }
+            let mut hit = false;
+            let mut missing = Vec::new();
+            for pat in &skill.paths {
+                if !is_valid_path_rule(pat) {
+                    continue;
+                }
+                if let Some(entry) = guard.globs.get(pat.as_str()) {
+                    if entry.as_ref().is_some_and(|m| m.is_match(rel_str.as_ref())) {
+                        hit = true;
+                        break;
+                    }
+                } else {
+                    missing.push(pat.as_str());
+                }
+            }
+            if hit {
+                matched.push((idx, skill));
+            } else if !missing.is_empty() {
+                uncached_skills.push((idx, skill, missing));
+            }
+        }
+    }
+
+    if !uncached_skills.is_empty() {
+        for (idx, skill, missing) in uncached_skills {
+            if compile_and_match_missing_globs(&missing, rel_str.as_ref()) {
+                matched.push((idx, skill));
+            }
+        }
+        // Preserve deterministic `skills` declaration order when uncached globs were appended.
+        if matched.len() > 1 {
+            matched.sort_unstable_by_key(|&(idx, _)| idx);
+        }
+    }
+    matched.into_iter().map(|(_, s)| s).collect()
+}
+
+pub(crate) fn read_rule_body_arc(path: &Path) -> Option<(FileStamp, Arc<str>)> {
     let stamp = file_freshness_stamp(path)?;
     if stamp.len as usize > MAX_SKILL_MD_BYTES {
         return None;
     }
-    {
-        let guard = match path_rule_cache().lock() {
+    if !stamp.is_coarse_recent(selt_shared::now_secs()) {
+        let guard = match path_rule_cache().read() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(cached) = guard.bodies.get(path)
             && cached.stamp == stamp
         {
-            return Some(cached.body.clone());
+            return Some((stamp, Arc::clone(&cached.body)));
         }
     }
-    let body = read_bounded_utf8_file(path, MAX_SKILL_MD_BYTES)?;
-    if let Ok(mut guard) = path_rule_cache().lock() {
+    let body: Arc<str> = Arc::from(read_bounded_utf8_file(path, MAX_SKILL_MD_BYTES)?);
+    if let Ok(mut guard) = path_rule_cache().write() {
         if guard.bodies.len() >= MAX_CACHED_RULE_BODIES {
             guard.bodies.clear();
         }
@@ -755,11 +818,11 @@ fn read_rule_body_cached(path: &Path) -> Option<String> {
             path.to_path_buf(),
             CachedRuleBody {
                 stamp,
-                body: body.clone(),
+                body: Arc::clone(&body),
             },
         );
     }
-    Some(body)
+    Some((stamp, body))
 }
 
 /// Match `canonical_file` against indexed skills' `paths` front-matter globs,
@@ -776,27 +839,11 @@ pub fn match_path_rules(
     let Ok(canon_file) = fs::canonicalize(canonical_file) else {
         return out;
     };
-    if !is_under_root(&canon_file, &canon_root) {
-        return out;
-    }
-    let Ok(rel) = canon_file.strip_prefix(&canon_root) else {
-        return out;
-    };
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let matched = match_path_rule_skills_canonical(skills, &canon_root, &canon_file);
 
     let mut used_bytes = 0usize;
-    for skill in skills {
-        if skill.paths.is_empty() {
-            continue;
-        }
-        let matched = skill
-            .paths
-            .iter()
-            .any(|pattern| glob_matches_cached(pattern, &rel_str));
-        if !matched {
-            continue;
-        }
-        let Some(body) = read_rule_body_cached(&skill.abs_path) else {
+    for skill in matched {
+        let Some((_stamp, body)) = read_rule_body_arc(&skill.abs_path) else {
             continue;
         };
         if used_bytes + body.len() > ATTACHED_RULES_CAP_BYTES {
@@ -808,7 +855,7 @@ pub fn match_path_rules(
         out.rules.push(MatchedRule {
             name: skill.name.clone(),
             abs_path: skill.abs_path.clone(),
-            content: body,
+            content: body.to_string(),
         });
     }
     out

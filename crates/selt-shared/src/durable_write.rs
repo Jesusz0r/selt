@@ -50,7 +50,19 @@ fn temp_path_for(path: &Path) -> PathBuf {
 /// Atomically and durably writes `content` to `path` via an exclusive
 /// sibling temp file (`0o600` on Unix), `sync_all`, `rename`, and parent dir fsync.
 pub fn durable_atomic_write(path: &Path, content: &[u8]) -> Result<(), DurableAtomicWriteError> {
-    atomic_write_impl(path, content, true)
+    atomic_write_impl(path, content, true, true, None)
+}
+
+/// Atomically and durably writes `content` to `path`, applying `unix_mode` on the temp file
+/// BEFORE rename (avoiding post-rename chmod race/syscall) and optionally deferring parent
+/// directory fsync so multi-file transactions can sync each unique parent directory once.
+pub fn durable_atomic_write_with_mode(
+    path: &Path,
+    content: &[u8],
+    unix_mode: Option<u32>,
+    sync_parent: bool,
+) -> Result<(), DurableAtomicWriteError> {
+    atomic_write_impl(path, content, true, sync_parent, unix_mode)
 }
 
 /// Atomically writes `content` to `path` via an exclusive sibling temp file
@@ -60,13 +72,15 @@ pub fn durable_atomic_write(path: &Path, content: &[u8]) -> Result<(), DurableAt
 /// Readers never observe partial/torn writes, and writes still survive app
 /// crashes via the OS page cache.
 pub fn atomic_write_no_sync(path: &Path, content: &[u8]) -> Result<(), DurableAtomicWriteError> {
-    atomic_write_impl(path, content, false)
+    atomic_write_impl(path, content, false, false, None)
 }
 
 fn atomic_write_impl(
     path: &Path,
     content: &[u8],
     durable_sync: bool,
+    sync_parent: bool,
+    unix_mode: Option<u32>,
 ) -> Result<(), DurableAtomicWriteError> {
     let temp = temp_path_for(path);
     let mut renamed = false;
@@ -80,6 +94,15 @@ fn atomic_write_impl(
 
         let mut file = opts.open(&temp)?;
         file.write_all(content)?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Strip special bits (SUID/SGID/sticky) so content rewrites never re-arm
+            // setuid/setgid or fail with EPERM in cross-group directories.
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
         if durable_sync {
             file.sync_all()?;
         }
@@ -87,7 +110,7 @@ fn atomic_write_impl(
 
         fs::rename(&temp, path)?;
         renamed = true;
-        if durable_sync {
+        if durable_sync && sync_parent {
             sync_parent_dir(path)?;
         }
         Ok(())

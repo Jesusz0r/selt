@@ -6,9 +6,8 @@
 //! assistant replies, and tool inputs/outputs, and builds centered snippets.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use selt_shared::session_meta::{derive_session_name_from_prompt, read_session_meta};
@@ -56,15 +55,6 @@ fn collapse_ws(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn mtime_ms_of(path: &Path) -> u64 {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn discover_sessions(sessions_root: &Path) -> Vec<DiscoveredSession> {
     if !sessions_root.is_dir() {
         return Vec::new();
@@ -75,36 +65,55 @@ fn discover_sessions(sessions_root: &Path) -> Vec<DiscoveredSession> {
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() {
+        if meta.is_dir() {
             let current_dir = path.join("current");
-            let scan_dir = if current_dir.is_dir() {
-                current_dir
-            } else {
-                path.clone()
+            let scan_dir = match fs::symlink_metadata(&current_dir) {
+                Ok(cm) => {
+                    if cm.file_type().is_symlink() || !cm.is_dir() {
+                        continue;
+                    }
+                    current_dir
+                }
+                Err(_) => path.clone(),
             };
             let Ok(segs_rd) = fs::read_dir(&scan_dir) else {
                 continue;
             };
-            let mut segments: Vec<PathBuf> = segs_rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
-                .collect();
+            let mut segments: Vec<(PathBuf, u64)> = Vec::new();
+            for e in segs_rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(sm) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if sm.file_type().is_symlink() || !sm.is_file() {
+                    continue;
+                }
+                segments.push((p, selt_shared::FileStamp::from_meta(&sm).mtime_ms()));
+            }
             if segments.is_empty() {
                 continue;
             }
-            segments.sort();
-            let newest = segments.iter().map(|p| mtime_ms_of(p)).max().unwrap_or(0);
+            segments.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let newest = segments.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
             found.push(DiscoveredSession {
                 session_id: name,
                 session_dir: path,
-                segments,
+                segments: segments.into_iter().map(|(p, _)| p).collect(),
                 mtime_ms: newest,
             });
-        } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
             let session_id = name.strip_suffix(".jsonl").unwrap_or(&name).to_string();
-            let mtime = mtime_ms_of(&path);
+            let mtime = selt_shared::FileStamp::from_meta(&meta).mtime_ms();
             found.push(DiscoveredSession {
                 session_id,
                 session_dir: path.clone(),
@@ -261,7 +270,7 @@ fn build_session_prefilter(terms: &[String]) -> Option<(AhoCorasick, u64)> {
     let ascii_terms: Vec<&str> = terms
         .iter()
         .map(String::as_str)
-        .filter(|t| !t.is_empty() && t.is_ascii() && !t.contains(['"', '\\', '[', ']']))
+        .filter(|t| !t.is_empty() && t.is_ascii() && !t.contains(['"', '\\', '/', '[', ']']))
         .take(64)
         .collect();
     if ascii_terms.is_empty() {
@@ -298,6 +307,166 @@ fn line_passes_prefilter(trimmed: &str, prefilter: Option<&(AhoCorasick, u64)>) 
     false
 }
 
+/// Read bounded JSONL lines across `segments` using byte-level `read_until(b'\n')` capped
+/// by `MAX_SESSION_SEARCH_FILE_BYTES` (via `.take(...)`) so a single corrupt non-UTF-8 byte or
+/// newline-free giant file never aborts the segment or allocates unbounded memory.
+fn for_each_bounded_jsonl_line(segments: &[PathBuf], mut on_line: impl FnMut(&str) -> bool) {
+    let mut lines_read = 0usize;
+    let mut bytes_read = 0u64;
+    let mut buf = Vec::new();
+    for seg in segments {
+        let remaining_bytes = MAX_SESSION_SEARCH_FILE_BYTES.saturating_sub(bytes_read);
+        if remaining_bytes == 0 || lines_read >= MAX_SESSION_SEARCH_LINES {
+            break;
+        }
+        let Ok(file) = File::open(seg) else {
+            continue;
+        };
+        let mut reader = BufReader::with_capacity(64 * 1024, file.take(remaining_bytes + 1));
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            bytes_read = bytes_read.saturating_add(n as u64);
+            lines_read += 1;
+            if bytes_read > MAX_SESSION_SEARCH_FILE_BYTES || lines_read > MAX_SESSION_SEARCH_LINES {
+                return;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                continue;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !on_line(trimmed) {
+                return;
+            }
+        }
+    }
+}
+
+/// Lazily extract the first user prompt (or fallback first message) from a session's segments,
+/// called ONLY for sessions that actually matched a query or had a matching custom title.
+fn read_first_message_for_session(segments: &[PathBuf]) -> Option<(String, String, u64)> {
+    let mut found: Option<(String, String, u64)> = None;
+    let mut fallback: Option<(String, String, u64)> = None;
+    for_each_bounded_jsonl_line(segments, |trimmed| {
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return true;
+        };
+        let Some((role, text, seq)) = extract_searchable_message(&val) else {
+            return true;
+        };
+        if role == "user" {
+            found = Some((role, text, seq));
+            return false;
+        }
+        if fallback.is_none() {
+            fallback = Some((role, text, seq));
+        }
+        true
+    });
+    found.or(fallback)
+}
+
+fn search_one_session(
+    sess: &DiscoveredSession,
+    terms: &[String],
+    first_term: Option<&str>,
+    prefilter: Option<&(AhoCorasick, u64)>,
+) -> Option<SessionHit> {
+    let meta_title = read_session_meta(&sess.session_dir).map(|m| m.name);
+
+    if terms.is_empty() {
+        let (role, text, seq) = read_first_message_for_session(&sess.segments)?;
+        let title = meta_title.or_else(|| {
+            (role == "user")
+                .then(|| derive_session_name_from_prompt(&text))
+                .flatten()
+        });
+        return Some(SessionHit {
+            session_id: sess.session_id.clone(),
+            session_dir: sess.session_dir.clone(),
+            title,
+            role,
+            snippet: build_snippet(&text, None),
+            mtime_ms: sess.mtime_ms,
+            storage_seq: seq,
+        });
+    }
+
+    let title_matches = meta_title.as_deref().is_some_and(|t| {
+        let lower = t.to_lowercase();
+        terms.iter().all(|term| lower.contains(term.as_str()))
+    });
+
+    let mut matched: Option<(String, String, u64)> = None;
+    for_each_bounded_jsonl_line(&sess.segments, |trimmed| {
+        // Always run the SIMD raw-line prefilter (zero bypass on unnamed sessions);
+        // fallback titles are resolved lazily only when a session actually matches.
+        if !line_passes_prefilter(trimmed, prefilter) {
+            return true;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return true;
+        };
+        let Some((role, text, seq)) = extract_searchable_message(&val) else {
+            return true;
+        };
+        let lower = text.to_lowercase();
+        if terms.iter().all(|t| lower.contains(t.as_str())) {
+            matched = Some((role, text, seq));
+            return false;
+        }
+        true
+    });
+    if let Some((role, text, seq)) = matched {
+        let title = meta_title
+            .or_else(|| {
+                read_first_message_for_session(&sess.segments)
+                    .filter(|(r, _, _)| r == "user")
+                    .and_then(|(_, t, _)| derive_session_name_from_prompt(&t))
+            })
+            .or_else(|| derive_session_name_from_prompt(&text));
+        return Some(SessionHit {
+            session_id: sess.session_id.clone(),
+            session_dir: sess.session_dir.clone(),
+            title,
+            role,
+            snippet: build_snippet(&text, first_term),
+            mtime_ms: sess.mtime_ms,
+            storage_seq: seq,
+        });
+    }
+
+    if title_matches {
+        let (role, snippet, seq) = read_first_message_for_session(&sess.segments)
+            .map(|(r, t, s)| (r, build_snippet(&t, None), s))
+            .unwrap_or_else(|| {
+                (
+                    "session".to_string(),
+                    meta_title.clone().unwrap_or_default(),
+                    0,
+                )
+            });
+        return Some(SessionHit {
+            session_id: sess.session_id.clone(),
+            session_dir: sess.session_dir.clone(),
+            title: meta_title,
+            role,
+            snippet,
+            mtime_ms: sess.mtime_ms,
+            storage_seq: seq,
+        });
+    }
+    None
+}
+
 /// Search stored core agent sessions under `sessions_root`.
 /// Empty query lists the newest prompt/message snippet from each recent session.
 pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit> {
@@ -315,154 +484,48 @@ pub fn search_sessions(sessions_root: &Path, raw_query: &str) -> Vec<SessionHit>
     let prefilter = build_session_prefilter(&terms);
 
     let sessions = discover_sessions(sessions_root);
-    let mut hits = Vec::new();
-    'sessions: for sess in sessions {
-        let mut lines_read = 0usize;
-        let mut bytes_read = 0u64;
-        let mut best_for_empty: Option<(String, String, u64)> = None;
-        let mut first_user_text: Option<String> = None;
-        let mut matched_body = false;
-        let meta_title = read_session_meta(&sess.session_dir).map(|m| m.name);
-        let title_matches = !terms.is_empty()
-            && meta_title.as_deref().is_some_and(|t| {
-                let lower = t.to_lowercase();
-                terms.iter().all(|term| lower.contains(term.as_str()))
-            });
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    if sessions.len() <= 2 {
+        return sessions
+            .iter()
+            .filter_map(|s| search_one_session(s, &terms, first_term, prefilter.as_ref()))
+            .take(MAX_SESSION_SEARCH_HITS)
+            .collect();
+    }
 
-        'segments: for seg in &sess.segments {
-            let Ok(file) = File::open(seg) else {
-                continue;
-            };
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let Ok(n) = reader.read_line(&mut line) else {
-                    break;
-                };
-                if n == 0 {
-                    break;
-                }
-                bytes_read = bytes_read.saturating_add(n as u64);
-                lines_read += 1;
-                if bytes_read > MAX_SESSION_SEARCH_FILE_BYTES
-                    || lines_read > MAX_SESSION_SEARCH_LINES
-                {
-                    break 'segments;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                // SIMD raw-line prefilter: skip 99.5%+ of JSON parses on non-matching lines while
-                // still capturing `first_user_text` (when title is missing) or `best_for_empty`
-                // (when title matched or query is empty).
-                if !terms.is_empty() {
-                    let need_user_for_title = meta_title.is_none() && first_user_text.is_none();
-                    let need_snippet_for_title = title_matches
-                        && !best_for_empty.as_ref().is_some_and(|(r, _, _)| r == "user");
-                    let may_be_needed_for_meta = (need_user_for_title || need_snippet_for_title)
-                        && (best_for_empty.is_none()
-                            || memchr::memmem::find(trimmed.as_bytes(), b"\"user\"").is_some());
-                    if !may_be_needed_for_meta
-                        && !line_passes_prefilter(trimmed, prefilter.as_ref())
-                    {
-                        continue;
-                    }
-                }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-                let Some((role, text, seq)) = extract_searchable_message(&val) else {
-                    continue;
-                };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(sessions.len());
+    let chunk_size = sessions.len().div_ceil(workers);
+    let terms_ref = &terms;
+    let prefilter_ref = prefilter.as_ref();
 
-                if first_user_text.is_none() && role == "user" {
-                    first_user_text = Some(text.clone());
-                }
-                if best_for_empty.is_none()
-                    || (role == "user"
-                        && best_for_empty.as_ref().is_some_and(|(r, _, _)| r != "user"))
-                {
-                    best_for_empty = Some((role.clone(), text.clone(), seq));
-                }
-
-                if terms.is_empty() {
-                    if best_for_empty.as_ref().is_some_and(|(r, _, _)| r == "user") {
-                        break 'segments;
-                    }
-                    continue;
-                }
-
-                let lower = text.to_lowercase();
-                if terms.iter().all(|t| lower.contains(t.as_str())) {
-                    let title = meta_title
-                        .clone()
-                        .or_else(|| {
-                            first_user_text
-                                .as_deref()
-                                .and_then(derive_session_name_from_prompt)
-                        })
-                        .or_else(|| derive_session_name_from_prompt(&text));
-                    hits.push(SessionHit {
-                        session_id: sess.session_id.clone(),
-                        session_dir: sess.session_dir.clone(),
-                        title,
-                        role,
-                        snippet: build_snippet(&text, first_term),
-                        mtime_ms: sess.mtime_ms,
-                        storage_seq: seq,
-                    });
-                    matched_body = true;
-                    if hits.len() >= MAX_SESSION_SEARCH_HITS {
-                        break 'sessions;
-                    }
-                    break 'segments; // One best hit per session keeps results scannable.
-                }
-            }
+    let parts: Vec<Vec<SessionHit>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in sessions.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .filter_map(|s| search_one_session(s, terms_ref, first_term, prefilter_ref))
+                    .collect::<Vec<_>>()
+            }));
         }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
 
-        if terms.is_empty()
-            && let Some((role, text, seq)) = best_for_empty
-        {
-            let title = meta_title.or_else(|| {
-                first_user_text
-                    .as_deref()
-                    .and_then(derive_session_name_from_prompt)
-            });
-            hits.push(SessionHit {
-                session_id: sess.session_id.clone(),
-                session_dir: sess.session_dir.clone(),
-                title,
-                role,
-                snippet: build_snippet(&text, None),
-                mtime_ms: sess.mtime_ms,
-                storage_seq: seq,
-            });
+    let mut hits = Vec::new();
+    for part in parts {
+        for hit in part {
+            hits.push(hit);
             if hits.len() >= MAX_SESSION_SEARCH_HITS {
-                break;
-            }
-        } else if !matched_body && title_matches {
-            let (role, snippet, seq) = best_for_empty
-                .map(|(r, t, s)| (r, build_snippet(&t, None), s))
-                .unwrap_or_else(|| {
-                    (
-                        "session".to_string(),
-                        meta_title.clone().unwrap_or_default(),
-                        0,
-                    )
-                });
-            hits.push(SessionHit {
-                session_id: sess.session_id.clone(),
-                session_dir: sess.session_dir.clone(),
-                title: meta_title,
-                role,
-                snippet,
-                mtime_ms: sess.mtime_ms,
-                storage_seq: seq,
-            });
-            if hits.len() >= MAX_SESSION_SEARCH_HITS {
-                break;
+                return hits;
             }
         }
     }

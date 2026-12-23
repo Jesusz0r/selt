@@ -19,8 +19,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use ignore::{WalkBuilder, WalkState};
 
@@ -265,45 +265,16 @@ fn parse_quantifier_end(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
 }
 
 fn pattern_uses_verbose_flag(pattern: &str) -> bool {
-    let bytes = pattern.as_bytes();
-    let mut i = 0usize;
-    let mut in_class = false;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if in_class {
-            if bytes[i] == b']' {
-                in_class = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'[' {
-            in_class = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'(' && bytes.get(i + 1) == Some(&b'?') {
-            let mut j = i + 2;
-            let mut negated = false;
-            while j < bytes.len() && !matches!(bytes[j], b':' | b')') {
-                if bytes[j] == b'-' {
-                    negated = true;
-                } else if bytes[j] == b'x' && !negated {
-                    return true;
-                }
-                j += 1;
-            }
-        }
-        i += 1;
-    }
-    false
+    selt_shared::regex_has_inline_flag(pattern, b'x', false)
 }
 
 fn pattern_may_be_case_insensitive(pattern: &str, case_insensitive: bool) -> bool {
-    case_insensitive || pattern.contains("(?i") || pattern.contains("i:") || pattern.contains("i)")
+    case_insensitive || selt_shared::regex_has_inline_flag(pattern, b'i', false)
+}
+
+/// True if `pattern` uses `\A`, `\z`, or inline `(?-m)` / `(?i-m)` that disable multiline mode.
+pub(crate) fn pattern_disables_multiline(pattern: &str) -> bool {
+    selt_shared::regex_disables_multiline(pattern)
 }
 
 /// Split `pattern` on top-level `|` alternations (ignoring `|` inside `(...)`, `[...]`, or `\|`).
@@ -312,33 +283,16 @@ fn split_top_level_alternations(pattern: &str) -> Vec<&str> {
     let mut branches = Vec::new();
     let mut start = 0usize;
     let mut paren_depth = 0usize;
-    let mut in_class = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if in_class {
-            if b == b']' {
-                in_class = false;
+        match bytes[i] {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        match b {
             b'[' => {
-                in_class = true;
-                // Handle leading `]` or `^]` inside character class.
-                if bytes.get(i + 1) == Some(&b'^') && bytes.get(i + 2) == Some(&b']') {
-                    i += 3;
-                    continue;
-                }
-                if bytes.get(i + 1) == Some(&b']') {
-                    i += 2;
-                    continue;
-                }
+                i = selt_shared::skip_regex_char_class(bytes, i);
+                continue;
             }
             b'(' => paren_depth += 1,
             b')' => paren_depth = paren_depth.saturating_sub(1),
@@ -356,23 +310,17 @@ fn split_top_level_alternations(pattern: &str) -> Vec<&str> {
 
 fn find_matching_paren(bytes: &[u8], open_idx: usize) -> Option<usize> {
     let mut depth = 0usize;
-    let mut in_class = false;
     let mut i = open_idx;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if in_class {
-            if b == b']' {
-                in_class = false;
+        match bytes[i] {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'[' => in_class = true,
+            b'[' => {
+                i = selt_shared::skip_regex_char_class(bytes, i);
+                continue;
+            }
             b'(' => depth += 1,
             b')' => {
                 depth = depth.saturating_sub(1);
@@ -408,9 +356,15 @@ fn extract_branch_trigrams(branch: &str, ci: bool) -> Vec<u32> {
                     | b'|' | b'^' | b'$' | b'/' | b'-' | b':' | b' ' => Some(esc),
                     _ => None,
                 };
-                let next_i = if matches!(esc, b'p' | b'P' | b'N' | b'o')
-                    && bytes.get(i + 2) == Some(&b'{')
-                {
+                let next_i = if matches!(esc, b'p' | b'P') {
+                    if bytes.get(i + 2) == Some(&b'{') {
+                        memchr::memchr(b'}', &bytes[i + 3..])
+                            .map_or(bytes.len(), |off| i + 3 + off + 1)
+                    } else {
+                        // Single-letter Unicode class like `\pL`, `\PL`, `\pN`.
+                        (i + 3).min(bytes.len())
+                    }
+                } else if matches!(esc, b'N' | b'o') && bytes.get(i + 2) == Some(&b'{') {
                     memchr::memchr(b'}', &bytes[i + 3..]).map_or(bytes.len(), |off| i + 3 + off + 1)
                 } else if matches!(esc, b'x' | b'u' | b'U') {
                     if bytes.get(i + 2) == Some(&b'{') {
@@ -456,24 +410,7 @@ fn extract_branch_trigrams(branch: &str, ci: bool) -> Vec<u32> {
             b'[' => {
                 push_run_trigrams(&run, &mut trigrams);
                 run.clear();
-                let mut j = i + 1;
-                if bytes.get(j) == Some(&b'^') {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b']') {
-                    j += 1;
-                }
-                while j < bytes.len() {
-                    if bytes[j] == b'\\' {
-                        j = (j + 2).min(bytes.len());
-                        continue;
-                    }
-                    if bytes[j] == b']' {
-                        j += 1;
-                        break;
-                    }
-                    j += 1;
-                }
+                let j = selt_shared::skip_regex_char_class(bytes, i);
                 i = parse_quantifier_end(bytes, j).map_or(j, |(q_end, _)| q_end);
             }
             b'(' => {
@@ -487,12 +424,28 @@ fn extract_branch_trigrams(branch: &str, ci: bool) -> Vec<u32> {
                     parse_quantifier_end(bytes, after).unwrap_or((after, false));
                 if !optional_group {
                     let inner = &branch[i + 1..close];
-                    // Inline flag-only group like `(?i)` has no body; non-capturing `(?:...)`
-                    // or plain capturing `(...)` without top-level `|` is mandatory.
+                    // Inline flag-only group like `(?i)` has no body; non-capturing `(?:...)`,
+                    // flag-scoped `(?ims-U:...)`, named `(?P<name>...)` / `(?<name>...)`, or
+                    // plain capturing `(...)` without top-level `|` is mandatory.
                     let body = if let Some(rest) = inner.strip_prefix("?:") {
                         Some(rest)
-                    } else if inner.starts_with('?') {
-                        inner.split_once(':').map(|(_, rhs)| rhs)
+                    } else if let Some(rest) = inner
+                        .strip_prefix("?P<")
+                        .or_else(|| inner.strip_prefix("?<"))
+                    {
+                        rest.split_once('>').map(|(_, rhs)| rhs)
+                    } else if let Some(rest) = inner.strip_prefix('?') {
+                        rest.split_once(':').and_then(|(flags, rhs)| {
+                            flags
+                                .bytes()
+                                .all(|f| {
+                                    matches!(
+                                        f,
+                                        b'i' | b'm' | b's' | b'U' | b'u' | b'x' | b'R' | b'-'
+                                    )
+                                })
+                                .then_some(rhs)
+                        })
                     } else {
                         Some(inner)
                     };
@@ -505,35 +458,37 @@ fn extract_branch_trigrams(branch: &str, ci: bool) -> Vec<u32> {
                 }
                 i = next_i;
             }
-            b'.' | b'^' | b'$' | b')' | b']' | b'?' | b'*' | b'+' | b'{' | b'}' => {
+            b'.' | b'^' | b'$' | b'|' | b')' | b']' | b'?' | b'*' | b'+' | b'{' | b'}' => {
                 push_run_trigrams(&run, &mut trigrams);
                 run.clear();
                 i = parse_quantifier_end(bytes, i + 1).map_or(i + 1, |(q_end, _)| q_end);
             }
             _ => {
-                // Under case-insensitive matching, non-ASCII bytes may fold to different UTF-8
+                // Step by full UTF-8 scalar so quantifiers (`?`/`*`/`{0,n}`) after multi-byte
+                // chars never emit partial leading bytes into `run`.
+                let ch_len = branch[i..].chars().next().map_or(1, char::len_utf8);
+                let next_i = (i + ch_len).min(bytes.len());
+                // Under case-insensitive matching, non-ASCII chars may fold to different UTF-8
                 // byte sequences (e.g. `É` <-> `é`), so break the literal run conservatively.
                 if ci && b >= 0x80 {
                     push_run_trigrams(&run, &mut trigrams);
                     run.clear();
-                    let next_i = i + 1;
                     i = parse_quantifier_end(bytes, next_i).map_or(next_i, |(q_end, _)| q_end);
                     continue;
                 }
-                let next_i = i + 1;
                 if let Some((q_end, allows_zero)) = parse_quantifier_end(bytes, next_i) {
                     if allows_zero {
                         push_run_trigrams(&run, &mut trigrams);
                         run.clear();
                     } else {
-                        run.push(b);
+                        run.extend_from_slice(&bytes[i..next_i]);
                         push_run_trigrams(&run, &mut trigrams);
                         run.clear();
-                        run.push(b);
+                        run.extend_from_slice(&bytes[i..next_i]);
                     }
                     i = q_end;
                 } else {
-                    run.push(b);
+                    run.extend_from_slice(&bytes[i..next_i]);
                     i = next_i;
                 }
             }
@@ -657,24 +612,7 @@ pub(crate) fn intersect_posting_lists(lists: &[&[u32]]) -> Vec<u32> {
 }
 
 fn dir_freshness_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    let dur = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .unwrap_or_default();
-    Some(FileStamp {
-        mtime_secs: dur.as_secs(),
-        mtime_nanos: dur.subsec_nanos(),
-        len: meta.len(),
-    })
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    FileStamp::for_dir(path)
 }
 
 #[derive(Debug, Clone)]
@@ -683,12 +621,27 @@ pub(crate) struct IndexedDoc {
     pub rel_path: String,
     pub stamp: FileStamp,
     pub is_binary: bool,
+    /// Strictly `stamp.len > MAX_INDEX_FILE_BYTES` (never overloaded with total-bytes budget).
     pub is_oversized: bool,
+    /// True only when this doc's trigram postings were actually extracted (or doc is empty/binary/oversized).
+    pub trigrams_indexed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshMode {
+    /// Verify directory / `.gitignore` freshness only (zero per-file `stat`s, zero trigrams).
+    PathsOnly,
+    /// Verify directory + file stamps in place without reading contents or building trigrams
+    /// unless trigrams are already built.
+    StampsFresh,
+    /// Ensure trigram postings are built and freshly delta-patched for all mutated files.
+    TrigramsFresh,
 }
 
 pub(crate) struct WorkspaceIndex {
     pub root: PathBuf,
     pub complete: bool,
+    pub trigrams_built: bool,
     pub docs: Vec<IndexedDoc>,
     dir_stamps: Vec<(PathBuf, Option<FileStamp>)>,
     gitignore_stamps: Vec<(PathBuf, Option<FileStamp>)>,
@@ -736,24 +689,77 @@ impl WorkspaceIndex {
         }
     }
 
+    /// Return the contiguous `docs` index range under canonical `target` (handling both
+    /// workspace root, directory subtrees with `'/'` boundary, and exact single-file targets).
+    pub(crate) fn doc_range_for_target(&self, target: &Path) -> std::ops::Range<usize> {
+        if target == self.root {
+            return 0..self.docs.len();
+        }
+        let Ok(rel) = target.strip_prefix(&self.root) else {
+            return 0..self.docs.len();
+        };
+        let rel_cow = rel.to_string_lossy();
+        let mut prefix = if rel_cow.as_bytes().contains(&b'\\') {
+            rel_cow.replace('\\', "/")
+        } else {
+            rel_cow.into_owned()
+        };
+        if prefix.is_empty() {
+            return 0..self.docs.len();
+        }
+        if target.is_file() {
+            return match self
+                .docs
+                .binary_search_by(|d| d.rel_path.as_str().cmp(prefix.as_str()))
+            {
+                Ok(pos) => pos..(pos + 1),
+                Err(_) => 0..0,
+            };
+        }
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let lo = self
+            .docs
+            .partition_point(|d| d.rel_path.as_str() < prefix.as_str());
+        let mut hi = lo;
+        while hi < self.docs.len() && self.docs[hi].rel_path.starts_with(prefix.as_str()) {
+            hi += 1;
+        }
+        lo..hi
+    }
+
     fn dirs_or_ignores_changed(&self) -> bool {
+        let now_secs = selt_shared::now_secs();
         for (dir, old) in &self.dir_stamps {
-            if dir_freshness_stamp(dir) != *old {
+            let cur = dir_freshness_stamp(dir);
+            if cur != *old {
+                return true;
+            }
+            if let Some(st) = cur
+                && st.is_coarse_recent(now_secs)
+            {
                 return true;
             }
         }
         for (gi, old) in &self.gitignore_stamps {
-            if file_freshness_stamp(gi) != *old {
+            let cur = file_freshness_stamp(gi);
+            if cur != *old {
+                return true;
+            }
+            if let Some(st) = cur
+                && st.is_coarse_recent(now_secs)
+            {
                 return true;
             }
         }
         false
     }
 
-    /// Detect files whose on-disk `(mtime_secs, mtime_nanos, len)` diverged from the index.
+    /// Detect files whose on-disk `(mtime, len, dev, ino)` diverged from the index.
     /// Uses parallel `stat()` when `docs.len() >= 128` to keep verification sub-millisecond.
     fn find_stale_doc_indices(&self) -> Vec<usize> {
-        let now_secs = now_unix_secs();
+        let now_secs = selt_shared::now_secs();
         let is_stale = |doc: &IndexedDoc| -> bool {
             let Some(cur) = file_freshness_stamp(&doc.abs_path) else {
                 return true;
@@ -762,7 +768,7 @@ impl WorkspaceIndex {
                 return true;
             }
             // Guard against coarse-mtime filesystems (0 subsec nanos) within a 2-second window.
-            cur.mtime_nanos == 0 && now_secs.saturating_sub(cur.mtime_secs) <= 2
+            cur.is_coarse_recent(now_secs)
         };
 
         if self.docs.len() < 128 {
@@ -799,18 +805,48 @@ impl WorkspaceIndex {
             stale
         })
     }
+
+    /// Binary-search `docs` (sorted by `rel_path`) for canonical `abs_path`.
+    fn find_doc_index(&self, abs_path: &Path) -> Option<usize> {
+        let rel = abs_path.strip_prefix(&self.root).ok()?;
+        let rel_cow = rel.to_string_lossy();
+        let rel_str: std::borrow::Cow<'_, str> = if rel_cow.as_bytes().contains(&b'\\') {
+            std::borrow::Cow::Owned(rel_cow.replace('\\', "/"))
+        } else {
+            rel_cow
+        };
+        let pos = self
+            .docs
+            .binary_search_by(|d| d.rel_path.as_str().cmp(rel_str.as_ref()))
+            .ok()?;
+        (self.docs[pos].abs_path == abs_path).then_some(pos)
+    }
 }
 
-struct CachedWorkspaceEntry {
-    index: Arc<WorkspaceIndex>,
-    dirty: Arc<AtomicBool>,
-    mutated_paths: Arc<Mutex<Vec<PathBuf>>>,
-    last_used: u64,
+struct RootIndexSlot {
+    /// Per-root singleflight lock preventing thundering-herd rebuilds across parallel waves.
+    refresh_lock: Mutex<()>,
+    index: RwLock<Option<Arc<RwLock<WorkspaceIndex>>>>,
+    dirty: AtomicBool,
+    mutated_paths: Mutex<Vec<PathBuf>>,
+    last_used: AtomicU64,
+}
+
+impl RootIndexSlot {
+    fn new(seq: u64) -> Self {
+        Self {
+            refresh_lock: Mutex::new(()),
+            index: RwLock::new(None),
+            dirty: AtomicBool::new(false),
+            mutated_paths: Mutex::new(Vec::new()),
+            last_used: AtomicU64::new(seq),
+        }
+    }
 }
 
 #[derive(Default)]
 struct WorkspaceIndexCache {
-    entries: HashMap<PathBuf, CachedWorkspaceEntry, FxBuildHasher>,
+    entries: HashMap<PathBuf, Arc<RootIndexSlot>, FxBuildHasher>,
 }
 
 static ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -830,6 +866,7 @@ pub(crate) fn search_worker_threads() -> usize {
 struct BuiltDoc {
     doc: IndexedDoc,
     trigrams: Vec<u32>,
+    budget_exceeded: bool,
 }
 
 fn read_and_extract_doc(
@@ -848,8 +885,10 @@ fn read_and_extract_doc(
                 stamp,
                 is_binary: false,
                 is_oversized: false,
+                trigrams_indexed: true,
             },
             trigrams: Vec::new(),
+            budget_exceeded: false,
         };
     }
     if stamp.len > MAX_INDEX_FILE_BYTES {
@@ -860,25 +899,13 @@ fn read_and_extract_doc(
                 stamp,
                 is_binary: false,
                 is_oversized: true,
+                trigrams_indexed: true,
             },
             trigrams: Vec::new(),
+            budget_exceeded: false,
         };
     }
-    let prev = total_bytes.fetch_add(stamp.len as usize, Ordering::Relaxed);
-    if prev + (stamp.len as usize) > MAX_INDEX_TOTAL_BYTES {
-        return BuiltDoc {
-            doc: IndexedDoc {
-                abs_path,
-                rel_path,
-                stamp,
-                is_binary: false,
-                is_oversized: true,
-            },
-            trigrams: Vec::new(),
-        };
-    }
-
-    let Ok(file) = File::open(&abs_path) else {
+    if total_bytes.load(Ordering::Relaxed) + (stamp.len as usize) > MAX_INDEX_TOTAL_BYTES {
         return BuiltDoc {
             doc: IndexedDoc {
                 abs_path,
@@ -886,8 +913,26 @@ fn read_and_extract_doc(
                 stamp,
                 is_binary: false,
                 is_oversized: false,
+                trigrams_indexed: false,
             },
             trigrams: Vec::new(),
+            budget_exceeded: true,
+        };
+    }
+
+    let Ok(file) = File::open(&abs_path) else {
+        // Transient open error: poison stamp so the next refresh retries instead of caching empty trigrams.
+        return BuiltDoc {
+            doc: IndexedDoc {
+                abs_path,
+                rel_path,
+                stamp: FileStamp::INVALID,
+                is_binary: false,
+                is_oversized: false,
+                trigrams_indexed: false,
+            },
+            trigrams: Vec::new(),
+            budget_exceeded: false,
         };
     };
     buf.clear();
@@ -905,8 +950,10 @@ fn read_and_extract_doc(
                 stamp,
                 is_binary: false,
                 is_oversized: true,
+                trigrams_indexed: true,
             },
             trigrams: Vec::new(),
+            budget_exceeded: false,
         };
     }
     let probe = buf.len().min(BINARY_PROBE_BYTES);
@@ -918,8 +965,26 @@ fn read_and_extract_doc(
                 stamp,
                 is_binary: true,
                 is_oversized: false,
+                trigrams_indexed: true,
             },
             trigrams: Vec::new(),
+            budget_exceeded: false,
+        };
+    }
+
+    let prev = total_bytes.fetch_add(buf.len(), Ordering::Relaxed);
+    if prev + buf.len() > MAX_INDEX_TOTAL_BYTES {
+        return BuiltDoc {
+            doc: IndexedDoc {
+                abs_path,
+                rel_path,
+                stamp,
+                is_binary: false,
+                is_oversized: false,
+                trigrams_indexed: false,
+            },
+            trigrams: Vec::new(),
+            budget_exceeded: true,
         };
     }
 
@@ -932,13 +997,17 @@ fn read_and_extract_doc(
             stamp,
             is_binary: false,
             is_oversized: false,
+            trigrams_indexed: true,
         },
         trigrams,
+        budget_exceeded: false,
     }
 }
 
 fn build_postings(doc_trigrams: &[Vec<u32>]) -> FxHashMap<u32, Vec<u32>> {
-    let mut postings: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let est_keys = doc_trigrams.len().saturating_mul(32).min(131_072);
+    let mut postings: FxHashMap<u32, Vec<u32>> =
+        FxHashMap::with_capacity_and_hasher(est_keys, FxBuildHasher);
     for (doc_id, tris) in doc_trigrams.iter().enumerate() {
         let id = doc_id as u32;
         for &tri in tris {
@@ -948,18 +1017,129 @@ fn build_postings(doc_trigrams: &[Vec<u32>]) -> FxHashMap<u32, Vec<u32>> {
     postings
 }
 
+struct TrigramBuildResult {
+    docs: Vec<IndexedDoc>,
+    doc_trigrams: Vec<Vec<u32>>,
+    postings: FxHashMap<u32, Vec<u32>>,
+    incomplete: bool,
+}
+
+/// Extract trigrams for an existing `PathsOnly` doc list without holding `idx_rw.write()`,
+/// honoring cancellation and `INDEX_BUILD_WALL_BUDGET`.
+fn build_trigrams_for_docs(
+    docs_snapshot: &[(PathBuf, String)],
+    cancel: &AtomicBool,
+) -> Option<TrigramBuildResult> {
+    if docs_snapshot.is_empty() {
+        return Some(TrigramBuildResult {
+            docs: Vec::new(),
+            doc_trigrams: Vec::new(),
+            postings: FxHashMap::default(),
+            incomplete: false,
+        });
+    }
+    let started = Instant::now();
+    let total_bytes = AtomicUsize::new(0);
+    let incomplete = AtomicBool::new(false);
+    let n = docs_snapshot.len();
+    let workers = search_worker_threads().min(n);
+    let chunk_size = n.div_ceil(workers);
+    let total_bytes_ref = &total_bytes;
+    let incomplete_ref = &incomplete;
+
+    let parts: Vec<Vec<(IndexedDoc, Vec<u32>)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in docs_snapshot.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut buf = Vec::new();
+                let mut scratch = TrigramScratch::new();
+                let mut local = Vec::with_capacity(chunk.len());
+                for (i, (abs_path, rel_path)) in chunk.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if i & 31 == 0 && started.elapsed() >= INDEX_BUILD_WALL_BUDGET {
+                        incomplete_ref.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let Some(stamp) = file_freshness_stamp(abs_path) else {
+                        // Vanished file: force rebuild on next pass and skip in this view.
+                        incomplete_ref.store(true, Ordering::Relaxed);
+                        local.push((
+                            IndexedDoc {
+                                abs_path: abs_path.clone(),
+                                rel_path: rel_path.clone(),
+                                stamp: FileStamp::INVALID,
+                                is_binary: true,
+                                is_oversized: false,
+                                trigrams_indexed: true,
+                            },
+                            Vec::new(),
+                        ));
+                        continue;
+                    };
+                    let built = read_and_extract_doc(
+                        abs_path.clone(),
+                        rel_path.clone(),
+                        stamp,
+                        &mut buf,
+                        &mut scratch,
+                        total_bytes_ref,
+                    );
+                    if built.budget_exceeded {
+                        incomplete_ref.store(true, Ordering::Relaxed);
+                    }
+                    local.push((built.doc, built.trigrams));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let mut new_docs = Vec::with_capacity(n);
+    let mut new_tris = Vec::with_capacity(n);
+    for part in parts {
+        for (doc, tris) in part {
+            new_docs.push(doc);
+            new_tris.push(tris);
+        }
+    }
+    if new_docs.len() != n {
+        incomplete.store(true, Ordering::Relaxed);
+        return None;
+    }
+    let postings = build_postings(&new_tris);
+    Some(TrigramBuildResult {
+        docs: new_docs,
+        doc_trigrams: new_tris,
+        postings,
+        incomplete: incomplete.load(Ordering::Relaxed),
+    })
+}
+
 fn build_workspace_index(
     root: &Path,
     previous: Option<&WorkspaceIndex>,
+    build_trigrams: bool,
     cancel: &AtomicBool,
 ) -> Option<WorkspaceIndex> {
     let started = Instant::now();
     let complete = AtomicBool::new(true);
     let file_count = AtomicUsize::new(0);
     let total_bytes = AtomicUsize::new(0);
+    let now_secs = selt_shared::now_secs();
 
     // Map previous rel_path -> index for zero-read incremental reuse.
     let prev_map: FxHashMap<&str, usize> = previous
+        .filter(|p| p.trigrams_built)
         .map(|p| {
             p.docs
                 .iter()
@@ -1066,12 +1246,16 @@ fn build_workspace_index(
                 let Ok(rel) = canon.strip_prefix(root_ref) else {
                     return WalkState::Continue;
                 };
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let rel_cow = rel.to_string_lossy();
+                let rel_str = if rel_cow.as_bytes().contains(&b'\\') {
+                    rel_cow.replace('\\', "/")
+                } else {
+                    rel_cow.into_owned()
+                };
                 (canon, rel_str, st)
             } else {
-                if !entry.file_type().is_some_and(|ft| ft.is_file())
-                    || is_blocked_selt_internal_path(p)
-                {
+                // `filter_entry` already excluded `.git` and blocked Selt internal paths.
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     return WalkState::Continue;
                 }
                 let Some(st) = file_freshness_stamp(p) else {
@@ -1080,11 +1264,13 @@ fn build_workspace_index(
                 let Ok(rel) = p.strip_prefix(root_ref) else {
                     return WalkState::Continue;
                 };
-                (
-                    p.to_path_buf(),
-                    rel.to_string_lossy().replace('\\', "/"),
-                    st,
-                )
+                let rel_cow = rel.to_string_lossy();
+                let rel_str = if rel_cow.as_bytes().contains(&b'\\') {
+                    rel_cow.replace('\\', "/")
+                } else {
+                    rel_cow.into_owned()
+                };
+                (p.to_path_buf(), rel_str, st)
             };
 
             if file_count_ref.fetch_add(1, Ordering::Relaxed) >= MAX_INDEX_FILES {
@@ -1092,17 +1278,53 @@ fn build_workspace_index(
                 return WalkState::Quit;
             }
 
-            if let Some(prev_idx_table) = previous
+            if !build_trigrams {
+                acc.docs.push(BuiltDoc {
+                    doc: IndexedDoc {
+                        abs_path,
+                        rel_path,
+                        stamp,
+                        is_binary: false,
+                        is_oversized: stamp.len > MAX_INDEX_FILE_BYTES,
+                        trigrams_indexed: false,
+                    },
+                    trigrams: Vec::new(),
+                    budget_exceeded: false,
+                });
+                return WalkState::Continue;
+            }
+
+            let is_coarse_recent = stamp.is_coarse_recent(now_secs);
+            if !is_coarse_recent
+                && let Some(prev_idx_table) = previous
+                && prev_idx_table.trigrams_built
                 && let Some(&old_i) = prev_map_ref.get(rel_path.as_str())
+                && prev_idx_table.docs[old_i].trigrams_indexed
                 && prev_idx_table.docs[old_i].stamp == stamp
                 && prev_idx_table.docs[old_i].abs_path == abs_path
             {
                 let old_doc = prev_idx_table.docs[old_i].clone();
+                if !old_doc.is_binary && !old_doc.is_oversized {
+                    let prev_bytes =
+                        total_bytes_ref.fetch_add(stamp.len as usize, Ordering::Relaxed);
+                    if prev_bytes + (stamp.len as usize) > MAX_INDEX_TOTAL_BYTES {
+                        complete_ref.store(false, Ordering::Relaxed);
+                        acc.docs.push(BuiltDoc {
+                            doc: IndexedDoc {
+                                trigrams_indexed: false,
+                                ..old_doc
+                            },
+                            trigrams: Vec::new(),
+                            budget_exceeded: true,
+                        });
+                        return WalkState::Continue;
+                    }
+                }
                 let old_tris = prev_idx_table.doc_trigrams[old_i].clone();
-                total_bytes_ref.fetch_add(stamp.len as usize, Ordering::Relaxed);
                 acc.docs.push(BuiltDoc {
                     doc: old_doc,
                     trigrams: old_tris,
+                    budget_exceeded: false,
                 });
                 return WalkState::Continue;
             }
@@ -1115,6 +1337,9 @@ fn build_workspace_index(
                 &mut scratch,
                 total_bytes_ref,
             );
+            if built.budget_exceeded {
+                complete_ref.store(false, Ordering::Relaxed);
+            }
             acc.docs.push(built);
             WalkState::Continue
         })
@@ -1127,36 +1352,47 @@ fn build_workspace_index(
     let mut built_docs = collected_docs
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
-    built_docs.sort_by(|a, b| a.doc.rel_path.cmp(&b.doc.rel_path));
+    built_docs.sort_unstable_by(|a, b| a.doc.rel_path.cmp(&b.doc.rel_path));
     built_docs.dedup_by(|a, b| a.doc.rel_path == b.doc.rel_path);
 
     let mut docs = Vec::with_capacity(built_docs.len());
-    let mut doc_trigrams = Vec::with_capacity(built_docs.len());
+    let mut doc_trigrams = if build_trigrams {
+        Vec::with_capacity(built_docs.len())
+    } else {
+        Vec::new()
+    };
     for bd in built_docs {
         docs.push(bd.doc);
-        doc_trigrams.push(bd.trigrams);
+        if build_trigrams {
+            doc_trigrams.push(bd.trigrams);
+        }
     }
-    let postings = build_postings(&doc_trigrams);
+    let postings = if build_trigrams {
+        build_postings(&doc_trigrams)
+    } else {
+        FxHashMap::default()
+    };
 
     let mut dir_stamps = collected_dirs
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
-    dir_stamps.sort_by(|a, b| a.0.cmp(&b.0));
+    dir_stamps.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     dir_stamps.dedup_by(|a, b| a.0 == b.0);
 
     let mut gitignore_stamps = collected_ignores
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
     let git_exclude = root.join(".git/info/exclude");
-    if let Some(st) = file_freshness_stamp(&git_exclude) {
-        gitignore_stamps.push((git_exclude, Some(st)));
+    if root.join(".git").exists() {
+        gitignore_stamps.push((git_exclude.clone(), file_freshness_stamp(&git_exclude)));
     }
-    gitignore_stamps.sort_by(|a, b| a.0.cmp(&b.0));
+    gitignore_stamps.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     gitignore_stamps.dedup_by(|a, b| a.0 == b.0);
 
     Some(WorkspaceIndex {
         root: root.to_path_buf(),
         complete: complete.load(Ordering::Relaxed),
+        trigrams_built: build_trigrams,
         docs,
         dir_stamps,
         gitignore_stamps,
@@ -1218,166 +1454,246 @@ fn apply_doc_trigram_delta(
     }
 }
 
-fn patch_stale_docs(prev: &WorkspaceIndex, stale_indices: &[usize]) -> WorkspaceIndex {
-    let mut docs = prev.docs.clone();
-    let mut doc_trigrams = prev.doc_trigrams.clone();
+/// Mutate only `stale_indices` IN PLACE — zero cloning of the rest of `docs`, `doc_trigrams`,
+/// or `postings`.
+fn patch_stale_docs_in_place(index: &mut WorkspaceIndex, stale_indices: &[usize]) {
     let mut buf = Vec::new();
     let mut scratch = TrigramScratch::new();
     let dummy_bytes = AtomicUsize::new(0);
-
-    let use_delta = stale_indices.len().saturating_mul(8) < prev.docs.len();
-    let mut postings = if use_delta {
-        prev.postings.clone()
-    } else {
-        FxHashMap::default()
-    };
+    let use_delta =
+        index.trigrams_built && stale_indices.len().saturating_mul(8) < index.docs.len();
 
     for &idx in stale_indices {
-        let old = &prev.docs[idx];
-        let old_tris = std::mem::take(&mut doc_trigrams[idx]);
-        let new_tris = if let Some(st) = file_freshness_stamp(&old.abs_path) {
-            let built = read_and_extract_doc(
-                old.abs_path.clone(),
-                old.rel_path.clone(),
-                st,
-                &mut buf,
-                &mut scratch,
-                &dummy_bytes,
-            );
-            docs[idx] = built.doc;
+        let abs_path = index.docs[idx].abs_path.clone();
+        let rel_path = index.docs[idx].rel_path.clone();
+        if !index.trigrams_built {
+            if let Some(st) = file_freshness_stamp(&abs_path) {
+                index.docs[idx].stamp = st;
+                index.docs[idx].is_oversized = st.len > MAX_INDEX_FILE_BYTES;
+                index.docs[idx].is_binary = false;
+            } else {
+                index.docs[idx].is_binary = true;
+                index.docs[idx].stamp = FileStamp::INVALID;
+            }
+            continue;
+        }
+
+        let old_tris = std::mem::take(&mut index.doc_trigrams[idx]);
+        let new_tris = if let Some(st) = file_freshness_stamp(&abs_path) {
+            let built =
+                read_and_extract_doc(abs_path, rel_path, st, &mut buf, &mut scratch, &dummy_bytes);
+            if built.budget_exceeded {
+                index.complete = false;
+            }
+            index.docs[idx] = built.doc;
             built.trigrams
         } else {
-            // File disappeared; mark empty until next directory-change rebuild.
-            docs[idx].is_binary = true;
+            index.docs[idx].is_binary = true;
+            index.docs[idx].stamp = FileStamp::INVALID;
             Vec::new()
         };
         if use_delta {
-            apply_doc_trigram_delta(&mut postings, idx as u32, &old_tris, &new_tris);
+            apply_doc_trigram_delta(&mut index.postings, idx as u32, &old_tris, &new_tris);
         }
-        doc_trigrams[idx] = new_tris;
+        index.doc_trigrams[idx] = new_tris;
     }
 
-    if !use_delta {
-        postings = build_postings(&doc_trigrams);
-    }
-    WorkspaceIndex {
-        root: prev.root.clone(),
-        complete: prev.complete,
-        docs,
-        dir_stamps: prev.dir_stamps.clone(),
-        gitignore_stamps: prev.gitignore_stamps.clone(),
-        postings,
-        doc_trigrams,
+    if index.trigrams_built && !use_delta {
+        index.postings = build_postings(&index.doc_trigrams);
     }
 }
 
-/// Obtain an always-fresh `Arc<WorkspaceIndex>` for canonical `root`.
-/// Returns `None` if cancelled or if the workspace exceeds bounded index limits.
+/// Obtain an always-fresh `Arc<RwLock<WorkspaceIndex>>` for canonical `root`.
+/// Per-root singleflight prevents parallel waves from racing redundant rebuilds,
+/// and 1-file edits delta-patch the index in place with zero full-index cloning.
 pub(crate) fn get_or_refresh_workspace_index(
     root: &Path,
     cancel: &AtomicBool,
-    check_file_contents: bool,
-) -> Option<Arc<WorkspaceIndex>> {
+    mode: RefreshMode,
+) -> Option<Arc<RwLock<WorkspaceIndex>>> {
     let seq = ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
-    let existing = {
+    let slot = {
         let mut guard = workspace_cache().lock().ok()?;
-        guard.entries.get_mut(root).map(|entry| {
-            entry.last_used = seq;
-            (
-                Arc::clone(&entry.index),
-                Arc::clone(&entry.dirty),
-                Arc::clone(&entry.mutated_paths),
-            )
-        })
+        if let Some(existing) = guard.entries.get(root) {
+            existing.last_used.store(seq, Ordering::Relaxed);
+            Arc::clone(existing)
+        } else {
+            if guard.entries.len() >= MAX_CACHED_WORKSPACES
+                && let Some(evict_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&evict_key);
+            }
+            let fresh = Arc::new(RootIndexSlot::new(seq));
+            guard.entries.insert(root.to_path_buf(), Arc::clone(&fresh));
+            fresh
+        }
     };
 
-    let (fresh_index, dirty_flag, mutated_paths) = match existing {
-        Some((idx, dirty, mutated)) => {
-            let was_dirty = dirty.swap(false, Ordering::AcqRel);
-            let pending_paths: Vec<PathBuf> = mutated
+    let _refresh_guard = slot.refresh_lock.lock().ok()?;
+    let existing = slot.index.read().ok()?.clone();
+
+    match existing {
+        Some(idx_rw) => {
+            let was_dirty = slot.dirty.swap(false, Ordering::AcqRel);
+            let pending_paths: Vec<PathBuf> = slot
+                .mutated_paths
                 .lock()
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
 
-            let mut unknown_mutated = false;
-            let mut forced_stale: Vec<usize> = Vec::with_capacity(pending_paths.len());
-            for p in &pending_paths {
-                if let Some(pos) = idx.docs.iter().position(|d| d.abs_path == *p) {
-                    forced_stale.push(pos);
-                } else {
-                    unknown_mutated = true;
+            let (need_rebuild, trigrams_already_built, forced_stale) = {
+                let idx = idx_rw.read().ok()?;
+                let mut unknown_mutated = false;
+                let mut forced = Vec::with_capacity(pending_paths.len());
+                for p in &pending_paths {
+                    if let Some(pos) = idx.find_doc_index(p) {
+                        forced.push(pos);
+                    } else {
+                        unknown_mutated = true;
+                    }
                 }
+                let dirs_changed = idx.dirs_or_ignores_changed();
+                (
+                    was_dirty || unknown_mutated || !idx.complete || dirs_changed,
+                    idx.trigrams_built,
+                    forced,
+                )
+            };
+
+            let restore_dirty_state = |slot: &RootIndexSlot, dirty: bool, pending: &[PathBuf]| {
+                if dirty {
+                    slot.dirty.store(true, Ordering::Release);
+                }
+                if !pending.is_empty()
+                    && let Ok(mut g) = slot.mutated_paths.lock()
+                {
+                    for p in pending {
+                        if !g.iter().any(|existing| existing == p) {
+                            g.push(p.clone());
+                        }
+                    }
+                }
+            };
+
+            if need_rebuild {
+                let want_trigrams = mode == RefreshMode::TrigramsFresh || trigrams_already_built;
+                let rebuilt = {
+                    let prev_guard = idx_rw.read().ok()?;
+                    match build_workspace_index(root, Some(&prev_guard), want_trigrams, cancel) {
+                        Some(r) => r,
+                        None => {
+                            restore_dirty_state(&slot, was_dirty, &pending_paths);
+                            return None;
+                        }
+                    }
+                };
+                let fresh = Arc::new(RwLock::new(rebuilt));
+                if let Ok(mut w) = slot.index.write() {
+                    *w = Some(Arc::clone(&fresh));
+                }
+                return Some(fresh);
             }
 
-            if was_dirty || unknown_mutated || !idx.complete || idx.dirs_or_ignores_changed() {
-                let rebuilt = build_workspace_index(root, Some(&idx), cancel)?;
-                (Arc::new(rebuilt), dirty, mutated)
-            } else if check_file_contents {
-                let mut stale = idx.find_stale_doc_indices();
-                stale.extend(forced_stale);
-                stale.sort_unstable();
-                stale.dedup();
-                if stale.is_empty() {
-                    return Some(idx);
+            match mode {
+                RefreshMode::PathsOnly => {
+                    if !pending_paths.is_empty()
+                        && let Ok(mut g) = slot.mutated_paths.lock()
+                    {
+                        g.extend(pending_paths);
+                    }
+                    Some(idx_rw)
                 }
-                let patched = patch_stale_docs(&idx, &stale);
-                (Arc::new(patched), dirty, mutated)
-            } else {
-                // Re-queue pending content mutations so a subsequent `grep` refreshes them.
-                if !pending_paths.is_empty()
-                    && let Ok(mut g) = mutated.lock()
-                {
-                    g.extend(pending_paths);
+                RefreshMode::StampsFresh => {
+                    let mut stale = {
+                        let idx = idx_rw.read().ok()?;
+                        idx.find_stale_doc_indices()
+                    };
+                    stale.extend(forced_stale);
+                    stale.sort_unstable();
+                    stale.dedup();
+                    if !stale.is_empty() {
+                        let mut idx = idx_rw.write().ok()?;
+                        patch_stale_docs_in_place(&mut idx, &stale);
+                    }
+                    Some(idx_rw)
                 }
-                return Some(idx);
+                RefreshMode::TrigramsFresh => {
+                    if !trigrams_already_built {
+                        let docs_snapshot: Vec<(PathBuf, String)> = {
+                            let idx = idx_rw.read().ok()?;
+                            idx.docs
+                                .iter()
+                                .map(|d| (d.abs_path.clone(), d.rel_path.clone()))
+                                .collect()
+                        };
+                        let Some(built) = build_trigrams_for_docs(&docs_snapshot, cancel) else {
+                            restore_dirty_state(&slot, was_dirty, &pending_paths);
+                            return None;
+                        };
+                        {
+                            let mut idx = idx_rw.write().ok()?;
+                            idx.docs = built.docs;
+                            idx.doc_trigrams = built.doc_trigrams;
+                            idx.postings = built.postings;
+                            idx.trigrams_built = true;
+                            if built.incomplete {
+                                idx.complete = false;
+                            }
+                        }
+                        return Some(idx_rw);
+                    }
+                    let mut stale = {
+                        let idx = idx_rw.read().ok()?;
+                        idx.find_stale_doc_indices()
+                    };
+                    stale.extend(forced_stale);
+                    stale.sort_unstable();
+                    stale.dedup();
+                    if !stale.is_empty() {
+                        let mut idx = idx_rw.write().ok()?;
+                        patch_stale_docs_in_place(&mut idx, &stale);
+                    }
+                    Some(idx_rw)
+                }
             }
         }
         None => {
-            let built = build_workspace_index(root, None, cancel)?;
-            (
-                Arc::new(built),
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(Mutex::new(Vec::new())),
-            )
+            let built =
+                build_workspace_index(root, None, mode == RefreshMode::TrigramsFresh, cancel)?;
+            let fresh = Arc::new(RwLock::new(built));
+            if let Ok(mut w) = slot.index.write() {
+                *w = Some(Arc::clone(&fresh));
+            }
+            Some(fresh)
         }
-    };
-
-    if let Ok(mut guard) = workspace_cache().lock() {
-        if guard.entries.len() >= MAX_CACHED_WORKSPACES
-            && !guard.entries.contains_key(root)
-            && let Some(evict_key) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k.clone())
-        {
-            guard.entries.remove(&evict_key);
-        }
-        guard.entries.insert(
-            root.to_path_buf(),
-            CachedWorkspaceEntry {
-                index: Arc::clone(&fresh_index),
-                dirty: dirty_flag,
-                mutated_paths,
-                last_used: seq,
-            },
-        );
     }
-
-    Some(fresh_index)
 }
 
 /// Mark the workspace index containing `root` dirty after an edit, write, patch, or bash mutation.
 pub(crate) fn mark_workspace_dirty(root: &Path) {
+    // Fast empty-cache check without calling `canonicalize` or holding the lock across syscalls.
+    {
+        let Ok(guard) = workspace_cache().lock() else {
+            return;
+        };
+        if guard.entries.is_empty() {
+            return;
+        }
+    }
     let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if let Ok(guard) = workspace_cache().lock() {
-        for (cached_root, entry) in &guard.entries {
-            if cached_root == &canon
-                || is_under_root(&canon, cached_root)
-                || is_under_root(cached_root, &canon)
-            {
-                entry.dirty.store(true, Ordering::Release);
-            }
+    let Ok(guard) = workspace_cache().lock() else {
+        return;
+    };
+    for (cached_root, slot) in &guard.entries {
+        if cached_root == &canon
+            || is_under_root(&canon, cached_root)
+            || is_under_root(cached_root, &canon)
+        {
+            slot.dirty.store(true, Ordering::Release);
         }
     }
 }
@@ -1388,21 +1704,23 @@ pub(crate) fn notify_file_mutated(root: &Path, canon_file: &Path) {
     let Ok(guard) = workspace_cache().lock() else {
         return;
     };
-    let Some(entry) = guard.entries.get(root) else {
-        return;
-    };
-    if let Ok(mut pending) = entry.mutated_paths.lock() {
-        if pending.len() >= 64 {
-            pending.clear();
-            entry.dirty.store(true, Ordering::Release);
-            return;
+    for (cached_root, slot) in &guard.entries {
+        if cached_root != root && !is_under_root(canon_file, cached_root) {
+            continue;
         }
-        if !pending.iter().any(|p| p == canon_file) {
-            pending.push(canon_file.to_path_buf());
+        if let Ok(mut pending) = slot.mutated_paths.lock() {
+            if pending.len() >= 64 {
+                pending.clear();
+                slot.dirty.store(true, Ordering::Release);
+                continue;
+            }
+            if !pending.iter().any(|p| p == canon_file) {
+                pending.push(canon_file.to_path_buf());
+            }
+            continue;
         }
-        return;
+        slot.dirty.store(true, Ordering::Release);
     }
-    entry.dirty.store(true, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -1512,5 +1830,173 @@ mod tests {
             postings.get(&t_xyz).map(Vec::as_slice),
             Some(&[0, 2, 5][..])
         );
+    }
+
+    #[test]
+    fn paths_only_upgrades_to_trigrams_and_reflects_edits_under_singleflight() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-fs-index-upgrade-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        let file_a = root.join("src/a.rs");
+        fs::write(&file_a, "pub fn alpha_token() {}\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Cold `PathsOnly` build (used by `glob`) must populate docs without trigrams.
+        let idx_rw = get_or_refresh_workspace_index(&canon, &cancel, RefreshMode::PathsOnly)
+            .expect("paths-only index build");
+        {
+            let idx = idx_rw.read().unwrap();
+            assert_eq!(idx.docs.len(), 1);
+            assert!(!idx.trigrams_built);
+        }
+
+        // 2. Edit the file, then upgrade to `TrigramsFresh` (used by `grep`) concurrently
+        //    from 4 threads to exercise per-root singleflight + freshness.
+        fs::write(&file_a, "pub fn zeta_unique_symbol() {}\n").unwrap();
+        mark_workspace_dirty(&canon);
+
+        let hits: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let canon_ref = &canon;
+                    let cancel_ref = &cancel;
+                    scope.spawn(move || {
+                        let Some(rw) = get_or_refresh_workspace_index(
+                            canon_ref,
+                            cancel_ref,
+                            RefreshMode::TrigramsFresh,
+                        ) else {
+                            return false;
+                        };
+                        let idx = rw.read().unwrap();
+                        assert!(idx.trigrams_built);
+                        let q = extract_trigram_query("zeta_unique_symbol", false);
+                        let cands = idx.query_candidates(&q).unwrap();
+                        cands.len() == 1 && idx.docs[cands[0] as usize].rel_path == "src/a.rs"
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(false))
+                .collect()
+        });
+        assert!(hits.iter().all(|&ok| ok));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_workspace_paths_only_to_trigrams_upgrade_and_trigram_edge_cases_do_not_panic_or_miss()
+    {
+        // 1. Empty workspace `PathsOnly` -> `TrigramsFresh` must never panic on `chunks(0)`.
+        let empty_root = std::env::temp_dir().join(format!(
+            "selt-fs-index-empty-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&empty_root).unwrap();
+        let canon = fs::canonicalize(&empty_root).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let rw1 = get_or_refresh_workspace_index(&canon, &cancel, RefreshMode::PathsOnly)
+            .expect("empty paths-only");
+        assert!(rw1.read().unwrap().docs.is_empty());
+        let rw2 = get_or_refresh_workspace_index(&canon, &cancel, RefreshMode::TrigramsFresh)
+            .expect("empty trigrams upgrade");
+        {
+            let idx = rw2.read().unwrap();
+            assert!(idx.trigrams_built);
+            assert!(idx.complete);
+            assert!(idx.docs.is_empty());
+        }
+        let _ = fs::remove_dir_all(&empty_root);
+
+        // 2. Soundness edge cases in trigram query planner (zero false negatives).
+        // Multi-byte UTF-8 char before `?` must never emit partial lead-byte trigrams.
+        assert_eq!(extract_trigram_query("abé?cd", false), TrigramQuery::All);
+        assert_eq!(extract_trigram_query("🚀?", false), TrigramQuery::All);
+        // Named capture groups containing `:` inside alternation must not drop the first branch.
+        assert_eq!(
+            extract_trigram_query("(?P<x>abc|def:ghi)", false),
+            TrigramQuery::All
+        );
+        assert_eq!(
+            extract_trigram_query("(?<x>abc|def:ghi)", false),
+            TrigramQuery::All
+        );
+        // Single-letter Unicode property escapes `\pL` must not bleed `L` into the literal run.
+        assert_eq!(extract_trigram_query(r"\pLab", false), TrigramQuery::All);
+        // Leading `]` / `^]` inside `[...]` must not prematurely close parens.
+        assert_eq!(
+            extract_trigram_query("([^])]|foo)", false),
+            TrigramQuery::All
+        );
+        // Combined inline flags like `(?mis)` must mark case-insensitive for non-ASCII chars.
+        assert_eq!(extract_trigram_query("(?mis)ébc", false), TrigramQuery::All);
+        assert!(pattern_disables_multiline("(?i-m)^foo"));
+        assert!(!pattern_disables_multiline("(?im)^foo"));
+        // POSIX & nested character classes must not close early and leak class contents as literals.
+        assert_eq!(
+            extract_trigram_query("[[:digit:]foo]", false),
+            TrigramQuery::All
+        );
+        assert_eq!(
+            extract_trigram_query("[[a-z]foo]", false),
+            TrigramQuery::All
+        );
+        assert_eq!(
+            extract_trigram_query("([[:digit:])]foo)?", false),
+            TrigramQuery::All
+        );
+        // Non-POSIX nested `[[:...]]` classes must balance `[` / `]` without swallowing `|ab` or `(?-m)`.
+        assert_eq!(
+            extract_trigram_query("foo[[:a]]|ab", false),
+            TrigramQuery::All
+        );
+        assert_eq!(
+            extract_trigram_query("foo[[:a]b:]|cd", false),
+            TrigramQuery::All
+        );
+        assert!(pattern_disables_multiline("[[:a]](?-m)^foo"));
+        assert!(pattern_disables_multiline("[[:a]b:](?-m)^foo"));
+        // Unescaped `[` as character-range endpoint (`[A-[]`) must NOT open a nested class.
+        assert_eq!(
+            extract_trigram_query("foobar[A-[]|x", false),
+            TrigramQuery::All
+        );
+        assert!(pattern_disables_multiline("[A-[](?-m)^foo"));
+        assert_eq!(
+            extract_trigram_query("[A-[](?x)foo bar", false),
+            TrigramQuery::All
+        );
+        // Leading `]`, multi-byte UTF-8 endpoints, and multi-byte escape endpoints must not misparse `-`.
+        assert_eq!(
+            extract_trigram_query("[]-[a]foo]", false),
+            TrigramQuery::All
+        );
+        assert!(!pattern_disables_multiline("[]-[a](?-m)]"));
+        assert_eq!(
+            extract_trigram_query("[a-é-[b]foo]", false),
+            TrigramQuery::All
+        );
+        assert!(!pattern_disables_multiline("[a-é-[b](?-m)]"));
+        assert_eq!(
+            extract_trigram_query(r"[a-\x7a-[b]foo]", false),
+            TrigramQuery::All
+        );
+        assert_eq!(
+            extract_trigram_query(r"[a-\u{7a}-[b]foo]", false),
+            TrigramQuery::All
+        );
+        assert!(!pattern_disables_multiline(r"[a-\x7a-[b](?-m)]"));
     }
 }
