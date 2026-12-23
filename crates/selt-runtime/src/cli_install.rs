@@ -12,6 +12,24 @@ pub fn default_cli_target_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".local").join("bin").join("selt"))
 }
 
+fn canonicalize_source_bin(source_bin: &Path) -> Result<PathBuf, String> {
+    let canon = fs::canonicalize(source_bin)
+        .map_err(|e| format!("CLI binary not found at {}: {e}", source_bin.display()))?;
+    if !canon.is_file() {
+        return Err(format!("CLI binary not found at {}", canon.display()));
+    }
+    Ok(canon)
+}
+
+fn resolved_target_path(target: &Path) -> PathBuf {
+    target
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .zip(target.file_name())
+        .map(|(p, name)| p.join(name))
+        .unwrap_or_else(|| target.to_path_buf())
+}
+
 pub fn is_cli_installed(target: &Path, expected_bin: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(target) else {
         return false;
@@ -19,18 +37,25 @@ pub fn is_cli_installed(target: &Path, expected_bin: &Path) -> bool {
     if !meta.file_type().is_symlink() {
         return false;
     }
+    let Ok(expected) = canonicalize_source_bin(expected_bin) else {
+        return false;
+    };
     fs::read_link(target)
-        .map(|link| link == expected_bin)
+        .map(|link| link == expected)
         .unwrap_or(false)
 }
 
 pub fn install_cli_symlink(source_bin: &Path, target: &Path) -> Result<PathBuf, String> {
-    if !source_bin.is_file() {
-        return Err(format!("CLI binary not found at {}", source_bin.display()));
-    }
+    let canon_source = canonicalize_source_bin(source_bin)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    if canon_source == resolved_target_path(target) {
+        return Err(format!(
+            "refusing to create self-referential CLI symlink at {}",
+            target.display()
+        ));
     }
     if let Ok(meta) = fs::symlink_metadata(target) {
         if meta.file_type().is_symlink() {
@@ -45,7 +70,7 @@ pub fn install_cli_symlink(source_bin: &Path, target: &Path) -> Result<PathBuf, 
     }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(source_bin, target)
+        std::os::unix::fs::symlink(&canon_source, target)
             .map_err(|e| format!("failed to create symlink {}: {e}", target.display()))?;
         Ok(target.to_path_buf())
     }
@@ -76,10 +101,11 @@ pub fn uninstall_cli_symlink(target: &Path) -> Result<bool, String> {
 pub fn ensure_bundled_cli_bin_dir(data_dir: &Path, current_exe: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
+        let canon_exe = canonicalize_source_bin(current_exe).ok()?;
         let bin_dir = data_dir.join("bin");
         let target = bin_dir.join("selt");
-        if !is_cli_installed(&target, current_exe) {
-            install_cli_symlink(current_exe, &target).ok()?;
+        if !is_cli_installed(&target, &canon_exe) {
+            install_cli_symlink(&canon_exe, &target).ok()?;
         }
         Some(bin_dir)
     }
@@ -146,6 +172,33 @@ mod tests {
         let dir2 = ensure_bundled_cli_bin_dir(&root, &bin_v2).unwrap();
         assert_eq!(dir2, dir1);
         assert!(is_cli_installed(&dir2.join("selt"), &bin_v2));
+
+        // Launching via the bundled symlink itself (macOS `_NSGetExecutablePath` does not resolve
+        // symlinks) must never turn `<data_dir>/bin/selt` into a self-referential symlink loop.
+        let bundled_link = dir2.join("selt");
+        let dir3 = ensure_bundled_cli_bin_dir(&root, &bundled_link).unwrap();
+        assert_eq!(dir3, dir2);
+        let canon_v2 = fs::canonicalize(&bin_v2).unwrap();
+        assert_eq!(fs::read_link(&bundled_link).unwrap(), canon_v2);
+        assert!(is_cli_installed(&bundled_link, &bundled_link));
+
+        // Indirect symlink chain (`alias -> bundled_link -> bin_v2`) resolves to the real binary.
+        let alias = root.join("local-bin").join("selt");
+        install_cli_symlink(&bundled_link, &alias).unwrap();
+        assert_eq!(fs::read_link(&alias).unwrap(), canon_v2);
+
+        // Passing the actual regular binary as its own target fails closed without deleting it.
+        let err = install_cli_symlink(&bin_v2, &bin_v2).unwrap_err();
+        assert!(err.contains("self-referential"), "{err}");
+        assert!(bin_v2.is_file());
+
+        // Pre-existing broken circular symlink (`target -> target`) is auto-healed on launch.
+        let _ = fs::remove_file(&bundled_link);
+        std::os::unix::fs::symlink(&bundled_link, &bundled_link).unwrap();
+        assert!(!is_cli_installed(&bundled_link, &bin_v2));
+        let healed_dir = ensure_bundled_cli_bin_dir(&root, &bin_v2).unwrap();
+        assert_eq!(healed_dir, dir2);
+        assert_eq!(fs::read_link(&bundled_link).unwrap(), canon_v2);
 
         let _ = fs::remove_dir_all(&root);
     }
