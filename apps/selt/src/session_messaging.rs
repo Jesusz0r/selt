@@ -1198,14 +1198,12 @@ impl AppState {
         let session_id = match (target_tid, target_sid) {
             (Some(_), Some(_)) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(
-                    2,
                     "Specify either targetTerminalId or targetSessionId, not both",
                 ));
                 return;
             }
             (None, None) => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(
-                    2,
                     "session_read requires targetSessionId or targetTerminalId",
                 ));
                 return;
@@ -1218,10 +1216,9 @@ impl AppState {
                     .iter()
                     .find(|t| t.id == tid && t.project_key == source_project)
                 else {
-                    let _ = pending.reply_tx.send(CliControlResponse::err(
-                        1,
-                        format!("No live terminal '{tid}' in this project"),
-                    ));
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "No live terminal '{tid}' in this project"
+                    )));
                     return;
                 };
                 match &tab.kind {
@@ -1230,12 +1227,9 @@ impl AppState {
                         ..
                     } if !sid.trim().is_empty() => sid.clone(),
                     _ => {
-                        let _ = pending.reply_tx.send(CliControlResponse::err(
-                            1,
-                            format!(
-                                "Terminal '{tid}' has no Selt agent session transcript to read"
-                            ),
-                        ));
+                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                            "Terminal '{tid}' has no Selt agent session transcript to read"
+                        )));
                         return;
                     }
                 }
@@ -1276,7 +1270,7 @@ impl AppState {
                         "text": out.text,
                     })),
                 ),
-                Err(err) => CliControlResponse::err(1, err),
+                Err(err) => CliControlResponse::err(err),
             };
             let _ = reply_tx.send(resp);
         });
@@ -1287,7 +1281,6 @@ impl AppState {
         let (_, source_project) = self.resolve_cli_source_project(cmd);
         let Some(query) = non_empty_trimmed(cmd.get("query")).map(ToString::to_string) else {
             let _ = pending.reply_tx.send(CliControlResponse::err(
-                2,
                 "session_search requires a non-empty query",
             ));
             return;
@@ -1301,7 +1294,7 @@ impl AppState {
             let resp =
                 match selt_agent::tools::sessions::search_project_sessions(&root, &query, limit) {
                     Ok(payload) => CliControlResponse::ok_msg("Session search", Some(payload)),
-                    Err(err) => CliControlResponse::err(1, err),
+                    Err(err) => CliControlResponse::err(err),
                 };
             let _ = reply_tx.send(resp);
         });
