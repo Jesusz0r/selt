@@ -81,7 +81,7 @@ fn is_pure_regex_literal(s: &str) -> bool {
 
 enum CompiledMatcher {
     /// Single case-sensitive literal via SIMD `memchr::memmem::Finder`.
-    SingleLiteral(memmem::Finder<'static>),
+    SingleLiteral(Box<memmem::Finder<'static>>),
     /// Single ASCII case-insensitive literal or 2..=64 literal alternation via SIMD Teddy.
     MultiLiteral(AhoCorasick),
     /// General whole-buffer byte regex with line-level fallback verification only when needed.
@@ -105,9 +105,9 @@ impl CompiledMatcher {
         if !pattern.is_empty() && !pattern.contains('\n') && !pattern.contains('\r') {
             if is_pure_regex_literal(pattern) {
                 if !case_insensitive {
-                    return Ok(Self::SingleLiteral(
+                    return Ok(Self::SingleLiteral(Box::new(
                         memmem::Finder::new(pattern.as_bytes()).into_owned(),
-                    ));
+                    )));
                 }
                 if pattern.is_ascii()
                     && let Ok(ac) = AhoCorasickBuilder::new()
