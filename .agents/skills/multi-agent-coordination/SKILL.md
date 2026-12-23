@@ -9,15 +9,15 @@ description: Choose subagents vs interactive sessions/tabs, coordinate via Plan 
 
 | Level | When to use | Tool | Key behavior |
 | --- | --- | --- | --- |
-| **Level 0 — Do it directly** | 1–2 file reads/greps, small local edits, or strictly sequential steps you can finish faster in the current turn | Built-in tools | Zero cold-cache startup overhead and no inter-session coordination cost. Default choice for simple work. |
-| **Level 1 — Silent background subagent** | Parallel read/search/audit or isolated file edits that integrate back into your current turn without sibling coordination | `spawn_subagent` | Batch in one turn for parallel work. Cold cache + parent waits for results before settle (never poll). Use `read_only=true` for research/audits and `paths` for exclusive write claims. Cannot message siblings or post to the Plan Board. |
-| **Level 2 — Interactive worker tabs + Plan Board** | User asks for separate tabs/sessions, needs an external CLI (`claude`, `codex`, `grok`, `gemini`/`agy`, `muse`), or a multi-layer feature has parallelizable branches (`parallel_width >= 2`) needing sibling coordination | `handoff` + `sessions` | Opens visible Selt tabs. Default `target="agent"` supports live `sessions(action="send")`, Plan Board tasks (`plan_add`, `plan_claim_next`, `plan_wait`, `plan_complete`), and notes (`board_read`/`board_post`). Pass `focus=false` for parallel workers and optional `paths` for upfront file claims. |
+| **Level 0 — Do it directly** | Trivial 1–2 file lookups/greps, small local edits, or tightly coupled single-file steps | Built-in tools | Keep trivial work direct without delegation overhead. |
+| **Level 1 — Silent background subagent** | Proactively when work splits into 2+ independent subtasks (parallel research, security/code audits, benchmarks/tests, disjoint file edits) or broad exploration that would clutter main context | `spawn_subagent` | Batch independent calls in one turn. Results auto-deliver before settle (never poll). Use `read_only=true` for research/audits (also supported in `/plan`) and `paths` for exclusive write claims. Cannot message siblings or post to the Plan Board. |
+| **Level 2 — Interactive worker tabs + Plan Board** | Proactively for multi-layer features with 2+ independent branches, long-running streams that benefit from visible tabs/sibling coordination, external CLIs (`claude`, `codex`, `grok`, `gemini`/`agy`, `muse`), or when the user asks for separate sessions | `handoff` + `sessions` | Opens visible Selt tabs. Default `target="agent"` supports live `sessions(action="send")`, Plan Board tasks (`plan_add`, `plan_claim_next`, `plan_wait`, `plan_complete`), and notes (`board_read`/`board_post`). Pass `focus=false` for parallel workers and optional `paths` for upfront file claims. |
 
 ## Worker Sizing Rule
 
-- Compute `parallel_width` = maximum number of independent, non-overlapping Plan Board branches that can execute concurrently (disjoint write paths, no unmet `depends_on`).
-- Skip Plan Board orchestration when `parallel_width < 2` unless explicitly requested.
-- Spawn up to `parallel_width` parallel worker tabs via `handoff(focus=false, paths=[...])`.
+- Compute `parallel_width` = maximum number of independent, non-overlapping branches that can execute concurrently (disjoint write paths, no unmet `depends_on`).
+- If a task starts with one quick scoping decision followed by 2+ independent tracks (e.g. safety audit + benchmark, or backend + frontend), settle that decision briefly and fan out right away instead of serializing the whole task.
+- Use `spawn_subagent` for silent parallel fan-out; use Plan Board + `handoff(focus=false, paths=[...])` (up to `parallel_width` tabs) when parallel branches need visible tabs or cross-session coordination.
 
 ## Contract-First Before Parallel Fan-Out
 

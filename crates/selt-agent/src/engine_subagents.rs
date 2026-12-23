@@ -84,19 +84,6 @@ pub(crate) fn execute_spawn_subagent_batch(
     if batch.is_empty() {
         return Vec::new();
     }
-    if config.plan_mode {
-        return batch
-            .iter()
-            .map(|(idx, _)| {
-                (
-                    *idx,
-                    ToolExecResult::refused(
-                        "error: /plan mode permits read-only tools only; 'spawn_subagent' was refused",
-                    ),
-                )
-            })
-            .collect();
-    }
     if config.read_only {
         return batch
             .iter()
@@ -121,18 +108,57 @@ pub(crate) fn execute_spawn_subagent_batch(
             })
             .collect();
     }
+
+    let mut results: BTreeMap<usize, ToolExecResult> = BTreeMap::new();
+    let mut allowed_batch: Vec<(usize, &Value)> = Vec::with_capacity(batch.len());
+    for (idx, raw_input) in batch {
+        if config.plan_mode {
+            let is_ro = raw_input.get("read_only").and_then(Value::as_bool) == Some(true);
+            if !is_ro {
+                results.insert(
+                    *idx,
+                    ToolExecResult::refused(
+                        "error: /plan mode permits read-only subagents only; set read_only=true on 'spawn_subagent'",
+                    ),
+                );
+                continue;
+            }
+            let has_paths = raw_input
+                .get("paths")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if has_paths {
+                results.insert(
+                    *idx,
+                    ToolExecResult::refused(
+                        "error: /plan mode permits read-only subagents only; omit write 'paths' on 'spawn_subagent'",
+                    ),
+                );
+                continue;
+            }
+        }
+        allowed_batch.push((*idx, raw_input));
+    }
+    if allowed_batch.is_empty() {
+        return batch
+            .iter()
+            .filter_map(|(idx, _)| results.remove(idx).map(|r| (*idx, r)))
+            .collect();
+    }
+
     let (Some(events_dir), Some(tid)) = (
         config.subagent.events_dir.as_deref(),
         config.subagent.terminal_id.as_deref(),
     ) else {
+        for (idx, _) in allowed_batch {
+            results.insert(
+                idx,
+                ToolExecResult::refused("error: spawn_subagent requires an events directory"),
+            );
+        }
         return batch
             .iter()
-            .map(|(idx, _)| {
-                (
-                    *idx,
-                    ToolExecResult::refused("error: spawn_subagent requires an events directory"),
-                )
-            })
+            .filter_map(|(idx, _)| results.remove(idx).map(|r| (*idx, r)))
             .collect();
     };
 
@@ -161,10 +187,9 @@ pub(crate) fn execute_spawn_subagent_batch(
             .and_then(crate::models::EffortLevel::parse),
     };
 
-    let mut results: BTreeMap<usize, ToolExecResult> = BTreeMap::new();
     let mut registered: Vec<(usize, crate::subagents::SubagentRun)> = Vec::new();
 
-    for (idx, raw_input) in batch {
+    for (idx, raw_input) in allowed_batch {
         let req = SubagentSpawnRequest {
             task: raw_input
                 .get("task")
@@ -202,9 +227,9 @@ pub(crate) fn execute_spawn_subagent_batch(
                     )
                 })
         }) {
-            Ok(run) => registered.push((*idx, run)),
+            Ok(run) => registered.push((idx, run)),
             Err(e) => {
-                results.insert(*idx, ToolExecResult::refused(format!("error: {e}")));
+                results.insert(idx, ToolExecResult::refused(format!("error: {e}")));
             }
         }
     }
@@ -338,13 +363,18 @@ pub(crate) fn execute_message_subagent(
     registry: &mut SubagentRegistry,
     raw_input: &Value,
 ) -> ToolExecResult {
-    if config.plan_mode {
-        return ToolExecResult::refused(
-            "error: /plan mode permits read-only tools only; 'message_subagent' was refused",
-        );
-    }
     if config.read_only {
         return ToolExecResult::refused("error: read-only mode refuses 'message_subagent'");
+    }
+    let run_id = raw_input
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text = raw_input.get("text").and_then(Value::as_str).unwrap_or("");
+    if config.plan_mode && !registry.get(run_id).is_some_and(|r| r.read_only) {
+        return ToolExecResult::refused(
+            "error: /plan mode permits messaging read-only subagents only; 'message_subagent' was refused",
+        );
     }
     let (Some(events_dir), Some(tid)) = (
         config.subagent.events_dir.as_deref(),
@@ -355,11 +385,6 @@ pub(crate) fn execute_message_subagent(
 
     reconcile_subagent_runs(events_dir, tid, registry);
 
-    let run_id = raw_input
-        .get("run_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let text = raw_input.get("text").and_then(Value::as_str).unwrap_or("");
     let clean = match registry.validate_message(run_id, text) {
         Ok(c) => c,
         Err(e) => return ToolExecResult::refused(format!("error: {e}")),
@@ -1322,6 +1347,116 @@ mod tests {
         };
         assert!(!ro_text.contains("Touched files:"));
         assert!(!ro_text.contains("Integration check required:"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_mode_allows_read_only_subagents_and_refuses_writable_spawns_and_messages() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-subagent-plan-ro-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let events_dir = root.join("events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        let tid = "term-plan";
+
+        let mut cfg = test_config(
+            &root,
+            events_dir.clone(),
+            tid,
+            Arc::new(AtomicBool::new(false)),
+            Some(2_000),
+            Some(50),
+        );
+        cfg.plan_mode = true;
+
+        // Spawn a background responder that admits `bg-1` once its task file appears.
+        let ev_bg = events_dir.clone();
+        let host = std::thread::spawn(move || {
+            let task_name = crate::subagents::subagent_task_file_name(tid, "bg-1").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(task) = crate::subagents::read_subagent_task_file(&ev_bg.join(&task_name))
+                {
+                    assert!(
+                        task.read_only,
+                        "task file written in /plan must be read_only"
+                    );
+                    let _ = selt_shared::subagent_wire::commit_subagent_admission(
+                        &ev_bg,
+                        tid,
+                        "bg-1",
+                        task.created_at,
+                        Ok(()),
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let mut reg = SubagentRegistry::new();
+        let batch = vec![
+            (0usize, json!({ "task": "writable audit" })),
+            (
+                1usize,
+                json!({ "task": "ro with paths", "read_only": true, "paths": ["src"] }),
+            ),
+            (
+                2usize,
+                json!({ "task": "read-only research", "read_only": true }),
+            ),
+        ];
+        let res = execute_spawn_subagent_batch(&cfg, &mut reg, &batch, None);
+        host.join().unwrap();
+        assert_eq!(res.len(), 3);
+        assert!(res[0].1.is_error);
+        assert!(res[0].1.content.contains("read_only=true"));
+        assert!(res[1].1.is_error);
+        assert!(res[1].1.content.contains("omit write 'paths'"));
+        assert!(!res[2].1.is_error, "{}", res[2].1.content);
+        assert!(res[2].1.content.contains("\"runId\":\"bg-1\""));
+
+        // Messaging the active read-only subagent in /plan succeeds once live.
+        assert!(crate::subagents::write_subagent_marker(
+            &events_dir,
+            subagent_live_file_name(tid, "bg-1").as_deref(),
+        ));
+        let msg_ro = execute_message_subagent(
+            &cfg,
+            &mut reg,
+            &json!({ "run_id": "bg-1", "text": "focus on permissions" }),
+        );
+        assert!(!msg_ro.is_error, "{}", msg_ro.content);
+
+        // Messaging a writable subagent (e.g. started before entering /plan) is refused.
+        let parent = SubagentParent {
+            provider: cfg.provider,
+            model: cfg.model.clone(),
+            protocol: crate::providers::ProviderProtocol::Messages,
+            effort: cfg.effort,
+            permission_mode: cfg.permission_mode,
+            depth: 0,
+        };
+        let rw_run = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    task: "pre-existing writable".to_string(),
+                    read_only: Some(json!(false)),
+                    ..Default::default()
+                },
+                &parent,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let msg_rw = execute_message_subagent(
+            &cfg,
+            &mut reg,
+            &json!({ "run_id": rw_run.id, "text": "edit file" }),
+        );
+        assert!(msg_rw.is_error);
+        assert!(msg_rw.content.contains("read-only subagents only"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

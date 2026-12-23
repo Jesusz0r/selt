@@ -65,8 +65,14 @@ pub fn session_omits_tool_for_mode(name: &str, scope: SessionToolScope, read_onl
 }
 
 /// True when a `/plan` turn must refuse executing `name` without changing declared schemas.
+/// `spawn_subagent` and `message_subagent` are gated per-call in `engine_subagents` to permit
+/// `read_only=true` research subagents while refusing writable subagents and write claims.
 pub fn plan_turn_rejects_tool(name: &str) -> bool {
-    !READ_TOOLS.contains(&name) && name != "search_mcp_tools"
+    !READ_TOOLS.contains(&name)
+        && !matches!(
+            name,
+            "search_mcp_tools" | "spawn_subagent" | "message_subagent"
+        )
 }
 
 /// True when a `read_only` research subagent must refuse executing `name`.
@@ -112,5 +118,9 @@ mod tests {
         assert!(!subagent_omits_tool("sessions", 1, true));
         assert!(!subagent_omits_tool("sessions", 0, false));
         assert!(!subagent_omits_tool("read_file", 1, false));
+        assert!(!plan_turn_rejects_tool("spawn_subagent"));
+        assert!(!plan_turn_rejects_tool("message_subagent"));
+        assert!(read_only_rejects_tool("spawn_subagent"));
+        assert!(read_only_rejects_tool("message_subagent"));
     }
 }
