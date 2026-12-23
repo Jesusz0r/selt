@@ -30,6 +30,7 @@ impl StreamAccumulator {
         {
             let cache_read = u
                 .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| u.get("cached_tokens"))
                 .and_then(Value::as_u64);
             if let Some(cr) = cache_read {
                 self.usage.cache_read_tokens = Some(cr);
@@ -88,13 +89,54 @@ impl StreamAccumulator {
                     self.append_thinking(r);
                     on_delta(StreamDelta::Thinking(r.to_string()));
                 }
-                if let Some(t) = delta
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.append_text(t);
-                    on_delta(StreamDelta::Text(t.to_string()));
+                match delta.get("content") {
+                    Some(Value::String(t)) if !t.is_empty() => {
+                        self.append_text(t);
+                        on_delta(StreamDelta::Text(t.clone()));
+                    }
+                    Some(Value::Array(parts)) => {
+                        for part in parts {
+                            let ty = part.get("type").and_then(Value::as_str).unwrap_or("");
+                            match ty {
+                                "thinking" => {
+                                    if let Some(nested) =
+                                        part.get("thinking").and_then(Value::as_array)
+                                    {
+                                        for item in nested {
+                                            if let Some(t) = item
+                                                .get("text")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                self.append_thinking(t);
+                                                on_delta(StreamDelta::Thinking(t.to_string()));
+                                            }
+                                        }
+                                    } else if let Some(t) = part
+                                        .get("thinking")
+                                        .or_else(|| part.get("text"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        self.append_thinking(t);
+                                        on_delta(StreamDelta::Thinking(t.to_string()));
+                                    }
+                                }
+                                "text" => {
+                                    if let Some(t) = part
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        self.append_text(t);
+                                        on_delta(StreamDelta::Text(t.to_string()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                     for tc in tcs {

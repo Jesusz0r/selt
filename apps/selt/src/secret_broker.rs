@@ -139,6 +139,10 @@ fn resolve_provider_alias(raw: &str) -> Option<ProviderId> {
         "claude" => Some(ProviderId::Anthropic),
         "gemini" => Some(ProviderId::Google),
         "grok" => Some(ProviderId::Xai),
+        "mistral" | "vibe" => Some(ProviderId::Mistral),
+        "alibaba" | "alibaba-coding" | "alibaba_coding_plan" | "dashscope" => {
+            Some(ProviderId::AlibabaCodingPlan)
+        }
         "zen" | "opencode_zen" => Some(ProviderId::OpenCodeZen),
         "go" | "opencode" | "opencode_go" => Some(ProviderId::OpenCodeGo),
         other => ProviderId::from_id(other),
@@ -636,7 +640,7 @@ impl AppState {
     ) -> CliControlResponse {
         let Some(provider) = resolve_provider_alias(provider_raw) else {
             return CliControlResponse::err(format!(
-                "Unknown provider '{provider_raw}' (expected anthropic, openai, google/gemini, xai/grok, openrouter, opencode-go, opencode-zen)"
+                "Unknown provider '{provider_raw}' (expected anthropic, openai, google/gemini, xai/grok, mistral, openrouter, alibaba-coding-plan, opencode-go, opencode-zen)"
             ));
         };
         let Some(raw_secret) = self.secret_vault.get_value(handle).map(ToString::to_string) else {

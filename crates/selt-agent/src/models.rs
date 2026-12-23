@@ -253,6 +253,35 @@ pub fn fallback_context_window(provider: ProviderId, model: &str) -> u64 {
     if provider == ProviderId::Anthropic {
         return ANTHROPIC_DEFAULT_CONTEXT_WINDOW;
     }
+    if provider == ProviderId::AlibabaCodingPlan {
+        if leaf.starts_with("qwen3") {
+            return 1_000_000;
+        }
+        if leaf.starts_with("kimi-k2") {
+            return 262_144;
+        }
+        if leaf.starts_with("glm-5") {
+            return 202_752;
+        }
+        if leaf.starts_with("minimax-m2") {
+            return 196_608;
+        }
+        return 200_000;
+    }
+    if provider == ProviderId::Mistral {
+        if leaf.starts_with("mistral-large-4") || leaf == "mistral-large-latest" {
+            return 1_048_576;
+        }
+        if leaf.starts_with("codestral")
+            || leaf.starts_with("devstral")
+            || leaf.starts_with("mistral-medium")
+            || leaf.starts_with("mistral-small")
+            || leaf.starts_with("magistral")
+        {
+            return 262_144;
+        }
+        return 131_072;
+    }
     openai_context_window(&leaf).unwrap_or(UNKNOWN_CONTEXT_FLOOR)
 }
 
@@ -342,6 +371,23 @@ pub fn supported_effort_levels(
         ProviderProtocol::OpenAiCompletions => {
             if provider == ProviderId::Google {
                 gemini_supported_efforts(&leaf)
+            } else if provider == ProviderId::AlibabaCodingPlan {
+                if leaf.starts_with("minimax-m2") {
+                    Vec::new()
+                } else {
+                    vec![EffortLevel::Off, EffortLevel::High]
+                }
+            } else if provider == ProviderId::Mistral {
+                if leaf.starts_with("mistral-large-4") || leaf == "mistral-large-latest" {
+                    vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
+                } else if leaf.starts_with("mistral-small")
+                    || leaf.starts_with("mistral-medium")
+                    || leaf.starts_with("magistral")
+                {
+                    vec![EffortLevel::Off, EffortLevel::High]
+                } else {
+                    Vec::new()
+                }
             } else if matches!(
                 provider,
                 ProviderId::OpenCodeGo | ProviderId::OpenCodeZen | ProviderId::OpenRouter
@@ -399,9 +445,9 @@ const HISTORY_OR_SIGNATURE_EXCLUSIONS: [&str; 7] = [
     "of type \"reasoning\"",
 ];
 
-/// Detect HTTP 400 responses that reject reasoning/effort/thinking request parameters.
+/// Detect HTTP 400/422 responses that reject reasoning/effort/thinking request parameters.
 pub fn is_reasoning_effort_rejected(status: u16, detail: &str) -> bool {
-    if status != 400 || detail.is_empty() {
+    if !matches!(status, 400 | 422) || detail.is_empty() {
         return false;
     }
     let lower = extract_error_text(detail).to_ascii_lowercase();
@@ -413,6 +459,7 @@ pub fn is_reasoning_effort_rejected(status: u16, detail: &str) -> bool {
     }
     if lower.contains("reasoning_effort")
         || lower.contains("reasoning.effort")
+        || lower.contains("enable_thinking")
         || lower.contains("thinking_level")
         || lower.contains("thinkinglevel")
         || lower.contains("budget_tokens")
@@ -502,6 +549,9 @@ pub fn strip_reasoning_effort_from_body(
         }
         ProviderProtocol::OpenAiCompletions => {
             if obj.remove("reasoning_effort").is_some() {
+                changed = true;
+            }
+            if obj.remove("enable_thinking").is_some() {
                 changed = true;
             }
             if obj.remove("reasoning").is_some() {
@@ -643,6 +693,76 @@ mod tests {
             None,
         );
         assert!(g4.contains(&EffortLevel::XHigh));
+
+        // Alibaba Coding Plan: enable_thinking rejection/stripping and effort clamping.
+        assert!(is_reasoning_effort_rejected(
+            400,
+            "Unknown parameter: enable_thinking"
+        ));
+        assert!(is_reasoning_effort_rejected(
+            422,
+            "Extra inputs are not permitted: reasoning_effort"
+        ));
+        let ali_body = json!({ "model": "MiniMax-M2.5", "enable_thinking": false });
+        let stripped_ali =
+            strip_reasoning_effort_from_body(&ali_body, ProviderProtocol::OpenAiCompletions)
+                .unwrap();
+        assert!(stripped_ali.get("enable_thinking").is_none());
+        assert_eq!(
+            supported_effort_levels(
+                ProviderId::AlibabaCodingPlan,
+                "qwen3.7-plus",
+                ProviderProtocol::OpenAiCompletions,
+                None,
+            ),
+            vec![EffortLevel::Off, EffortLevel::High]
+        );
+        assert!(
+            supported_effort_levels(
+                ProviderId::AlibabaCodingPlan,
+                "MiniMax-M2.5",
+                ProviderProtocol::OpenAiCompletions,
+                None,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            fallback_context_window(ProviderId::AlibabaCodingPlan, "qwen3.7-plus"),
+            1_000_000
+        );
+
+        // Mistral: model-specific reasoning effort levels and context fallbacks.
+        assert_eq!(
+            supported_effort_levels(
+                ProviderId::Mistral,
+                "mistral-large-latest",
+                ProviderProtocol::OpenAiCompletions,
+                None,
+            ),
+            vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
+        );
+        assert_eq!(
+            supported_effort_levels(
+                ProviderId::Mistral,
+                "mistral-small-latest",
+                ProviderProtocol::OpenAiCompletions,
+                None,
+            ),
+            vec![EffortLevel::Off, EffortLevel::High]
+        );
+        assert!(
+            supported_effort_levels(
+                ProviderId::Mistral,
+                "codestral-latest",
+                ProviderProtocol::OpenAiCompletions,
+                None,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            fallback_context_window(ProviderId::Mistral, "mistral-large-latest"),
+            1_048_576
+        );
     }
 
     #[test]

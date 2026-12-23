@@ -348,6 +348,33 @@ mod tests {
         let selectable = to_selectable_catalog(ProviderId::OpenRouter, &or_rows);
         assert_eq!(selectable.len(), 1);
         assert_eq!(selectable[0].id, "openai/gpt-6-sol");
+
+        let mistral = json!({
+            "data": [
+                {"id": "mistral-large-latest", "max_context_length": 1_048_576, "capabilities": {"completion_chat": true}},
+                {"id": "mistral-embed", "max_context_length": 8192, "capabilities": {"completion_chat": false}},
+                {"id": "mistral-ocr-latest", "max_context_length": 8192, "capabilities": {"completion_chat": true}}
+            ]
+        });
+        let m_rows = parse_models_payload(&mistral, ProviderId::Mistral).unwrap();
+        assert_eq!(m_rows.len(), 1);
+        assert_eq!(m_rows[0].id, "mistral-large-latest");
+        assert_eq!(m_rows[0].context, Some(1_048_576));
+        assert_eq!(
+            parse_model_ref("mistral-large-latest", None),
+            Some((ProviderId::Mistral, "mistral-large-latest".to_string()))
+        );
+
+        let alibaba = json!({
+            "data": [
+                {"id": "qwen3.7-plus"},
+                {"id": "MiniMax-M2.5"},
+                {"id": "glm-5"}
+            ]
+        });
+        let a_rows = parse_models_payload(&alibaba, ProviderId::AlibabaCodingPlan).unwrap();
+        assert_eq!(a_rows.len(), 3);
+        assert_eq!(a_rows[0].id, "qwen3.7-plus");
     }
 
     #[test]

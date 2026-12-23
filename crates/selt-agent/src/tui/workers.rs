@@ -18,7 +18,7 @@ use selt_shared::session_inbox::{
 };
 use serde_json::Value;
 
-use crate::auth::AuthStore;
+use crate::auth::{AuthStore, CredentialSource};
 use crate::cache_policy::{CacheCapabilityGate, CacheRole, cache_identity_for, cache_session_seed};
 use crate::catalog::{CatalogRouteHints, ModelInfo, find_catalog_model, load_provider_models};
 use crate::engine::{
@@ -141,6 +141,7 @@ enum EngineCmd {
     CompactNow(Box<CompactJob>),
     SetRateCatalog(Arc<RateCatalog>),
     RefreshMcp,
+    InvalidateAuth,
     ResetEngine,
     Shutdown,
 }
@@ -230,6 +231,10 @@ impl EngineActorHandle {
         let _ = self.cmd_tx.send(EngineCmd::RefreshMcp);
     }
 
+    pub(super) fn invalidate_auth(&self) {
+        let _ = self.cmd_tx.send(EngineCmd::InvalidateAuth);
+    }
+
     pub(super) fn reset_engine(&self) {
         let _ = self.cmd_tx.send(EngineCmd::ResetEngine);
     }
@@ -278,7 +283,47 @@ impl EngineActorHandle {
     }
 }
 
-type RouteKey = (ProviderId, String, ProviderProtocol);
+#[derive(Clone, PartialEq, Eq)]
+struct RouteKey {
+    provider: ProviderId,
+    base_url: String,
+    protocol: ProviderProtocol,
+    source: CredentialSource,
+    account_id: Option<String>,
+    static_token: Option<String>,
+}
+
+impl RouteKey {
+    fn from_resolved(
+        provider: ProviderId,
+        protocol: ProviderProtocol,
+        auth: &crate::auth::ResolvedAuth,
+    ) -> Self {
+        Self {
+            provider,
+            base_url: auth.base_url.clone(),
+            protocol,
+            source: auth.source,
+            account_id: auth.account_id.clone(),
+            static_token: (auth.source != CredentialSource::Oauth).then(|| auth.token.clone()),
+        }
+    }
+}
+
+fn route_matches_active(
+    active_route: Option<&RouteKey>,
+    auth_store: &AuthStore,
+    provider: ProviderId,
+    protocol: ProviderProtocol,
+) -> bool {
+    let Some(active) = active_route else {
+        return false;
+    };
+    auth_store
+        .resolve_credential(provider, |k| std::env::var(k).ok())
+        .ok()
+        .is_some_and(|cred| *active == RouteKey::from_resolved(provider, protocol, &cred))
+}
 
 struct EngineBuildParams {
     provider: ProviderId,
@@ -339,7 +384,7 @@ fn build_engine_for_route(
             codex_turn_state: None,
         },
     );
-    let route_key = (provider, auth.base_url.clone(), proto);
+    let route_key = RouteKey::from_resolved(provider, proto, &auth);
     let client = UreqProviderClient::new(provider, auth.base_url, headers)
         .with_cache_gate(Arc::clone(cache_gate))
         .with_auth_refresh(
@@ -438,7 +483,7 @@ fn run_engine_actor(
     live_permissions: LivePermissionSync,
 ) {
     let mut engine: Option<AgentEngine<UreqProviderClient>> = None;
-    let mut active_route: Option<(ProviderId, String, ProviderProtocol)> = None;
+    let mut active_route: Option<RouteKey> = None;
     let mut rate_catalog: Option<Arc<RateCatalog>> = None;
     let cache_gate = Arc::new(CacheCapabilityGate::new());
 
@@ -449,6 +494,10 @@ fn run_engine_actor(
                 if let Some(ref mut eng) = engine {
                     eng.reconnect_mcp_servers();
                 }
+            }
+            EngineCmd::InvalidateAuth => {
+                engine = None;
+                active_route = None;
             }
             EngineCmd::ResetEngine => {
                 crate::tools::preview::clear_session_approved_origins(Some(&opts.session_id));
@@ -463,14 +512,12 @@ fn run_engine_actor(
             }
             EngineCmd::CompactNow(job) => {
                 let want_proto = job.catalog_hints.resolve_protocol(job.provider, &job.model);
-                let base_matches = auth_store
-                    .resolve_credential(job.provider, |k| std::env::var(k).ok())
-                    .ok()
-                    .is_some_and(|cred| {
-                        active_route.as_ref().is_some_and(|(p, b, pr)| {
-                            *p == job.provider && *b == cred.base_url && *pr == want_proto
-                        })
-                    });
+                let base_matches = route_matches_active(
+                    active_route.as_ref(),
+                    &auth_store,
+                    job.provider,
+                    want_proto,
+                );
                 if !base_matches || engine.is_none() {
                     match build_engine_for_route(
                         &auth_store,
@@ -538,14 +585,12 @@ fn run_engine_actor(
             EngineCmd::RunPrompt(job) => {
                 turn_active.store(true, Ordering::Release);
                 let want_proto = job.catalog_hints.resolve_protocol(job.provider, &job.model);
-                let base_matches = auth_store
-                    .resolve_credential(job.provider, |k| std::env::var(k).ok())
-                    .ok()
-                    .is_some_and(|cred| {
-                        active_route.as_ref().is_some_and(|(p, b, pr)| {
-                            *p == job.provider && *b == cred.base_url && *pr == want_proto
-                        })
-                    });
+                let base_matches = route_matches_active(
+                    active_route.as_ref(),
+                    &auth_store,
+                    job.provider,
+                    want_proto,
+                );
 
                 if !base_matches || engine.is_none() {
                     match build_engine_for_route(

@@ -15,13 +15,15 @@ use uuid::Uuid;
 use crate::auth::{ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED, AuthReadResult, AuthStore};
 use crate::oauth::{
     COPILOT_USER_AGENT, GITHUB_ACCESS_TOKEN_URL, GITHUB_COPILOT_CLIENT_ID, GITHUB_DEVICE_GRANT,
-    OPENAI_CODEX_AUTHORIZE, OPENAI_CODEX_CLIENT_ID, OPENAI_CODEX_REDIRECT_PATH,
-    OPENAI_CODEX_REDIRECT_PORT, OPENAI_CODEX_SCOPES, OPENROUTER_AUTHORIZE,
-    OPENROUTER_REDIRECT_PORT, XAI_CLIENT_ID, XAI_DEVICE_GRANT, XAI_POLL_MARGIN_MS,
-    XAI_SLOW_DOWN_MS, XAI_TOKEN_URL, exchange_github_copilot_token, generate_pkce, now_ms,
-    parse_device_token, parse_oauth_token, persist_api_key, persist_oauth, post_form_json,
-    post_json_body, request_github_device_code, request_xai_device_code, test_loopback_override,
-    token_url,
+    MISTRAL_AUDIENCE, MISTRAL_AUTHORIZE, MISTRAL_CLIENT_ID, MISTRAL_DEVICE_GRANT,
+    MISTRAL_REDIRECT_PATH, MISTRAL_REDIRECT_PORT, MISTRAL_SCOPES, OPENAI_CODEX_AUTHORIZE,
+    OPENAI_CODEX_CLIENT_ID, OPENAI_CODEX_REDIRECT_PATH, OPENAI_CODEX_REDIRECT_PORT,
+    OPENAI_CODEX_SCOPES, OPENROUTER_AUTHORIZE, OPENROUTER_REDIRECT_PORT, XAI_CLIENT_ID,
+    XAI_DEVICE_GRANT, XAI_POLL_MARGIN_MS, XAI_SLOW_DOWN_MS, XAI_TOKEN_URL,
+    discover_mistral_oidc_tenant, exchange_github_copilot_token, generate_pkce, now_ms,
+    parse_device_token, parse_mistral_oidc_token, parse_oauth_token, persist_api_key,
+    persist_oauth, post_form_json, post_json_body, request_github_device_code,
+    request_mistral_device_code, request_xai_device_code, test_loopback_override, token_url,
 };
 use crate::providers::{LoginMode, ProviderId, SUPPORTED_PROVIDERS, provider_definition};
 use crate::tui::state::SlashPickerItem;
@@ -124,6 +126,30 @@ pub const LOGIN_METHODS: &[LoginMethodRow] = &[
         hint: "API key",
     },
     LoginMethodRow {
+        group: "mistral",
+        id: ProviderId::Mistral,
+        kind: LoginKind::Oauth,
+        mode: LoginMode::Browser,
+        name: "Mistral AI",
+        hint: "Pro/Team subscription (OIDC)",
+    },
+    LoginMethodRow {
+        group: "mistral",
+        id: ProviderId::Mistral,
+        kind: LoginKind::Key,
+        mode: LoginMode::Key,
+        name: "Mistral AI",
+        hint: "API key",
+    },
+    LoginMethodRow {
+        group: "alibaba-coding-plan",
+        id: ProviderId::AlibabaCodingPlan,
+        kind: LoginKind::Key,
+        mode: LoginMode::Key,
+        name: "Alibaba Coding Plan",
+        hint: "Coding Plan API key (sk-sp-...)",
+    },
+    LoginMethodRow {
         group: "opencode-go",
         id: ProviderId::OpenCodeGo,
         kind: LoginKind::Key,
@@ -186,13 +212,17 @@ fn resolve_login_pick(
     group_or_id: &str,
     kind_word: Option<&str>,
 ) -> Result<(ProviderId, LoginMode), String> {
+    let canonical = match group_or_id {
+        "alibaba" | "alibaba-coding" | "alibaba_coding_plan" | "dashscope" => "alibaba-coding-plan",
+        other => other,
+    };
     let by_id: Vec<&LoginMethodRow> = LOGIN_METHODS
         .iter()
-        .filter(|m| m.id.as_str() == group_or_id)
+        .filter(|m| m.id.as_str() == canonical)
         .collect();
     let by_group: Vec<&LoginMethodRow> = LOGIN_METHODS
         .iter()
-        .filter(|m| m.group == group_or_id)
+        .filter(|m| m.group == canonical)
         .collect();
     let methods = if kind_word.is_some() {
         if !by_group.is_empty() {
@@ -229,7 +259,7 @@ fn resolve_login_pick(
             .or_else(|| methods.first().copied())
     };
     let Some(picked) = picked else {
-        if group_or_id == "anthropic" && kind == Some(LoginKind::Oauth) {
+        if canonical == "anthropic" && kind == Some(LoginKind::Oauth) {
             return Err(ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED.to_string());
         }
         return Err(format!(
@@ -238,16 +268,22 @@ fn resolve_login_pick(
         ));
     };
 
-    if matches!(
+    let mistral_device = picked.id == ProviderId::Mistral
+        && picked.kind == LoginKind::Oauth
+        && kind_word == Some("device");
+    if (matches!(
         (kind_word, picked.mode),
         (Some("device"), m) if m != LoginMode::Device
-    ) || matches!(
-        (kind_word, picked.mode),
-        (Some("browser"), m) if m != LoginMode::Browser
-    ) || matches!(
-        (kind_word, picked.mode),
-        (Some("code"), m) if m != LoginMode::Browser
-    ) {
+    ) && !mistral_device)
+        || matches!(
+            (kind_word, picked.mode),
+            (Some("browser"), m) if m != LoginMode::Browser
+        )
+        || matches!(
+            (kind_word, picked.mode),
+            (Some("code"), m) if m != LoginMode::Browser
+        )
+    {
         return Err(format!(
             "{group_or_id} has no {} login",
             kind_word.unwrap_or("")
@@ -256,6 +292,8 @@ fn resolve_login_pick(
 
     let mode = if kind_word == Some("code") {
         LoginMode::Code
+    } else if mistral_device {
+        LoginMode::Device
     } else {
         picked.mode
     };
@@ -346,17 +384,22 @@ fn sleep_or_cancel(dur: Duration, cancel: &AtomicBool) -> bool {
     !cancel.load(Ordering::Relaxed)
 }
 
-fn wait_for_oauth_callback(
-    port: u16,
-    expected_path: &str,
-    expected_state: Option<&str>,
-    cancel: &AtomicBool,
-) -> Result<String, String> {
+fn bind_oauth_callback_listener(port: u16) -> Result<TcpListener, String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed to bind callback on 127.0.0.1:{port}: {e}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed to configure callback listener: {e}"))?;
+    Ok(listener)
+}
+
+fn accept_oauth_callback(
+    listener: TcpListener,
+    port: u16,
+    expected_path: &str,
+    expected_state: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(180);
 
     while Instant::now() < deadline {
@@ -376,11 +419,17 @@ fn wait_for_oauth_callback(
                 {
                     let mut code = None;
                     let mut state = None;
+                    let mut oauth_error = None;
+                    let mut oauth_error_desc = None;
                     for (k, v) in parsed.query_pairs() {
                         if k == "code" {
                             code = Some(v.into_owned());
                         } else if k == "state" {
                             state = Some(v.into_owned());
+                        } else if k == "error" {
+                            oauth_error = Some(v.into_owned());
+                        } else if k == "error_description" {
+                            oauth_error_desc = Some(v.into_owned());
                         }
                     }
                     let state_ok = expected_state.is_none_or(|exp| state.as_deref() == Some(exp));
@@ -400,6 +449,12 @@ fn wait_for_oauth_callback(
                     {
                         return Ok(c);
                     }
+                    if let Some(err) = oauth_error {
+                        return Err(match oauth_error_desc.filter(|d| !d.trim().is_empty()) {
+                            Some(desc) => format!("OAuth callback returned error: {err} ({desc})"),
+                            None => format!("OAuth callback returned error: {err}"),
+                        });
+                    }
                     return Err("OAuth callback missing code or mismatched state".to_string());
                 }
             }
@@ -412,10 +467,80 @@ fn wait_for_oauth_callback(
     Err("OAuth login timed out waiting for browser callback".to_string())
 }
 
+fn wait_for_oauth_callback(
+    port: u16,
+    expected_path: &str,
+    expected_state: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let listener = bind_oauth_callback_listener(port)?;
+    accept_oauth_callback(listener, port, expected_path, expected_state, cancel)
+}
+
+fn finish_mistral_oidc_login(auth_path: &Path, val: &Value) -> Result<String, String> {
+    let tok = parse_mistral_oidc_token(val, now_ms(), true, None, None)?;
+    let (org_id, ws_id) = discover_mistral_oidc_tenant(&tok.access, |k| std::env::var(k).ok())?;
+    let mut extra = BTreeMap::new();
+    extra.insert("organizationId".into(), Value::String(org_id));
+    if let Some(ws) = ws_id {
+        extra.insert("workspaceId".into(), Value::String(ws));
+    }
+    persist_oauth(auth_path, ProviderId::Mistral, &tok, extra)?;
+    Ok("logged in mistral".to_string())
+}
+
+fn run_mistral_device_flow(
+    auth_path: &Path,
+    cancel: &AtomicBool,
+    on_status: &dyn Fn(String),
+) -> Result<String, String> {
+    let prompt = request_mistral_device_code()?;
+    on_status(format!(
+        "Open {} and enter code: {}",
+        prompt.verification_uri, prompt.user_code
+    ));
+    let token_endpoint = token_url(ProviderId::Mistral);
+    let mut interval_ms = prompt.interval_ms;
+    let expires_at = Instant::now() + Duration::from_millis(prompt.expires_ms);
+    while Instant::now() < expires_at {
+        if !sleep_or_cancel(Duration::from_millis(interval_ms), cancel) {
+            return Err("login cancelled".to_string());
+        }
+        let (st, val) = post_form_json(
+            &token_endpoint,
+            &[
+                ("grant_type", MISTRAL_DEVICE_GRANT),
+                ("device_code", &prompt.device_code),
+                ("client_id", MISTRAL_CLIENT_ID),
+            ],
+        )?;
+        if st == 429 {
+            interval_ms = interval_ms.saturating_add(5_000);
+            continue;
+        }
+        if let Some(dev) = parse_device_token(&val) {
+            match dev.error.as_deref() {
+                Some("authorization_pending") => continue,
+                Some("slow_down") => {
+                    interval_ms = interval_ms.saturating_add(5_000);
+                    continue;
+                }
+                Some(other) => return Err(format!("Mistral login error: {other}")),
+                None => {}
+            }
+        }
+        if (200..300).contains(&st) {
+            return finish_mistral_oidc_login(auth_path, &val);
+        }
+        return Err(format!("Mistral device token failed (HTTP {st})"));
+    }
+    Err("Mistral device authorization expired".to_string())
+}
+
 pub fn run_oauth_login_flow(
     auth_path: &Path,
     provider: ProviderId,
-    _mode: LoginMode,
+    mode: LoginMode,
     cancel: &AtomicBool,
     on_status: &dyn Fn(String),
 ) -> Result<String, String> {
@@ -580,6 +705,62 @@ pub fn run_oauth_login_flow(
             persist_oauth(auth_path, ProviderId::OpenAiCodex, &tok, extra)?;
             Ok("logged in openai-codex".to_string())
         }
+        ProviderId::Mistral => {
+            if mode == LoginMode::Device {
+                return run_mistral_device_flow(auth_path, cancel, on_status);
+            }
+            let listener = match bind_oauth_callback_listener(MISTRAL_REDIRECT_PORT) {
+                Ok(listener) => listener,
+                Err(bind_err) => {
+                    on_status(format!(
+                        "Local callback port {MISTRAL_REDIRECT_PORT} unavailable ({bind_err}); falling back to Mistral device login..."
+                    ));
+                    return run_mistral_device_flow(auth_path, cancel, on_status);
+                }
+            };
+            let pkce = generate_pkce();
+            let state = Uuid::new_v4().simple().to_string();
+            let nonce = Uuid::new_v4().simple().to_string();
+            let redirect_uri =
+                format!("http://127.0.0.1:{MISTRAL_REDIRECT_PORT}{MISTRAL_REDIRECT_PATH}");
+            let q = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("response_type", "code"),
+                    ("client_id", MISTRAL_CLIENT_ID),
+                    ("redirect_uri", redirect_uri.as_str()),
+                    ("scope", MISTRAL_SCOPES),
+                    ("audience", MISTRAL_AUDIENCE),
+                    ("code_challenge", pkce.challenge.as_str()),
+                    ("code_challenge_method", "S256"),
+                    ("state", state.as_str()),
+                    ("nonce", nonce.as_str()),
+                ])
+                .finish();
+            let auth_url = format!("{MISTRAL_AUTHORIZE}?{q}");
+            on_status(format!("Opening browser for Mistral AI: {auth_url}"));
+            spawn_browser(&auth_url);
+            let code = accept_oauth_callback(
+                listener,
+                MISTRAL_REDIRECT_PORT,
+                MISTRAL_REDIRECT_PATH,
+                Some(&state),
+                cancel,
+            )?;
+            let (st, val) = post_form_json(
+                &token_url(ProviderId::Mistral),
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("redirect_uri", &redirect_uri),
+                    ("client_id", MISTRAL_CLIENT_ID),
+                    ("code_verifier", &pkce.verifier),
+                ],
+            )?;
+            if !(200..300).contains(&st) {
+                return Err(format!("Mistral token exchange failed (HTTP {st})"));
+            }
+            finish_mistral_oidc_login(auth_path, &val)
+        }
         ProviderId::OpenRouter => {
             let pkce = generate_pkce();
             let redirect_uri = format!("http://127.0.0.1:{OPENROUTER_REDIRECT_PORT}/callback");
@@ -662,7 +843,66 @@ mod tests {
                 .unwrap_err()
                 .contains("anthropic subscription login")
         );
-        assert!(login_picker_items("/login").len() >= 12);
+        assert_eq!(
+            parse_auth_command("/login mistral"),
+            Ok(ParsedAuthCmd::Login {
+                provider: ProviderId::Mistral,
+                mode: LoginMode::Browser
+            })
+        );
+        assert_eq!(
+            parse_auth_command("/login mistral oauth"),
+            Ok(ParsedAuthCmd::Login {
+                provider: ProviderId::Mistral,
+                mode: LoginMode::Browser
+            })
+        );
+        assert_eq!(
+            parse_auth_command("/login mistral device"),
+            Ok(ParsedAuthCmd::Login {
+                provider: ProviderId::Mistral,
+                mode: LoginMode::Device
+            })
+        );
+        assert_eq!(
+            parse_auth_command("/login mistral key"),
+            Ok(ParsedAuthCmd::Login {
+                provider: ProviderId::Mistral,
+                mode: LoginMode::Key
+            })
+        );
+        assert_eq!(
+            parse_auth_command("/login alibaba"),
+            Ok(ParsedAuthCmd::Login {
+                provider: ProviderId::AlibabaCodingPlan,
+                mode: LoginMode::Key
+            })
+        );
+        assert_eq!(
+            parse_auth_command("/login alibaba-coding-plan"),
+            Ok(ParsedAuthCmd::Login {
+                provider: ProviderId::AlibabaCodingPlan,
+                mode: LoginMode::Key
+            })
+        );
+        assert!(
+            parse_auth_command("/login alibaba-coding-plan oauth")
+                .unwrap_err()
+                .contains("has no oauth login")
+        );
+        assert_eq!(
+            parse_auth_command("/logout mistral"),
+            Ok(ParsedAuthCmd::Logout {
+                provider: ProviderId::Mistral
+            })
+        );
+        assert_eq!(
+            parse_auth_command("/logout alibaba"),
+            Ok(ParsedAuthCmd::Logout {
+                provider: ProviderId::AlibabaCodingPlan
+            })
+        );
+        assert!(login_picker_items("/login").len() >= 15);
     }
 
     #[test]

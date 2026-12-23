@@ -267,6 +267,15 @@ pub fn documented_cache_capability(
         {
             return supported("direct xAI Responses documents prompt_cache_key");
         }
+        (ProviderId::Mistral, ProviderProtocol::OpenAiCompletions)
+            if matches!(
+                domain.as_str(),
+                "api.mistral.ai" | "api.eu.mistral.ai" | "api.us.mistral.ai"
+            ) && feature == CacheFeature::PromptCacheKey
+                && !model.trim().is_empty() =>
+        {
+            return supported("direct Mistral Chat Completions documents prompt_cache_key");
+        }
         (
             ProviderId::OpenCodeZen | ProviderId::OpenCodeGo | ProviderId::GithubCopilot,
             ProviderProtocol::OpenAiResponses,
@@ -699,6 +708,29 @@ mod tests {
             "grok-4.7",
         );
         assert!(xai_ident.is_some());
+
+        // Mistral direct hosts support prompt_cache_key on Chat Completions.
+        assert!(gate.supported(
+            ProviderId::Mistral,
+            ProviderProtocol::OpenAiCompletions,
+            "https://api.mistral.ai/v1",
+            "mistral-large-latest",
+            CacheFeature::PromptCacheKey,
+        ));
+        assert!(gate.supported(
+            ProviderId::Mistral,
+            ProviderProtocol::OpenAiCompletions,
+            "https://api.eu.mistral.ai/v1",
+            "mistral-large-latest",
+            CacheFeature::PromptCacheKey,
+        ));
+        assert!(!gate.supported(
+            ProviderId::Mistral,
+            ProviderProtocol::OpenAiCompletions,
+            "https://custom-mistral-proxy.example/v1",
+            "mistral-large-latest",
+            CacheFeature::PromptCacheKey,
+        ));
 
         // ReasoningEffort rejection sticks in the capability gate.
         gate.record_rejected(

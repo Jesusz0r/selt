@@ -18,7 +18,9 @@ use uuid::Uuid;
 use crate::auth::{
     ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED, AuthReadResult, AuthStore, StoredCredential,
 };
-use crate::providers::{ProviderId, extract_codex_account_id, provider_definition};
+use crate::providers::{
+    ProviderId, encode_mistral_tenant, extract_codex_account_id, provider_definition,
+};
 
 pub const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const OPENAI_CODEX_AUTHORIZE: &str = "https://auth.openai.com/oauth/authorize";
@@ -48,6 +50,17 @@ pub const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access
 pub const GITHUB_COPILOT_TOKEN_URL: &str = "https://api.github.com/copilot_internal/v2/token";
 pub const GITHUB_DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
+
+pub const MISTRAL_CLIENT_ID: &str = "829da7e7-628f-4795-829a-8cca609c76d4";
+pub const MISTRAL_AUDIENCE: &str = "https://api.mistral.ai";
+pub const MISTRAL_AUTHORIZE: &str = "https://auth.mistral.ai/oauth2/auth";
+pub const MISTRAL_DEVICE_URL: &str = "https://auth.mistral.ai/oauth2/device/auth";
+pub const MISTRAL_TOKEN_URL: &str = "https://auth.mistral.ai/oauth2/token";
+pub const MISTRAL_WORKSPACES_URL: &str = "https://api.mistral.ai/v1/users/me/workspaces";
+pub const MISTRAL_SCOPES: &str = "openid offline_access email profile";
+pub const MISTRAL_REDIRECT_PORT: u16 = 8766;
+pub const MISTRAL_REDIRECT_PATH: &str = "/callback";
+pub const MISTRAL_DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 const AUTH_BODY_CAP_BYTES: usize = 256 * 1024;
 pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -161,6 +174,7 @@ pub fn token_url(provider: ProviderId) -> String {
     match provider {
         ProviderId::OpenAiCodex => OPENAI_CODEX_TOKEN.to_string(),
         ProviderId::Xai => XAI_TOKEN_URL.to_string(),
+        ProviderId::Mistral => MISTRAL_TOKEN_URL.to_string(),
         ProviderId::OpenRouter => OPENROUTER_TOKEN.to_string(),
         ProviderId::GithubCopilot => GITHUB_ACCESS_TOKEN_URL.to_string(),
         other => provider_definition(other).base_url.to_string(),
@@ -211,6 +225,170 @@ pub fn parse_oauth_token_with_fallback(
         refresh,
         expires_at,
     })
+}
+
+/// Extract the JWT `exp` claim (as milliseconds since UNIX epoch) without verifying signature.
+pub fn extract_jwt_exp_ms(token: &str) -> Option<u64> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .ok()?;
+    let payload: Value = serde_json::from_slice(&bytes).ok()?;
+    payload
+        .get("exp")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_mul(1_000))
+}
+
+/// Parse a Mistral OIDC token payload (`id_token` is used as the Bearer token for `api.mistral.ai`).
+pub fn parse_mistral_oidc_token(
+    payload: &Value,
+    current_ms: u64,
+    require_refresh: bool,
+    previous_refresh: Option<&str>,
+    previous_id_token: Option<&str>,
+) -> Result<ParsedOauthToken, String> {
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| "Mistral OIDC token response is not a JSON object".to_string())?;
+    let id_token = obj
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| previous_id_token.map(str::trim).filter(|s| !s.is_empty()))
+        .ok_or_else(|| "Mistral OIDC token response missing id_token".to_string())?
+        .to_string();
+    let refresh = obj
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let refresh = match refresh {
+        Some(r) => r,
+        None if require_refresh => {
+            return Err("Mistral OIDC token response missing refresh_token".to_string());
+        }
+        None => previous_refresh
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| "Mistral OIDC token response missing refresh_token".to_string())?,
+    };
+    let raw_expires_ms = extract_jwt_exp_ms(&id_token).unwrap_or_else(|| {
+        let expires_in_secs = obj
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .filter(|&s| s > 0)
+            .unwrap_or(3600);
+        current_ms.saturating_add(expires_in_secs.saturating_mul(1_000))
+    });
+    let expires_at = raw_expires_ms
+        .saturating_sub(crate::auth::OAUTH_EXPIRE_MARGIN_MS)
+        .max(current_ms);
+    Ok(ParsedOauthToken {
+        access: id_token,
+        refresh,
+        expires_at,
+    })
+}
+
+/// Discover the active Mistral `(organization_id, workspace_id)` for an OIDC `id_token`
+/// via `GET <MISTRAL_BASE_URL>/users/me/workspaces` (defaulting to `https://api.mistral.ai/v1`).
+pub fn discover_mistral_oidc_tenant<F>(
+    id_token: &str,
+    env_lookup: F,
+) -> Result<(String, Option<String>), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    const PAGE_SIZE: usize = 100;
+    const MAX_PAGES: usize = 10;
+
+    let preferred_org = env_lookup("MISTRAL_ORGANIZATION_ID")
+        .or_else(|| env_lookup("VIBE_CLI_OIDC_ORGANIZATION_ID"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let preferred_ws = env_lookup("MISTRAL_WORKSPACE_ID")
+        .or_else(|| env_lookup("VIBE_CLI_OIDC_WORKSPACE_ID"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(org) = preferred_org {
+        return Ok((org, preferred_ws));
+    }
+
+    let base_endpoint = test_loopback_override("SELT_TEST_MISTRAL_WORKSPACES_URL")
+        .or_else(|| {
+            env_lookup("MISTRAL_BASE_URL")
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .map(|b| format!("{b}/users/me/workspaces"))
+        })
+        .unwrap_or_else(|| MISTRAL_WORKSPACES_URL.to_string());
+
+    for page in 0..MAX_PAGES {
+        let offset = page * PAGE_SIZE;
+        let sep = if base_endpoint.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        let url = format!("{base_endpoint}{sep}limit={PAGE_SIZE}&offset={offset}");
+        let resp = auth_agent()
+            .get(&url)
+            .header("accept", "application/json")
+            .header("authorization", &format!("Bearer {id_token}"))
+            .call()
+            .map_err(|e| format!("Mistral workspace discovery failed: {e}"))?;
+        let (status, val) = read_json_response(resp)?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "Mistral workspace discovery failed (HTTP {status})"
+            ));
+        }
+        let workspaces = val
+            .get("workspaces")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "Mistral workspace discovery response missing workspaces".to_string())?;
+        for ws in workspaces {
+            let Some(ws_id) = ws
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(org_id) = ws
+                .get("organization_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if preferred_ws.as_deref().is_none_or(|want| want == ws_id) {
+                return Ok((org_id.to_string(), Some(ws_id.to_string())));
+            }
+        }
+        if workspaces.len() < PAGE_SIZE {
+            break;
+        }
+    }
+    if let Some(ws) = preferred_ws {
+        return Err(format!(
+            "Mistral workspace '{ws}' was not found for this account (check MISTRAL_WORKSPACE_ID or set MISTRAL_ORGANIZATION_ID)"
+        ));
+    }
+    Err("No accessible Mistral workspace found for this account (set MISTRAL_ORGANIZATION_ID to override)".to_string())
 }
 
 pub fn parse_oauth_token(
@@ -337,6 +515,14 @@ pub fn persist_oauth(
                 extra
                     .remove("accountId")
                     .and_then(|v| v.as_str().map(String::from))
+            })
+    } else if provider == ProviderId::Mistral {
+        extra
+            .get("organizationId")
+            .and_then(Value::as_str)
+            .and_then(|org| {
+                let ws = extra.get("workspaceId").and_then(Value::as_str);
+                encode_mistral_tenant(org, ws)
             })
     } else {
         None
@@ -498,6 +684,58 @@ pub fn request_xai_device_code() -> Result<DeviceCodePrompt, String> {
     })
 }
 
+pub fn request_mistral_device_code() -> Result<DeviceCodePrompt, String> {
+    let url = test_loopback_override("SELT_TEST_DEVICE_URL")
+        .unwrap_or_else(|| MISTRAL_DEVICE_URL.to_string());
+    let (status, val) = post_form_json(
+        &url,
+        &[
+            ("client_id", MISTRAL_CLIENT_ID),
+            ("scope", MISTRAL_SCOPES),
+            ("audience", MISTRAL_AUDIENCE),
+        ],
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "Mistral device authorization failed (HTTP {status})"
+        ));
+    }
+    let parsed = parse_device_code(&val)?;
+    const ALLOWED_HOSTS: &[&str] = &["auth.mistral.ai", "console.mistral.ai", "chat.mistral.ai"];
+    let base_uri =
+        validate_https_verification_uri(&parsed.verification_uri, ALLOWED_HOSTS, "Mistral")?;
+    let verification_uri = if let Some(complete_raw) = val
+        .get("verification_uri_complete")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let complete = validate_https_verification_uri(complete_raw, ALLOWED_HOSTS, "Mistral")?;
+        let base_origin = Url::parse(&base_uri).ok().map(|u| u.origin());
+        let complete_origin = Url::parse(&complete).ok().map(|u| u.origin());
+        if base_origin != complete_origin {
+            return Err(
+                "Mistral verification_uri_complete origin does not match verification_uri"
+                    .to_string(),
+            );
+        }
+        complete
+    } else {
+        base_uri
+    };
+    Ok(DeviceCodePrompt {
+        device_code: parsed.device_code,
+        user_code: parsed.user_code,
+        verification_uri,
+        interval_ms: parsed
+            .interval_secs
+            .unwrap_or(5)
+            .saturating_mul(1_000)
+            .max(1_000),
+        expires_ms: parsed.expires_in_secs.unwrap_or(900).saturating_mul(1_000),
+    })
+}
+
 pub fn refresh_oauth_token(auth_path: &Path, provider: ProviderId) -> Result<(), String> {
     if provider == ProviderId::Anthropic {
         return Err(ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED.to_string());
@@ -510,7 +748,10 @@ pub fn refresh_oauth_token(auth_path: &Path, provider: ProviderId) -> Result<(),
         return Err("auth expired — run /login".to_string());
     };
     let StoredCredential::Oauth {
-        refresh, mut extra, ..
+        access: prev_access,
+        refresh,
+        mut extra,
+        ..
     } = cred
     else {
         return Err("auth expired — run /login".to_string());
@@ -548,6 +789,39 @@ pub fn refresh_oauth_token(auth_path: &Path, provider: ProviderId) -> Result<(),
                 return Err(format!("xAI refresh failed (HTTP {status})"));
             }
             parse_oauth_token_with_fallback(&val, now_ms(), false, Some(&refresh))?
+        }
+        ProviderId::Mistral => {
+            let (status, val) = post_form_json(
+                &url,
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &refresh),
+                    ("client_id", MISTRAL_CLIENT_ID),
+                ],
+            )?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Mistral OIDC refresh failed (HTTP {status})"));
+            }
+            let parsed = parse_mistral_oidc_token(
+                &val,
+                now_ms(),
+                false,
+                Some(&refresh),
+                Some(&prev_access),
+            )?;
+            if extra
+                .get("organizationId")
+                .and_then(Value::as_str)
+                .is_none()
+                && let Ok((org_id, ws_id)) =
+                    discover_mistral_oidc_tenant(&parsed.access, |k| std::env::var(k).ok())
+            {
+                extra.insert("organizationId".into(), Value::String(org_id));
+                if let Some(ws) = ws_id {
+                    extra.insert("workspaceId".into(), Value::String(ws));
+                }
+            }
+            parsed
         }
         ProviderId::GithubCopilot => {
             let session = exchange_github_copilot_token(&refresh)?;
@@ -668,6 +942,123 @@ mod tests {
             StoredCredential::parse(map.get("xai").unwrap()),
             Some(StoredCredential::Oauth { .. })
         ));
+
+        // Mistral OIDC token parsing (JWT exp + tenant encoding) and Alibaba API key persist.
+        let jwt_payload = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":2000000000}"#);
+        let fake_id_tok = format!("hdr.{jwt_payload}.sig");
+        let parsed_mistral = parse_mistral_oidc_token(
+            &json!({
+                "access_token": "acc-1",
+                "id_token": fake_id_tok,
+                "refresh_token": "ref-1",
+                "expires_in": 600
+            }),
+            1_000,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed_mistral.access, fake_id_tok);
+        assert_eq!(parsed_mistral.refresh, "ref-1");
+        assert_eq!(
+            parsed_mistral.expires_at,
+            2_000_000_000_000 - crate::auth::OAUTH_EXPIRE_MARGIN_MS
+        );
+        let mut mistral_extra = BTreeMap::new();
+        mistral_extra.insert("organizationId".into(), json!("org-42"));
+        mistral_extra.insert("workspaceId".into(), json!("ws-9"));
+        persist_oauth(&path, ProviderId::Mistral, &parsed_mistral, mistral_extra).unwrap();
+        persist_api_key(&path, ProviderId::AlibabaCodingPlan, "sk-sp-test-key").unwrap();
+
+        let resolved_mistral = AuthStore::new(&path)
+            .resolve_credential(ProviderId::Mistral, |_| None)
+            .unwrap();
+        assert_eq!(
+            resolved_mistral
+                .headers
+                .get("x-external-organization-id")
+                .map(String::as_str),
+            Some("org-42")
+        );
+        assert_eq!(
+            resolved_mistral
+                .headers
+                .get("x-external-workspace-id")
+                .map(String::as_str),
+            Some("ws-9")
+        );
+
+        let resolved_ali = AuthStore::new(&path)
+            .resolve_credential(ProviderId::AlibabaCodingPlan, |_| None)
+            .unwrap();
+        assert_eq!(resolved_ali.token, "sk-sp-test-key");
+        assert_eq!(
+            resolved_ali.base_url,
+            "https://coding-intl.dashscope.aliyuncs.com/v1"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_mistral_oidc_tenant_supports_env_overrides_and_pagination() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        // Direct env override bypasses HTTP discovery completely.
+        let direct = discover_mistral_oidc_tenant("unused-tok", |k| match k {
+            "MISTRAL_ORGANIZATION_ID" => Some("org-env".to_string()),
+            "MISTRAL_WORKSPACE_ID" => Some("ws-env".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(direct, ("org-env".to_string(), Some("ws-env".to_string())));
+
+        // Regional MISTRAL_BASE_URL + multi-page workspace lookup.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for page in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.contains("Authorization: Bearer id-tok-page")
+                        || req.contains("authorization: Bearer id-tok-page")
+                );
+                let body = if page == 0 {
+                    assert!(req.contains("/v1/users/me/workspaces?limit=100&offset=0"));
+                    let items: Vec<Value> = (0..100)
+                        .map(|i| json!({"id": format!("ws-{i}"), "organization_id": "org-a"}))
+                        .collect();
+                    json!({ "workspaces": items }).to_string()
+                } else {
+                    assert!(req.contains("/v1/users/me/workspaces?limit=100&offset=100"));
+                    json!({
+                        "workspaces": [
+                            {"id": "ws-target", "organization_id": "org-b"}
+                        ]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let base = format!("http://{addr}/v1/");
+        let found = discover_mistral_oidc_tenant("id-tok-page", |k| match k {
+            "MISTRAL_BASE_URL" => Some(base.clone()),
+            "MISTRAL_WORKSPACE_ID" => Some("ws-target".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(found, ("org-b".to_string(), Some("ws-target".to_string())));
+        srv.join().unwrap();
     }
 }

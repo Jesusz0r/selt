@@ -11,8 +11,8 @@ use crate::models::EffortLevel;
 use crate::oauth::test_loopback_override;
 use crate::providers::{
     OPENAI_CODEX_CLIENT_VERSION, ProviderId, ProviderProtocol, SUPPORTED_PROVIDERS,
-    model_looks_claude, model_looks_gemini, model_looks_grok, model_looks_openai,
-    provider_definition, provider_protocol,
+    model_looks_claude, model_looks_gemini, model_looks_grok, model_looks_mistral,
+    model_looks_openai, provider_definition, provider_protocol,
 };
 
 mod fetch;
@@ -193,8 +193,11 @@ pub fn is_chat_model(id: &str, provider: ProviderId) -> bool {
         }
         ProviderId::Google => lower.contains("gemini") || lower.contains("gemma"),
         ProviderId::Xai => lower.contains("grok") && !lower.starts_with("grok-imagine-"),
+        ProviderId::Mistral => {
+            !lower.contains("embed") && !lower.contains("ocr") && !lower.contains("voxtral")
+        }
         ProviderId::OpenRouter => lower.contains('/'),
-        ProviderId::OpenCodeGo | ProviderId::OpenCodeZen => true,
+        ProviderId::AlibabaCodingPlan | ProviderId::OpenCodeGo | ProviderId::OpenCodeZen => true,
     }
 }
 
@@ -322,6 +325,14 @@ fn parse_model_row(value: &Value, provider: ProviderId) -> Result<Option<ModelIn
     }
 
     let capabilities = row.get("capabilities").and_then(Value::as_object);
+    if provider == ProviderId::Mistral
+        && capabilities
+            .and_then(|c| c.get("completion_chat"))
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        return Ok(None);
+    }
     let limits = capabilities
         .and_then(|c| c.get("limits"))
         .and_then(Value::as_object);
@@ -332,6 +343,7 @@ fn parse_model_row(value: &Value, provider: ProviderId) -> Result<Option<ModelIn
 
     let generic_ctx = accepted_positive_u64(
         row.get("context_length")
+            .or_else(|| row.get("max_context_length"))
             .or_else(|| row.get("context_window"))
             .or_else(|| row.get("max_input_tokens"))
             .or_else(|| row.get("context"))
@@ -709,6 +721,9 @@ pub fn parse_model_ref(
     }
     if model_looks_gemini(trimmed) {
         return Some((ProviderId::Google, trimmed.to_string()));
+    }
+    if model_looks_mistral(trimmed) {
+        return Some((ProviderId::Mistral, trimmed.to_string()));
     }
     if model_looks_openai(trimmed) {
         return Some((ProviderId::OpenAi, trimmed.to_string()));

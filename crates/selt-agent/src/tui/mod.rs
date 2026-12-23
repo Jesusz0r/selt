@@ -598,6 +598,7 @@ fn run_tui_loop(
                             active_cancel = None;
                             match result {
                                 Ok(summary) => {
+                                    engine_actor.invalidate_auth();
                                     app.provider = Some(provider);
                                     app.model = provider_definition(provider)
                                         .default_models
@@ -875,6 +876,7 @@ fn run_tui_loop(
                         Some(commands::json_marker::ChoiceEffect::LogoutProvider(pid)) => {
                             match auth_flow::run_logout(auth_store, pid) {
                                 Ok(summary) => {
+                                    engine_actor.invalidate_auth();
                                     app.catalogs.remove(&pid);
                                     if app.provider == Some(pid) {
                                         app.provider = None;
@@ -963,7 +965,9 @@ fn run_tui_loop(
                                 &mut active_cancel,
                             );
                         }
-                        SlashOutcome::LogoutProvider(_) => {}
+                        SlashOutcome::LogoutProvider(_) => {
+                            engine_actor.invalidate_auth();
+                        }
                         SlashOutcome::ListModels { refresh, query } => {
                             let auth_bg = auth_store.clone();
                             let existing = app.catalogs.clone();

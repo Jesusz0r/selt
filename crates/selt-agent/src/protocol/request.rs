@@ -455,7 +455,10 @@ fn is_mid_turn_inbox_user_msg(messages: &[WireMessage], idx: usize) -> bool {
 fn completions_accepts_reasoning_content(provider: ProviderId, model: &str) -> bool {
     if !matches!(
         provider,
-        ProviderId::OpenCodeGo | ProviderId::OpenCodeZen | ProviderId::OpenRouter
+        ProviderId::AlibabaCodingPlan
+            | ProviderId::OpenCodeGo
+            | ProviderId::OpenCodeZen
+            | ProviderId::OpenRouter
     ) {
         return false;
     }
@@ -466,11 +469,13 @@ fn completions_accepts_reasoning_content(provider: ProviderId, model: &str) -> b
     leaf.contains("deepseek")
         || leaf.contains("glm")
         || leaf.contains("kimi")
+        || leaf.contains("minimax")
         || leaf.contains("qwen")
         || leaf.contains("qwq")
 }
 
 fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
+    let is_mistral = params.provider == ProviderId::Mistral;
     let allow_reasoning_content =
         completions_accepts_reasoning_content(params.provider, params.model);
     let latest_user_prompt_idx = params.messages.iter().enumerate().rposition(|(idx, m)| {
@@ -498,7 +503,7 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
                     match block.get("type").and_then(Value::as_str).unwrap_or("") {
                         "thinking" => {
                             if role == "assistant"
-                                && allow_reasoning_content
+                                && (allow_reasoning_content || is_mistral)
                                 && keep_reasoning
                                 && let Some(t) = block.get("thinking").and_then(Value::as_str)
                                 && !t.is_empty()
@@ -598,11 +603,33 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
                     {
                         continue;
                     }
+                    let content = if is_mistral && role == "assistant" {
+                        if !reasoning_parts.is_empty() {
+                            let mut parts = Vec::with_capacity(2);
+                            parts.push(json!({
+                                "type": "thinking",
+                                "thinking": [{ "type": "text", "text": reasoning_parts.join("\n") }],
+                            }));
+                            if !text_parts.is_empty() {
+                                parts
+                                    .push(json!({ "type": "text", "text": text_parts.join("\n") }));
+                            }
+                            Value::Array(parts)
+                        } else if text_parts.is_empty() {
+                            json!("")
+                        } else {
+                            json!(text_parts.join("\n"))
+                        }
+                    } else if text_parts.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(text_parts.join("\n"))
+                    };
                     let mut msg = json!({
                         "role": role,
-                        "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts.join("\n")) },
+                        "content": content,
                     });
-                    if !reasoning_parts.is_empty() {
+                    if !is_mistral && !reasoning_parts.is_empty() {
                         msg["reasoning_content"] = json!(reasoning_parts.join("\n"));
                     }
                     if !tool_calls.is_empty() {
@@ -645,6 +672,16 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
     if !tools.is_empty() {
         obj.insert("tools".into(), Value::Array(tools));
     }
+    if params.prompt_cache_key {
+        let key = params
+            .cache_identity
+            .map(|c| c.key.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!params.session_id.is_empty()).then_some(params.session_id));
+        if let Some(k) = key {
+            obj.insert("prompt_cache_key".into(), json!(k));
+        }
+    }
     if params.provider == ProviderId::OpenRouter {
         let session_key = params
             .cache_identity
@@ -655,19 +692,33 @@ fn build_completions_body(params: &TurnRequestParams<'_>) -> Value {
             obj.insert("session_id".into(), json!(sk));
         }
     }
-    if params.effort_control == EffortControl::Explicit && params.effort != EffortLevel::Off {
-        if params.provider == ProviderId::Google {
+    if params.effort_control == EffortControl::Explicit {
+        if params.provider == ProviderId::AlibabaCodingPlan {
             obj.insert(
-                "google".into(),
-                json!({
-                    "thinking_config": {
-                        "thinking_level": params.effort.as_str(),
-                        "include_thoughts": true,
-                    }
-                }),
+                "enable_thinking".into(),
+                json!(params.effort != EffortLevel::Off),
             );
-        } else {
-            obj.insert("reasoning_effort".into(), json!(params.effort.as_str()));
+        } else if params.provider == ProviderId::Mistral {
+            let wire = if params.effort == EffortLevel::Off {
+                "none"
+            } else {
+                params.effort.as_str()
+            };
+            obj.insert("reasoning_effort".into(), json!(wire));
+        } else if params.effort != EffortLevel::Off {
+            if params.provider == ProviderId::Google {
+                obj.insert(
+                    "google".into(),
+                    json!({
+                        "thinking_config": {
+                            "thinking_level": params.effort.as_str(),
+                            "include_thoughts": true,
+                        }
+                    }),
+                );
+            } else {
+                obj.insert("reasoning_effort".into(), json!(params.effort.as_str()));
+            }
         }
     }
     Value::Object(obj)
@@ -1611,5 +1662,150 @@ mod tests {
             .unwrap()
             .clone();
         assert!(text_arr[2].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn alibaba_coding_plan_emits_enable_thinking_and_reasoning_content() {
+        let msgs = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("Inspect repo"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "Plan tool call" },
+                    { "type": "tool_use", "id": "call_1", "name": "read", "input": { "path": "Cargo.toml" } }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!([
+                    { "type": "tool_result", "tool_use_id": "call_1", "content": "ok" }
+                ]),
+            },
+        ];
+        let enabled = build_request_body(&TurnRequestParams {
+            provider: ProviderId::AlibabaCodingPlan,
+            protocol: ProviderProtocol::OpenAiCompletions,
+            model: "qwen3.7-plus",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 1024,
+            effort: EffortLevel::High,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        assert_eq!(enabled["enable_thinking"], json!(true));
+        assert!(enabled.get("reasoning_effort").is_none());
+        assert_eq!(
+            enabled["messages"][2]["reasoning_content"],
+            "Plan tool call"
+        );
+
+        let disabled = build_request_body(&TurnRequestParams {
+            provider: ProviderId::AlibabaCodingPlan,
+            protocol: ProviderProtocol::OpenAiCompletions,
+            model: "qwen3.7-plus",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 1024,
+            effort: EffortLevel::Off,
+            effort_control: EffortControl::Explicit,
+            session_id: "s1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: false,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        assert_eq!(disabled["enable_thinking"], json!(false));
+        assert!(disabled.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn mistral_emits_thinking_content_array_prompt_cache_key_and_none_effort() {
+        let msgs = vec![
+            WireMessage {
+                role: MessageRole::User,
+                content: json!("Inspect repo"),
+            },
+            WireMessage {
+                role: MessageRole::Assistant,
+                content: json!([
+                    { "type": "thinking", "thinking": "Checking files" },
+                    { "type": "tool_use", "id": "call_1", "name": "read", "input": { "path": "Cargo.toml" } }
+                ]),
+            },
+            WireMessage {
+                role: MessageRole::User,
+                content: json!([
+                    { "type": "tool_result", "tool_use_id": "call_1", "content": "ok" }
+                ]),
+            },
+        ];
+        let high = build_request_body(&TurnRequestParams {
+            provider: ProviderId::Mistral,
+            protocol: ProviderProtocol::OpenAiCompletions,
+            model: "mistral-large-latest",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 1024,
+            effort: EffortLevel::High,
+            effort_control: EffortControl::Explicit,
+            session_id: "sess-mistral",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: true,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        assert_eq!(high["reasoning_effort"], "high");
+        assert_eq!(high["prompt_cache_key"], "sess-mistral");
+        assert!(high["messages"][2].get("reasoning_content").is_none());
+        assert_eq!(
+            high["messages"][2]["content"],
+            json!([
+                {
+                    "type": "thinking",
+                    "thinking": [{ "type": "text", "text": "Checking files" }]
+                }
+            ])
+        );
+
+        let off = build_request_body(&TurnRequestParams {
+            provider: ProviderId::Mistral,
+            protocol: ProviderProtocol::OpenAiCompletions,
+            model: "mistral-small-latest",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 1024,
+            effort: EffortLevel::Off,
+            effort_control: EffortControl::Explicit,
+            session_id: "sess-mistral",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: true,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        });
+        assert_eq!(off["reasoning_effort"], "none");
     }
 }

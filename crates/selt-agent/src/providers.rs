@@ -13,6 +13,12 @@
 //!   and https://openrouter.ai/docs
 //! - OpenCode Zen / Go: https://opencode.ai/docs/zen and https://opencode.ai/docs/go
 //! - GitHub Copilot: https://docs.github.com/en/copilot
+//! - Alibaba Cloud Coding Plan: https://www.alibabacloud.com/help/en/model-studio/coding-plan
+//!   and https://www.alibabacloud.com/help/en/model-studio/deep-thinking
+//! - Mistral AI: https://docs.mistral.ai, https://docs.mistral.ai/studio/conversations/reasoning,
+//!   https://docs.mistral.ai/inference/conversations/advanced/prompt-caching,
+//!   https://auth.mistral.ai/.well-known/openid-configuration,
+//!   and https://github.com/mistralai/mistral-vibe
 
 use std::collections::BTreeMap;
 
@@ -25,7 +31,7 @@ pub const OPENAI_CODEX_CLIENT_VERSION: &str = "1.0.0";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 const OPENAI_JWT_AUTH: &str = "https://api.openai.com/auth";
 
-/// All 9 supported providers in canonical authentication priority order.
+/// All 11 supported providers in canonical authentication priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProviderId {
     #[serde(rename = "anthropic")]
@@ -40,35 +46,43 @@ pub enum ProviderId {
     Xai,
     #[serde(rename = "google")]
     Google,
+    #[serde(rename = "mistral")]
+    Mistral,
     #[serde(rename = "openrouter")]
     OpenRouter,
+    #[serde(rename = "alibaba-coding-plan")]
+    AlibabaCodingPlan,
     #[serde(rename = "opencode-go")]
     OpenCodeGo,
     #[serde(rename = "opencode-zen")]
     OpenCodeZen,
 }
 
-pub const SUPPORTED_PROVIDERS: [ProviderId; 9] = [
+pub const SUPPORTED_PROVIDERS: [ProviderId; 11] = [
     ProviderId::Anthropic,
     ProviderId::OpenAi,
     ProviderId::OpenAiCodex,
     ProviderId::GithubCopilot,
     ProviderId::Xai,
     ProviderId::Google,
+    ProviderId::Mistral,
     ProviderId::OpenRouter,
+    ProviderId::AlibabaCodingPlan,
     ProviderId::OpenCodeGo,
     ProviderId::OpenCodeZen,
 ];
 
 /// Canonical authentication discovery order (`v0.1.80:auth/providers/index.ts`).
-pub const AUTH_PROVIDER_ORDER: [ProviderId; 9] = [
+pub const AUTH_PROVIDER_ORDER: [ProviderId; 11] = [
     ProviderId::Anthropic,
     ProviderId::OpenAiCodex,
     ProviderId::GithubCopilot,
     ProviderId::OpenAi,
     ProviderId::Xai,
     ProviderId::Google,
+    ProviderId::Mistral,
     ProviderId::OpenRouter,
+    ProviderId::AlibabaCodingPlan,
     ProviderId::OpenCodeGo,
     ProviderId::OpenCodeZen,
 ];
@@ -82,7 +96,9 @@ impl ProviderId {
             Self::GithubCopilot => "github-copilot",
             Self::Xai => "xai",
             Self::Google => "google",
+            Self::Mistral => "mistral",
             Self::OpenRouter => "openrouter",
+            Self::AlibabaCodingPlan => "alibaba-coding-plan",
             Self::OpenCodeGo => "opencode-go",
             Self::OpenCodeZen => "opencode-zen",
         }
@@ -96,7 +112,9 @@ impl ProviderId {
             "github-copilot" => Some(Self::GithubCopilot),
             "xai" => Some(Self::Xai),
             "google" => Some(Self::Google),
+            "mistral" => Some(Self::Mistral),
             "openrouter" => Some(Self::OpenRouter),
+            "alibaba-coding-plan" => Some(Self::AlibabaCodingPlan),
             "opencode-go" => Some(Self::OpenCodeGo),
             "opencode-zen" => Some(Self::OpenCodeZen),
             _ => None,
@@ -182,6 +200,16 @@ pub fn model_looks_qwen(model: &str) -> bool {
     model_leaf(model).to_ascii_lowercase().contains("qwen")
 }
 
+pub fn model_looks_mistral(model: &str) -> bool {
+    let lower = model_leaf(model).to_ascii_lowercase();
+    lower.starts_with("mistral-")
+        || lower.starts_with("codestral")
+        || lower.starts_with("devstral")
+        || lower.starts_with("magistral")
+        || lower.starts_with("ministral")
+        || lower.starts_with("pixtral")
+}
+
 pub fn model_looks_muse_spark(model: &str) -> bool {
     model_leaf(model)
         .to_ascii_lowercase()
@@ -265,6 +293,17 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             login_mode: LoginMode::Key,
             unified_reasoning_levels: &[],
         },
+        ProviderId::Mistral => ProviderDefinition {
+            id,
+            base_url: "https://api.mistral.ai/v1",
+            base_env: Some("MISTRAL_BASE_URL"),
+            env_keys: &["MISTRAL_API_KEY"],
+            default_models: DefaultModels {
+                main: "mistral-large-latest",
+            },
+            login_mode: LoginMode::Browser,
+            unified_reasoning_levels: &[],
+        },
         ProviderId::OpenRouter => ProviderDefinition {
             id,
             base_url: "https://openrouter.ai/api/v1",
@@ -275,6 +314,17 @@ pub fn provider_definition(id: ProviderId) -> ProviderDefinition {
             },
             login_mode: LoginMode::Browser,
             unified_reasoning_levels: &["low", "medium", "high"],
+        },
+        ProviderId::AlibabaCodingPlan => ProviderDefinition {
+            id,
+            base_url: "https://coding-intl.dashscope.aliyuncs.com/v1",
+            base_env: Some("ALIBABA_CODING_PLAN_BASE_URL"),
+            env_keys: &["ALIBABA_CODING_PLAN_API_KEY"],
+            default_models: DefaultModels {
+                main: "qwen3.7-plus",
+            },
+            login_mode: LoginMode::Key,
+            unified_reasoning_levels: &[],
         },
         ProviderId::OpenCodeGo => ProviderDefinition {
             id,
@@ -359,7 +409,9 @@ pub fn provider_protocol(
             Some(eps) if eps.contains(&"/v1/messages") => ProviderProtocol::AnthropicMessages,
             _ => ProviderProtocol::OpenAiCompletions,
         },
-        ProviderId::Google => ProviderProtocol::OpenAiCompletions,
+        ProviderId::Google | ProviderId::Mistral | ProviderId::AlibabaCodingPlan => {
+            ProviderProtocol::OpenAiCompletions
+        }
         ProviderId::OpenCodeGo => opencode_endpoint_protocol(supported_endpoints.unwrap_or(&[]))
             .unwrap_or_else(|| {
                 if model_leaf(model).starts_with("minimax-") {
@@ -418,6 +470,37 @@ pub fn protocol_endpoint(
             }
         }
         ProviderProtocol::OpenAiCompletions => format!("{base}/chat/completions"),
+    }
+}
+
+/// Encode a Mistral OIDC `(organization_id, workspace_id)` pair for `account_id` transport.
+pub fn encode_mistral_tenant(organization_id: &str, workspace_id: Option<&str>) -> Option<String> {
+    let org = organization_id.trim();
+    if org.is_empty() {
+        return None;
+    }
+    match workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ws) => Some(format!("{org}:{ws}")),
+        None => Some(org.to_string()),
+    }
+}
+
+/// Decode a Mistral OIDC tenant token (`org_id` or `org_id:workspace_id`).
+pub fn decode_mistral_tenant(raw: &str) -> Option<(&str, Option<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.split_once(':') {
+        Some((org, ws)) => {
+            let org = org.trim();
+            if org.is_empty() {
+                return None;
+            }
+            let ws = ws.trim();
+            Some((org, (!ws.is_empty()).then_some(ws)))
+        }
+        None => Some((trimmed, None)),
     }
 }
 
@@ -554,7 +637,19 @@ pub fn provider_headers(
                 headers.insert("x-opencode-session".to_string(), session_id.to_string());
             }
         }
-        ProviderId::OpenAi => {
+        ProviderId::Mistral => {
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            headers.insert("user-agent".to_string(), "selt-agent-core/1".to_string());
+            if let Some((org_id, ws_id)) =
+                opts.account_id.as_deref().and_then(decode_mistral_tenant)
+            {
+                headers.insert("x-external-organization-id".to_string(), org_id.to_string());
+                if let Some(ws) = ws_id {
+                    headers.insert("x-external-workspace-id".to_string(), ws.to_string());
+                }
+            }
+        }
+        ProviderId::OpenAi | ProviderId::AlibabaCodingPlan => {
             headers.insert("authorization".to_string(), format!("Bearer {token}"));
             headers.insert("user-agent".to_string(), "selt-agent-core/1".to_string());
         }
@@ -603,6 +698,45 @@ mod tests {
         assert_eq!(
             xai_resp.get("x-grok-conv-id").map(String::as_str),
             Some("conv-42")
+        );
+
+        // Mistral OIDC sends tenant headers; Mistral API key omits them.
+        let mistral_oidc = provider_headers(
+            ProviderId::Mistral,
+            "id-tok-1",
+            &HeaderOptions {
+                account_id: encode_mistral_tenant("org-1", Some("ws-2")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            mistral_oidc.get("authorization").map(String::as_str),
+            Some("Bearer id-tok-1")
+        );
+        assert_eq!(
+            mistral_oidc
+                .get("x-external-organization-id")
+                .map(String::as_str),
+            Some("org-1")
+        );
+        assert_eq!(
+            mistral_oidc
+                .get("x-external-workspace-id")
+                .map(String::as_str),
+            Some("ws-2")
+        );
+
+        let mistral_key = provider_headers(ProviderId::Mistral, "key-1", &HeaderOptions::default());
+        assert!(!mistral_key.contains_key("x-external-organization-id"));
+
+        // Alibaba Coding Plan routes to coding-intl OpenAI Completions with Bearer auth.
+        assert_eq!(
+            provider_definition(ProviderId::AlibabaCodingPlan).base_url,
+            "https://coding-intl.dashscope.aliyuncs.com/v1"
+        );
+        assert_eq!(
+            provider_protocol(ProviderId::AlibabaCodingPlan, "qwen3.7-plus", None),
+            ProviderProtocol::OpenAiCompletions
         );
     }
 }

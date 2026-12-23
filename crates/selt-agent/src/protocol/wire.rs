@@ -1442,4 +1442,40 @@ mod tests {
         assert_eq!(ready[1].0, "i_2");
         assert_eq!(ready[1].2["pattern"], "*.rs");
     }
+
+    #[test]
+    fn completions_parses_mistral_array_delta_thinking_and_cached_tokens() {
+        let mut acc = StreamAccumulator::new(ProviderProtocol::OpenAiCompletions);
+        let mut thinking = String::new();
+        let mut text = String::new();
+        for data in [
+            r#"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"Step 1. "}]}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"Step 2."}]}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":[{"type":"text","text":"Done."}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"cached_tokens":64,"completion_tokens":12}}"#,
+        ] {
+            acc.feed(
+                &SseFrame {
+                    event: None,
+                    data: data.to_string(),
+                },
+                &mut |d| match d {
+                    StreamDelta::Thinking(t) => thinking.push_str(&t),
+                    StreamDelta::Text(t) => text.push_str(&t),
+                    _ => {}
+                },
+            )
+            .unwrap();
+        }
+        let resp = acc.finish();
+        assert_eq!(thinking, "Step 1. Step 2.");
+        assert_eq!(text, "Done.");
+        assert_eq!(resp.usage.cache_read_tokens, Some(64));
+        assert_eq!(resp.usage.uncached_input_tokens, Some(36));
+        assert_eq!(resp.usage.output_tokens, 12);
+        assert_eq!(resp.blocks.len(), 2);
+        assert_eq!(resp.blocks[0]["type"], "thinking");
+        assert_eq!(resp.blocks[0]["thinking"], "Step 1. Step 2.");
+        assert_eq!(resp.blocks[1]["type"], "text");
+        assert_eq!(resp.blocks[1]["text"], "Done.");
+    }
 }

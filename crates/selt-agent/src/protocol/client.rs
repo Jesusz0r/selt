@@ -24,7 +24,8 @@ use crate::protocol::wire::{
     ModelResponse, StreamAccumulator, StreamDelta, TurnRequestParams, build_request_body,
 };
 use crate::providers::{
-    HeaderOptions, ProviderId, ProviderProtocol, protocol_endpoint, provider_headers,
+    HeaderOptions, ProviderId, ProviderProtocol, encode_mistral_tenant, protocol_endpoint,
+    provider_headers,
 };
 use crate::retry::{
     is_retryable_network_error, is_retryable_stream_error, jitter_retry_delay, retry_delay,
@@ -65,7 +66,7 @@ struct ClientAuthCredentials {
     base_headers: BTreeMap<String, String>,
 }
 
-const PROTOCOL_MANAGED_HEADERS: [&str; 12] = [
+const PROTOCOL_MANAGED_HEADERS: [&str; 14] = [
     "authorization",
     "x-api-key",
     "x-goog-api-key",
@@ -78,6 +79,8 @@ const PROTOCOL_MANAGED_HEADERS: [&str; 12] = [
     "x-session-id",
     "x-opencode-session",
     "chatgpt-account-id",
+    "x-external-organization-id",
+    "x-external-workspace-id",
 ];
 
 fn lookup_header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -118,10 +121,17 @@ fn extract_credentials_from_headers(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
     });
-    let account_id = lookup_header_ci(headers, "chatgpt-account-id")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let account_id = if provider == ProviderId::Mistral {
+        lookup_header_ci(headers, "x-external-organization-id").and_then(|org| {
+            let ws = lookup_header_ci(headers, "x-external-workspace-id");
+            encode_mistral_tenant(org, ws)
+        })
+    } else {
+        lookup_header_ci(headers, "chatgpt-account-id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
     (token, env_name, account_id)
 }
 
@@ -271,7 +281,9 @@ impl UreqProviderClient {
             } else if creds.env_name.is_none() {
                 creds.env_name = state.env_name.clone();
             }
-            if resolved.account_id.is_some() {
+            if resolved.source != CredentialSource::Oauth {
+                creds.account_id = resolved.account_id;
+            } else if resolved.account_id.is_some() {
                 creds.account_id = resolved.account_id;
             } else if creds.account_id.is_none() {
                 creds.account_id = state.account_id.clone();
@@ -531,6 +543,33 @@ impl ProviderTransport for UreqProviderClient {
                         continue;
                     }
 
+                    // Completions `prompt_cache_key` fallback on HTTP 400/422.
+                    if matches!(status, 400 | 422)
+                        && params.protocol == ProviderProtocol::OpenAiCompletions
+                        && !stripped_key_once
+                        && body.get("prompt_cache_key").is_some()
+                    {
+                        let (_, _, rej_key) = self.cache_gate.record_rejected_responses_fields(
+                            self.provider,
+                            params.protocol,
+                            &active_base_url,
+                            params.model,
+                            false,
+                            false,
+                            true,
+                            &err_text,
+                        );
+                        if rej_key {
+                            stripped_key_once = true;
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.remove("prompt_cache_key");
+                            }
+                            body_bytes = serde_json::to_vec(&body)
+                                .map_err(|e| format!("failed to serialize request body: {e}"))?;
+                            continue;
+                        }
+                    }
+
                     // Responses API cache field fallback on HTTP 400 (independent per-field flags).
                     if status == 400
                         && matches!(
@@ -622,8 +661,8 @@ impl ProviderTransport for UreqProviderClient {
                         continue;
                     }
 
-                    // Reasoning effort fallback on HTTP 400.
-                    if status == 400
+                    // Reasoning effort fallback on HTTP 400/422.
+                    if matches!(status, 400 | 422)
                         && !stripped_effort_once
                         && is_reasoning_effort_rejected(status, &err_text)
                         && let Some(next_body) =
@@ -1389,5 +1428,160 @@ mod tests {
         assert!(err2.contains("Overloaded"), "unexpected err2: {err2}");
         srv2.join().unwrap();
         assert_eq!(*req_count2.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn mistral_oidc_headers_422_fallback_and_auth_switch_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<(BTreeMap<String, String>, Value)>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let srv = thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, hdrs, body) = read_http_request(&mut stream);
+                captured_srv.lock().unwrap().push((hdrs, body));
+                let resp = match attempt {
+                    0 => {
+                        let err =
+                            r#"{"message":"Extra inputs are not permitted: prompt_cache_key"}"#;
+                        format!(
+                            "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err.len(),
+                            err
+                        )
+                    }
+                    1 => {
+                        let err = r#"{"message":"Unsupported reasoning_effort"}"#;
+                        format!(
+                            "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err.len(),
+                            err
+                        )
+                    }
+                    _ => {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        )
+                    }
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let init_headers = provider_headers(
+            ProviderId::Mistral,
+            "oidc-id-token",
+            &HeaderOptions {
+                account_id: encode_mistral_tenant("org-99", Some("ws-77")),
+                ..Default::default()
+            },
+        );
+        let client =
+            UreqProviderClient::new(ProviderId::Mistral, format!("http://{addr}"), init_headers);
+        let cancel = AtomicBool::new(false);
+        let msgs = vec![WireMessage {
+            role: MessageRole::User,
+            content: json!("hi"),
+        }];
+        let params = TurnRequestParams {
+            provider: ProviderId::Mistral,
+            protocol: ProviderProtocol::OpenAiCompletions,
+            model: "mistral-large-latest",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            max_tokens: 512,
+            effort: EffortLevel::High,
+            effort_control: EffortControl::Explicit,
+            session_id: "sess-m1",
+            include_anthropic_web_search: false,
+            read_only: false,
+            cache_identity: None,
+            anthropic_cache_markers: false,
+            prompt_cache_key: true,
+            prompt_cache_options: false,
+            prompt_cache_breakpoints: false,
+        };
+        let mut out_text = String::new();
+        let res = client
+            .stream_turn(&params, &cancel, &mut |d| {
+                if let StreamDelta::Text(t) = d {
+                    out_text.push_str(&t);
+                }
+            })
+            .unwrap();
+        srv.join().unwrap();
+        assert_eq!(out_text, "ok");
+        assert_eq!(res.blocks.len(), 1);
+
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for (hdrs, _) in seen.iter() {
+            assert_eq!(
+                hdrs.get("x-external-organization-id").map(String::as_str),
+                Some("org-99")
+            );
+            assert_eq!(
+                hdrs.get("x-external-workspace-id").map(String::as_str),
+                Some("ws-77")
+            );
+        }
+        assert!(seen[0].1.get("prompt_cache_key").is_some());
+        assert!(seen[0].1.get("reasoning_effort").is_some());
+        assert!(seen[1].1.get("prompt_cache_key").is_none());
+        assert!(seen[1].1.get("reasoning_effort").is_some());
+        assert!(seen[2].1.get("prompt_cache_key").is_none());
+        assert!(seen[2].1.get("reasoning_effort").is_none());
+
+        // Switching auth.json from Mistral OIDC to Mistral API key clears stale tenant headers on refresh.
+        let dir =
+            std::env::temp_dir().join(format!("selt-mistral-switch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = AuthStore::new(dir.join("auth.json"));
+        store
+            .modify_provider(ProviderId::Mistral, false, |_| {
+                Some(crate::auth::StoredCredential::ApiKey {
+                    key: "mistral-api-key-new".to_string(),
+                    extra: BTreeMap::new(),
+                })
+            })
+            .unwrap();
+        let oidc_headers = provider_headers(
+            ProviderId::Mistral,
+            "old-oidc-id-token",
+            &HeaderOptions {
+                account_id: encode_mistral_tenant("org-99", Some("ws-77")),
+                ..Default::default()
+            },
+        );
+        let switch_client = UreqProviderClient::new(
+            ProviderId::Mistral,
+            "https://api.mistral.ai/v1".to_string(),
+            oidc_headers,
+        )
+        .with_auth_refresh(
+            store,
+            None,
+            None,
+            ProviderProtocol::OpenAiCompletions,
+            encode_mistral_tenant("org-99", Some("ws-77")),
+            None,
+        );
+        assert!(switch_client.maybe_refresh_oauth(true));
+        let refreshed_hdrs = switch_client.build_request_headers(&params);
+        assert_eq!(
+            refreshed_hdrs.get("authorization").map(String::as_str),
+            Some("Bearer mistral-api-key-new")
+        );
+        assert!(!refreshed_hdrs.contains_key("x-external-organization-id"));
+        assert!(!refreshed_hdrs.contains_key("x-external-workspace-id"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

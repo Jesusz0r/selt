@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::providers::{
-    AUTH_PROVIDER_ORDER, HeaderOptions, ProviderId, provider_definition, provider_headers,
+    AUTH_PROVIDER_ORDER, HeaderOptions, ProviderId, encode_mistral_tenant, provider_definition,
+    provider_headers,
 };
 
 pub const ANTHROPIC_SUBSCRIPTION_LOGIN_REMOVED: &str = "anthropic subscription login is not supported — run /login anthropic key or set ANTHROPIC_API_KEY";
@@ -286,12 +287,21 @@ impl AuthStore {
                             .get("apiUrl")
                             .and_then(Value::as_str)
                             .map(ToString::to_string);
+                        let effective_account_id = account_id.or_else(|| {
+                            if provider == ProviderId::Mistral {
+                                let org = extra.get("organizationId").and_then(Value::as_str)?;
+                                let ws = extra.get("workspaceId").and_then(Value::as_str);
+                                encode_mistral_tenant(org, ws)
+                            } else {
+                                None
+                            }
+                        });
                         return Ok(build_resolved(
                             provider,
                             access,
                             CredentialSource::Oauth,
                             None,
-                            account_id,
+                            effective_account_id,
                             expires_at,
                             stored_api_url,
                             &env_lookup,
