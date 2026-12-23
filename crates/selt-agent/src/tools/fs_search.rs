@@ -533,7 +533,8 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let visits = AtomicUsize::new(0);
     let approx_bytes = AtomicUsize::new(0);
     let truncated = AtomicBool::new(false);
-    let grouped_hits: Mutex<Vec<(String, Vec<(bool, String)>)>> = Mutex::new(Vec::new());
+    type GrepFileHits = (String, Vec<(bool, String)>);
+    let grouped_hits: Mutex<Vec<GrepFileHits>> = Mutex::new(Vec::new());
     let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
 
     let mut builder = build_confined_walker(first_root);

@@ -1434,7 +1434,7 @@ mod tests {
         let parent = SubagentParent {
             provider: cfg.provider,
             model: cfg.model.clone(),
-            protocol: crate::providers::ProviderProtocol::Messages,
+            protocol: crate::providers::ProviderProtocol::AnthropicMessages,
             effort: cfg.effort,
             permission_mode: cfg.permission_mode,
             depth: 0,
