@@ -3,6 +3,7 @@
 //! non-symlink files, reusable per-worker read buffers, and whole-buffer `regex::bytes::Regex`
 //! scanning while preserving every Selt confinement, secret-blocking, and budget invariant.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read as _;
@@ -11,10 +12,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use globset::GlobBuilder;
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::{WalkBuilder, WalkState};
-use regex::Regex;
 use regex::bytes::RegexBuilder as BytesRegexBuilder;
+use regex::{Regex, RegexBuilder};
 use selt_shared::permissions::AgentPermissionMode;
 use serde_json::Value;
 
@@ -28,6 +29,9 @@ const MAX_GLOB_RESULTS: usize = 200;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const GREP_MAX_HITS_PER_FILE: usize = 8;
 const GREP_MAX_LINE_CHARS: usize = 240;
+const MAX_GREP_PATHS: usize = 16;
+const MAX_GREP_GLOBS: usize = 16;
+const MAX_GREP_CONTEXT_LINES: usize = 10;
 const BINARY_PROBE_BYTES: usize = 512;
 const SEARCH_WALL_BUDGET: Duration = Duration::from_secs(2);
 
@@ -96,25 +100,157 @@ fn build_confined_walker(start: &Path) -> WalkBuilder {
     builder
 }
 
+struct CompiledGlobRule {
+    matcher: GlobMatcher,
+    is_basename: bool,
+}
+
+struct GrepGlobFilter {
+    includes: Vec<CompiledGlobRule>,
+    excludes: Vec<CompiledGlobRule>,
+}
+
+impl GrepGlobFilter {
+    fn compile(raw_globs: &[&str]) -> Result<Option<Self>, String> {
+        if raw_globs.is_empty() {
+            return Ok(None);
+        }
+        let mut includes = Vec::new();
+        let mut excludes = Vec::new();
+        for &raw in raw_globs {
+            let (negated, pattern) = match raw.strip_prefix('!') {
+                Some(inner) => (true, inner),
+                None => (false, raw),
+            };
+            if !is_valid_path_rule(pattern) {
+                return Err("error: glob only supports * ** ?".to_string());
+            }
+            let matcher = GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| format!("error: invalid glob: {e}"))?
+                .compile_matcher();
+            let rule = CompiledGlobRule {
+                matcher,
+                is_basename: !pattern.contains('/'),
+            };
+            if negated {
+                excludes.push(rule);
+            } else {
+                includes.push(rule);
+            }
+        }
+        Ok(Some(Self { includes, excludes }))
+    }
+
+    fn matches(&self, rel: &str) -> bool {
+        let basename = rel.rsplit('/').next().unwrap_or(rel);
+        let rule_matches = |rule: &CompiledGlobRule| {
+            let target = if rule.is_basename { basename } else { rel };
+            rule.matcher.is_match(target)
+        };
+        if !self.includes.is_empty() && !self.includes.iter().any(rule_matches) {
+            return false;
+        }
+        !self.excludes.iter().any(rule_matches)
+    }
+}
+
+fn resolve_grep_roots(ctx: &ToolContext, input: &Value) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let single_path = input.get("path").filter(|v| !v.is_null());
+    let multi_paths = input.get("paths").filter(|v| !v.is_null());
+    if single_path.is_some() && multi_paths.is_some() {
+        return Err("error: cannot combine path with paths".to_string());
+    }
+
+    let raw_paths: Vec<&str> = if let Some(val) = multi_paths {
+        let Some(arr) = val.as_array() else {
+            return Err("error: grep.paths must be an array of strings".to_string());
+        };
+        if arr.is_empty() {
+            return Err("error: grep.paths must contain at least 1 path".to_string());
+        }
+        if arr.len() > MAX_GREP_PATHS {
+            return Err(format!(
+                "error: grep.paths supports at most {MAX_GREP_PATHS} paths"
+            ));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str().filter(|s| !s.is_empty()) else {
+                return Err("error: grep.paths entries must be non-empty strings".to_string());
+            };
+            out.push(s);
+        }
+        out
+    } else if let Some(val) = single_path {
+        let Some(s) = val.as_str().filter(|s| !s.is_empty()) else {
+            return Err("error: grep.path must be a non-empty string".to_string());
+        };
+        vec![s]
+    } else {
+        vec!["."]
+    };
+
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut search_roots: Vec<PathBuf> = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let (root, canon) = confine_existing_path(ctx, raw, false)?;
+        if workspace_root.is_none() {
+            workspace_root = Some(root);
+        }
+        if !search_roots.contains(&canon) {
+            search_roots.push(canon);
+        }
+    }
+    let root = workspace_root
+        .unwrap_or_else(|| fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone()));
+    Ok((root, search_roots))
+}
+
+fn parse_grep_globs(input: &Value) -> Result<Option<GrepGlobFilter>, String> {
+    let mut raw_globs: Vec<&str> = Vec::new();
+    if let Some(val) = input.get("glob").filter(|v| !v.is_null()) {
+        let Some(g) = val.as_str() else {
+            return Err("error: grep.glob must be a string".to_string());
+        };
+        raw_globs.push(g);
+    }
+    if let Some(val) = input.get("globs").filter(|v| !v.is_null()) {
+        let Some(arr) = val.as_array() else {
+            return Err("error: grep.globs must be an array of strings".to_string());
+        };
+        if arr.is_empty() {
+            return Err("error: grep.globs must contain at least 1 glob".to_string());
+        }
+        if arr.len() > MAX_GREP_GLOBS {
+            return Err(format!(
+                "error: grep.globs supports at most {MAX_GREP_GLOBS} globs"
+            ));
+        }
+        for item in arr {
+            let Some(g) = item.as_str() else {
+                return Err("error: grep.globs entries must be strings".to_string());
+            };
+            raw_globs.push(g);
+        }
+    }
+    GrepGlobFilter::compile(&raw_globs)
+}
+
 fn pattern_needs_line_scan(pattern: &str) -> bool {
     pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("(?-m")
 }
 
-fn scan_file_for_grep(
-    path: &Path,
-    rel: &str,
-    bytes_re: Option<&regex::bytes::Regex>,
-    str_re: &Regex,
-    buf: &mut Vec<u8>,
-) -> Vec<String> {
+fn read_searchable_file(path: &Path, buf: &mut Vec<u8>) -> bool {
     let Ok(file) = File::open(path) else {
-        return Vec::new();
+        return false;
     };
     buf.clear();
     if let Ok(meta) = file.metadata() {
         let len = meta.len();
         if len == 0 || len > MAX_GREP_FILE_BYTES {
-            return Vec::new();
+            return false;
         }
         buf.reserve((len as usize).min(MAX_GREP_FILE_BYTES as usize));
     }
@@ -122,15 +258,21 @@ fn scan_file_for_grep(
         || buf.is_empty()
         || buf.len() as u64 > MAX_GREP_FILE_BYTES
     {
-        return Vec::new();
+        return false;
     }
     let probe_len = buf.len().min(BINARY_PROBE_BYTES);
-    if buf[..probe_len].contains(&0) {
-        return Vec::new();
-    }
+    !buf[..probe_len].contains(&0)
+}
 
+fn find_matching_lines(
+    buf: &[u8],
+    bytes_re: Option<&regex::bytes::Regex>,
+    str_re: &Regex,
+    max_matches: usize,
+    collect_text: bool,
+) -> Vec<(usize, String)> {
     let Some(bytes_re) = bytes_re else {
-        let mut file_hits = Vec::new();
+        let mut matches = Vec::new();
         let mut start = 0usize;
         let mut line_no = 0usize;
         while start < buf.len() {
@@ -144,15 +286,19 @@ fn scan_file_for_grep(
             if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
                 && str_re.is_match(line_str)
             {
-                let clipped: String = line_str.chars().take(GREP_MAX_LINE_CHARS).collect();
-                file_hits.push(format!("{rel}:{line_no}: {clipped}"));
-                if file_hits.len() >= GREP_MAX_HITS_PER_FILE {
+                let text = if collect_text {
+                    line_str.chars().take(GREP_MAX_LINE_CHARS).collect()
+                } else {
+                    String::new()
+                };
+                matches.push((line_no, text));
+                if matches.len() >= max_matches {
                     break;
                 }
             }
             start = if end < buf.len() { end + 1 } else { buf.len() };
         }
-        return file_hits;
+        return matches;
     };
 
     // Fast whole-file SIMD prefilter: return immediately when the file has zero matches.
@@ -160,7 +306,7 @@ fn scan_file_for_grep(
         return Vec::new();
     };
 
-    let mut file_hits = Vec::new();
+    let mut matches = Vec::new();
     let mut next_match = Some(first);
     let mut line_no = 1usize;
     let mut counted_up_to = 0usize;
@@ -187,9 +333,13 @@ fn scan_file_for_grep(
         if let Ok(line_str) = std::str::from_utf8(trimmed_bytes)
             && str_re.is_match(line_str)
         {
-            let clipped: String = line_str.chars().take(GREP_MAX_LINE_CHARS).collect();
-            file_hits.push(format!("{rel}:{line_no}: {clipped}"));
-            if file_hits.len() >= GREP_MAX_HITS_PER_FILE {
+            let text = if collect_text {
+                line_str.chars().take(GREP_MAX_LINE_CHARS).collect()
+            } else {
+                String::new()
+            };
+            matches.push((line_no, text));
+            if matches.len() >= max_matches {
                 break;
             }
         }
@@ -202,15 +352,143 @@ fn scan_file_for_grep(
         next_match = bytes_re.find_at(buf, search_from);
     }
 
-    file_hits
+    matches
+}
+
+fn format_matches_with_context(
+    buf: &[u8],
+    rel: &str,
+    match_line_nos: &[usize],
+    context: usize,
+) -> Vec<(bool, String)> {
+    let mut windows: Vec<(usize, usize)> = Vec::with_capacity(match_line_nos.len());
+    for &ln in match_line_nos {
+        let start = ln.saturating_sub(context).max(1);
+        let end = ln.saturating_add(context);
+        if let Some(last) = windows.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+        } else {
+            windows.push((start, end));
+        }
+    }
+    let Some(&(_, max_needed_line)) = windows.last() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut win_idx = 0usize;
+    let mut match_idx = 0usize;
+    let mut emitted_any_window = false;
+    let mut start = 0usize;
+    let mut line_no = 0usize;
+
+    while start < buf.len() && win_idx < windows.len() {
+        line_no += 1;
+        if line_no > max_needed_line {
+            break;
+        }
+        let end = buf[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(buf.len(), |off| start + off);
+
+        while win_idx < windows.len() && line_no > windows[win_idx].1 {
+            win_idx += 1;
+        }
+        if win_idx >= windows.len() {
+            break;
+        }
+        let (win_start, win_end) = windows[win_idx];
+        if line_no >= win_start && line_no <= win_end {
+            if line_no == win_start && emitted_any_window {
+                out.push((false, "--".to_string()));
+            }
+            emitted_any_window = true;
+
+            while match_idx < match_line_nos.len() && match_line_nos[match_idx] < line_no {
+                match_idx += 1;
+            }
+            let is_match = match_line_nos.get(match_idx) == Some(&line_no);
+            let raw_line = &buf[start..end];
+            let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let line_str = String::from_utf8_lossy(trimmed_bytes);
+            let clipped: String = line_str.chars().take(GREP_MAX_LINE_CHARS).collect();
+            let rendered = if is_match {
+                format!("{rel}:{line_no}: {clipped}")
+            } else {
+                format!("{rel}:{line_no}- {clipped}")
+            };
+            out.push((is_match, rendered));
+        }
+
+        start = if end < buf.len() { end + 1 } else { buf.len() };
+    }
+
+    out
+}
+
+fn scan_file_for_grep(
+    path: &Path,
+    rel: &str,
+    bytes_re: Option<&regex::bytes::Regex>,
+    str_re: &Regex,
+    files_only: bool,
+    context: usize,
+    buf: &mut Vec<u8>,
+) -> Vec<(bool, String)> {
+    if !read_searchable_file(path, buf) {
+        return Vec::new();
+    }
+    if files_only {
+        let matched = find_matching_lines(buf, bytes_re, str_re, 1, false);
+        return if matched.is_empty() {
+            Vec::new()
+        } else {
+            vec![(true, rel.to_string())]
+        };
+    }
+    if context == 0 {
+        return find_matching_lines(buf, bytes_re, str_re, GREP_MAX_HITS_PER_FILE, true)
+            .into_iter()
+            .map(|(line_no, clipped)| (true, format!("{rel}:{line_no}: {clipped}")))
+            .collect();
+    }
+    let matched = find_matching_lines(buf, bytes_re, str_re, GREP_MAX_HITS_PER_FILE, false);
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let match_line_nos: Vec<usize> = matched.into_iter().map(|(ln, _)| ln).collect();
+    format_matches_with_context(buf, rel, &match_line_nos, context)
 }
 
 pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let pattern = input.get("pattern").and_then(Value::as_str).unwrap_or("");
-    let sub_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
-    let glob_filter = input.get("glob").and_then(Value::as_str);
+    let case_insensitive = input
+        .get("case_insensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let files_only = input
+        .get("files_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let context = match input.get("context").filter(|v| !v.is_null()) {
+        None => 0usize,
+        Some(v) => match v.as_u64() {
+            Some(n) if n <= MAX_GREP_CONTEXT_LINES as u64 => n as usize,
+            _ => {
+                return ToolExecResult::err(format!(
+                    "error: grep.context must be an integer between 0 and {MAX_GREP_CONTEXT_LINES}"
+                ));
+            }
+        },
+    };
 
-    let str_re = match Regex::new(pattern) {
+    let str_re = match RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+    {
         Ok(r) => r,
         Err(e) => return ToolExecResult::err(format!("error: invalid regex '{pattern}': {e}")),
     };
@@ -220,6 +498,7 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         match BytesRegexBuilder::new(pattern)
             .multi_line(true)
             .crlf(true)
+            .case_insensitive(case_insensitive)
             .build()
         {
             Ok(r) => Some(r),
@@ -227,42 +506,44 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         }
     };
 
-    let (glob_negated, glob_pattern) = match glob_filter {
-        Some(g) => match g.strip_prefix('!') {
-            Some(inner) => (true, Some(inner)),
-            None => (false, Some(g)),
-        },
-        None => (false, None),
-    };
-    let glob_is_basename = glob_pattern.is_some_and(|g| !g.contains('/'));
-    let matcher = if let Some(g) = glob_pattern {
-        if !is_valid_path_rule(g) {
-            return ToolExecResult::err("error: glob only supports * ** ?");
-        }
-        match GlobBuilder::new(g).literal_separator(true).build() {
-            Ok(built) => Some(built.compile_matcher()),
-            Err(e) => return ToolExecResult::err(format!("error: invalid glob: {e}")),
-        }
-    } else {
-        None
+    let glob_filter = match parse_grep_globs(input) {
+        Ok(f) => f,
+        Err(e) => return ToolExecResult::err(e),
     };
 
-    let (root, search_root) = match confine_existing_path(ctx, sub_path, false) {
+    let (root, search_roots) = match resolve_grep_roots(ctx, input) {
         Ok(pair) => pair,
         Err(e) => return ToolExecResult::err(e),
     };
+    let Some((first_root, extra_roots)) = search_roots.split_first() else {
+        return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
+    };
+
+    let has_overlapping_roots = search_roots.len() > 1
+        && search_roots.iter().enumerate().any(|(i, a)| {
+            search_roots
+                .iter()
+                .enumerate()
+                .any(|(j, b)| i != j && b.starts_with(a))
+        });
+    let seen_files: Option<Mutex<HashSet<String>>> =
+        has_overlapping_roots.then(|| Mutex::new(HashSet::new()));
 
     let started = Instant::now();
     let visits = AtomicUsize::new(0);
     let approx_bytes = AtomicUsize::new(0);
     let truncated = AtomicBool::new(false);
-    let grouped_hits: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
+    let grouped_hits: Mutex<Vec<(String, Vec<(bool, String)>)>> = Mutex::new(Vec::new());
     let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
 
-    let builder = build_confined_walker(&search_root);
+    let mut builder = build_confined_walker(first_root);
+    for extra in extra_roots {
+        builder.add(extra);
+    }
 
     let root_ref = &root;
-    let matcher_ref = &matcher;
+    let glob_filter_ref = glob_filter.as_ref();
+    let seen_files_ref = seen_files.as_ref();
     let str_re_ref = &str_re;
     let bytes_re_ref = bytes_re.as_ref();
     let cancel_ref = &ctx.cancel;
@@ -297,23 +578,35 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             if skip_secrets && is_secret_credential_read_path(&rel) {
                 return WalkState::Continue;
             }
-            if let Some(m) = matcher_ref {
-                let target = if glob_is_basename {
-                    rel.rsplit('/').next().unwrap_or(&rel)
-                } else {
-                    &rel
-                };
-                if m.is_match(target) == glob_negated {
+            if let Some(filter) = glob_filter_ref
+                && !filter.matches(&rel)
+            {
+                return WalkState::Continue;
+            }
+            if let Some(seen) = seen_files_ref {
+                let is_new = seen
+                    .lock()
+                    .map(|mut guard| guard.insert(rel.clone()))
+                    .unwrap_or(true);
+                if !is_new {
                     return WalkState::Continue;
                 }
             }
 
-            let file_hits = scan_file_for_grep(&path, &rel, bytes_re_ref, str_re_ref, &mut buf);
-            if !file_hits.is_empty() {
-                let added_bytes: usize = file_hits.iter().map(|h| h.len() + 1).sum();
+            let file_lines = scan_file_for_grep(
+                &path,
+                &rel,
+                bytes_re_ref,
+                str_re_ref,
+                files_only,
+                context,
+                &mut buf,
+            );
+            if !file_lines.is_empty() {
+                let added_bytes: usize = file_lines.iter().map(|(_, h)| h.len() + 1).sum();
                 let prev = approx_bytes_ref.fetch_add(added_bytes, Ordering::Relaxed);
                 if let Ok(mut guard) = grouped_hits_ref.lock() {
-                    guard.push((rel, file_hits));
+                    guard.push((rel, file_lines));
                 }
                 if prev + added_bytes >= GREP_CAP_BYTES {
                     truncated_ref.store(true, Ordering::Relaxed);
@@ -328,38 +621,53 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     groups.sort_by(|a, b| a.0.cmp(&b.0));
     groups.dedup_by(|a, b| a.0 == b.0);
 
-    let mut hits = Vec::new();
+    let mut out_lines = Vec::new();
     let mut bytes_used = 0usize;
+    let mut total_matches = 0usize;
     let mut files_with_hits = 0usize;
     let mut is_truncated = truncated.load(Ordering::Relaxed);
-    'assemble: for (_, file_hits) in groups {
+    'assemble: for (_, file_lines) in groups {
+        let file_start_len = out_lines.len();
         let mut counted_file = false;
-        for hit in file_hits {
-            if bytes_used + hit.len() > GREP_CAP_BYTES {
+        for (is_match, line) in file_lines {
+            if bytes_used + line.len() > GREP_CAP_BYTES {
                 is_truncated = true;
+                if !counted_file {
+                    out_lines.truncate(file_start_len);
+                }
                 break 'assemble;
             }
-            if !counted_file {
-                files_with_hits += 1;
-                counted_file = true;
+            if is_match {
+                total_matches += 1;
+                if !counted_file {
+                    files_with_hits += 1;
+                    counted_file = true;
+                }
             }
-            bytes_used += hit.len() + 1;
-            hits.push(hit);
+            bytes_used += line.len() + 1;
+            out_lines.push(line);
         }
     }
+    while out_lines.last().is_some_and(|l| l == "--") {
+        out_lines.pop();
+    }
 
-    if hits.is_empty() {
+    if out_lines.is_empty() {
         let mut res = ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
         res.repro = Some(format!("grep {pattern}"));
         return res;
     }
-    let mut header = format!("{} hits in {} files", hits.len(), files_with_hits);
+    let mut header = if files_only {
+        format!("{files_with_hits} matching files")
+    } else {
+        format!("{total_matches} hits in {files_with_hits} files")
+    };
     if is_truncated {
         header.push_str(" (truncated — narrow path or glob)");
     }
-    let mut out = Vec::with_capacity(hits.len() + 1);
+    let mut out = Vec::with_capacity(out_lines.len() + 1);
     out.push(header);
-    out.extend(hits);
+    out.extend(out_lines);
     let mut res = ToolExecResult::ok(out.join("\n"));
     res.repro = Some(format!("grep {pattern}"));
     res
@@ -588,5 +896,188 @@ mod tests {
         assert!(glob_escape.content.starts_with(GREP_NO_MATCHES_PREFIX));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn grep_supports_multiple_paths_overlapping_dedup_and_multi_globs() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-fs-search-multi-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("docs/archive")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("vendor")).unwrap();
+        fs::write(dir.join("docs/guide.md"), "Estado actualizado\n").unwrap();
+        fs::write(dir.join("docs/archive/old.md"), "Estado actualizado\n").unwrap();
+        fs::write(dir.join("src/lib.rs"), "estabilizacion listo\n").unwrap();
+        fs::write(dir.join("vendor/dep.rs"), "estabilizacion dep\n").unwrap();
+        fs::write(dir.join("notes.txt"), "estabilizacion txt\n").unwrap();
+
+        let ctx = test_ctx(dir.clone(), Arc::new(AtomicBool::new(false)));
+
+        // Multiple disjoint paths in one call.
+        let disjoint = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "Estado actualizado|estabilizacion",
+                "paths": ["docs", "src"],
+                "globs": ["*.md", "*.rs", "!docs/archive/**"]
+            }),
+        );
+        assert!(!disjoint.is_error, "{}", disjoint.content);
+        assert!(
+            disjoint.content.starts_with("2 hits in 2 files\n"),
+            "{}",
+            disjoint.content
+        );
+        assert!(disjoint.content.contains("docs/guide.md:1:"));
+        assert!(disjoint.content.contains("src/lib.rs:1:"));
+        assert!(!disjoint.content.contains("docs/archive/old.md"));
+        assert!(!disjoint.content.contains("vendor/dep.rs"));
+        assert!(!disjoint.content.contains("notes.txt"));
+
+        // Overlapping paths (`docs` + `.`) deduplicate files and never double-count hits,
+        // and exclude-before-include glob order behaves identically.
+        let overlapping = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "Estado actualizado|estabilizacion",
+                "paths": ["docs", "."],
+                "globs": ["!vendor/**", "!docs/archive/**", "*.md", "*.rs"]
+            }),
+        );
+        assert!(!overlapping.is_error, "{}", overlapping.content);
+        assert!(
+            overlapping.content.starts_with("2 hits in 2 files\n"),
+            "{}",
+            overlapping.content
+        );
+        assert!(overlapping.content.contains("docs/guide.md:1:"));
+        assert!(overlapping.content.contains("src/lib.rs:1:"));
+
+        // Combining `path` and `paths` fails fast.
+        let conflict = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "Estado",
+                "path": ".",
+                "paths": ["docs"]
+            }),
+        );
+        assert!(conflict.is_error);
+        assert!(conflict.content.contains("cannot combine path with paths"));
+
+        // Escaping path inside `paths` is rejected.
+        let escaped = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "Estado",
+                "paths": ["docs", "../"]
+            }),
+        );
+        assert!(escaped.is_error);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_supports_case_insensitive_files_only_and_context_windows() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-fs-search-opts-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/doc.txt"),
+            "line1\nESTADO ACTUALIZADO\nline3\nline4\nline5\nline6\nline7\nestabilizacion\nline9\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/other.txt"), "nada aqui\nEstabilizacion!\n").unwrap();
+
+        let ctx = test_ctx(dir.clone(), Arc::new(AtomicBool::new(false)));
+
+        // Case-insensitive match finds mixed-case hits.
+        let ci = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "estado actualizado|estabilizacion",
+                "case_insensitive": true
+            }),
+        );
+        assert!(!ci.is_error, "{}", ci.content);
+        assert!(
+            ci.content.starts_with("3 hits in 2 files\n"),
+            "{}",
+            ci.content
+        );
+        assert!(ci.content.contains("src/doc.txt:2: ESTADO ACTUALIZADO"));
+        assert!(ci.content.contains("src/doc.txt:8: estabilizacion"));
+        assert!(ci.content.contains("src/other.txt:2: Estabilizacion!"));
+
+        // files_only emits one path per matching file and ignores context.
+        let files = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "estado actualizado|estabilizacion",
+                "case_insensitive": true,
+                "files_only": true,
+                "context": 2
+            }),
+        );
+        assert!(!files.is_error, "{}", files.content);
+        assert_eq!(
+            files.content,
+            "2 matching files\nsrc/doc.txt\nsrc/other.txt"
+        );
+
+        // Context lines render `:` for matches, `-` for context, and `--` between disjoint hunks.
+        let ctx_res = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "ESTADO|estabilizacion",
+                "path": "src/doc.txt",
+                "context": 1
+            }),
+        );
+        assert!(!ctx_res.is_error, "{}", ctx_res.content);
+        assert_eq!(
+            ctx_res.content,
+            concat!(
+                "2 hits in 1 files\n",
+                "src/doc.txt:1- line1\n",
+                "src/doc.txt:2: ESTADO ACTUALIZADO\n",
+                "src/doc.txt:3- line3\n",
+                "--\n",
+                "src/doc.txt:7- line7\n",
+                "src/doc.txt:8: estabilizacion\n",
+                "src/doc.txt:9- line9"
+            )
+        );
+
+        // Wider context merges overlapping/adjacent hunks with no `--` separator.
+        let merged = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "ESTADO|estabilizacion",
+                "path": "src/doc.txt",
+                "context": 3
+            }),
+        );
+        assert!(!merged.is_error, "{}", merged.content);
+        assert!(merged.content.starts_with("2 hits in 1 files\n"));
+        assert!(!merged.content.contains("\n--\n"), "{}", merged.content);
+        assert!(merged.content.contains("src/doc.txt:5- line5"));
+
+        // Out-of-range context fails cleanly.
+        let bad_ctx = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "ESTADO",
+                "context": 99
+            }),
+        );
+        assert!(bad_ctx.is_error);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

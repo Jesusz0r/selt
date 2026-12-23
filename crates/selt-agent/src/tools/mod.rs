@@ -306,7 +306,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "grep",
             wire_definition: json!({
                 "name": "grep",
-                "description": "Search regex across project files (.gitignore respected).",
+                "description": "Search regex across project files (.gitignore respected). Supports single path or paths array, single glob or globs array (prefix '!' to exclude; includes + excludes combine), case_insensitive, files_only, and context lines.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -314,7 +314,22 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                     "properties": {
                         "pattern": { "type": "string", "minLength": 1 },
                         "path": { "type": "string", "minLength": 1 },
-                        "glob": { "type": "string", "minLength": 1 }
+                        "paths": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 16,
+                            "items": { "type": "string", "minLength": 1 }
+                        },
+                        "glob": { "type": "string", "minLength": 1 },
+                        "globs": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 16,
+                            "items": { "type": "string", "minLength": 1 }
+                        },
+                        "case_insensitive": { "type": "boolean" },
+                        "files_only": { "type": "boolean" },
+                        "context": { "type": "integer", "minimum": 0, "maximum": 10 }
                     }
                 }
             }),
@@ -323,7 +338,42 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                 vec![
                     ("pattern", str_prop(Some(1))),
                     ("path", str_prop(Some(1))),
+                    (
+                        "paths",
+                        ToolSchema {
+                            kind: SchemaType::Array,
+                            min_items: Some(1),
+                            max_items: Some(16),
+                            items: Some(Box::new(str_prop(Some(1)))),
+                            ..Default::default()
+                        },
+                    ),
                     ("glob", str_prop(Some(1))),
+                    (
+                        "globs",
+                        ToolSchema {
+                            kind: SchemaType::Array,
+                            min_items: Some(1),
+                            max_items: Some(16),
+                            items: Some(Box::new(str_prop(Some(1)))),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "case_insensitive",
+                        ToolSchema {
+                            kind: SchemaType::Boolean,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "files_only",
+                        ToolSchema {
+                            kind: SchemaType::Boolean,
+                            ..Default::default()
+                        },
+                    ),
+                    ("context", int_prop(Some(0.0), Some(10.0))),
                 ],
             ),
         },

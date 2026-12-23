@@ -149,6 +149,15 @@ fn repro_command_for_call(name: &str, input: Option<&Value>) -> Option<String> {
                 .filter(|s| !s.is_empty())
             {
                 cmd.push_str(&format!(" path={path}"));
+            } else if let Some(paths) = obj.get("paths").and_then(Value::as_array) {
+                let items: Vec<&str> = paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !items.is_empty() {
+                    cmd.push_str(&format!(" paths={}", items.join(",")));
+                }
             }
             if let Some(glob) = obj
                 .get("glob")
@@ -156,6 +165,29 @@ fn repro_command_for_call(name: &str, input: Option<&Value>) -> Option<String> {
                 .filter(|s| !s.is_empty())
             {
                 cmd.push_str(&format!(" glob={glob}"));
+            }
+            if let Some(globs) = obj.get("globs").and_then(Value::as_array) {
+                let items: Vec<&str> = globs
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !items.is_empty() {
+                    cmd.push_str(&format!(" globs={}", items.join(",")));
+                }
+            }
+            if obj.get("case_insensitive").and_then(Value::as_bool) == Some(true) {
+                cmd.push_str(" -i");
+            }
+            if obj.get("files_only").and_then(Value::as_bool) == Some(true) {
+                cmd.push_str(" -l");
+            }
+            if let Some(ctx) = obj
+                .get("context")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+            {
+                cmd.push_str(&format!(" -C {ctx}"));
             }
             Some(cmd)
         }
