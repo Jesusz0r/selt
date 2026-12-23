@@ -376,6 +376,9 @@ function initInstallConsole(): void {
   if (isLinux) {
     if (linuxCard) linuxCard.classList.add("recommended");
     setText("dl-linux-badge", "Recommended · Download");
+    const heroDownload = document.getElementById("hero-download") as HTMLAnchorElement | null;
+    if (heroDownload && linuxCard instanceof HTMLAnchorElement) heroDownload.href = linuxCard.href;
+    setText("hero-download-label", "Download for Linux");
   } else {
     if (macCard) macCard.classList.add("recommended");
     setText("dl-mac-badge", "Recommended · Download");
@@ -420,10 +423,10 @@ function initCommandPalette(switchCockpitMode: (mode: string) => void): void {
   if (!backdrop || !input || !list) return;
 
   const commands: PaletteCommand[] = [
-    { label: "Mode 01: TUI + Hunk Diff", category: "Workspace", run: () => { switchCockpitMode("diff"); document.getElementById("cockpit")?.scrollIntoView(); } },
-    { label: "Mode 02: Timeline + Worldlines", category: "Workspace", run: () => { switchCockpitMode("worldlines"); document.getElementById("cockpit")?.scrollIntoView(); } },
-    { label: "Mode 03: Localhost Inspector", category: "Workspace", run: () => { switchCockpitMode("inspector"); document.getElementById("cockpit")?.scrollIntoView(); } },
-    { label: "Mode 04: GitHub Intake + Companion", category: "Workspace", run: () => { switchCockpitMode("intake"); document.getElementById("cockpit")?.scrollIntoView(); } },
+    { label: "Demo: Hunk review", category: "Workspace", run: () => { switchCockpitMode("diff"); document.getElementById("cockpit")?.scrollIntoView(); } },
+    { label: "Demo: Worldlines", category: "Workspace", run: () => { switchCockpitMode("worldlines"); document.getElementById("cockpit")?.scrollIntoView(); } },
+    { label: "Demo: Localhost inspector", category: "Workspace", run: () => { switchCockpitMode("inspector"); document.getElementById("cockpit")?.scrollIntoView(); } },
+    { label: "Demo: GitHub + Companion", category: "Workspace", run: () => { switchCockpitMode("intake"); document.getElementById("cockpit")?.scrollIntoView(); } },
     { label: "Jump to desktop app screenshots", category: "Section", run: () => { document.getElementById("screenshots")?.scrollIntoView(); } },
     { label: "Jump to Worldlines", category: "Section", run: () => { document.getElementById("worldlines")?.scrollIntoView(); } },
     { label: "Jump to features", category: "Section", run: () => { document.getElementById("capabilities")?.scrollIntoView(); } },
@@ -510,7 +513,38 @@ function initCommandPalette(switchCockpitMode: (mode: string) => void): void {
   });
 }
 
+function initNavScrollState(): void {
+  const nav = document.getElementById("site-nav");
+  if (!nav) return;
+  const sync = (): void => {
+    nav.classList.toggle("scrolled", window.scrollY > 8);
+  };
+  sync();
+  window.addEventListener("scroll", sync, { passive: true });
+}
+
+function initReveal(): void {
+  const items = Array.from(document.querySelectorAll<HTMLElement>(".reveal"));
+  if (!("IntersectionObserver" in window)) {
+    for (const el of items) el.classList.add("in");
+    return;
+  }
+  const io = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        entry.target.classList.add("in");
+        io.unobserve(entry.target);
+      }
+    },
+    { rootMargin: "0px 0px -8% 0px" }
+  );
+  for (const el of items) io.observe(el);
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  initNavScrollState();
+  initReveal();
   const switchMode = initCockpit();
   initScreenshotSwitcher();
   initChallengeLab();

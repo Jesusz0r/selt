@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#0b0d11">
+  <meta name="theme-color" content="#131211">
   <title>Selt v__VERSION__ | Desktop workspace for coding agents</title>
   <meta name="description" content="Run coding agents in a real terminal on the left while reviewing diffs, inspecting localhost UI, and comparing forked runs on the right. Your Git repo stays untouched.">
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg?v=__VERSION__">
@@ -11,41 +11,37 @@
   <link rel="shortcut icon" href="favicon.ico?v=__VERSION__">
   <link rel="apple-touch-icon" href="assets/icon.png?v=__VERSION__">
   <link rel="stylesheet" href="styles.css?v=__VERSION__">
+  <script>document.documentElement.classList.add("js");</script>
 </head>
 <body>
 
   <!-- ============ TOPBAR ============ -->
-  <header class="nav">
+  <header class="nav" id="site-nav">
     <div class="container nav-inner">
       <a href="index.html" class="brand">
-        <img src="assets/icon.svg?v=__VERSION__" alt="Selt">
+        <img src="assets/icon.svg?v=__VERSION__" alt="">
         SELT
         <span class="ver">v__VERSION__</span>
       </a>
 
-      <div class="nav-center">
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#cockpit">Workspace</a>
+        <a href="#worldlines">Worldlines</a>
+        <a href="#capabilities">Features</a>
+        <a href="#safety">Safety</a>
+        <a href="guide.html">Guide</a>
+      </nav>
+
+      <div class="nav-actions">
         <button type="button" class="nav-cmd-trigger" id="open-palette-nav" aria-label="Open command palette">
           <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/>
             <path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
-          <span class="nav-cmd-label">Jump or search…</span>
           <span class="kbd">⌘K</span>
         </button>
-
-        <nav class="nav-links" aria-label="Primary">
-          <a href="#cockpit">Workspace</a>
-          <a href="#screenshots">App</a>
-          <a href="#worldlines">Worldlines</a>
-          <a href="#capabilities">Features</a>
-          <a href="#safety">Safety</a>
-          <a href="guide.html">Guide</a>
-        </nav>
-      </div>
-
-      <div class="nav-actions">
-        <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">GitHub</a>
-        <a href="#install" class="btn btn-primary btn-sm">Download</a>
+        <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener" class="nav-text-link">GitHub</a>
+        <a href="#install" class="btn btn-ghost btn-sm nav-download">Download</a>
       </div>
     </div>
   </header>
@@ -55,36 +51,54 @@
     <!-- ============ HERO + WORKSPACE DEMO ============ -->
     <section id="cockpit" class="hero">
       <div class="container">
+        <div class="hero-eyebrow">
+          <strong>SELT</strong>
+          <span class="sep" aria-hidden="true"></span>
+          <span>Desktop workspace for coding agents</span>
+        </div>
+
+        <h1>Watch your agent work.<br><span class="hl">Review before you merge.</span></h1>
+
         <div class="hero-split">
           <div>
-            <div class="hero-tag">
+            <a href="https://github.com/Jesusz0r/selt/releases/tag/v__VERSION__" target="_blank" rel="noopener" class="hero-announce">
               <span class="live-dot" aria-hidden="true"></span>
-              LOCAL DESKTOP WORKSPACE · MACOS &amp; LINUX
-            </div>
-            <h1>
-              Watch your agent work.<br>
-              <span class="hl">Review before you merge.</span>
-            </h1>
+              v__VERSION__ is out. Native Rust, no Electron. <span class="u">Release notes</span>
+            </a>
           </div>
 
           <div>
-            <p class="hero-thesis">
+            <p class="hero-lead">
               <strong>A real terminal on the left, a native GPU editor and diff review on the right.</strong>
               Accept or revert individual hunks, click elements in your running dev server to send them to the agent,
               paste GitHub issues into <code>⌘K</code>, and compare forked runs without touching <code>.git</code>.
             </p>
             <div class="hero-ctas">
-              <a href="#install" class="btn btn-primary" id="hero-download">↓ Download v__VERSION__</a>
-              <a href="guide.html" class="btn btn-ghost">User guide →</a>
+              <a href="https://github.com/Jesusz0r/selt/releases/download/v__VERSION__/Selt-__VERSION__-arm64.dmg" class="btn btn-primary" id="hero-download">
+                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" width="14" height="14"><path d="M8 1.5v8.2l2.9-2.9 1 1L8 11.9 4.1 7.8l1-1L8 9.7V1.5h0ZM2.5 13h11v1.5h-11V13Z"/></svg>
+                <span id="hero-download-label">Download for macOS</span>
+              </a>
+              <a href="guide.html" class="btn btn-ghost">Read the guide</a>
             </div>
             <div class="hero-meta-row">
               <span>Signed macOS arm64</span>
-              <span>Linux x64 (.tar.gz)</span>
+              <span>Linux x64</span>
               <span>MIT license</span>
             </div>
           </div>
         </div>
 
+        <div class="showcase-toolbar">
+          <div class="seg mode-tabs" role="tablist" aria-label="Workspace modes">
+            <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="true" data-mode="diff">Hunk review</button>
+            <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="false" data-mode="worldlines">Worldlines</button>
+            <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="false" data-mode="inspector">Inspector</button>
+            <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="false" data-mode="intake">GitHub + Companion</button>
+          </div>
+          <a href="guide.html" class="text-link">See the guide <span aria-hidden="true">↗</span></a>
+        </div>
+
+        <div class="bezel reveal">
         <div class="cockpit-shell" aria-label="Interactive Selt workspace preview">
           <div class="cockpit-topbar">
             <div class="cockpit-project">
@@ -104,24 +118,6 @@
                 <span id="cockpit-attn-text">Attention 0</span>
               </span>
             </div>
-          </div>
-
-          <div class="mode-bar">
-            <div class="mode-tabs" role="tablist" aria-label="Workspace modes">
-              <button type="button" class="mode-tab" role="tab" aria-selected="true" data-mode="diff">
-                <span class="mode-num">01</span> TUI + Hunk Diff
-              </button>
-              <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="worldlines">
-                <span class="mode-num">02</span> Timeline + Worldlines
-              </button>
-              <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="inspector">
-                <span class="mode-num">03</span> Localhost Inspector
-              </button>
-              <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="intake">
-                <span class="mode-num">04</span> GitHub Intake + Companion
-              </button>
-            </div>
-            <span class="mode-hint">Try clicking the controls</span>
           </div>
 
           <div class="cockpit-body">
@@ -400,130 +396,149 @@
             <span>.git untouched</span>
           </div>
         </div>
+        </div>
 
-        <!-- Specs Strip -->
-        <div class="telemetry-strip">
-          <div class="tele-cell">
-            <span class="tele-k">Snapshots</span>
-            <span class="tele-v">Rust engine, no git CLI</span>
+        <div class="showcase-caption">
+          <span>Ask for the change. Review every hunk.</span>
+          <span class="showcase-hint">Every control above is live <span class="kbd">⌘K</span></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ AGENTS STRIP ============ -->
+    <section class="agents-strip" aria-label="Supported agents">
+      <div class="container agents-inner">
+        <span class="agents-label">Runs the agents you already use</span>
+        <ul class="agents-list">
+          <li>Selt agent</li>
+          <li>Claude Code</li>
+          <li>Codex</li>
+          <li>Gemini CLI</li>
+          <li>Grok</li>
+          <li>Muse</li>
+          <li>any shell</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ============ WHY ============ -->
+    <section class="section" aria-labelledby="why-title">
+      <div class="container">
+        <div class="why-grid">
+          <div class="reveal">
+            <span class="sec-eyebrow">Why Selt</span>
+            <h2 class="lead-statement" id="why-title">Agents write fast. <span class="hl">You still own what lands.</span></h2>
+            <p class="sec-intro">
+              Selt keeps the agent's terminal as the source of truth and puts every change it makes in front of you,
+              hunk by hunk, against a baseline captured before the run started. Nothing reaches your branch until you say so.
+            </p>
           </div>
-          <div class="tele-cell">
-            <span class="tele-k">Sandboxing</span>
-            <span class="tele-v">macOS sandbox-exec + APFS CoW</span>
-          </div>
-          <div class="tele-cell">
-            <span class="tele-k">Agents</span>
-            <span class="tele-v">Built-in, Claude, Codex, Gemini, Grok</span>
-          </div>
-          <div class="tele-cell">
-            <span class="tele-k">Git safety</span>
-            <span class="tele-v">.git stays read-only</span>
-          </div>
+          <dl class="spec-rows reveal">
+            <div class="spec-row"><dt>Snapshots</dt><dd>Rust engine, no git CLI</dd></div>
+            <div class="spec-row"><dt>Sandboxing</dt><dd>macOS sandbox-exec + APFS CoW</dd></div>
+            <div class="spec-row"><dt>Agents</dt><dd>Built-in, Claude, Codex, Gemini, Grok</dd></div>
+            <div class="spec-row"><dt>Git safety</dt><dd><code>.git</code> stays read-only</dd></div>
+          </dl>
         </div>
       </div>
     </section>
 
     <!-- ============ DESKTOP APP SCREENSHOTS ============ -->
-    <section id="screenshots" class="band">
+    <section id="screenshots" class="section">
       <div class="container">
-        <div class="section-header">
+        <div class="sec-head reveal">
           <div>
-            <span class="eyebrow">The desktop app</span>
-            <h2>Terminal on the left.<br><span class="hl">Review and Worldlines on the right.</span></h2>
+            <span class="sec-eyebrow">The desktop app</span>
+            <h2>Terminal on the left. Review and Worldlines on the right.</h2>
+            <p class="sec-intro">Switch between a normal edit session and a side-by-side Worldlines comparison.</p>
           </div>
-          <p class="section-sub">
-            Switch between a normal edit session and a side-by-side Worldlines comparison.
-          </p>
+          <div class="seg studio-tabs" role="tablist" aria-label="Application screenshots">
+            <button type="button" class="seg-btn studio-tab" role="tab" aria-selected="true" data-shot="editor">Editor &amp; live diff</button>
+            <button type="button" class="seg-btn studio-tab" role="tab" aria-selected="false" data-shot="worldlines">Worldlines</button>
+          </div>
         </div>
 
-        <div class="studio-frame">
-          <div class="studio-bar">
-            <div class="studio-tabs" role="tablist" aria-label="Application screenshots">
-              <button type="button" class="studio-tab" role="tab" aria-selected="true" data-shot="editor">01 · Editor &amp; live diff</button>
-              <button type="button" class="studio-tab" role="tab" aria-selected="false" data-shot="worldlines">02 · Worldlines comparison</button>
-            </div>
-            <span class="studio-res" id="studio-res-label">Selt v__VERSION__</span>
-          </div>
-
+        <div class="bezel reveal">
           <div class="studio-viewport">
             <img src="assets/screenshot-editor.png?v=__VERSION__" alt="Selt workspace showing the agent terminal on the left and native GPU editor on the right" class="studio-img active" data-shot-img="editor">
             <img src="assets/screenshot-worldlines.png?v=__VERSION__" alt="Selt Worldlines view comparing Reference A and Alternative B side by side" class="studio-img" data-shot-img="worldlines" loading="lazy">
           </div>
+        </div>
 
-          <div class="studio-readout" id="studio-readout-editor">
-            <div class="studio-note">
-              <div class="k">Command bar</div>
-              <p>Switch projects, search files, paste a GitHub Issue or PR link with <code>⌘K</code>, and see active alerts on the right.</p>
-            </div>
-            <div class="studio-note">
-              <div class="k">Live terminal</div>
-              <p>Every file read, edit, and shell command renders inline, with test status pinned at the bottom.</p>
-            </div>
-            <div class="studio-note">
-              <div class="k">Baseline diffs</div>
-              <p>Selt tracks edits against the start of the run so you can review changes before staging anything in Git.</p>
-            </div>
+        <div class="caption-grid" id="studio-readout-editor">
+          <div class="studio-note">
+            <div class="k">Command bar</div>
+            <p>Switch projects, search files, paste a GitHub Issue or PR link with ⌘K, and see active alerts on the right.</p>
+          </div>
+          <div class="studio-note">
+            <div class="k">Live terminal</div>
+            <p>Every file read, edit, and shell command renders inline, with test status pinned at the bottom.</p>
+          </div>
+          <div class="studio-note">
+            <div class="k">Baseline diffs</div>
+            <p>Selt tracks edits against the start of the run so you can review changes before staging anything in Git.</p>
           </div>
         </div>
       </div>
     </section>
 
     <!-- ============ WORLDLINES & CHALLENGE LAB ============ -->
-    <section id="worldlines" class="band">
+    <section id="worldlines" class="section">
       <div class="container">
-        <div class="section-header">
+        <div class="sec-head reveal">
           <div>
-            <span class="eyebrow">Worldlines</span>
-            <h2>Fork any timeline dot.<br><span class="hl">Compare two approaches side by side.</span></h2>
+            <span class="sec-eyebrow">Worldlines</span>
+            <h2>Fork any timeline dot. Compare two approaches side by side.</h2>
+            <p class="sec-intro">
+              On macOS, click <code>Fork Run</code> or <code>Cmd+Click</code> any timeline dot to clone your project with APFS Copy-on-Write.
+              Large folders like <code>node_modules</code> or <code>target</code> stay instant, and each candidate runs inside <code>sandbox-exec</code>.
+            </p>
           </div>
-          <p class="section-sub">
-            On macOS, click <code>Fork Run</code> or <code>Cmd+Click</code> any timeline dot to clone your project with APFS Copy-on-Write. Large folders like <code>node_modules</code> or <code>target</code> stay instant, and each candidate runs inside <code>sandbox-exec</code>.
-          </p>
         </div>
 
-        <div class="wl-layout">
-          <div class="wl-panel">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:11px;color:var(--muted)">
-              <span>HOW WORLDLINES WORK</span>
-              <span style="color:var(--purple)">3-way merge</span>
+        <div class="split-12">
+          <div class="card card-bordered wl-panel reveal">
+            <div class="card-head">
+              <span>How Worldlines work</span>
+              <span class="tag-purple">3-way merge</span>
             </div>
 
             <svg class="wl-svg" viewBox="0 0 600 290" fill="none" aria-label="Worldlines branching and merge flow">
-              <line x1="20" y1="145" x2="580" y2="145" stroke="#252b36" stroke-dasharray="4 4"/>
-              <rect x="20" y="114" width="126" height="62" rx="7" fill="#171b23" stroke="#323a49"/>
-              <text x="34" y="138" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">DOT SNAPSHOT</text>
-              <text x="34" y="158" fill="#9aa4b6" font-family="ui-monospace, monospace" font-size="10">Saved tree state</text>
+              <line x1="20" y1="145" x2="580" y2="145" stroke="#2b2927" stroke-dasharray="4 4"/>
+              <rect x="20" y="114" width="126" height="62" rx="10" fill="#201f1d" stroke="#3a3734"/>
+              <text x="34" y="138" fill="#fcfcfc" font-family="ui-monospace, monospace" font-size="11" font-weight="600">DOT SNAPSHOT</text>
+              <text x="34" y="158" fill="#9e9e9e" font-family="ui-monospace, monospace" font-size="10">Saved tree state</text>
 
-              <path d="M 146 145 C 185 145, 190 66, 232 66" stroke="#3dd68c" stroke-width="2"/>
-              <path d="M 146 145 C 185 145, 190 224, 232 224" stroke="#e8a849" stroke-width="2"/>
-              <circle cx="166" cy="145" r="5" fill="#e8a849"/>
+              <path d="M 146 145 C 185 145, 190 66, 232 66" stroke="#3fb950" stroke-width="2"/>
+              <path d="M 146 145 C 185 145, 190 224, 232 224" stroke="#eaa83e" stroke-width="2"/>
+              <circle cx="166" cy="145" r="5" fill="#fcfcfc"/>
 
-              <rect x="232" y="34" width="176" height="64" rx="7" fill="#11141a" stroke="#3dd68c"/>
-              <text x="246" y="57" fill="#3dd68c" font-family="ui-monospace, monospace" font-size="11" font-weight="600">A · REFERENCE</text>
-              <text x="246" y="74" fill="#9aa4b6" font-family="ui-monospace, monospace" font-size="10">APFS clone · sandboxed</text>
-              <text x="246" y="88" fill="#6e788a" font-family="ui-monospace, monospace" font-size="9.5">offline tests pass</text>
+              <rect x="232" y="34" width="176" height="64" rx="10" fill="#181716" stroke="#3fb950"/>
+              <text x="246" y="57" fill="#3fb950" font-family="ui-monospace, monospace" font-size="11" font-weight="600">A · REFERENCE</text>
+              <text x="246" y="74" fill="#9e9e9e" font-family="ui-monospace, monospace" font-size="10">APFS clone · sandboxed</text>
+              <text x="246" y="88" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">offline tests pass</text>
 
-              <rect x="232" y="192" width="176" height="64" rx="7" fill="#11141a" stroke="#e8a849"/>
-              <text x="246" y="215" fill="#e8a849" font-family="ui-monospace, monospace" font-size="11" font-weight="600">B · CHALLENGE</text>
-              <text x="246" y="232" fill="#9aa4b6" font-family="ui-monospace, monospace" font-size="10" id="svg-challenge-label">Fewer deps</text>
-              <text x="246" y="246" fill="#6e788a" font-family="ui-monospace, monospace" font-size="9.5">offline tests pass</text>
+              <rect x="232" y="192" width="176" height="64" rx="10" fill="#181716" stroke="#eaa83e"/>
+              <text x="246" y="215" fill="#eaa83e" font-family="ui-monospace, monospace" font-size="11" font-weight="600">B · CHALLENGE</text>
+              <text x="246" y="232" fill="#9e9e9e" font-family="ui-monospace, monospace" font-size="10" id="svg-challenge-label">Fewer deps</text>
+              <text x="246" y="246" fill="#737373" font-family="ui-monospace, monospace" font-size="9.5">offline tests pass</text>
 
-              <path d="M 408 66 C 436 66, 442 145, 466 145" stroke="#3dd68c" stroke-width="1.8"/>
-              <path d="M 408 224 C 436 224, 442 145, 466 145" stroke="#e8a849" stroke-width="1.8"/>
+              <path d="M 408 66 C 436 66, 442 145, 466 145" stroke="#3fb950" stroke-width="1.8"/>
+              <path d="M 408 224 C 436 224, 442 145, 466 145" stroke="#eaa83e" stroke-width="1.8"/>
 
-              <rect x="466" y="106" width="114" height="78" rx="7" fill="#171b23" stroke="#a78bfa"/>
-              <text x="480" y="131" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="11" font-weight="600">PROMOTE</text>
-              <text x="480" y="150" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="10">3-way merge</text>
-              <text x="480" y="167" fill="#9aa4b6" font-family="ui-monospace, monospace" font-size="9.5">or .patch / PR</text>
+              <rect x="466" y="106" width="114" height="78" rx="10" fill="#201f1d" stroke="#a48cf0"/>
+              <text x="480" y="131" fill="#a48cf0" font-family="ui-monospace, monospace" font-size="11" font-weight="600">PROMOTE</text>
+              <text x="480" y="150" fill="#fcfcfc" font-family="ui-monospace, monospace" font-size="10">3-way merge</text>
+              <text x="480" y="167" fill="#9e9e9e" font-family="ui-monospace, monospace" font-size="9.5">or .patch / PR</text>
             </svg>
 
-            <div class="wl-footnote">
+            <p class="card-foot">
               Promoting writes the winning files into your workspace and leaves <code>.git</code> history alone. Discarding removes the clones.
-            </div>
+            </p>
           </div>
 
-          <div class="wl-panel">
-            <div style="font-family:var(--mono);font-size:11px;color:var(--muted)">CHALLENGE CONSTRAINTS</div>
+          <div class="wl-lab reveal">
+            <div class="lab-label">Challenge constraint for candidate B</div>
             <div class="challenge-pills" role="group" aria-label="Challenge constraints">
               <button type="button" class="challenge-pill" data-challenge="deps" aria-pressed="true">Fewer deps</button>
               <button type="button" class="challenge-pill" data-challenge="api" aria-pressed="false">Preserve API</button>
@@ -531,221 +546,232 @@
               <button type="button" class="challenge-pill" data-challenge="perf" aria-pressed="false">Perf-first</button>
             </div>
 
-            <div class="challenge-prompt-box">
-              <span class="lbl">Extra instruction for Candidate B</span>
-              <span id="challenge-prompt-text">Solve the same task without adding npm or cargo packages. Use built-in standard library APIs only.</span>
-            </div>
+            <p class="challenge-prompt" id="challenge-prompt-text">Solve the same task without adding npm or cargo packages. Use built-in standard library APIs only.</p>
 
             <table class="evidence-table" aria-label="Candidate comparison">
               <thead>
-                <tr>
-                  <th>Metric</th>
-                  <th>A · Reference</th>
-                  <th>B · Challenge</th>
-                </tr>
+                <tr><th>Metric</th><th>A · Reference</th><th>B · Challenge</th></tr>
               </thead>
               <tbody>
-                <tr>
-                  <td>Offline Verify</td>
-                  <td class="val-good" id="ev-a-verify">pass (18/18)</td>
-                  <td class="val-good" id="ev-b-verify">pass (18/18)</td>
-                </tr>
-                <tr>
-                  <td>Files / Net LOC</td>
-                  <td id="ev-a-loc">3 files · +64 / -12</td>
-                  <td id="ev-b-loc">2 files · +38 / -10</td>
-                </tr>
-                <tr>
-                  <td>Added Deps</td>
-                  <td id="ev-a-deps">+1 (jose)</td>
-                  <td class="val-good" id="ev-b-deps">0 (node:crypto)</td>
-                </tr>
-                <tr>
-                  <td>Summary</td>
-                  <td id="ev-a-note">Baseline complete</td>
-                  <td class="val-accent" id="ev-b-note">Smaller diff, no new deps</td>
-                </tr>
+                <tr><td>Offline Verify</td><td class="val-good" id="ev-a-verify">pass (18/18)</td><td class="val-good" id="ev-b-verify">pass (18/18)</td></tr>
+                <tr><td>Files / LOC</td><td id="ev-a-loc">3 files · +64 / -12</td><td id="ev-b-loc">2 files · +38 / -10</td></tr>
+                <tr><td>Added deps</td><td id="ev-a-deps">+1 (jose)</td><td class="val-good" id="ev-b-deps">0 (node:crypto)</td></tr>
+                <tr><td>Summary</td><td id="ev-a-note">Baseline complete</td><td class="val-strong" id="ev-b-note">Smaller diff, no new deps</td></tr>
               </tbody>
             </table>
 
-            <div class="wl-footnote">Example run. Offline Verify executes your project's own test and typecheck scripts.</div>
+            <p class="card-foot">Example run. Offline Verify executes your project's own test and typecheck scripts.</p>
           </div>
         </div>
       </div>
     </section>
 
     <!-- ============ FEATURES ============ -->
-    <section id="capabilities" class="band">
+    <section id="capabilities" class="section">
       <div class="container">
-        <div class="section-header">
+        <div class="sec-head reveal">
           <div>
-            <span class="eyebrow">Features</span>
-            <h2>One window for <span class="hl">the whole loop.</span></h2>
+            <span class="sec-eyebrow">Features</span>
+            <h2>One window for the whole loop.</h2>
+            <p class="sec-intro">Run the agent, review the diff, inspect the UI, and verify before anything touches your branch.</p>
           </div>
-          <p class="section-sub">
-            Run the agent, review the diff, inspect the UI, and verify before anything touches your branch.
-          </p>
+          <a href="guide.html" class="text-link">Full guide <span aria-hidden="true">→</span></a>
         </div>
 
-        <div class="spec-grid">
-          <article class="spec-cell">
-            <span class="spec-idx">01 · TERMINAL</span>
+        <div class="feature-grid">
+          <article class="feature-card reveal">
+            <span class="feature-k">Terminal</span>
+            <div class="feature-big">/plan</div>
             <h3>Built-in agent or your own CLI</h3>
-            <p>Use the built-in agent with <code>/login</code>, <code>/models</code>, <code>/effort</code>, <code>/plan</code>, <code>/skills</code>, <code>/mcp</code>, and <code>/doctor</code>, or open Claude, Codex, Grok, Gemini, Muse, or a regular shell.</p>
-            <div class="spec-cmd">Cmd/Ctrl+T · @file · paste screenshots</div>
+            <p>Use the built-in agent with <code>/login</code>, <code>/models</code>, <code>/effort</code>, <code>/skills</code>, <code>/mcp</code>, and <code>/doctor</code>, or open Claude, Codex, Grok, Gemini, Muse, or a regular shell.</p>
+            <div class="feature-foot">Cmd/Ctrl+T · @file · paste screenshots</div>
           </article>
 
-          <article class="spec-cell">
-            <span class="spec-idx">02 · DIFF REVIEW</span>
+          <article class="feature-card reveal">
+            <span class="feature-k">Diff review</span>
+            <div class="feature-big">Hunk by hunk</div>
             <h3>Accept or revert by hunk</h3>
             <p>Every edit opens against your starting baseline in the native GPU editor. Keep the hunks you want, discard the rest, and copy a commit subject written from the final diff.</p>
-            <div class="spec-cmd">Accept hunk · Revert hunk · Copy commit subject</div>
+            <div class="feature-foot">Accept · Revert · Copy commit subject</div>
           </article>
 
-          <article class="spec-cell">
-            <span class="spec-idx">03 · WEB PREVIEW</span>
+          <article class="feature-card reveal">
+            <span class="feature-k">Web preview</span>
+            <div class="feature-big">Click → prompt</div>
             <h3>Click UI into the prompt</h3>
             <p>Open your local dev server beside the terminal. Click any element to capture its selector, size, and source file, then send it to the agent.</p>
-            <div class="spec-cmd">selt preview &lt;url&gt; · visual element picker</div>
+            <div class="feature-foot">selt preview &lt;url&gt; · element picker</div>
           </article>
 
-          <article class="spec-cell">
-            <span class="spec-idx">04 · GITHUB</span>
+          <article class="feature-card reveal">
+            <span class="feature-k">GitHub</span>
+            <div class="feature-big">⌘K</div>
             <h3>Paste an Issue or PR link</h3>
             <p>Drop a GitHub Issue or PR URL into <code>⌘K</code> or the Plan Board to pull context straight into a task instead of copying threads by hand.</p>
-            <div class="spec-cmd">Cmd/Ctrl+K → paste github.com/.../issues/N</div>
+            <div class="feature-foot">⌘K → github.com/…/issues/N</div>
           </article>
 
-          <article class="spec-cell">
-            <span class="spec-idx">05 · CLI &amp; BACKGROUND</span>
+          <article class="feature-card reveal">
+            <span class="feature-k">CLI &amp; background</span>
+            <div class="feature-big">selt verify</div>
             <h3>Control Selt from your shell</h3>
             <p>Open folders, run tests, launch previews, or check blocked runs with the <code>selt</code> CLI. Closing the window does not kill running agents, and desktop alerts fire when input is needed.</p>
-            <div class="spec-cmd">selt open · verify · preview · attention</div>
+            <div class="feature-foot">selt open · verify · preview · attention</div>
           </article>
 
-          <article class="spec-cell">
-            <span class="spec-idx">06 · COMPANION</span>
+          <article class="feature-card reveal">
+            <span class="feature-k">Companion</span>
+            <div class="feature-big">Approve</div>
             <h3>Approve tool calls from your phone</h3>
             <p>Turn on the local mobile web app over LAN or Tailscale, pair with a one-time code, and approve or deny commands away from your desk. No cloud relay.</p>
-            <div class="spec-cmd">Local / Tailscale PWA · live SSE updates</div>
+            <div class="feature-foot">Local / Tailscale PWA · live SSE</div>
           </article>
         </div>
       </div>
     </section>
 
     <!-- ============ SAFETY ============ -->
-    <section id="safety" class="band">
+    <section id="safety" class="section">
       <div class="container">
-        <div class="section-header">
+        <div class="sec-head reveal">
           <div>
-            <span class="eyebrow">Safety</span>
-            <h2>Keep your repo clean.<br><span class="hl">Keep experimental runs isolated.</span></h2>
+            <span class="sec-eyebrow">Safety</span>
+            <h2>Keep your repo clean. Keep experimental runs isolated.</h2>
+            <p class="sec-intro">Selt separates the UI, snapshot engine, and forked runs so a bad agent turn stays easy to unwind.</p>
           </div>
-          <p class="section-sub">
-            Selt separates the UI, snapshot engine, and forked runs so a bad agent turn stays easy to unwind.
-          </p>
+          <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener" class="text-link">Read the source <span aria-hidden="true">↗</span></a>
         </div>
 
-        <div class="arch-stack">
-          <div class="arch-layer">
-            <span class="arch-badge">UI ISOLATION</span>
+        <div class="bento reveal">
+          <div class="bento-cell">
+            <span class="bento-k">UI isolation</span>
             <h3>Editor UI has no shell access</h3>
             <p>The editor and terminal views talk to the main app over typed messages. They cannot touch your filesystem or spawn processes directly.</p>
-            <ul class="arch-rules">
+            <ul class="bento-rules">
               <li>Main app validates every file and terminal request</li>
-              <li>Markdown and SVG previews are sanitized before display</li>
+              <li>Markdown and SVG previews are sanitized</li>
               <li>Closing the window keeps background runs intact</li>
             </ul>
           </div>
-
-          <div class="arch-layer core">
-            <span class="arch-badge">SNAPSHOT ENGINE</span>
+          <div class="bento-cell">
+            <span class="bento-k">Snapshot engine</span>
             <h3>Rust snapshots, read-only .git</h3>
             <p>A compiled Rust engine records file baselines, diffs, and three-way merges in its own store outside your repository.</p>
-            <ul class="arch-rules">
+            <ul class="bento-rules">
               <li>Never runs git commands or edits .git</li>
               <li>Prevents two agents from writing the same folder at once</li>
               <li>Cleans host session variables before spawning an agent</li>
             </ul>
           </div>
-
-          <div class="arch-layer sandbox">
-            <span class="arch-badge">SANDBOXED RUNS</span>
+          <div class="bento-cell">
+            <span class="bento-k">Sandboxed runs</span>
             <h3>macOS sandboxes and offline tests</h3>
             <p>Worldline candidates run under macOS <code>sandbox-exec</code> profiles that restrict writes to their own clone, and Verify runs without network access.</p>
-            <ul class="arch-rules">
+            <ul class="bento-rules">
               <li>APFS Copy-on-Write clones avoid copying node_modules</li>
               <li>Writes outside the candidate folder are blocked by the OS</li>
               <li>Offline Verify disables outbound network calls</li>
             </ul>
           </div>
+          <div class="bento-cell">
+            <span class="bento-k">Privacy</span>
+            <h3>No analytics or telemetry</h3>
+            <p>Network traffic goes only to your model provider and URLs you open in Preview.</p>
+          </div>
+          <div class="bento-cell">
+            <span class="bento-k">Open source</span>
+            <h3>MIT licensed</h3>
+            <p>Full source and build scripts live on GitHub.</p>
+          </div>
+          <div class="bento-cell">
+            <span class="bento-k">Native</span>
+            <h3>100% Rust, no Electron</h3>
+            <p>GPU desktop app, snapshot engine, built-in agent, and an isolated Chromium preview in one package.</p>
+          </div>
         </div>
+      </div>
+    </section>
 
-        <div class="trust-matrix">
-          <div class="trust-item">
-            <div class="k">macOS Apple Silicon</div>
-            <div class="v">Signed and notarized .dmg with full Worldlines and sandboxing.</div>
+    <!-- ============ WHERE IT RUNS ============ -->
+    <section class="section" aria-labelledby="runs-title">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div>
+            <span class="sec-eyebrow">Where it runs</span>
+            <h2 id="runs-title">Works where you already work.</h2>
           </div>
-          <div class="trust-item">
-            <div class="k">Linux x64</div>
-            <div class="v">Native tarball (.tar.gz) with terminal, diff review, Verify, and timeline. Worldlines is macOS-only.</div>
+        </div>
+        <div class="runs-grid">
+          <div class="run-item reveal">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M7 16.5h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <h3>macOS Apple Silicon</h3>
+            <p>Signed and notarized .dmg with full Worldlines and sandboxing.</p>
           </div>
-          <div class="trust-item">
-            <div class="k">Privacy</div>
-            <div class="v">No analytics or telemetry. Network traffic goes only to your model provider and URLs you open in Preview.</div>
+          <div class="run-item reveal">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M6 8l2.5 2L6 12M10 12h4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <h3>Linux x64</h3>
+            <p>Native tarball with terminal, diff review, Verify, and timeline. Worldlines is macOS-only.</p>
           </div>
-          <div class="trust-item">
-            <div class="k">Open source</div>
-            <div class="v">MIT licensed. Full source and build scripts live on GitHub.</div>
+          <div class="run-item reveal">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 6l4 4-4 4M10 14h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <h3>Your shell</h3>
+            <p><code>selt open</code>, <code>verify</code>, <code>preview</code>, and <code>attention</code> from any terminal.</p>
+          </div>
+          <div class="run-item reveal">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="5.5" y="2.5" width="9" height="15" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M9 15h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <h3>Your phone</h3>
+            <p>Local Companion PWA over LAN or Tailscale to approve runs away from your desk.</p>
           </div>
         </div>
       </div>
     </section>
 
     <!-- ============ DOWNLOAD ============ -->
-    <section id="install" class="band">
+    <section id="install" class="section">
       <div class="container">
-        <div class="section-header">
+        <div class="sec-head reveal">
           <div>
-            <span class="eyebrow">Download</span>
-            <h2>Get Selt <span class="hl">v__VERSION__.</span></h2>
+            <span class="sec-eyebrow">Download</span>
+            <h2>Get Selt v__VERSION__.</h2>
+            <p class="sec-intro">Each package bundles the GPU desktop app, snapshot engine, built-in agent, and isolated Chromium preview. No Electron or Node required.</p>
           </div>
-          <p class="section-sub">
-            100% native Rust: each package bundles the GPU desktop app, snapshot engine, built-in agent, and isolated Chromium preview — no Electron or Node required.
-          </p>
+          <a href="https://github.com/Jesusz0r/selt/releases/tag/v__VERSION__" target="_blank" rel="noopener" class="text-link">All v__VERSION__ assets <span aria-hidden="true">↗</span></a>
         </div>
 
-        <div class="install-grid">
-          <div class="release-dock">
-            <div style="font-family:var(--mono);font-size:11px;color:var(--muted)">RELEASE PACKAGES · v__VERSION__</div>
-
-            <a href="https://github.com/Jesusz0r/selt/releases/download/v__VERSION__/Selt-__VERSION__-arm64.dmg" class="dl-card" id="dl-mac">
+        <div class="split-12">
+          <div class="card card-bordered release-card reveal">
+            <div class="card-head">
+              <span>Jesusz0r/selt · Releases</span>
+              <span>v__VERSION__</span>
+            </div>
+            <a href="https://github.com/Jesusz0r/selt/releases/download/v__VERSION__/Selt-__VERSION__-arm64.dmg" class="dl-row" id="dl-mac">
               <div>
                 <div class="dl-title">macOS Apple Silicon (.dmg)</div>
                 <div class="dl-sub">Signed and notarized · Full APFS Worldlines and sandbox-exec</div>
               </div>
               <span class="dl-badge" id="dl-mac-badge">Download</span>
             </a>
-
-            <a href="https://github.com/Jesusz0r/selt/releases/download/v__VERSION__/Selt-__VERSION__-linux-x64.tar.gz" class="dl-card" id="dl-linux">
+            <a href="https://github.com/Jesusz0r/selt/releases/download/v__VERSION__/Selt-__VERSION__-linux-x64.tar.gz" class="dl-row" id="dl-linux">
               <div>
                 <div class="dl-title">Linux x64 (.tar.gz)</div>
                 <div class="dl-sub">Terminal, diff review, Verify, and timeline (Worldlines macOS-only)</div>
               </div>
               <span class="dl-badge" id="dl-linux-badge">Download</span>
             </a>
-
-            <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:auto;padding-top:6px">
-              <a href="https://github.com/Jesusz0r/selt/releases/tag/v__VERSION__" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">All v__VERSION__ assets ↗</a>
-              <a href="guide.html" class="btn btn-ghost btn-sm">User guide →</a>
-            </div>
+            <a href="https://github.com/Jesusz0r/selt/releases" target="_blank" rel="noopener" class="dl-row">
+              <div>
+                <div class="dl-title">Previous releases</div>
+                <div class="dl-sub">Changelogs and every signed build on GitHub</div>
+              </div>
+              <span class="dl-badge">↗</span>
+            </a>
           </div>
 
-          <div class="install-box">
-            <div class="install-tabs" role="tablist" aria-label="Quickstart commands">
-              <button type="button" class="install-tab active" role="tab" aria-selected="true" data-install="cli">CLI commands</button>
-              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="launch">First launch</button>
-              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="source">From source</button>
+          <div class="install-box reveal">
+            <div class="seg install-tabs" role="tablist" aria-label="Quickstart commands">
+              <button type="button" class="seg-btn install-tab active" role="tab" aria-selected="true" data-install="cli">CLI</button>
+              <button type="button" class="seg-btn install-tab" role="tab" aria-selected="false" data-install="launch">First launch</button>
+              <button type="button" class="seg-btn install-tab" role="tab" aria-selected="false" data-install="source">From source</button>
             </div>
 
             <div class="install-pane active" data-install-pane="cli">
@@ -787,13 +813,47 @@ cd selt &amp;&amp; ./scripts/install.sh</pre>
 
   <!-- ============ FOOTER ============ -->
   <footer class="footer">
+    <div class="container">
+      <div class="footer-main">
+        <div class="footer-brand">
+          <a href="index.html" class="brand"><img src="assets/icon.svg?v=__VERSION__" alt="">SELT</a>
+          <p>Desktop workspace for coding agents. Watch the agent work, review before you merge.</p>
+          <p class="footer-os">macOS Apple Silicon · Linux x64</p>
+          <div class="footer-ctas">
+            <a href="#install" class="btn btn-primary btn-sm">Download</a>
+            <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Star on GitHub</a>
+          </div>
+        </div>
+        <div class="footer-divider" aria-hidden="true"></div>
+        <div class="footer-cols">
+          <div>
+            <h4>Product</h4>
+            <a href="#cockpit">Workspace</a>
+            <a href="#worldlines">Worldlines</a>
+            <a href="#capabilities">Features</a>
+            <a href="#safety">Safety</a>
+          </div>
+          <div>
+            <h4>Resources</h4>
+            <a href="guide.html">User guide</a>
+            <a href="https://github.com/Jesusz0r/selt/releases" target="_blank" rel="noopener">Releases ↗</a>
+            <a href="https://github.com/Jesusz0r/selt/issues" target="_blank" rel="noopener">Issues ↗</a>
+          </div>
+          <div>
+            <h4>Project</h4>
+            <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener">GitHub ↗</a>
+            <a href="https://github.com/Jesusz0r/selt/blob/main/LICENSE" target="_blank" rel="noopener">MIT license ↗</a>
+          </div>
+        </div>
+      </div>
+    </div>
     <div class="container footer-inner">
-      <span>SELT v__VERSION__ · © 2026 JESUS MENDOZA · MIT LICENSE</span>
+      <span>Selt v__VERSION__ · © 2026 Jesus Mendoza · MIT license</span>
       <div class="footer-links">
-        <a href="guide.html">USER GUIDE</a>
-        <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener">GITHUB</a>
-        <a href="https://github.com/Jesusz0r/selt/releases" target="_blank" rel="noopener">RELEASES</a>
-        <a href="https://github.com/Jesusz0r/selt/issues" target="_blank" rel="noopener">ISSUES</a>
+        <a href="guide.html">User guide</a>
+        <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Jesusz0r/selt/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/Jesusz0r/selt/issues" target="_blank" rel="noopener">Issues</a>
       </div>
     </div>
   </footer>
@@ -802,9 +862,9 @@ cd selt &amp;&amp; ./scripts/install.sh</pre>
   <div class="cmd-backdrop" id="cmd-palette" role="dialog" aria-modal="true" aria-labelledby="cmd-palette-input" aria-hidden="true">
     <div class="cmd-modal">
       <div class="cmd-input-row">
-        <span style="color:var(--accent);font-family:var(--mono)">&gt;</span>
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" width="14" height="14"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
         <input type="text" id="cmd-palette-input" class="cmd-input" placeholder="Jump to section, switch mode, or copy CLI…" autocomplete="off">
-        <span class="kbd" style="font-family:var(--mono);font-size:10px;color:var(--dim)">ESC</span>
+        <span class="kbd">ESC</span>
       </div>
       <div class="cmd-list" id="cmd-palette-list" role="listbox"></div>
     </div>
