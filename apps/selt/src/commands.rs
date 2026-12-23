@@ -11,6 +11,25 @@ use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::explorer::NewEntryKind;
 use crate::palette::{PaletteItem, PaletteMode};
 
+pub(crate) fn resolve_sessions_root_for_project(
+    data_dir: &std::path::Path,
+    proj_key: &str,
+) -> std::path::PathBuf {
+    let data_sessions = data_dir.join("agent-sessions").join(proj_key);
+    if data_sessions.is_dir() {
+        return data_sessions;
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|home| {
+            std::path::PathBuf::from(home)
+                .join(".selt")
+                .join("agent-sessions")
+                .join(proj_key)
+        })
+        .unwrap_or(data_sessions)
+}
+
 pub(crate) struct TerminalCleanupInfo {
     pub(crate) tid: String,
     pub(crate) project_key: String,
@@ -942,24 +961,7 @@ impl AppState {
     }
 
     pub(crate) fn sessions_root_for_active_project(&self) -> std::path::PathBuf {
-        let proj_key = self.active_project_key();
-        let data_sessions = self
-            .workspace
-            .data_dir()
-            .join("agent-sessions")
-            .join(&proj_key);
-        if data_sessions.is_dir() {
-            return data_sessions;
-        }
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|home| {
-                std::path::PathBuf::from(home)
-                    .join(".selt")
-                    .join("agent-sessions")
-                    .join(&proj_key)
-            })
-            .unwrap_or(data_sessions)
+        resolve_sessions_root_for_project(self.workspace.data_dir(), &self.active_project_key())
     }
 
     pub(crate) fn open_palette(&mut self, mode: PaletteMode, tx: &mut Tx) {

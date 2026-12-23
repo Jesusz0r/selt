@@ -1115,17 +1115,18 @@ impl AppState {
         ));
     }
 
-    pub(crate) fn handle_cli_session_list_live(&mut self, pending: PendingCliCommand) {
-        let cmd = &pending.command;
+    fn resolve_cli_source_project(&self, cmd: &Value) -> (Option<String>, String) {
         let source_tid = non_empty_trimmed(
             cmd.get("terminalId")
                 .or_else(|| cmd.get("sourceTerminalId"))
                 .or_else(|| cmd.get("source_terminal_id")),
-        );
+        )
+        .map(ToString::to_string);
         let explicit_project =
             non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
                 .map(canonicalize_project_key);
         let source_project = source_tid
+            .as_deref()
             .and_then(|tid| {
                 self.terminals
                     .tabs
@@ -1135,6 +1136,11 @@ impl AppState {
             })
             .or(explicit_project)
             .unwrap_or_else(|| self.active_project_key());
+        (source_tid, source_project)
+    }
+
+    pub(crate) fn handle_cli_session_list_live(&mut self, pending: PendingCliCommand) {
+        let (source_tid, source_project) = self.resolve_cli_source_project(&pending.command);
 
         let list: Vec<Value> = self
             .terminals
@@ -1152,7 +1158,7 @@ impl AppState {
                     TerminalTabKind::Shell { .. } => ("shell", None, None),
                 };
                 let messageable = tab_can_receive_inbox(tab);
-                let is_self = source_tid == Some(tab.id.as_str());
+                let is_self = source_tid.as_deref() == Some(tab.id.as_str());
                 let busy = self.is_terminal_busy(&tab.id);
                 let parent_terminal_id = tab.handoff_parent.as_ref().map(|p| p.terminal_id.clone());
                 json!({
@@ -1174,6 +1180,131 @@ impl AppState {
             "Live sessions",
             Some(json!({ "sessions": list })),
         ));
+    }
+
+    pub(crate) fn handle_cli_session_read(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (_, source_project) = self.resolve_cli_source_project(cmd);
+        let target_tid = non_empty_trimmed(
+            cmd.get("targetTerminalId")
+                .or_else(|| cmd.get("target_terminal_id")),
+        );
+        let target_sid = non_empty_trimmed(
+            cmd.get("targetSessionId")
+                .or_else(|| cmd.get("target_session_id"))
+                .or_else(|| cmd.get("sessionId"))
+                .or_else(|| cmd.get("session_id")),
+        );
+        let session_id = match (target_tid, target_sid) {
+            (Some(_), Some(_)) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    2,
+                    "Specify either targetTerminalId or targetSessionId, not both",
+                ));
+                return;
+            }
+            (None, None) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    2,
+                    "session_read requires targetSessionId or targetTerminalId",
+                ));
+                return;
+            }
+            (None, Some(sid)) => sid.to_string(),
+            (Some(tid), None) => {
+                let Some(tab) = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tid && t.project_key == source_project)
+                else {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        1,
+                        format!("No live terminal '{tid}' in this project"),
+                    ));
+                    return;
+                };
+                match &tab.kind {
+                    TerminalTabKind::Agent {
+                        session_id: Some(sid),
+                        ..
+                    } if !sid.trim().is_empty() => sid.clone(),
+                    _ => {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(
+                            1,
+                            format!(
+                                "Terminal '{tid}' has no Selt agent session transcript to read"
+                            ),
+                        ));
+                        return;
+                    }
+                }
+            }
+        };
+        let limit = cmd.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+        let offset = cmd
+            .get("offset")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let include_tool_results = cmd
+            .get("includeToolResults")
+            .or_else(|| cmd.get("include_tool_results"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let data_dir = self.workspace.data_dir().to_path_buf();
+        let reply_tx = pending.reply_tx;
+        std::thread::spawn(move || {
+            let root =
+                crate::commands::resolve_sessions_root_for_project(&data_dir, &source_project);
+            let resp = match selt_agent::tools::sessions::read_project_session(
+                &root,
+                &session_id,
+                offset,
+                limit,
+                include_tool_results,
+            ) {
+                Ok(out) => CliControlResponse::ok_msg(
+                    "Session transcript",
+                    Some(json!({
+                        "sessionId": out.session_id,
+                        "model": out.model,
+                        "effort": out.effort,
+                        "totalMessages": out.total_messages,
+                        "start": out.start,
+                        "end": out.end,
+                        "text": out.text,
+                    })),
+                ),
+                Err(err) => CliControlResponse::err(1, err),
+            };
+            let _ = reply_tx.send(resp);
+        });
+    }
+
+    pub(crate) fn handle_cli_session_search(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (_, source_project) = self.resolve_cli_source_project(cmd);
+        let Some(query) = non_empty_trimmed(cmd.get("query")).map(ToString::to_string) else {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                2,
+                "session_search requires a non-empty query",
+            ));
+            return;
+        };
+        let limit = cmd.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+        let data_dir = self.workspace.data_dir().to_path_buf();
+        let reply_tx = pending.reply_tx;
+        std::thread::spawn(move || {
+            let root =
+                crate::commands::resolve_sessions_root_for_project(&data_dir, &source_project);
+            let resp =
+                match selt_agent::tools::sessions::search_project_sessions(&root, &query, limit) {
+                    Ok(payload) => CliControlResponse::ok_msg("Session search", Some(payload)),
+                    Err(err) => CliControlResponse::err(1, err),
+                };
+            let _ = reply_tx.send(resp);
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

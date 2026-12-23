@@ -38,8 +38,8 @@ fn prepare_cli_command_with_env(
     };
     let mut want_json = false;
     match cmd_type.as_str() {
-        "plan_board_read" | "plan_board_post" | "session_list_live" | "session_send"
-        | "session_close" => {
+        "plan_board_read" | "plan_board_post" | "session_list_live" | "session_read"
+        | "session_search" | "session_send" | "session_close" => {
             let is_mutating = matches!(
                 cmd_type.as_str(),
                 "plan_board_post" | "session_send" | "session_close"
@@ -257,6 +257,33 @@ fn format_session_list_text(data: &Value) -> String {
     lines.join("\n")
 }
 
+fn format_session_search_text(data: &Value) -> String {
+    let query = data.get("query").and_then(Value::as_str).unwrap_or("");
+    let Some(hits) = data.get("hits").and_then(Value::as_array) else {
+        return format!("No session matches for '{query}'.");
+    };
+    if hits.is_empty() {
+        return format!("No session matches for '{query}'.");
+    }
+    let mut lines = Vec::with_capacity(hits.len());
+    for h in hits {
+        let sid = h.get("session_id").and_then(Value::as_str).unwrap_or("?");
+        let role = h.get("role").and_then(Value::as_str).unwrap_or("?");
+        let seq = h.get("storage_seq").and_then(Value::as_u64).unwrap_or(0);
+        let name = h
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let snippet = h.get("snippet").and_then(Value::as_str).unwrap_or("");
+        if let Some(n) = name {
+            lines.push(format!("- {sid} ({n}) [{role}#{seq}]: {snippet}"));
+        } else {
+            lines.push(format!("- {sid} [{role}#{seq}]: {snippet}"));
+        }
+    }
+    lines.join("\n")
+}
+
 fn format_cli_response_output(
     cmd_type: &str,
     want_json: bool,
@@ -271,6 +298,11 @@ fn format_cli_response_output(
     match (cmd_type, resp.data.as_ref()) {
         ("plan_board_read", Some(data)) => Some(format_plan_board_read_text(data)),
         ("session_list_live", Some(data)) => Some(format_session_list_text(data)),
+        ("session_read", Some(data)) => data
+            .get("text")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        ("session_search", Some(data)) => Some(format_session_search_text(data)),
         _ => resp.message.clone().or_else(|| {
             resp.data
                 .as_ref()
@@ -1530,6 +1562,12 @@ impl AppState {
             "session_list_live" => {
                 self.handle_cli_session_list_live(pending);
             }
+            "session_read" => {
+                self.handle_cli_session_read(pending);
+            }
+            "session_search" => {
+                self.handle_cli_session_search(pending);
+            }
             "plan_board_read" => {
                 self.handle_cli_plan_board_read(pending);
             }
@@ -2139,6 +2177,128 @@ mod tests {
             "allowlisted external origin should succeed: {:?}",
             ext_status_allowed.error
         );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cli_session_read_and_search_resolve_live_terminal_and_format_output() {
+        use selt_terminal::state::TerminalTabKind;
+
+        let data_dir = temp_dir("cli-sess-read-search");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        let proj = state.active_project_key();
+
+        // Seed a saved Selt agent session transcript under the isolated data_dir.
+        let sessions_root = data_dir.join("agent-sessions").join(&proj);
+        let bundle_cur = sessions_root.join("sess-parent-1").join("current");
+        fs::create_dir_all(&bundle_cur).unwrap();
+        fs::write(
+            bundle_cur.join("session.jsonl"),
+            concat!(
+                "{\"type\":\"message\",\"storageSeq\":1,\"message\":{\"role\":\"user\",\"content\":\"Audit symlink loop bug\"}}\n",
+                "{\"type\":\"message\",\"storageSeq\":2,\"message\":{\"role\":\"assistant\",\"content\":\"Found circular symlink in cli_install.rs\"}}\n",
+            ),
+        )
+        .unwrap();
+
+        let agent_tid = state.terminals.seed_demo_tab("Selt Agent", b"");
+        let ext_tid = state.terminals.seed_demo_tab("Antigravity", b"");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == agent_tid) {
+            tab.project_key = proj.clone();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some("sess-parent-1".into()),
+                session_file: None,
+            };
+        }
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == ext_tid) {
+            tab.project_key = proj.clone();
+            tab.kind = TerminalTabKind::ExternalCli {
+                id: "gemini".into(),
+                label: "Gemini".into(),
+                program: "agy".into(),
+                session_id: None,
+            };
+        }
+
+        let send = |state: &mut AppState, cmd: Value| {
+            let (tx, rx) = mpsc::channel();
+            state.handle_cli_command(PendingCliCommand {
+                command: cmd,
+                reply_tx: tx,
+            });
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("cli session response")
+        };
+
+        // 1. Read by targetTerminalId resolves live Agent tab -> sess-parent-1.
+        let read_by_tid = send(
+            &mut state,
+            json!({
+                "type": "session_read",
+                "targetTerminalId": agent_tid,
+                "sourceTerminalId": ext_tid,
+            }),
+        );
+        assert!(
+            read_by_tid.ok,
+            "read by tid failed: {:?}",
+            read_by_tid.error
+        );
+        let read_text = format_cli_response_output("session_read", false, &read_by_tid).unwrap();
+        assert!(read_text.contains("Audit symlink loop bug"), "{read_text}");
+        assert!(
+            read_text.contains("Found circular symlink in cli_install.rs"),
+            "{read_text}"
+        );
+
+        // 2. Read by targetSessionId works directly too.
+        let read_by_sid = send(
+            &mut state,
+            json!({
+                "type": "session_read",
+                "targetSessionId": "sess-parent-1",
+                "projectKey": proj,
+            }),
+        );
+        assert!(
+            read_by_sid.ok,
+            "read by sid failed: {:?}",
+            read_by_sid.error
+        );
+
+        // 3. Reading an external CLI tab without a Selt agent transcript fails cleanly.
+        let read_ext = send(
+            &mut state,
+            json!({
+                "type": "session_read",
+                "targetTerminalId": ext_tid,
+                "projectKey": proj,
+            }),
+        );
+        assert!(!read_ext.ok);
+        assert!(
+            read_ext
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no Selt agent session transcript")
+        );
+
+        // 4. Search finds the saved session and formats readable text output.
+        let search_resp = send(
+            &mut state,
+            json!({
+                "type": "session_search",
+                "query": "circular symlink",
+                "sourceTerminalId": ext_tid,
+            }),
+        );
+        assert!(search_resp.ok, "search failed: {:?}", search_resp.error);
+        let search_text =
+            format_cli_response_output("session_search", false, &search_resp).unwrap();
+        assert!(search_text.contains("sess-parent-1"), "{search_text}");
+        assert!(search_text.contains("circular symlink"), "{search_text}");
 
         let _ = fs::remove_dir_all(&data_dir);
     }

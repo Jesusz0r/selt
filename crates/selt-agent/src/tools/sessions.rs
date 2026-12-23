@@ -313,7 +313,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
         name: SESSIONS_TOOL_NAME,
         wire_definition: json!({
             "name": SESSIONS_TOOL_NAME,
-            "description": "Inspect, message, or close existing Selt sessions/tabs, read/post/delete Plan Board notes/contracts (with optional kind and expected_revision CAS; board_post with kind=\"contract\" is the canonical source of truth for cross-session contracts, and plan_claim_next/plan_claim automatically include published contracts), coordinate multi-session Plan Board tasks (plan_add, plan_claim, plan_claim_next, plan_wait, plan_submit_review, plan_complete), or manage project-wide file claims (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). Skip Plan Board orchestration for simple or sequential tasks; use plan_add/plan_claim_next/plan_wait for multi-layer features with parallel branches (parallel_width >= 2) or when requested. list/search/read/board_read/claims_list are /plan-safe; mutating actions coordinate live tabs.",
+            "description": "Inspect, message, or close existing Selt sessions/tabs, read/post/delete Plan Board notes/contracts (with optional kind and expected_revision CAS; board_post with kind=\"contract\" is the canonical source of truth for cross-session contracts, and plan_claim_next/plan_claim automatically include published contracts), coordinate multi-session Plan Board tasks (plan_add, plan_claim, plan_claim_next, plan_wait, plan_submit_review, plan_complete), or manage project-wide file claims (does not spawn tabs: use handoff to open a tab or spawn_subagent for silent background workers). Use plan_add/plan_claim_next/plan_wait to coordinate multi-layer or multi-branch work (2+ independent branches) across worker tabs; keep trivial single-file work direct. list/search/read/board_read/claims_list are /plan-safe; mutating actions coordinate live tabs.",
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -646,7 +646,7 @@ fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
-fn bound_utf8(raw: &str, max_bytes: usize) -> String {
+pub(crate) fn bound_utf8(raw: &str, max_bytes: usize) -> String {
     if raw.len() <= max_bytes {
         return raw.to_string();
     }
@@ -964,6 +964,208 @@ fn fetch_live_sessions(target: &CliDiscoveryTarget) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionReadOutput {
+    pub session_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub total_messages: usize,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// Search saved Selt agent session transcripts under `sessions_root`.
+pub fn search_project_sessions(
+    root: &Path,
+    raw_query: &str,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let raw_query = raw_query.trim();
+    if raw_query.is_empty() {
+        return Err("error: sessions search requires non-empty query".to_string());
+    }
+    let capped_q: String = raw_query.chars().take(MAX_QUERY_CHARS).collect();
+    let terms: Vec<String> = capped_q
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return Err("error: sessions search requires non-empty query".to_string());
+    }
+    let limit = limit
+        .map(|n| n.clamp(1, MAX_SEARCH_HITS))
+        .unwrap_or(DEFAULT_LIST_LIMIT);
+
+    let prefilter_terms: Vec<&str> = terms
+        .iter()
+        .map(String::as_str)
+        .filter(|t| t.is_ascii() && !t.contains(['"', '\\', '[', ']']))
+        .collect();
+    let discovered = discover_project_sessions(root);
+    let mut hits = Vec::new();
+    'outer: for s in &discovered {
+        let mut lines_scanned = 0usize;
+        let mut session_name = s
+            .is_bundle_dir
+            .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
+            .flatten();
+        let mut matched_session = false;
+        for seg in &s.segments {
+            if fs::metadata(seg)
+                .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let Ok(file) = File::open(seg) else {
+                continue;
+            };
+            let mut hit_limit = false;
+            read_jsonl_lines_lossy(
+                file,
+                MAX_SEARCH_LINES.saturating_sub(lines_scanned),
+                |line| {
+                    lines_scanned += 1;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        return true;
+                    }
+                    if !prefilter_terms.is_empty()
+                        && !trimmed.contains("\\u")
+                        && !prefilter_terms
+                            .iter()
+                            .all(|t| contains_ascii_icase(trimmed, t))
+                    {
+                        return true;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                        return true;
+                    };
+                    let Some((role, text, seq)) = extract_record_text(&val) else {
+                        return true;
+                    };
+                    let lower = text.to_lowercase();
+                    if terms.iter().all(|t| lower.contains(t.as_str())) {
+                        if session_name.is_none() {
+                            session_name = read_first_user_prompt_from_bundle(&s.bundle_dir)
+                                .and_then(|p| derive_session_name_from_prompt(&p));
+                        }
+                        matched_session = true;
+                        hits.push(json!({
+                            "session_id": s.session_id,
+                            "name": session_name,
+                            "storage_seq": seq,
+                            "role": role,
+                            "updated_at_ms": s.mtime_ms,
+                            "snippet": centered_snippet(&text, &terms[0]),
+                        }));
+                        if hits.len() >= limit {
+                            hit_limit = true;
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
+            if hit_limit {
+                break 'outer;
+            }
+        }
+        if !matched_session
+            && let Some(ref name) = session_name
+            && {
+                let lower_name = name.to_lowercase();
+                terms.iter().all(|t| lower_name.contains(t.as_str()))
+            }
+        {
+            hits.push(json!({
+                "session_id": s.session_id,
+                "name": name,
+                "storage_seq": 0,
+                "role": "session",
+                "updated_at_ms": s.mtime_ms,
+                "snippet": name,
+            }));
+            if hits.len() >= limit {
+                break 'outer;
+            }
+        }
+    }
+    Ok(json!({
+        "query": capped_q,
+        "hits": hits,
+    }))
+}
+
+/// Read a saved Selt agent session transcript under `sessions_root`.
+pub fn read_project_session(
+    root: &Path,
+    sid: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    include_tool_results: bool,
+) -> Result<SessionReadOutput, String> {
+    let sid = sid.trim();
+    if !is_valid_session_id(sid) {
+        return Err("error: invalid or missing session_id".to_string());
+    }
+    let discovered = discover_project_sessions(root);
+    let Some(target) = discovered.into_iter().find(|s| s.session_id == sid) else {
+        return Err(format!(
+            "error: session '{sid}' not found in current project"
+        ));
+    };
+    let limit = limit
+        .map(|n| n.clamp(1, MAX_READ_MESSAGES))
+        .unwrap_or(DEFAULT_READ_LIMIT);
+
+    let (model, effort, messages) = if target.is_bundle_dir {
+        match SessionBundle::new(&target.bundle_dir).replay(None) {
+            Ok(replayed) => (replayed.model, replayed.effort, replayed.messages),
+            Err(_) => {
+                let (m, e, _, _) = summarize_session_meta(&target);
+                (m, e, load_messages_fallback(&target.segments))
+            }
+        }
+    } else {
+        let (m, e, _, _) = summarize_session_meta(&target);
+        (m, e, load_messages_fallback(&target.segments))
+    };
+
+    let total = messages.len();
+    let start = match offset {
+        Some(off) => off.min(total),
+        None => total.saturating_sub(limit),
+    };
+    let end = (start + limit).min(total);
+    let formatted: Vec<String> = messages[start..end]
+        .iter()
+        .filter_map(|m| format_replay_message(m, include_tool_results))
+        .collect();
+
+    let header = format!(
+        "[Session {sid} — historical transcript | model={} | effort={} | messages {start}..{end} of {total}]",
+        model.as_deref().unwrap_or("unknown"),
+        effort.as_deref().unwrap_or("unknown"),
+    );
+    let body = if formatted.is_empty() {
+        format!("{header}\n(no messages in range)")
+    } else {
+        format!("{header}\n\n{}", formatted.join("\n\n"))
+    };
+    Ok(SessionReadOutput {
+        session_id: sid.to_string(),
+        model,
+        effort,
+        total_messages: total,
+        start,
+        end,
+        text: bound_utf8(&body, MAX_OUTPUT_BYTES),
+    })
+}
+
 pub fn run_sessions(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     run_sessions_with_options(ctx, input, discover_cli_target(), 0)
 }
@@ -1233,125 +1435,17 @@ fn run_sessions_with_options(
             if raw_query.is_empty() {
                 return ToolExecResult::refused("error: sessions search requires non-empty query");
             }
-            let capped_q: String = raw_query.chars().take(MAX_QUERY_CHARS).collect();
-            let terms: Vec<String> = capped_q
-                .split_whitespace()
-                .map(str::to_lowercase)
-                .filter(|t| !t.is_empty())
-                .collect();
-            if terms.is_empty() {
-                return ToolExecResult::refused("error: sessions search requires non-empty query");
-            }
             let limit = input
                 .get("limit")
                 .and_then(Value::as_u64)
-                .map(|n| (n as usize).clamp(1, MAX_SEARCH_HITS))
-                .unwrap_or(DEFAULT_LIST_LIMIT);
-
-            let prefilter_terms: Vec<&str> = terms
-                .iter()
-                .map(String::as_str)
-                .filter(|t| t.is_ascii() && !t.contains(['"', '\\', '[', ']']))
-                .collect();
-            let discovered = discover_project_sessions(root);
-            let mut hits = Vec::new();
-            'outer: for s in &discovered {
-                let mut lines_scanned = 0usize;
-                let mut session_name = s
-                    .is_bundle_dir
-                    .then(|| read_session_meta(&s.bundle_dir).map(|m| m.name))
-                    .flatten();
-                let mut matched_session = false;
-                for seg in &s.segments {
-                    if fs::metadata(seg)
-                        .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
-                        .unwrap_or(true)
-                    {
-                        continue;
-                    }
-                    let Ok(file) = File::open(seg) else {
-                        continue;
-                    };
-                    let mut hit_limit = false;
-                    read_jsonl_lines_lossy(
-                        file,
-                        MAX_SEARCH_LINES.saturating_sub(lines_scanned),
-                        |line| {
-                            lines_scanned += 1;
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                return true;
-                            }
-                            if !prefilter_terms.is_empty()
-                                && !trimmed.contains("\\u")
-                                && !prefilter_terms
-                                    .iter()
-                                    .all(|t| contains_ascii_icase(trimmed, t))
-                            {
-                                return true;
-                            }
-                            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                                return true;
-                            };
-                            let Some((role, text, seq)) = extract_record_text(&val) else {
-                                return true;
-                            };
-                            let lower = text.to_lowercase();
-                            if terms.iter().all(|t| lower.contains(t.as_str())) {
-                                if session_name.is_none() {
-                                    session_name =
-                                        read_first_user_prompt_from_bundle(&s.bundle_dir)
-                                            .and_then(|p| derive_session_name_from_prompt(&p));
-                                }
-                                matched_session = true;
-                                hits.push(json!({
-                                    "session_id": s.session_id,
-                                    "name": session_name,
-                                    "storage_seq": seq,
-                                    "role": role,
-                                    "updated_at_ms": s.mtime_ms,
-                                    "snippet": centered_snippet(&text, &terms[0]),
-                                }));
-                                if hits.len() >= limit {
-                                    hit_limit = true;
-                                    return false;
-                                }
-                            }
-                            true
-                        },
-                    );
-                    if hit_limit {
-                        break 'outer;
-                    }
-                }
-                if !matched_session
-                    && let Some(ref name) = session_name
-                    && {
-                        let lower_name = name.to_lowercase();
-                        terms.iter().all(|t| lower_name.contains(t.as_str()))
-                    }
-                {
-                    hits.push(json!({
-                        "session_id": s.session_id,
-                        "name": name,
-                        "storage_seq": 0,
-                        "role": "session",
-                        "updated_at_ms": s.mtime_ms,
-                        "snippet": name,
-                    }));
-                    if hits.len() >= limit {
-                        break 'outer;
-                    }
-                }
+                .map(|n| n as usize);
+            match search_project_sessions(root, raw_query, limit) {
+                Ok(payload) => ToolExecResult::ok(bound_utf8(
+                    &serde_json::to_string(&payload).unwrap_or_default(),
+                    MAX_OUTPUT_BYTES,
+                )),
+                Err(err) => ToolExecResult::refused(err),
             }
-            let payload = json!({
-                "query": capped_q,
-                "hits": hits,
-            });
-            ToolExecResult::ok(bound_utf8(
-                &serde_json::to_string(&payload).unwrap_or_default(),
-                MAX_OUTPUT_BYTES,
-            ))
         }
         "read" => {
             let sid = input
@@ -1362,12 +1456,6 @@ fn run_sessions_with_options(
             if !is_valid_session_id(sid) {
                 return ToolExecResult::refused("error: invalid or missing session_id");
             }
-            let discovered = discover_project_sessions(root);
-            let Some(target) = discovered.into_iter().find(|s| s.session_id == sid) else {
-                return ToolExecResult::err(format!(
-                    "error: session '{sid}' not found in current project"
-                ));
-            };
             let include_tool_results = input
                 .get("include_tool_results")
                 .and_then(Value::as_bool)
@@ -1375,48 +1463,15 @@ fn run_sessions_with_options(
             let limit = input
                 .get("limit")
                 .and_then(Value::as_u64)
-                .map(|n| (n as usize).clamp(1, MAX_READ_MESSAGES))
-                .unwrap_or(DEFAULT_READ_LIMIT);
+                .map(|n| n as usize);
             let offset = input
                 .get("offset")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-
-            let (model, effort, messages) = if target.is_bundle_dir {
-                match SessionBundle::new(&target.bundle_dir).replay(None) {
-                    Ok(replayed) => (replayed.model, replayed.effort, replayed.messages),
-                    Err(_) => {
-                        let (m, e, _, _) = summarize_session_meta(&target);
-                        (m, e, load_messages_fallback(&target.segments))
-                    }
-                }
-            } else {
-                let (m, e, _, _) = summarize_session_meta(&target);
-                (m, e, load_messages_fallback(&target.segments))
-            };
-
-            let total = messages.len();
-            let start = match offset {
-                Some(off) => off.min(total),
-                None => total.saturating_sub(limit),
-            };
-            let end = (start + limit).min(total);
-            let formatted: Vec<String> = messages[start..end]
-                .iter()
-                .filter_map(|m| format_replay_message(m, include_tool_results))
-                .collect();
-
-            let header = format!(
-                "[Session {sid} — historical transcript | model={} | effort={} | messages {start}..{end} of {total}]",
-                model.as_deref().unwrap_or("unknown"),
-                effort.as_deref().unwrap_or("unknown"),
-            );
-            let body = if formatted.is_empty() {
-                format!("{header}\n(no messages in range)")
-            } else {
-                format!("{header}\n\n{}", formatted.join("\n\n"))
-            };
-            ToolExecResult::ok(bound_utf8(&body, MAX_OUTPUT_BYTES))
+            match read_project_session(root, sid, offset, limit, include_tool_results) {
+                Ok(out) => ToolExecResult::ok(out.text),
+                Err(err) => ToolExecResult::err(err),
+            }
         }
         other => ToolExecResult::refused(format!(
             "error: unsupported sessions action '{other}' (expected list, search, read, send, close, board_read, board_post, board_delete, claims_list, claims_acquire, claims_release, plan_add, plan_claim, plan_claim_next, plan_wait, plan_submit_review, or plan_complete)"

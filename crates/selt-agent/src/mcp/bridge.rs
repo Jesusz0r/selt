@@ -16,7 +16,7 @@ use crate::tools::preview::{
     preview_cmd_uses_secret_handle, preview_input_schema, preview_request_timeout,
     read_and_unlink_screenshot, send_cli_request,
 };
-use crate::tools::sessions::{MAX_OUTPUT_BYTES, bound_board_read_json};
+use crate::tools::sessions::{MAX_OUTPUT_BYTES, bound_board_read_json, bound_utf8};
 
 const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
 const BRIDGE_CLIENT_TIMEOUT: Duration = Duration::from_secs(28);
@@ -164,6 +164,42 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "sessions_read",
+                "description": "Read a saved Selt agent session transcript in the current project by session_id or live terminal_id (defaults to the most recent messages; pass offset to paginate and include_tool_results=true to inspect tool outputs).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": { "type": "string", "description": "Target session ID (mutually exclusive with terminal_id)." },
+                        "terminal_id": { "type": "string", "description": "Target live Selt agent terminal ID (mutually exclusive with session_id)." },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max messages to return (default 20)." },
+                        "offset": { "type": "integer", "minimum": 0, "description": "0-based message index (omit for latest messages)." },
+                        "include_tool_results": { "type": "boolean", "description": "Include truncated tool outputs (default false)." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "sessions_search",
+                "description": "Search saved Selt agent session transcripts in the current project for space-separated terms.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Space-separated search terms." },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max hits to return (default 20)." }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
                 "name": "sessions_send",
                 "description": "Send a message to a live Selt agent or hook-backed external CLI session (e.g. Claude) in the current project.",
                 "inputSchema": {
@@ -278,6 +314,46 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
         }
         "sessions_list" => {
             cmd.insert("type".into(), json!("session_list_live"));
+        }
+        "sessions_read" => {
+            let target_tid = non_empty_trimmed(args.get("terminal_id"));
+            let target_sid = non_empty_trimmed(args.get("session_id"));
+            match (target_tid, target_sid) {
+                (Some(_), Some(_)) => {
+                    return Err("Specify either terminal_id or session_id, not both".to_string());
+                }
+                (None, None) => {
+                    return Err(
+                        "sessions_read requires either terminal_id or session_id".to_string()
+                    );
+                }
+                (Some(tid), None) => {
+                    cmd.insert("targetTerminalId".into(), json!(tid));
+                }
+                (None, Some(sid)) => {
+                    cmd.insert("targetSessionId".into(), json!(sid));
+                }
+            }
+            cmd.insert("type".into(), json!("session_read"));
+            if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+                cmd.insert("limit".into(), json!(limit));
+            }
+            if let Some(offset) = args.get("offset").and_then(Value::as_u64) {
+                cmd.insert("offset".into(), json!(offset));
+            }
+            if let Some(inc) = args.get("include_tool_results").and_then(Value::as_bool) {
+                cmd.insert("includeToolResults".into(), json!(inc));
+            }
+        }
+        "sessions_search" => {
+            let Some(query) = non_empty_trimmed(args.get("query")) else {
+                return Err("sessions_search requires non-empty 'query'".to_string());
+            };
+            cmd.insert("type".into(), json!("session_search"));
+            cmd.insert("query".into(), json!(query));
+            if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+                cmd.insert("limit".into(), json!(limit));
+            }
         }
         "sessions_send" => {
             let Some(message) = non_empty_trimmed(args.get("message")) else {
@@ -467,8 +543,21 @@ where
                     .map(|d| serde_json::to_string(d).unwrap_or_default())
                     .unwrap_or_else(|| "{}".to_string());
                 bound_board_read_json(&raw, MAX_OUTPUT_BYTES)
+            } else if name == "sessions_read"
+                && let Some(transcript) = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("text"))
+                    .and_then(Value::as_str)
+            {
+                bound_utf8(transcript, MAX_OUTPUT_BYTES)
             } else if let Some(data) = resp.data {
-                serde_json::to_string(&data).unwrap_or_else(|_| data.to_string())
+                let raw = serde_json::to_string(&data).unwrap_or_else(|_| data.to_string());
+                if name == "sessions_search" {
+                    bound_utf8(&raw, MAX_OUTPUT_BYTES)
+                } else {
+                    raw
+                }
             } else {
                 resp.message.unwrap_or_else(|| "ok".to_string())
             };
@@ -684,7 +773,7 @@ mod tests {
         assert_eq!(resps[2]["result"], json!({}));
 
         let tools = resps[3]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 8);
         for t in tools {
             assert!(t.get("inputSchema").is_some());
             assert!(t.get("input_schema").is_none());
@@ -693,9 +782,13 @@ mod tests {
         assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools[2]["name"], "sessions_list");
         assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
-        assert_eq!(tools[5]["name"], "preview");
-        assert_eq!(tools[5]["annotations"]["readOnlyHint"], false);
-        assert_eq!(tools[5]["annotations"]["openWorldHint"], true);
+        assert_eq!(tools[3]["name"], "sessions_read");
+        assert_eq!(tools[3]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[4]["name"], "sessions_search");
+        assert_eq!(tools[4]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[7]["name"], "preview");
+        assert_eq!(tools[7]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools[7]["annotations"]["openWorldHint"], true);
         assert_eq!(resps[4]["error"]["code"], -32601);
     }
 
@@ -779,6 +872,53 @@ mod tests {
         );
         assert_eq!(code_wl, 0);
         assert_eq!(resps_wl[0]["result"]["isError"], true);
+
+        // sessions_read & sessions_search are read-only, validate args, and return transcript/hits.
+        let seen_ro = RefCell::new(Vec::<Value>::new());
+        let (code_ro, resps_ro) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "sessions_read", "arguments": {"terminal_id": "term-1", "limit": 10, "include_tool_results": true}}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "sessions_read", "arguments": {"terminal_id": "term-1", "session_id": "s1"}}}),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "sessions_search", "arguments": {"query": "oauth pkce", "limit": 5}}}),
+            ],
+            env,
+            |cmd, _timeout| {
+                seen_ro.borrow_mut().push(cmd.clone());
+                if cmd["type"] == "session_read" {
+                    return Ok(CliResponseEnvelope {
+                        ok: true,
+                        exit_code: 0,
+                        message: None,
+                        error: None,
+                        data: Some(json!({ "text": "[Session s1]\nUSER: hi\nASSISTANT: hello" })),
+                    });
+                }
+                Ok(CliResponseEnvelope {
+                    ok: true,
+                    exit_code: 0,
+                    message: None,
+                    error: None,
+                    data: Some(json!({ "query": "oauth pkce", "hits": [{ "session_id": "s1" }] })),
+                })
+            },
+        );
+        assert_eq!(code_ro, 0);
+        assert_eq!(resps_ro[0]["result"]["isError"], false);
+        assert_eq!(
+            resps_ro[0]["result"]["content"][0]["text"],
+            "[Session s1]\nUSER: hi\nASSISTANT: hello"
+        );
+        assert_eq!(resps_ro[1]["result"]["isError"], true);
+        assert_eq!(resps_ro[2]["result"]["isError"], false);
+        let sent_ro = seen_ro.into_inner();
+        assert_eq!(sent_ro.len(), 2);
+        assert_eq!(sent_ro[0]["type"], "session_read");
+        assert_eq!(sent_ro[0]["targetTerminalId"], "term-1");
+        assert_eq!(sent_ro[0]["limit"], 10);
+        assert_eq!(sent_ro[0]["includeToolResults"], true);
+        assert_eq!(sent_ro[1]["type"], "session_search");
+        assert_eq!(sent_ro[1]["query"], "oauth pkce");
+        assert_eq!(sent_ro[1]["limit"], 5);
     }
 
     #[test]

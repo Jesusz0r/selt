@@ -726,7 +726,7 @@ fn handle_cli_client(
 /// a canonical JSON command for `CliControlServer`. Returns `None` when the
 /// arguments represent normal GUI launch (including `--snap`/`--tree` or a folder path).
 const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--no-broadcast] (--stdin | <message...>)";
-const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
+const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions read (<session-id> | --session <id> | --terminal <id>) [--limit <n>] [--offset <n>] [--include-tool-results] [--json]\n  selt sessions search <query...> [--limit <n>] [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
 const PREVIEW_USAGE: &str = "Usage:\n  selt preview [open] <url> [--new-tab] [--clear-errors] [--preview-id <id>]\n  selt preview [status|reload|back|forward|close] [--preview-id <id>] [--all] [--clear-errors] [--expected-origin <origin>]\n  selt preview screenshot [--format png|jpeg] [--full-scale] [--selector <sel>] [--preview-id <id>]\n  selt preview snapshot [--interactive] [--compact] [--urls] [--selector <sel>] [--preview-id <id>]\n  selt preview (click|hover) <selector> [--preview-id <id>]\n  selt preview (fill|type) <selector> <text> [--preview-id <id>]\n  selt preview press <key> [selector] [--preview-id <id>]\n  selt preview select_option <selector> (--value <v> | --label <l>) [--preview-id <id>]\n  selt preview get <text|html|value|title|url> [selector] [--preview-id <id>]\n  selt preview wait (<ms>|<selector>|--text <t>|--url-contains <u>) [--state visible|hidden|detached] [--timeout-ms <ms>]\n  selt preview scroll <up|down|left|right|top|bottom> [px] [--selector <sel>]\n  selt preview viewport <desktop|tablet|mobile> [--preview-id <id>]\n  selt preview logs [all|console|network|errors] [--clear] [--preview-id <id>]\n  selt preview handoff <reason> [--preview-id <id>]";
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
@@ -912,6 +912,163 @@ fn parse_sessions_subcommand<F: FnOnce() -> Result<String, String>>(
                 }
             }
             Ok(json!({ "type": "session_list_live", "json": want_json }))
+        }
+        "read" => {
+            let mut terminal: Option<&str> = None;
+            let mut session: Option<&str> = None;
+            let mut limit: Option<usize> = None;
+            let mut offset: Option<usize> = None;
+            let mut include_tool_results = false;
+            let mut want_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                let raw = args[i].as_str();
+                let (flag, inline) = split_flag(raw);
+                match flag {
+                    "-h" | "--help" => return Err(SESSIONS_USAGE.to_string()),
+                    "--terminal" => {
+                        terminal = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--session" => {
+                        session = Some(take_flag_value(args, &mut i, flag, inline)?);
+                    }
+                    "--limit" => {
+                        let val = take_flag_value(args, &mut i, flag, inline)?;
+                        let parsed = val.parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(
+                            || {
+                                format!(
+                                    "Invalid positive integer for --limit: {val}\n{SESSIONS_USAGE}"
+                                )
+                            },
+                        )?;
+                        limit = Some(parsed);
+                    }
+                    "--offset" => {
+                        let val = take_flag_value(args, &mut i, flag, inline)?;
+                        let parsed = val.parse::<usize>().map_err(|_| {
+                            format!("Invalid integer for --offset: {val}\n{SESSIONS_USAGE}")
+                        })?;
+                        offset = Some(parsed);
+                    }
+                    "--include-tool-results" if inline.is_none() => {
+                        include_tool_results = true;
+                        i += 1;
+                    }
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag for 'selt sessions read': {other}\n{SESSIONS_USAGE}"
+                        ));
+                    }
+                    _ => {
+                        if session.is_some() || terminal.is_some() {
+                            return Err(format!(
+                                "Unexpected positional argument for 'selt sessions read': {raw}\n{SESSIONS_USAGE}"
+                            ));
+                        }
+                        session = Some(raw);
+                        i += 1;
+                    }
+                }
+            }
+            match (
+                terminal.map(str::trim).filter(|s| !s.is_empty()),
+                session.map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(_), Some(_)) => Err(format!(
+                    "Specify either --terminal or --session, not both\n{SESSIONS_USAGE}"
+                )),
+                (None, None) => Err(format!(
+                    "Missing target (<session-id>, --session <id>, or --terminal <id>)\n{SESSIONS_USAGE}"
+                )),
+                (tid, sid) => {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".into(), json!("session_read"));
+                    if let Some(t) = tid {
+                        obj.insert("targetTerminalId".into(), json!(t));
+                    }
+                    if let Some(s) = sid {
+                        obj.insert("targetSessionId".into(), json!(s));
+                    }
+                    if let Some(l) = limit {
+                        obj.insert("limit".into(), json!(l));
+                    }
+                    if let Some(o) = offset {
+                        obj.insert("offset".into(), json!(o));
+                    }
+                    if include_tool_results {
+                        obj.insert("includeToolResults".into(), json!(true));
+                    }
+                    if want_json {
+                        obj.insert("json".into(), json!(true));
+                    }
+                    Ok(Value::Object(obj))
+                }
+            }
+        }
+        "search" => {
+            let mut limit: Option<usize> = None;
+            let mut want_json = false;
+            let mut after_double_dash = false;
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                let raw = args[i].as_str();
+                if after_double_dash {
+                    pos.push(raw);
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag(raw);
+                match flag {
+                    "--" if inline.is_none() => {
+                        after_double_dash = true;
+                        i += 1;
+                    }
+                    "-h" | "--help" => return Err(SESSIONS_USAGE.to_string()),
+                    "--limit" => {
+                        let val = take_flag_value(args, &mut i, flag, inline)?;
+                        let parsed = val.parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(
+                            || {
+                                format!(
+                                    "Invalid positive integer for --limit: {val}\n{SESSIONS_USAGE}"
+                                )
+                            },
+                        )?;
+                        limit = Some(parsed);
+                    }
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag for 'selt sessions search': {other}\n{SESSIONS_USAGE}"
+                        ));
+                    }
+                    _ => {
+                        pos.push(raw);
+                        i += 1;
+                    }
+                }
+            }
+            let query = pos.join(" ").trim().to_string();
+            if query.is_empty() {
+                return Err(format!("Missing search query\n{SESSIONS_USAGE}"));
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("session_search"));
+            obj.insert("query".into(), json!(query));
+            if let Some(l) = limit {
+                obj.insert("limit".into(), json!(l));
+            }
+            if want_json {
+                obj.insert("json".into(), json!(true));
+            }
+            Ok(Value::Object(obj))
         }
         "send" => {
             let mut terminal: Option<&str> = None;
@@ -1768,6 +1925,63 @@ mod tests {
             .unwrap();
         assert_eq!(sl["type"], "session_list_live");
         assert_eq!(sl["json"], true);
+
+        // sessions read (positional, --terminal, flags, validation)
+        let sr_pos = parse_cli_subcommand(&s(&[
+            "sessions",
+            "read",
+            "sess-abc",
+            "--limit=10",
+            "--offset",
+            "5",
+            "--include-tool-results",
+            "--json",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(sr_pos["type"], "session_read");
+        assert_eq!(sr_pos["targetSessionId"], "sess-abc");
+        assert_eq!(sr_pos["limit"], 10);
+        assert_eq!(sr_pos["offset"], 5);
+        assert_eq!(sr_pos["includeToolResults"], true);
+        assert_eq!(sr_pos["json"], true);
+
+        let sr_term = parse_cli_subcommand(&s(&["sessions", "read", "--terminal", "term-1"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sr_term["type"], "session_read");
+        assert_eq!(sr_term["targetTerminalId"], "term-1");
+        assert!(
+            parse_cli_subcommand(&s(&[
+                "sessions",
+                "read",
+                "--terminal=term-1",
+                "--session=sess-1",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            parse_cli_subcommand(&s(&["sessions", "read"]))
+                .unwrap()
+                .is_err()
+        );
+
+        // sessions search
+        let sq = parse_cli_subcommand(&s(&[
+            "sessions", "search", "--limit", "5", "oauth", "pkce", "--json",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(sq["type"], "session_search");
+        assert_eq!(sq["query"], "oauth pkce");
+        assert_eq!(sq["limit"], 5);
+        assert_eq!(sq["json"], true);
+        assert!(
+            parse_cli_subcommand(&s(&["sessions", "search"]))
+                .unwrap()
+                .is_err()
+        );
 
         // sessions send: --terminal and --session mutually exclusive
         assert!(
