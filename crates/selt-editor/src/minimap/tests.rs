@@ -135,10 +135,14 @@ fn geometry_handles_empty_short_medium_huge_and_non_finite_inputs() {
         assert!((scroll_y_for_slider_top(g, g.slider_top) - scroll_y).abs() < 0.5);
     }
 
-    // Ultra-tall file clamps slider height to MIN_SLIDER_H.
-    let giant = compute_geometry(15_000, make_scroll_pos(50_000.0, 200_000.0, 500.0), 500.0);
+    // Ultra-tall strided file (250k lines -> 25k stored rows, raw_slider_h = 7.5 pt) clamps to MIN_SLIDER_H.
+    let giant = compute_geometry(
+        MAX_STORED_LINES,
+        make_scroll_pos(1_000_000.0, 4_999_500.0, 500.0),
+        500.0,
+    );
     assert!((giant.slider_h - MIN_SLIDER_H).abs() < 0.01);
-    assert!((scroll_y_for_slider_top(giant, giant.slider_top) - 50_000.0).abs() < 1.0);
+    assert!((scroll_y_for_slider_top(giant, giant.slider_top) - 1_000_000.0).abs() < 10.0);
 
     // Non-finite inputs never produce NaN.
     let mut bad_pos = ScrollPos::default();
