@@ -281,9 +281,7 @@ impl UreqProviderClient {
             } else if creds.env_name.is_none() {
                 creds.env_name = state.env_name.clone();
             }
-            if resolved.source != CredentialSource::Oauth {
-                creds.account_id = resolved.account_id;
-            } else if resolved.account_id.is_some() {
+            if resolved.source != CredentialSource::Oauth || resolved.account_id.is_some() {
                 creds.account_id = resolved.account_id;
             } else if creds.account_id.is_none() {
                 creds.account_id = state.account_id.clone();
