@@ -484,6 +484,7 @@ fn code_body<S: 'static>(
     s: &S,
     state: &EditorState,
     tab: &EditorTab,
+    theme: ThemeId,
     p: SeltPalette,
     kit: &Kit,
     hooks: &EditorHooks<S>,
@@ -570,30 +571,31 @@ fn code_body<S: 'static>(
         .fill(p.bg)
         .on_secondary_press(move |s: &mut S, press, tx| on_code_menu(s, press.x, press.y, tx))
         .child(editor);
-    let get_mut_jump = hooks.get_mut.clone();
-    let get_mut_height = hooks.get_mut.clone();
     crate::minimap::with_optional_minimap(
         code_area,
         state.show_minimap,
-        &edit.text,
-        doc_version,
-        state.minimap_height,
-        &tab.diagnostics,
-        minimap_cache,
-        p,
-        move |s: &mut S, line, tx: &mut Tx| {
-            let st = get_mut_jump(s);
-            st.goto_line_col(line + 1, 1);
-            st.scroll_active_caret_into_view(tx);
-        },
-        move |s: &mut S, h, tx: &mut Tx| {
-            let st = get_mut_height(s);
-            if (st.minimap_height - h).abs() >= 10.0 {
-                st.minimap_height = h;
+        crate::minimap::MinimapInput {
+            text: &edit.text,
+            doc_version,
+            language,
+            caret_anchor: edit.anchor,
+            caret_focus: edit.focus,
+            diagnostics: &tab.diagnostics,
+            find_matches: if state.find_open {
+                &state.find_matches
             } else {
-                tx.live_only();
-            }
+                &[]
+            },
+            find_index: if state.find_open {
+                state.find_index
+            } else {
+                None
+            },
+            theme,
+            palette: p,
+            kit,
         },
+        minimap_cache,
     )
 }
 
@@ -1072,7 +1074,7 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
     if let Some(tab) = state.active_tab() {
         let body = match &tab.content {
             EditorContent::Code { .. } => {
-                with_selt_kit(theme, |kit| code_body(s, state, tab, p, kit, hooks))
+                with_selt_kit(theme, |kit| code_body(s, state, tab, theme, p, kit, hooks))
             }
             EditorContent::Image { image, zoom } => image_body(tab, image, *zoom, p, hooks),
             EditorContent::Pdf {
