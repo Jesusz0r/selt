@@ -339,7 +339,7 @@ pub fn parse_handoff_request(
     })
 }
 
-fn verify_provider_credentials(
+pub(crate) fn verify_provider_credentials(
     target_provider: Option<&str>,
     current_provider: Option<ProviderId>,
 ) -> Result<(), String> {

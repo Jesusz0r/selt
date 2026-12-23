@@ -10,6 +10,9 @@ use std::time::Duration;
 use selt_shared::project_keys::canonicalize_project_key;
 use serde_json::{Value, json};
 
+use crate::tools::handoff::{
+    HANDOFF_TOOL_NAME, handoff_tool_definition, parse_handoff_request, verify_provider_credentials,
+};
 use crate::tools::preview::{
     CliResponseEnvelope, PREVIEW_TOOL_NAME, bound_preview_output, discover_cli_target,
     extract_sidecar_crash_error, frame_preview_output, parse_preview_request_with_env,
@@ -113,6 +116,15 @@ fn mcp_tool_err(text: impl Into<String>) -> Value {
 }
 
 fn tool_definitions() -> Value {
+    let handoff_wire = handoff_tool_definition().wire_definition;
+    let handoff_desc = handoff_wire
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("Open a new visible interactive Selt terminal tab in the running Selt desktop instance.");
+    let handoff_schema = handoff_wire
+        .get("input_schema")
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "object" }));
     json!({
         "tools": [
             {
@@ -236,6 +248,15 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": HANDOFF_TOOL_NAME,
+                "description": handoff_desc,
+                "inputSchema": handoff_schema,
+                "annotations": {
+                    "readOnlyHint": false,
+                    "openWorldHint": false
+                }
+            },
+            {
                 "name": PREVIEW_TOOL_NAME,
                 "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Localhost URLs are allowed automatically; external origins require being allowlisted in Selt Settings -> Permissions -> Preview Origins. Close unneeded tabs when done.",
                 "inputSchema": preview_input_schema(),
@@ -264,7 +285,10 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    let is_mutating = matches!(tool_name, "board_post" | "sessions_send" | "sessions_close");
+    let is_mutating = matches!(
+        tool_name,
+        "board_post" | "sessions_send" | "sessions_close" | HANDOFF_TOOL_NAME
+    );
     let project_key = get_env("SELT_PROJECT_KEY");
     let terminal_id = get_env("SELT_TERMINAL_ID");
     if is_mutating {
@@ -403,6 +427,35 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
                 cmd.insert("targetSessionId".into(), json!(sid));
             }
         }
+        HANDOFF_TOOL_NAME => {
+            let req = parse_handoff_request(args, None)?;
+            if req.target == "agent" {
+                verify_provider_credentials(req.provider.as_deref(), None)?;
+            }
+            cmd.insert("type".into(), json!("handoff"));
+            cmd.insert("target".into(), json!(req.target));
+            cmd.insert("prompt".into(), json!(req.prompt));
+            cmd.insert("focus".into(), json!(req.focus));
+            cmd.insert("notifyParent".into(), json!(req.notify_parent));
+            if let Ok(cwd) = std::env::current_dir() {
+                cmd.insert("cwd".into(), json!(cwd.to_string_lossy().to_string()));
+            }
+            if let Some(p) = req.provider {
+                cmd.insert("provider".into(), json!(p));
+            }
+            if let Some(m) = req.model {
+                cmd.insert("model".into(), json!(m));
+            }
+            if let Some(e) = req.effort {
+                cmd.insert("effort".into(), json!(e));
+            }
+            if let Some(t) = req.title {
+                cmd.insert("title".into(), json!(t));
+            }
+            if !req.paths.is_empty() {
+                cmd.insert("paths".into(), json!(req.paths));
+            }
+        }
         other => return Err(format!("Unknown tool: {other}")),
     }
 
@@ -536,7 +589,18 @@ where
     };
     match dispatch(&cmd, BRIDGE_CLIENT_TIMEOUT) {
         Ok(resp) if resp.ok => {
-            let text = if name == "board_read" {
+            let text = if name == HANDOFF_TOOL_NAME {
+                let msg = resp
+                    .message
+                    .unwrap_or_else(|| "Opened new Selt session tab".to_string());
+                match resp.data {
+                    Some(data) => format!(
+                        "{msg}\n{}",
+                        serde_json::to_string(&data).unwrap_or_else(|_| data.to_string())
+                    ),
+                    None => msg,
+                }
+            } else if name == "board_read" {
                 let raw = resp
                     .data
                     .as_ref()
@@ -773,7 +837,7 @@ mod tests {
         assert_eq!(resps[2]["result"], json!({}));
 
         let tools = resps[3]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         for t in tools {
             assert!(t.get("inputSchema").is_some());
             assert!(t.get("input_schema").is_none());
@@ -786,9 +850,11 @@ mod tests {
         assert_eq!(tools[3]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools[4]["name"], "sessions_search");
         assert_eq!(tools[4]["annotations"]["readOnlyHint"], true);
-        assert_eq!(tools[7]["name"], "preview");
+        assert_eq!(tools[7]["name"], "handoff");
         assert_eq!(tools[7]["annotations"]["readOnlyHint"], false);
-        assert_eq!(tools[7]["annotations"]["openWorldHint"], true);
+        assert_eq!(tools[8]["name"], "preview");
+        assert_eq!(tools[8]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools[8]["annotations"]["openWorldHint"], true);
         assert_eq!(resps[4]["error"]["code"], -32601);
     }
 
@@ -919,6 +985,58 @@ mod tests {
         assert_eq!(sent_ro[1]["type"], "session_search");
         assert_eq!(sent_ro[1]["query"], "oauth pkce");
         assert_eq!(sent_ro[1]["limit"], 5);
+
+        // handoff tool opens parallel tabs via IPC and enforces Worldline/validation guards.
+        let seen_ho = RefCell::new(Vec::<Value>::new());
+        let (code_ho, resps_ho) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "handoff", "arguments": {"target": "claude", "prompt": "Implement API", "title": "API", "focus": false, "paths": ["src/api"]}}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "handoff", "arguments": {"target": "invalid", "prompt": "nope"}}}),
+            ],
+            env,
+            |cmd, _timeout| {
+                seen_ho.borrow_mut().push(cmd.clone());
+                Ok(CliResponseEnvelope {
+                    ok: true,
+                    exit_code: 0,
+                    message: Some("Handed off to Claude (term-12)".into()),
+                    error: None,
+                    data: Some(
+                        json!({"target": "claude", "terminalId": "term-12", "focused": false}),
+                    ),
+                })
+            },
+        );
+        assert_eq!(code_ho, 0);
+        assert_eq!(resps_ho[0]["result"]["isError"], false);
+        let ho_text = resps_ho[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(ho_text.contains("term-12"));
+        assert_eq!(resps_ho[1]["result"]["isError"], true);
+        let sent_ho = seen_ho.into_inner();
+        assert_eq!(sent_ho.len(), 1);
+        assert_eq!(sent_ho[0]["type"], "handoff");
+        assert_eq!(sent_ho[0]["target"], "claude");
+        assert_eq!(sent_ho[0]["focus"], false);
+        assert_eq!(sent_ho[0]["notifyParent"], true);
+        assert_eq!(sent_ho[0]["paths"], json!(["src/api"]));
+        assert_eq!(sent_ho[0]["projectKey"], "proj-x");
+        assert_eq!(sent_ho[0]["terminalId"], "term-5");
+
+        let (code_ho_wl, resps_ho_wl) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "handoff", "arguments": {"prompt": "nope"}}}),
+            ],
+            |k| match k {
+                "SELT_PROJECT_KEY" => Some("proj-x".into()),
+                "SELT_WORLDLINE_CANDIDATE" => Some("1".into()),
+                _ => None,
+            },
+            |_, _| unreachable!("worldline guard must reject handoff before dispatch"),
+        );
+        assert_eq!(code_ho_wl, 0);
+        assert_eq!(resps_ho_wl[0]["result"]["isError"], true);
     }
 
     #[test]

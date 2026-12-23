@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use selt_runtime::cli_server::{
-    CliControlResponse, CliControlServer, PendingCliCommand, discover_cli_control,
+    CLI_USAGE, CliControlResponse, CliControlServer, PendingCliCommand, discover_cli_control,
     parse_cli_subcommand, send_cli_command,
 };
 use selt_shared::project_keys::canonicalize_project_key;
@@ -74,6 +74,31 @@ fn prepare_cli_command_with_env(
                     map.entry("terminalId".to_string())
                         .or_insert_with(|| Value::String(tid.clone()));
                     map.entry("sourceTerminalId".to_string())
+                        .or_insert_with(|| Value::String(tid));
+                }
+            }
+        }
+        "handoff" => {
+            let worldline_candidate = get_non_empty("SELT_WORLDLINE_CANDIDATE");
+            if worldline_candidate.as_deref() == Some("1") {
+                return Err(
+                    "Cannot dispatch handoff sessions from an isolated Worldline candidate terminal."
+                        .to_string(),
+                );
+            }
+            let project_key = get_non_empty("SELT_PROJECT_KEY");
+            let terminal_id = get_non_empty("SELT_TERMINAL_ID");
+            if let Some(map) = command.as_object_mut() {
+                want_json = map
+                    .remove("json")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(pk) = project_key {
+                    map.entry("projectKey".to_string())
+                        .or_insert_with(|| Value::String(canonicalize_project_key(&pk)));
+                }
+                if let Some(tid) = terminal_id {
+                    map.entry("terminalId".to_string())
                         .or_insert_with(|| Value::String(tid));
                 }
             }
@@ -316,8 +341,17 @@ fn format_cli_response_output(
 /// Returns `None` when the process should launch the Rune desktop GUI normally.
 pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("mcp-bridge") {
-        return Some(selt_agent::mcp::bridge::run_mcp_bridge());
+    match args.first().map(String::as_str) {
+        Some("mcp-bridge") => return Some(selt_agent::mcp::bridge::run_mcp_bridge()),
+        Some("-h" | "--help" | "help") => {
+            println!("{CLI_USAGE}");
+            return Some(0);
+        }
+        Some("-V" | "--version") => {
+            println!("selt {}", env!("CARGO_PKG_VERSION"));
+            return Some(0);
+        }
+        _ => {}
     }
     let parsed = parse_cli_subcommand(&args)?;
     let command = match parsed {
@@ -1401,10 +1435,26 @@ impl AppState {
                 let source_tid_for_notify = source_tid.clone();
 
                 if matches!(target.as_str(), "agent" | "selt" | "core") {
+                    let (norm_provider, norm_model) = match (provider.clone(), model.clone()) {
+                        (None, Some(raw_model)) => {
+                            if let Some((head, tail)) = raw_model.split_once('/')
+                                && let Some(pid) = selt_agent::providers::ProviderId::from_id(head)
+                                && !tail.trim().is_empty()
+                            {
+                                (
+                                    Some(pid.as_str().to_string()),
+                                    Some(tail.trim().to_string()),
+                                )
+                            } else {
+                                (None, Some(raw_model))
+                            }
+                        }
+                        other => other,
+                    };
                     let (eff_provider, eff_model, eff_effort) = self
                         .resolve_delegated_handoff_overrides(
-                            provider.clone(),
-                            model.clone(),
+                            norm_provider,
+                            norm_model,
                             effort.clone(),
                             true,
                         );
@@ -1995,6 +2045,37 @@ mod tests {
         use selt_runtime::permissions_store::add_project_permission_rule;
         use selt_shared::permissions::PermissionRuleKind;
         use selt_terminal::state::TerminalTabKind;
+
+        // `prepare_cli_command_with_env` scopes `handoff` from env, rejects worldline candidates,
+        // and still allows external OS terminals without SELT_TERMINAL_ID.
+        let (ho_env, ho_json) = prepare_cli_command_with_env(
+            json!({ "type": "handoff", "target": "agent", "prompt": "work", "focus": false, "json": true }),
+            |k| match k {
+                "SELT_PROJECT_KEY" => Some("proj-ext".into()),
+                "SELT_TERMINAL_ID" => Some("term-4".into()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert!(ho_json);
+        assert_eq!(ho_env["projectKey"], "proj-ext");
+        assert_eq!(ho_env["terminalId"], "term-4");
+        assert!(ho_env.get("json").is_none());
+
+        let (ho_ext, _) = prepare_cli_command_with_env(
+            json!({ "type": "handoff", "target": "agent", "prompt": "work", "focus": false }),
+            |_| None,
+        )
+        .unwrap();
+        assert!(ho_ext.get("terminalId").is_none());
+
+        assert!(
+            prepare_cli_command_with_env(
+                json!({ "type": "handoff", "target": "agent", "prompt": "work" }),
+                |k| (k == "SELT_WORLDLINE_CANDIDATE").then(|| "1".into()),
+            )
+            .is_err()
+        );
 
         // `prepare_cli_command_with_env` marks `externalCli: true` when `SELT_EXTERNAL_CLI` is set.
         let (prepared, _) =

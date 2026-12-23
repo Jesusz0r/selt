@@ -722,11 +722,14 @@ fn handle_cli_client(
     write_response(&mut stream, &resp);
 }
 
-/// Parse `selt open|verify|preview|attention ...` CLI subcommand arguments into
-/// a canonical JSON command for `CliControlServer`. Returns `None` when the
-/// arguments represent normal GUI launch (including `--snap`/`--tree` or a folder path).
+/// Parse `selt open|verify|preview|attention|board|sessions|handoff ...` CLI subcommand
+/// arguments into a canonical JSON command for `CliControlServer`. Returns `None` ONLY when
+/// the arguments represent a legitimate GUI launch (empty args, `--project`, `--snap`,
+/// `--scene`, `--tree`, `--size`, or macOS LaunchServices `-psn_*`).
+pub const CLI_USAGE: &str = "Usage:\n  selt open <path[:line[:col]]> [--no-focus]\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions (list|read|search|send|close|spawn) ...\n  selt board (read|post) ...\n  selt preview ...\n  selt verify [--wait] [--json]\n  selt attention\n  selt --help | --version";
 const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--no-broadcast] (--stdin | <message...>)";
-const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions read (<session-id> | --session <id> | --terminal <id>) [--limit <n>] [--offset <n>] [--include-tool-results] [--json]\n  selt sessions search <query...> [--limit <n>] [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
+const HANDOFF_USAGE: &str = "Usage:\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--provider <id>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions spawn [same flags] (--stdin | <prompt...>)";
+const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions read (<session-id> | --session <id> | --terminal <id>) [--limit <n>] [--offset <n>] [--include-tool-results] [--json]\n  selt sessions search <query...> [--limit <n>] [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions spawn [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
 const PREVIEW_USAGE: &str = "Usage:\n  selt preview [open] <url> [--new-tab] [--clear-errors] [--preview-id <id>]\n  selt preview [status|reload|back|forward|close] [--preview-id <id>] [--all] [--clear-errors] [--expected-origin <origin>]\n  selt preview screenshot [--format png|jpeg] [--full-scale] [--selector <sel>] [--preview-id <id>]\n  selt preview snapshot [--interactive] [--compact] [--urls] [--selector <sel>] [--preview-id <id>]\n  selt preview (click|hover) <selector> [--preview-id <id>]\n  selt preview (fill|type) <selector> <text> [--preview-id <id>]\n  selt preview press <key> [selector] [--preview-id <id>]\n  selt preview select_option <selector> (--value <v> | --label <l>) [--preview-id <id>]\n  selt preview get <text|html|value|title|url> [selector] [--preview-id <id>]\n  selt preview wait (<ms>|<selector>|--text <t>|--url-contains <u>) [--state visible|hidden|detached] [--timeout-ms <ms>]\n  selt preview scroll <up|down|left|right|top|bottom> [px] [--selector <sel>]\n  selt preview viewport <desktop|tablet|mobile> [--preview-id <id>]\n  selt preview logs [all|console|network|errors] [--clear] [--preview-id <id>]\n  selt preview handoff <reason> [--preview-id <id>]";
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
@@ -883,6 +886,212 @@ fn parse_board_subcommand<F: FnOnce() -> Result<String, String>>(
             "Unknown 'selt board' subcommand: {other}\n{BOARD_USAGE}"
         )),
     }
+}
+
+fn is_gui_launch_args(args: &[String]) -> bool {
+    let Some(first) = args.first().map(String::as_str) else {
+        return true;
+    };
+    matches!(
+        first,
+        "--project" | "--snap" | "--scene" | "--tree" | "--size"
+    ) || first.starts_with("-psn_")
+}
+
+fn parse_bool_flag(raw: &str, flag: &str, usage: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(format!("Invalid boolean for {flag}: {raw}\n{usage}")),
+    }
+}
+
+fn parse_handoff_subcommand<F: FnOnce() -> Result<String, String>>(
+    args: &[String],
+    read_stdin: F,
+) -> Result<Value, String> {
+    if args.len() <= 1 {
+        return Err(HANDOFF_USAGE.to_string());
+    }
+    let mut target = "agent".to_string();
+    let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut focus = true;
+    let mut notify_parent = true;
+    let mut paths: Vec<String> = Vec::new();
+    let mut cwd: Option<String> = None;
+    let mut want_json = false;
+    let mut use_stdin = false;
+    let mut after_double_dash = false;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        if after_double_dash {
+            pos.push(raw);
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--" if inline.is_none() => {
+                after_double_dash = true;
+                i += 1;
+            }
+            "-h" | "--help" => return Err(HANDOFF_USAGE.to_string()),
+            "--target" => {
+                let val = take_flag_value(args, &mut i, flag, inline)?
+                    .trim()
+                    .to_ascii_lowercase();
+                target = match val.as_str() {
+                    "agent" | "selt" | "core" => "agent".to_string(),
+                    "claude" | "codex" | "grok" | "muse" => val,
+                    "gemini" | "agy" => "gemini".to_string(),
+                    other => {
+                        return Err(format!(
+                            "Unsupported handoff target '{other}' (expected agent, claude, codex, grok, gemini/agy, or muse)\n{HANDOFF_USAGE}"
+                        ));
+                    }
+                };
+            }
+            "--provider" => {
+                let val = take_flag_value(args, &mut i, flag, inline)?.trim();
+                if val.is_empty() {
+                    return Err(format!("--provider must not be empty\n{HANDOFF_USAGE}"));
+                }
+                provider = Some(val.to_string());
+            }
+            "--model" => {
+                let val = take_flag_value(args, &mut i, flag, inline)?.trim();
+                if val.is_empty() {
+                    return Err(format!("--model must not be empty\n{HANDOFF_USAGE}"));
+                }
+                model = Some(val.to_string());
+            }
+            "--effort" => {
+                let val = take_flag_value(args, &mut i, flag, inline)?
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(val.as_str(), "off" | "low" | "medium" | "high" | "max") {
+                    return Err(format!(
+                        "Invalid --effort '{val}' (expected off, low, medium, high, or max)\n{HANDOFF_USAGE}"
+                    ));
+                }
+                effort = Some(val);
+            }
+            "--title" => {
+                let val = take_flag_value(args, &mut i, flag, inline)?.trim();
+                if val.is_empty() {
+                    return Err(format!("--title must not be empty\n{HANDOFF_USAGE}"));
+                }
+                title = Some(val.to_string());
+            }
+            "--no-focus" if inline.is_none() => {
+                focus = false;
+                i += 1;
+            }
+            "--focus" => {
+                if let Some(val) = inline {
+                    focus = parse_bool_flag(val, flag, HANDOFF_USAGE)?;
+                } else {
+                    focus = true;
+                }
+                i += 1;
+            }
+            "--no-notify" | "--no-notify-parent" if inline.is_none() => {
+                notify_parent = false;
+                i += 1;
+            }
+            "--notify-parent" => {
+                if let Some(val) = inline {
+                    notify_parent = parse_bool_flag(val, flag, HANDOFF_USAGE)?;
+                } else {
+                    notify_parent = true;
+                }
+                i += 1;
+            }
+            "--path" => {
+                let val = take_flag_value(args, &mut i, flag, inline)?.trim();
+                if val.is_empty() {
+                    return Err(format!("--path must not be empty\n{HANDOFF_USAGE}"));
+                }
+                if paths.len() >= 8 {
+                    return Err(format!("Too many --path entries (max 8)\n{HANDOFF_USAGE}"));
+                }
+                paths.push(val.to_string());
+            }
+            "--cwd" => {
+                let val = take_flag_value(args, &mut i, flag, inline)?.trim();
+                if val.is_empty() {
+                    return Err(format!("--cwd must not be empty\n{HANDOFF_USAGE}"));
+                }
+                let p = PathBuf::from(val);
+                let abs = if p.is_absolute() {
+                    p
+                } else {
+                    std::env::current_dir()
+                        .map(|d| d.join(p))
+                        .unwrap_or_else(|_| PathBuf::from(val))
+                };
+                cwd = Some(abs.to_string_lossy().to_string());
+            }
+            "--json" if inline.is_none() => {
+                want_json = true;
+                i += 1;
+            }
+            "--stdin" if inline.is_none() => {
+                use_stdin = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "Unknown flag for 'selt handoff': {other}\n{HANDOFF_USAGE}"
+                ));
+            }
+            _ => {
+                pos.push(raw);
+                i += 1;
+            }
+        }
+    }
+    let prompt = resolve_message_arg(use_stdin, pos, HANDOFF_USAGE, read_stdin)?;
+    if prompt.contains('\0') {
+        return Err("handoff prompt must not contain NUL bytes".to_string());
+    }
+    let resolved_cwd = cwd.or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .map(|d| d.to_string_lossy().to_string())
+    });
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), json!("handoff"));
+    obj.insert("target".into(), json!(target));
+    obj.insert("prompt".into(), json!(prompt));
+    obj.insert("focus".into(), json!(focus));
+    obj.insert("notifyParent".into(), json!(notify_parent));
+    obj.insert("json".into(), json!(want_json));
+    if let Some(dir) = resolved_cwd {
+        obj.insert("cwd".into(), json!(dir));
+    }
+    if let Some(p) = provider {
+        obj.insert("provider".into(), json!(p));
+    }
+    if let Some(m) = model {
+        obj.insert("model".into(), json!(m));
+    }
+    if let Some(e) = effort {
+        obj.insert("effort".into(), json!(e));
+    }
+    if let Some(t) = title {
+        obj.insert("title".into(), json!(t));
+    }
+    if !paths.is_empty() {
+        obj.insert("paths".into(), json!(paths));
+    }
+    Ok(Value::Object(obj))
 }
 
 fn parse_sessions_subcommand<F: FnOnce() -> Result<String, String>>(
@@ -1151,6 +1360,7 @@ fn parse_sessions_subcommand<F: FnOnce() -> Result<String, String>>(
                 }
             }
         }
+        "spawn" | "handoff" | "new" => parse_handoff_subcommand(&args[1..], read_stdin),
         "close" => {
             let mut terminal: Option<&str> = None;
             let mut session: Option<&str> = None;
@@ -1209,6 +1419,7 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
     match sub {
         "board" => Some(parse_board_subcommand(args, read_stdin)),
         "sessions" => Some(parse_sessions_subcommand(args, read_stdin)),
+        "handoff" => Some(parse_handoff_subcommand(args, read_stdin)),
         "open" => {
             let mut raw = ".";
             let mut no_focus = false;
@@ -1480,7 +1691,8 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
             }
             Some(Ok(Value::Object(cmd)))
         }
-        _ => None,
+        _ if is_gui_launch_args(args) => None,
+        other => Some(Err(format!("Unknown selt command: {other}\n\n{CLI_USAGE}"))),
     }
 }
 
@@ -2057,5 +2269,77 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+
+        // handoff and sessions spawn/handoff/new
+        let ho = parse_cli_subcommand(&s(&[
+            "handoff",
+            "--target",
+            "claude",
+            "--model=claude-sonnet-5",
+            "--effort",
+            "high",
+            "--title",
+            "API worker",
+            "--no-focus",
+            "--no-notify",
+            "--path",
+            "src/api",
+            "--path=src/types.rs",
+            "--json",
+            "Implement",
+            "endpoint",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ho["type"], "handoff");
+        assert_eq!(ho["target"], "claude");
+        assert_eq!(ho["model"], "claude-sonnet-5");
+        assert_eq!(ho["effort"], "high");
+        assert_eq!(ho["title"], "API worker");
+        assert_eq!(ho["focus"], false);
+        assert_eq!(ho["notifyParent"], false);
+        assert_eq!(ho["paths"], json!(["src/api", "src/types.rs"]));
+        assert_eq!(ho["json"], true);
+        assert_eq!(ho["prompt"], "Implement endpoint");
+
+        let sp = parse_cli_subcommand_with_stdin(
+            &s(&["sessions", "spawn", "--target=agy", "--no-focus", "--stdin"]),
+            || Ok("Audit auth flow".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sp["type"], "handoff");
+        assert_eq!(sp["target"], "gemini");
+        assert_eq!(sp["focus"], false);
+        assert_eq!(sp["notifyParent"], true);
+        assert_eq!(sp["prompt"], "Audit auth flow");
+
+        // Unknown subcommands/flags must return Some(Err(_)) instead of launching a new GUI instance.
+        for unknown in [
+            &["spawn", "do", "work"][..],
+            &["new", "session"][..],
+            &["--prompt", "hello"][..],
+            &["bogus-cmd"][..],
+        ] {
+            let res = parse_cli_subcommand(&s(unknown));
+            assert!(
+                matches!(res, Some(Err(_))),
+                "expected Some(Err(_)) for {unknown:?}, got {res:?}"
+            );
+        }
+
+        // Legitimate GUI launch flags still return None.
+        for gui in [
+            &[][..],
+            &["--snap", "/tmp/a.png"][..],
+            &["--scene", "workspace"][..],
+            &["--project", "/tmp/repo"][..],
+            &["-psn_0_123456"][..],
+        ] {
+            assert!(
+                parse_cli_subcommand(&s(gui)).is_none(),
+                "expected None for GUI args {gui:?}"
+            );
+        }
     }
 }
