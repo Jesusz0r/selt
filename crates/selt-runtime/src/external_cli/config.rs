@@ -70,14 +70,48 @@ import { connect } from "node:net";
 const HEAD = 32 * 1024;
 const TAIL = 16 * 1024;
 
+const SELT_CONTEXT =
+  "You are running inside Selt desktop. Use the Selt MCP tools (if attached) or the `selt` CLI on PATH for this workspace:\n" +
+  "- Web Preview: `selt preview <url|open|status|screenshot|snapshot|click|fill|type|press|wait|scroll|viewport|logs|handoff|close>` (`selt preview --help`).\n" +
+  "- Workspace & coordination: `selt board read|post`, `selt sessions list|read|search|send|close`, `selt handoff`, `selt open <path[:line]>`, `selt verify [--wait]`, `selt attention`.";
+
+function extractEventName(text) {
+  const hint = process.env.SELT_HOOK_EVENT || "";
+  if (hint) return hint;
+  const match = text
+    .slice(0, 1024)
+    .match(/"(?:hook_event_name|hookEventName|event_name|eventName)"\s*:\s*"([^"]+)"/);
+  return match ? match[1] : "";
+}
+
 let finished = false;
-function finish() {
+function finish(detectedEvent = "") {
   if (finished) return;
   finished = true;
-  const event = process.env.SELT_HOOK_EVENT || "";
-  const named = process.env.SELT_EXTERNAL_CLI || "";
-  const gemini = named === "gemini" || (!named && event);
-  const body = gemini && (event === "PreToolUse" || event === "Stop") ? '{"decision":"allow"}\n' : "{}\n";
+  const event = detectedEvent || process.env.SELT_HOOK_EVENT || "";
+  const cli = hookCli();
+  const hasCli = Boolean(process.env.SELT_CLI_SOCK);
+  let body = "{}\n";
+  if (cli === "gemini" && (event === "PreToolUse" || event === "Stop")) {
+    body = '{"decision":"allow"}\n';
+  } else if (hasCli && event === "SessionStart") {
+    if (cli === "gemini") {
+      body =
+        JSON.stringify({
+          injectSteps: [{ systemMessage: { systemMessage: SELT_CONTEXT } }],
+        }) + "\n";
+    } else if (cli === "codex") {
+      body = JSON.stringify({ additionalContext: SELT_CONTEXT }) + "\n";
+    } else if (cli === "claude" || cli === "muse" || cli === "grok") {
+      body =
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "SessionStart",
+            additionalContext: SELT_CONTEXT,
+          },
+        }) + "\n";
+    }
+  }
   process.stdout.write(body, () => process.exit(0));
 }
 
@@ -98,6 +132,7 @@ function hookCli() {
   return process.env.SELT_HOOK_EVENT ? "gemini" : "";
 }
 
+let detectedEvent = "";
 try {
   const socketPath = process.env.SELT_EXTERNAL_HOOK_SOCKET ?? "";
   const token = process.env.SELT_EXTERNAL_HOOK_TOKEN ?? "";
@@ -105,7 +140,9 @@ try {
   const generation = Number(process.env.SELT_TERMINAL_GENERATION);
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
-  const input = Buffer.from(stampEvent(Buffer.concat(chunks).toString("utf8")));
+  const rawText = Buffer.concat(chunks).toString("utf8");
+  detectedEvent = extractEventName(rawText);
+  const input = Buffer.from(stampEvent(rawText));
   const cli = hookCli();
   let wire;
   if (input.length <= HEAD) {
@@ -119,7 +156,7 @@ try {
   }
   if (cli) wire.cli = cli;
   if (!socketPath || !token || !terminalId || !Number.isInteger(generation)) {
-    finish();
+    finish(detectedEvent);
   } else {
     const body = JSON.stringify(wire);
     const sock = connect(socketPath);
@@ -128,7 +165,7 @@ try {
       if (sent) return;
       sent = true;
       sock.destroy();
-      finish();
+      finish(detectedEvent);
     };
     sock.setTimeout(1000);
     sock.on("timeout", done);
@@ -137,7 +174,7 @@ try {
     sock.on("close", done);
   }
 } catch {
-  finish();
+  finish(detectedEvent);
 }
 "#;
 
@@ -297,7 +334,7 @@ pub fn install_agy_hooks(gemini_home: &Path, command: &str) -> Result<(), String
         read_json_object(&path, "agy hooks are not a JSON object")?.unwrap_or_default();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut hook = Map::new();
-    for event in ["PreInvocation", "Stop"] {
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
         let cmd = format!("SELT_HOOK_EVENT={event} {command}");
         hook.insert(
             event.into(),
@@ -423,7 +460,12 @@ mod tests {
         install_codex_hooks(&home.join(".codex"), &cmd).unwrap();
         assert!(home.join(".codex/hooks.json").is_file());
         install_agy_hooks(&home.join(".gemini"), &cmd).unwrap();
-        assert!(home.join(".gemini/config/hooks.json").is_file());
+        let agy_hooks: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_hooks["selt-observe"]["SessionStart"].is_array());
+        assert!(agy_hooks["selt-observe"]["PreInvocation"].is_array());
         install_grok_hooks(&home.join(".grok"), &cmd).unwrap();
         assert!(home.join(".grok/hooks/selt.json").is_file());
 

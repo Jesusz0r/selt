@@ -258,7 +258,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": PREVIEW_TOOL_NAME,
-                "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Localhost URLs are allowed automatically; external origins require being allowlisted in Selt Settings -> Permissions -> Preview Origins. Close unneeded tabs when done.",
+                "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Close unneeded tabs when done.",
                 "inputSchema": preview_input_schema(),
                 "annotations": {
                     "readOnlyHint": false,

@@ -454,39 +454,6 @@ fn parse_log_kind(raw: Option<&str>) -> PreviewLogKind {
     }
 }
 
-fn check_external_cli_preview_origin(
-    data_dir: &std::path::Path,
-    target_project: &str,
-    expected_origin: Option<&str>,
-    target_origins: &[(String, bool)],
-) -> Result<(), String> {
-    let mut external_origins = Vec::new();
-    if let Some(exp) = expected_origin.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(norm) = selt_shared::web_preview::normalize_preview_url(exp)
-        && !norm.is_localhost
-        && let Some(origin) = selt_shared::permissions::normalize_preview_origin_rule(&norm.url)
-    {
-        external_origins.push(origin);
-    }
-    for (origin, is_localhost) in target_origins {
-        if !*is_localhost && !external_origins.iter().any(|o| o == origin) {
-            external_origins.push(origin.clone());
-        }
-    }
-    if external_origins.is_empty() {
-        return Ok(());
-    }
-    let rules = selt_runtime::permissions_store::load_project_permissions(data_dir, target_project);
-    for origin in external_origins {
-        if !rules.preview_origins.iter().any(|r| r == &origin) {
-            return Err(format!(
-                "External preview origin {origin} is not allowed for external CLIs. Localhost URLs are allowed automatically; to allow {origin}, add it under Selt Settings -> Permissions -> Preview Origins."
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgentRequest, String> {
     let action = cmd
         .get("action")
@@ -1053,15 +1020,6 @@ impl AppState {
                         Some(&target_project),
                         terminal_id.as_deref(),
                     );
-                    if let Err(err) = check_external_cli_preview_origin(
-                        self.workspace.data_dir(),
-                        &target_project,
-                        effective_expected_origin.as_deref(),
-                        &target_origins,
-                    ) {
-                        let _ = pending.reply_tx.send(CliControlResponse::err(err));
-                        return;
-                    }
                     if effective_expected_origin.is_none()
                         && !is_open
                         && !is_close
@@ -2042,8 +2000,6 @@ mod tests {
 
     #[test]
     fn external_cli_preview_enforces_origin_allowlist_and_blocks_secrets() {
-        use selt_runtime::permissions_store::add_project_permission_rule;
-        use selt_shared::permissions::PermissionRuleKind;
         use selt_terminal::state::TerminalTabKind;
 
         // `prepare_cli_command_with_env` scopes `handoff` from env, rejects worldline candidates,
@@ -2163,25 +2119,6 @@ mod tests {
         );
         assert!(!secret_tab.ok);
 
-        // 3. Unapproved external origin is rejected for `open` and for reading an open external tab.
-        let open_ext = send(
-            &mut state,
-            json!({
-                "type": "preview",
-                "action": "open",
-                "url": "https://example.com/docs",
-                "mcpBridge": true,
-            }),
-        );
-        assert!(!open_ext.ok);
-        assert!(
-            open_ext
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("https://example.com")
-        );
-
         let close_local = send(
             &mut state,
             json!({
@@ -2193,11 +2130,12 @@ mod tests {
         );
         assert!(close_local.ok);
 
+        // 3. External origins are allowed for external CLI callers without an allowlist rule.
         let ext_pid =
             state
                 .previews
                 .seed_demo_preview(&proj, "https://example.com/app", "External");
-        let ext_status_denied = send(
+        let ext_status = send(
             &mut state,
             json!({
                 "type": "preview",
@@ -2206,45 +2144,12 @@ mod tests {
                 "terminalId": ext_tid,
             }),
         );
-        assert!(!ext_status_denied.ok);
         assert!(
-            ext_status_denied
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("Preview Origins")
+            ext_status.ok,
+            "external origin should succeed for external CLI tab: {:?}",
+            ext_status.error
         );
-
-        // 3b. Navigating an existing unapproved external tab to localhost via explicit `preview_id`
-        //     must also be blocked so an external CLI cannot hijack it or read its old logs.
-        let hijack_ext = send(
-            &mut state,
-            json!({
-                "type": "preview",
-                "action": "open",
-                "url": "http://localhost:3000/app",
-                "previewId": ext_pid,
-                "mcpBridge": true,
-            }),
-        );
-        assert!(!hijack_ext.ok);
-        assert!(
-            hijack_ext
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("https://example.com")
-        );
-
-        // 4. Allowlisting permits `status` on that external origin.
-        add_project_permission_rule(
-            state.workspace.data_dir(),
-            &proj,
-            PermissionRuleKind::Preview,
-            "https://example.com",
-        )
-        .unwrap();
-        let ext_status_allowed = send(
+        let ext_status_mcp = send(
             &mut state,
             json!({
                 "type": "preview",
@@ -2254,9 +2159,9 @@ mod tests {
             }),
         );
         assert!(
-            ext_status_allowed.ok,
-            "allowlisted external origin should succeed: {:?}",
-            ext_status_allowed.error
+            ext_status_mcp.ok,
+            "external origin should succeed via mcpBridge: {:?}",
+            ext_status_mcp.error
         );
 
         let _ = fs::remove_dir_all(&data_dir);

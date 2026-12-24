@@ -187,11 +187,8 @@ per launch (without modifying their global MCP config), exposing 9 tools:
 (with multimodal screenshots). All external CLI tabs — including **Grok**,
 **Gemini** (`agy`), and **Muse** — can also run `selt preview`, `selt board`,
 `selt sessions`, and `selt handoff` from the terminal (see
-[The `selt` CLI](#12-the-selt-cli)). External CLI preview access allows
-`localhost` automatically and checks non-localhost origins against the
-project's **Settings → Agent & Alerts → Saved Project Allow Rules** (**Preview
-origin** rules); vaulted `{{secret:...}}` handles are blocked for external
-CLIs.
+[The `selt` CLI](#12-the-selt-cli)). Vaulted `{{secret:...}}` handles remain
+blocked for external CLIs.
 
 Only **Claude** tabs with hooks installed receive live peer messages
 (`sessions_send` and Plan Board broadcasts) directly into their terminal: Selt
