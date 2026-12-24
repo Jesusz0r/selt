@@ -360,10 +360,7 @@ impl GrepGlobFilter {
     fn pruned_abs_dirs(&self, workspace_root: &Path, search_roots: &[PathBuf]) -> Vec<PathBuf> {
         let mut bases: Vec<&Path> = vec![workspace_root];
         for sr in search_roots {
-            if !is_under_root(sr, workspace_root)
-                && sr.is_dir()
-                && !bases.iter().any(|b| *b == sr.as_path())
-            {
+            if !is_under_root(sr, workspace_root) && sr.is_dir() && !bases.contains(&sr.as_path()) {
                 bases.push(sr.as_path());
             }
         }

@@ -3756,7 +3756,7 @@ impl AppState {
                         continue;
                     }
                 }
-                if !combined_paths.iter().any(|existing| existing == &p) {
+                if !combined_paths.contains(&p) {
                     combined_paths.push(p);
                 }
             }

@@ -159,7 +159,7 @@ fn clean_path_str(raw: &str) -> Option<String> {
 }
 
 fn push_unique_path(out: &mut Vec<String>, p: String) {
-    if out.len() < MAX_PATCH_PATHS && !out.iter().any(|existing| existing == &p) {
+    if out.len() < MAX_PATCH_PATHS && !out.contains(&p) {
         out.push(p);
     }
 }

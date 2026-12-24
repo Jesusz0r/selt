@@ -1078,7 +1078,7 @@ fn save_paths_in_editor(
     let to_save: Vec<(String, String, String)> = editor
         .tabs
         .iter()
-        .filter(|t| t.dirty && !t.read_only && paths.iter().any(|p| p == &t.rel_path))
+        .filter(|t| t.dirty && !t.read_only && paths.contains(&t.rel_path))
         .filter_map(|t| match &t.content {
             EditorContent::Code { edit, language, .. } => {
                 Some((t.rel_path.clone(), edit.text.clone(), language.clone()))
