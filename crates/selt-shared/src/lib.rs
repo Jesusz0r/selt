@@ -22,6 +22,27 @@ pub mod tty;
 pub mod usage;
 pub mod web_preview;
 
+/// Canonical `~` / `~/` expansion against a non-empty `HOME` environment variable.
+pub fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    if raw == "~"
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return std::path::PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        let rest = rest.trim_start_matches('/');
+        let home_pb = std::path::PathBuf::from(home);
+        return if rest.is_empty() {
+            home_pb
+        } else {
+            home_pb.join(rest)
+        };
+    }
+    std::path::PathBuf::from(raw)
+}
+
 /// Canonical UTF-8 byte-budget truncation that never splits a multi-byte character.
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if max_bytes == 0 || s.is_empty() {
@@ -506,5 +527,34 @@ mod tests {
         assert!(reject_symlinks_under_root(&base, std::path::Path::new("link")).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expand_tilde_path_handles_tilde_and_redundant_slashes() {
+        assert_eq!(
+            expand_tilde_path("/abs/path"),
+            std::path::PathBuf::from("/abs/path")
+        );
+        assert_eq!(
+            expand_tilde_path("rel/path"),
+            std::path::PathBuf::from("rel/path")
+        );
+        assert_eq!(
+            expand_tilde_path("~other/file"),
+            std::path::PathBuf::from("~other/file")
+        );
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let home_pb = std::path::PathBuf::from(home);
+            assert_eq!(expand_tilde_path("~"), home_pb);
+            assert_eq!(expand_tilde_path("~/"), home_pb);
+            assert_eq!(
+                expand_tilde_path("~/notes/a.md"),
+                home_pb.join("notes/a.md")
+            );
+            assert_eq!(
+                expand_tilde_path("~//etc/passwd"),
+                home_pb.join("etc/passwd")
+            );
+        }
     }
 }

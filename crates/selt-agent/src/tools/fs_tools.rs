@@ -1,6 +1,7 @@
 //! Filesystem tools (`read_file`, `read_files`, `edit`, `write_file`, `grep`, `glob`).
-//! Writes, edits, `grep`, `glob`, and Worldline candidates are strictly confined to `cwd`;
-//! non-Worldline reads may access external files/directories except hard-blocked sensitive paths.
+//! Worldline candidates are strictly confined to `cwd`; primary sessions may read, search,
+//! write, and edit non-sensitive external paths while hard-blocking sensitive credential and
+//! Selt-internal paths.
 
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -11,7 +12,7 @@ use serde_json::Value;
 
 use crate::permissions::{
     is_blocked_external_read_path, is_blocked_selt_internal_path, is_secret_credential_read_path,
-    is_sensitive_path,
+    is_selt_state_dir_path, is_sensitive_path,
 };
 use crate::skills::is_under_root;
 use crate::tools::fs_instructions::{attach_nested_agents_for_files, mark_instruction_file_seen};
@@ -32,10 +33,11 @@ const DIR_LIST_CAP: usize = 200;
 const MAX_LINE_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 fn lexical_normalize(base: &Path, raw: &str) -> Result<PathBuf, String> {
-    let cand = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
+    let expanded = selt_shared::expand_tilde_path(raw);
+    let cand = if expanded.is_absolute() {
+        expanded
     } else {
-        base.join(raw)
+        base.join(expanded)
     };
     let mut stack = PathBuf::new();
     for comp in cand.components() {
@@ -54,26 +56,12 @@ fn lexical_normalize(base: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(stack)
 }
 
-fn expand_tilde_path(raw: &str) -> PathBuf {
-    if raw == "~"
-        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
-    {
-        return PathBuf::from(home);
-    }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(raw)
-}
-
 pub(super) fn resolve_read_path_with_root(
     ctx: &ToolContext,
     root: &Path,
     raw: &str,
 ) -> Result<PathBuf, String> {
-    let expanded = expand_tilde_path(raw);
+    let expanded = selt_shared::expand_tilde_path(raw);
     let joined = if expanded.is_absolute() {
         expanded
     } else {
@@ -114,63 +102,50 @@ pub(super) fn resolve_read_path(
     Ok((root, canon))
 }
 
-pub(super) fn confine_existing_path_with_root(
+/// Canonical mutable-path policy shared by `write_file`, `edit`, and `patch`.
+/// Enforces Worldline root confinement (independent of read-only `ctx.allow_paths`),
+/// Selt-internal path protection, and in-root / external sensitive-path guards.
+pub(super) fn check_mutable_path_policy(
+    ctx: &ToolContext,
+    root: &Path,
+    path: &Path,
+    raw: &str,
+    verb: &str,
+) -> Result<(), String> {
+    if ctx.worldline_candidate && !is_under_root(path, root) {
+        return Err(format!(
+            "error: {verb} path '{raw}' is outside project root"
+        ));
+    }
+    if is_blocked_selt_internal_path(path) || is_selt_state_dir_path(path) {
+        return Err(format!(
+            "error: refused to {verb} protected Selt internal path '{raw}'"
+        ));
+    }
+    if let Ok(rel) = path.strip_prefix(root) {
+        if is_sensitive_path(&rel.to_string_lossy()) {
+            return Err(format!(
+                "error: refusing {verb} to sensitive path '{}'",
+                rel.display()
+            ));
+        }
+    } else if is_blocked_external_read_path(path) || is_sensitive_path(&path.to_string_lossy()) {
+        return Err(format!(
+            "error: refusing {verb} to sensitive path outside project root '{raw}'"
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn confine_write_path_with_root(
     ctx: &ToolContext,
     root: &Path,
     raw: &str,
-    allow_read_allowlist: bool,
 ) -> Result<PathBuf, String> {
-    let joined = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
-    } else {
-        root.join(raw)
-    };
-    let canon =
-        fs::canonicalize(&joined).map_err(|e| format!("error: cannot resolve '{}': {e}", raw))?;
-    if is_blocked_selt_internal_path(&canon) {
-        return Err(format!(
-            "error: refused to access protected Selt internal path '{raw}'"
-        ));
-    }
-    if is_under_root(&canon, root) {
-        return Ok(canon);
-    }
-    if allow_read_allowlist && ctx.allow_paths.contains(&canon) {
-        return Ok(canon);
-    }
-    Err(format!("error: path '{raw}' is outside project root"))
-}
-
-pub(super) fn confine_existing_path(
-    ctx: &ToolContext,
-    raw: &str,
-    allow_read_allowlist: bool,
-) -> Result<(PathBuf, PathBuf), String> {
-    let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
-    let canon = confine_existing_path_with_root(ctx, &root, raw, allow_read_allowlist)?;
-    Ok((root, canon))
-}
-
-pub(super) fn confine_write_path_with_root(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let norm = lexical_normalize(root, raw)?;
-    if !is_under_root(&norm, root) {
-        return Err(format!("error: write path '{raw}' is outside project root"));
-    }
-    if is_blocked_selt_internal_path(&norm) {
-        return Err(format!(
-            "error: refused to write protected Selt internal path '{raw}'"
-        ));
-    }
-    if let Ok(rel) = norm.strip_prefix(root)
-        && is_sensitive_path(&rel.to_string_lossy())
-    {
-        return Err(format!(
-            "error: refusing write to sensitive path '{}'",
-            rel.display()
-        ));
-    }
-    // Verify deepest existing ancestor canonicalizes inside project root (no symlink escape),
-    // using a single `symlink_metadata` per step instead of repeated `exists` + `lstat` pairs.
+    check_mutable_path_policy(ctx, root, &norm, raw, "write")?;
+    // Verify deepest existing ancestor canonicalizes cleanly (and inside project root for
+    // Worldline candidates), using a single `symlink_metadata` per step.
     let mut probe = norm.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let probe_meta = loop {
@@ -194,7 +169,7 @@ pub(super) fn confine_write_path_with_root(root: &Path, raw: &str) -> Result<Pat
         } else {
             match fs::canonicalize(probe) {
                 Ok(canon_probe) => {
-                    if !is_under_root(&canon_probe, root) {
+                    if ctx.worldline_candidate && !is_under_root(&canon_probe, root) {
                         return Err(format!(
                             "error: write path '{raw}' escapes project root via symlink"
                         ));
@@ -218,27 +193,10 @@ pub(super) fn confine_write_path_with_root(root: &Path, raw: &str) -> Result<Pat
     } else {
         return Err(format!("error: cannot verify parent directory for '{raw}'"));
     };
-    if !is_under_root(&canon_target, root) {
-        return Err(format!(
-            "error: write path '{raw}' escapes project root via symlink"
-        ));
-    }
     if canon_target == root || fs::metadata(&canon_target).is_ok_and(|m| m.is_dir()) {
         return Err(format!("error: cannot write to existing directory '{raw}'"));
     }
-    if is_blocked_selt_internal_path(&canon_target) {
-        return Err(format!(
-            "error: refused to write protected Selt internal path '{raw}'"
-        ));
-    }
-    if let Ok(rel) = canon_target.strip_prefix(root)
-        && is_sensitive_path(&rel.to_string_lossy())
-    {
-        return Err(format!(
-            "error: refusing write to sensitive path '{}'",
-            rel.display()
-        ));
-    }
+    check_mutable_path_policy(ctx, root, &canon_target, raw, "write")?;
     Ok(canon_target)
 }
 
@@ -247,7 +205,7 @@ pub(super) fn confine_write_path(
     raw: &str,
 ) -> Result<(PathBuf, PathBuf), String> {
     let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
-    let canon_target = confine_write_path_with_root(&root, raw)?;
+    let canon_target = confine_write_path_with_root(ctx, &root, raw)?;
     Ok((root, canon_target))
 }
 
@@ -831,7 +789,7 @@ pub(super) fn xml_escape(raw: &str) -> String {
 }
 
 fn resolve_attachable_tag(root: &Path, tag: &str, allow_external: bool) -> Option<PathBuf> {
-    let expanded = expand_tilde_path(tag);
+    let expanded = selt_shared::expand_tilde_path(tag);
     let joined = if expanded.is_absolute() {
         expanded
     } else {
@@ -1089,18 +1047,54 @@ mod tests {
             assert!(res.content.contains("sensitive path outside project root"));
         }
 
-        // Writes outside project root remain strictly blocked.
+        // Non-sensitive writes outside project root succeed for primary sessions; sensitive ones stay blocked.
+        let ok_ext = downloads.join("note.txt");
         let write_out = run_write_file(
             &ctx,
             &serde_json::json!({
-                "path": downloads.join("nope.txt").to_string_lossy(),
-                "content": "blocked"
+                "path": ok_ext.to_string_lossy(),
+                "content": "hello outside\n"
             }),
         );
-        assert!(write_out.is_error);
-        assert!(write_out.content.contains("outside project root"));
+        assert!(!write_out.is_error, "{}", write_out.content);
+        assert_eq!(fs::read_to_string(&ok_ext).unwrap(), "hello outside\n");
 
-        // 3. Worldline candidates remain strictly jailed for external reads too.
+        for blocked in [&ext_env, &ext_pem, &ssh_key, &auth_json] {
+            let res = run_write_file(
+                &ctx,
+                &serde_json::json!({
+                    "path": blocked.to_string_lossy(),
+                    "content": "blocked"
+                }),
+            );
+            assert!(
+                res.is_error,
+                "expected sensitive external write {} to be blocked",
+                blocked.display()
+            );
+        }
+
+        // External grep & glob work on non-sensitive directories while skipping sensitive files.
+        let ext_grep = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "hello outside",
+                "path": downloads.to_string_lossy()
+            }),
+        );
+        assert!(!ext_grep.is_error, "{}", ext_grep.content);
+        assert!(ext_grep.content.contains("note.txt"));
+        let ext_glob = run_glob(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "*.txt",
+                "path": downloads.to_string_lossy()
+            }),
+        );
+        assert!(!ext_glob.is_error, "{}", ext_glob.content);
+        assert!(ext_glob.content.contains("note.txt"));
+
+        // 3. Worldline candidates remain strictly jailed for external reads and writes.
         let mut wl_ctx = ctx.clone();
         wl_ctx.worldline_candidate = true;
         let wl_res = run_read_file(
@@ -1109,6 +1103,31 @@ mod tests {
         );
         assert!(wl_res.is_error);
         assert!(wl_res.content.contains("outside project root"));
+        let wl_write = run_write_file(
+            &wl_ctx,
+            &serde_json::json!({
+                "path": downloads.join("wl_nope.txt").to_string_lossy(),
+                "content": "blocked"
+            }),
+        );
+        assert!(wl_write.is_error);
+        assert!(wl_write.content.contains("outside project root"));
+
+        // Even when an external file is in read-only `allow_paths` (like ~/.agents/AGENTS.md),
+        // a Worldline candidate must NEVER be allowed to edit it.
+        let allowed_read = fs::canonicalize(&ok_ext).unwrap();
+        wl_ctx.allow_paths.insert(allowed_read.clone());
+        let wl_edit = crate::tools::fs_edit::run_edit(
+            &wl_ctx,
+            &serde_json::json!({
+                "path": allowed_read.to_string_lossy(),
+                "old_text": "hello outside",
+                "new_text": "pwned"
+            }),
+        );
+        assert!(wl_edit.is_error);
+        assert!(wl_edit.content.contains("outside project root"));
+        assert_eq!(fs::read_to_string(&ok_ext).unwrap(), "hello outside\n");
 
         // 4. Symlink inside project targeting external sensitive file cannot bypass guard,
         //    and newly covered credential stores (gcloud, .key, .vault-token, .ssh dir) are blocked.
@@ -1596,10 +1615,6 @@ mod tests {
                 "resolve_read_path should block {rel} inside root"
             );
             assert!(
-                confine_existing_path(&ctx, rel, true).is_err(),
-                "confine_existing_path should block {rel} inside root"
-            );
-            assert!(
                 confine_write_path(&ctx, rel).is_err(),
                 "confine_write_path should block {rel} inside root"
             );
@@ -1741,5 +1756,57 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutable_path_policy_blocks_selt_state_and_config_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "selt-state-write-block-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        let ext_ok = base.join("notes/ok.md");
+        let ext_mcp = base.join(".selt/agent/mcp.json");
+        let ext_prefs = base.join(".selt/app/preferences.json");
+        let proj_perms = proj.join(".selt/permissions.json");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(ext_ok.parent().unwrap()).unwrap();
+        fs::create_dir_all(ext_mcp.parent().unwrap()).unwrap();
+        fs::create_dir_all(ext_prefs.parent().unwrap()).unwrap();
+        fs::create_dir_all(proj_perms.parent().unwrap()).unwrap();
+
+        let ctx = ToolContext {
+            cwd: proj.clone(),
+            allow_paths: std::collections::BTreeSet::new(),
+            protected_paths: std::collections::BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+
+        assert!(confine_write_path(&ctx, &ext_ok.to_string_lossy()).is_ok());
+        for blocked in [
+            ext_mcp.to_string_lossy().into_owned(),
+            ext_prefs.to_string_lossy().into_owned(),
+            proj_perms.to_string_lossy().into_owned(),
+            ".selt/permissions.json".to_string(),
+        ] {
+            let err = confine_write_path(&ctx, &blocked).unwrap_err();
+            assert!(
+                err.contains("protected Selt internal path"),
+                "expected Selt state block for {blocked}, got: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

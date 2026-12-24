@@ -519,10 +519,11 @@ fn rollback_applied(undo_steps: Vec<UndoStep>) -> Result<usize, String> {
 /// Refuse `delete` / `move` when the caller-supplied path is itself a symlink so canonicalization
 /// can never silently unlink the symlink's target file instead of the requested path.
 fn reject_direct_symlink(root: &Path, raw_path: &str, op: &str) -> Result<(), String> {
-    let joined = if Path::new(raw_path).is_absolute() {
-        PathBuf::from(raw_path)
+    let expanded = selt_shared::expand_tilde_path(raw_path);
+    let joined = if expanded.is_absolute() {
+        expanded
     } else {
-        root.join(raw_path)
+        root.join(expanded)
     };
     if let Ok(meta) = fs::symlink_metadata(&joined)
         && meta.file_type().is_symlink()
@@ -547,7 +548,7 @@ fn check_write_target(
     root: &Path,
     raw_path: &str,
 ) -> Result<PathBuf, (bool, String)> {
-    let target = confine_write_path_with_root(root, raw_path).map_err(|e| (true, e))?;
+    let target = confine_write_path_with_root(ctx, root, raw_path).map_err(|e| (true, e))?;
     check_mutation_guards(ctx, &target).map_err(|e| (true, e))?;
     Ok(target)
 }
@@ -999,7 +1000,7 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                         path: target.clone(),
                     },
                 });
-                if verb == "Created" {
+                if verb == "Created" && crate::skills::is_under_root(&target, &root) {
                     structure_changed = true;
                 }
                 notify_file_mutated(&root, &target);
@@ -1021,12 +1022,14 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                         applied_undo,
                     );
                 }
+                if crate::skills::is_under_root(&target, &root) {
+                    structure_changed = true;
+                }
                 applied_undo.push(UndoStep::RestoreFile {
                     path: target,
                     bytes: original_bytes,
                     mode: original_mode,
                 });
-                structure_changed = true;
                 summary.push(format!("Deleted {display}"));
             }
             PlannedCommit::Move {
@@ -1069,12 +1072,16 @@ pub fn run_patch(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                         applied_undo,
                     );
                 }
+                if crate::skills::is_under_root(&src, &root)
+                    || crate::skills::is_under_root(&dst, &root)
+                {
+                    structure_changed = true;
+                }
                 applied_undo.push(UndoStep::RestoreFile {
                     path: src,
                     bytes: src_original_bytes,
                     mode: src_mode,
                 });
-                structure_changed = true;
                 rule_targets.push(dst);
                 summary.push(format!("Moved {display_from} -> {display_to}"));
             }

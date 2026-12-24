@@ -488,36 +488,22 @@ pub(crate) fn open_terminal_link(state: &mut AppState, target: TerminalLinkTarge
             }
         }
         TerminalLinkTarget::File { path, line, column } => {
-            let Some(root) = state.active_root() else {
-                state.push_toast(
-                    crate::notifications::ToastTone::Warning,
-                    "Open a project folder to open file links",
-                );
-                return;
-            };
-            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            let clean_rel = path.strip_prefix("./").unwrap_or(&path);
-            let raw_path = PathBuf::from(clean_rel);
-            let abs = if raw_path.is_absolute() {
-                raw_path
+            let expanded = selt_shared::expand_tilde_path(path.strip_prefix("./").unwrap_or(&path));
+            let abs = if expanded.is_absolute() {
+                expanded
+            } else if let Some(root) = state.active_root() {
+                let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+                canon_root.join(&expanded)
             } else {
-                canon_root.join(&raw_path)
-            };
-            let canon_file = std::fs::canonicalize(&abs).unwrap_or(abs);
-            let Ok(rel) = canon_file
-                .strip_prefix(&canon_root)
-                .or_else(|_| canon_file.strip_prefix(&root))
-            else {
                 state.push_toast(
                     crate::notifications::ToastTone::Warning,
-                    format!("Link outside active project: {path}"),
+                    "Open a project folder to open relative file links",
                 );
                 return;
             };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            state.active_pane = ActivePane::Editor;
-            state.open_file(&rel_str, false);
-            if let Some(l) = line {
+            if state.open_path_with_focus(&abs, false, true)
+                && let Some(l) = line
+            {
                 state.editor.goto_line_col(l, column.unwrap_or(1));
                 state.editor.scroll_active_caret_into_view(tx);
             }

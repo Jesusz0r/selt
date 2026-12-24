@@ -565,18 +565,36 @@ fn is_under_selt_state_dir(canon: &Path, path_str: &str) -> bool {
         prev2 = prev1;
         prev1 = seg;
     }
-    for var in ["SELT_DATA_DIR", "SELT_AGENT_DIR"] {
+    for var in [
+        "SELT_DATA_DIR",
+        "SELT_AGENT_DIR",
+        "SELT_EVENTS_DIR",
+        "SELT_AUTH_PATH",
+    ] {
         if let Some(val) = std::env::var_os(var)
             && !val.is_empty()
         {
             let dir = PathBuf::from(val);
-            let dir_canon = std::fs::canonicalize(&dir).unwrap_or(dir);
-            if canon.starts_with(&dir_canon) {
+            if canon.starts_with(&dir) {
+                return true;
+            }
+            if let Ok(dir_canon) = std::fs::canonicalize(&dir)
+                && canon.starts_with(&dir_canon)
+            {
                 return true;
             }
         }
     }
     false
+}
+
+/// Returns true when `canon` lies inside Selt's own configuration, state, or event directories
+/// (`~/.selt`, `<project>/.selt`, platform Selt config/data dirs, `$SELT_DATA_DIR`,
+/// `$SELT_AGENT_DIR`, `$SELT_EVENTS_DIR`, `$SELT_AUTH_PATH`). Used to prevent agent write/edit/patch
+/// mutations from altering Selt config, MCP definitions, permissions, or sidecar/gate state.
+pub fn is_selt_state_dir_path(canon: &Path) -> bool {
+    let path_str = canon.to_string_lossy();
+    is_under_selt_state_dir(canon, &path_str)
 }
 
 /// Unconditionally blocked internal Selt runtime, credential, and preview paths.
@@ -792,6 +810,24 @@ mod tests {
         )));
         assert!(!is_blocked_selt_internal_path(Path::new(
             "/Users/dev/project/fixtures/auth.json"
+        )));
+        for p in [
+            "/Users/dev/.selt/agent/mcp.json",
+            "/Users/dev/.selt/app/preferences.json",
+            "/Users/dev/project/.selt/permissions.json",
+            "/Users/dev/Library/Application Support/selt/preferences.json",
+            "/home/dev/.config/selt/config.json",
+        ] {
+            assert!(
+                is_selt_state_dir_path(Path::new(p)),
+                "expected Selt state dir path: {p}"
+            );
+        }
+        assert!(!is_selt_state_dir_path(Path::new(
+            "/Users/dev/project/src/main.rs"
+        )));
+        assert!(!is_selt_state_dir_path(Path::new(
+            "/Users/dev/.agents/skills/demo/SKILL.md"
         )));
     }
 

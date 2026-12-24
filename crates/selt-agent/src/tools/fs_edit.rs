@@ -14,11 +14,10 @@ use memchr::memmem;
 use selt_shared::durable_write::durable_atomic_write_with_mode;
 use serde_json::Value;
 
-use crate::permissions::is_sensitive_path;
 use crate::subagents::claims::{project_claims_mutation_block, subagent_mutation_block};
 use crate::tools::fs_index::{fx_hash_bytes, notify_file_mutated};
 use crate::tools::fs_tools::{
-    attach_rule_bodies, confine_existing_path_with_root, confine_write_path,
+    attach_rule_bodies, check_mutable_path_policy, confine_write_path, resolve_read_path_with_root,
 };
 use crate::tools::{ToolContext, ToolExecResult};
 
@@ -59,25 +58,21 @@ pub(super) fn check_existing_mutable_file(
     root: &Path,
     raw_path: &str,
 ) -> Result<PathBuf, (bool, String)> {
-    let canon =
-        confine_existing_path_with_root(ctx, root, raw_path, false).map_err(|e| (false, e))?;
+    let canon = resolve_read_path_with_root(ctx, root, raw_path).map_err(|e| (false, e))?;
+    check_mutable_path_policy(ctx, root, &canon, raw_path, "edit").map_err(|e| (true, e))?;
     if !fs::metadata(&canon).is_ok_and(|m| m.is_file()) {
         return Err((false, format!("error: '{raw_path}' is not a regular file")));
-    }
-    if let Ok(rel) = canon.strip_prefix(root)
-        && is_sensitive_path(&rel.to_string_lossy())
-    {
-        return Err((
-            true,
-            format!("error: refusing edit to sensitive path '{}'", rel.display()),
-        ));
     }
     check_mutation_guards(ctx, &canon).map_err(|e| (true, e))?;
     Ok(canon)
 }
 
 pub(super) fn check_mutation_guards(ctx: &ToolContext, target: &Path) -> Result<(), String> {
-    if ctx.protected_paths.contains(target) {
+    if ctx
+        .protected_paths
+        .iter()
+        .any(|p| target == p || target.starts_with(p))
+    {
         return Err(format!(
             "error: refusing mutation of host-protected file '{}'",
             target.display()

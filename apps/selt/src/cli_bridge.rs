@@ -844,26 +844,9 @@ impl AppState {
                         }
                     }
                 } else if target.is_file() {
-                    if let Some(root) = self.active_root()
-                        && let Ok(rel) = target.strip_prefix(&root)
-                    {
-                        self.open_file_with_focus(&rel.to_string_lossy(), false, !no_focus);
+                    if self.open_path_with_focus(&target, false, !no_focus) {
                         if let Some(l) = line {
                             self.editor.goto_line_col(l, col);
-                        }
-                        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
-                            format!("Opened {}", rel.display()),
-                            None,
-                        ));
-                    } else if let Some(parent) = target.parent() {
-                        if self.open_project_dir(parent).is_ok() {
-                            crate::terminal_chooser::sync_terminals_for_active_project(self);
-                        }
-                        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-                            self.open_file_with_focus(name, false, !no_focus);
-                            if let Some(l) = line {
-                                self.editor.goto_line_col(l, col);
-                            }
                         }
                         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                             format!("Opened {}", target.display()),

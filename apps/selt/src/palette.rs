@@ -92,6 +92,7 @@ pub struct PaletteState {
     pub cached_files: Vec<String>,
     pub cached_files_root: Option<PathBuf>,
     pub file_matches: Vec<QuickOpenMatch>,
+    pub external_file_match: Option<QuickOpenMatch>,
     pub content_matches: Vec<ContentMatch>,
     pub sessions_root: Option<PathBuf>,
     pub session_matches: Vec<SessionHit>,
@@ -114,6 +115,7 @@ impl Default for PaletteState {
             cached_files: Vec::new(),
             cached_files_root: None,
             file_matches: Vec::new(),
+            external_file_match: None,
             content_matches: Vec::new(),
             sessions_root: None,
             session_matches: Vec::new(),
@@ -176,6 +178,7 @@ impl PaletteState {
         self.selected = 0;
         self.projects = projects;
         self.search_error = None;
+        self.external_file_match = None;
         self.bg_search.cancel();
         let root_changed = self.cached_files_root.as_deref() != project_root;
         if root_changed {
@@ -259,6 +262,7 @@ impl PaletteState {
     pub fn close(&mut self) {
         self.open = false;
         self.query.focused = false;
+        self.external_file_match = None;
         self.bg_search.cancel();
     }
 
@@ -268,26 +272,33 @@ impl PaletteState {
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         if let Some(wake) = waker {
+            let prev_selected = self.selected_item();
             let query = self.query.text.clone();
             match self.mode {
                 PaletteMode::All | PaletteMode::QuickOpen => {
-                    if self.cached_files.is_empty()
-                        && let Some(root) = project_root
-                    {
-                        if !self.bg_search.searching {
-                            self.bg_search.dispatch_project_files(
-                                root.to_path_buf(),
-                                MAX_INDEXED_FILES,
-                                wake,
-                            );
-                        }
+                    if detect_github_omnibar_ref(&query).is_some_and(|g| g.is_url) {
+                        self.file_matches.clear();
+                        self.external_file_match = None;
                     } else {
-                        self.score_cached_files(&query);
+                        if self.cached_files.is_empty()
+                            && let Some(root) = project_root
+                        {
+                            if !self.bg_search.searching {
+                                self.bg_search.dispatch_project_files(
+                                    root.to_path_buf(),
+                                    MAX_INDEXED_FILES,
+                                    wake,
+                                );
+                            }
+                        } else {
+                            self.score_cached_files(&query);
+                        }
+                        self.external_file_match =
+                            self.detect_external_file_match(&query, project_root);
                     }
-                    self.bump_source_version();
-                    return;
                 }
                 PaletteMode::ContentSearch => {
+                    self.external_file_match = None;
                     self.search_error = None;
                     self.content_truncated = false;
                     if query.trim().is_empty() {
@@ -303,25 +314,33 @@ impl PaletteState {
                     } else {
                         self.content_matches.clear();
                     }
-                    self.bump_source_version();
-                    return;
                 }
                 PaletteMode::Sessions => {
+                    self.external_file_match = None;
                     if let Some(sroot) = self.sessions_root.clone() {
                         self.bg_search.dispatch_session_search(sroot, query, wake);
                     } else {
                         self.session_matches.clear();
                     }
-                    self.bump_source_version();
-                    return;
                 }
                 PaletteMode::Commands => {
-                    self.bump_source_version();
-                    return;
+                    self.external_file_match = None;
                 }
             }
+            self.bump_source_version();
+            self.reconcile_selection(prev_selected);
+            return;
         }
         self.refresh_results(project_root);
+    }
+
+    fn reconcile_selection(&mut self, prev_selected: Option<PaletteItem>) {
+        self.selected = self.with_items(|items| {
+            prev_selected
+                .as_ref()
+                .and_then(|prev| items.iter().position(|cur| cur.same_target(prev)))
+                .unwrap_or(0)
+        });
     }
 
     pub fn poll_bg_search(&mut self) -> bool {
@@ -336,6 +355,11 @@ impl PaletteState {
                     self.cached_files = files;
                     let query = self.query.text.clone();
                     self.score_cached_files(&query);
+                    if matches!(self.mode, PaletteMode::All | PaletteMode::QuickOpen)
+                        && !detect_github_omnibar_ref(&query).is_some_and(|g| g.is_url)
+                    {
+                        self.external_file_match = self.detect_external_file_match(&query, None);
+                    }
                 }
                 BgSearchResult::Content { result, .. } => match result {
                     Ok(mut hits) => {
@@ -371,10 +395,13 @@ impl PaletteState {
         self.content_truncated = false;
         let query = self.query.text.clone();
         match self.mode {
-            PaletteMode::Commands => {}
+            PaletteMode::Commands => {
+                self.external_file_match = None;
+            }
             PaletteMode::All | PaletteMode::QuickOpen => {
                 if detect_github_omnibar_ref(&query).is_some_and(|g| g.is_url) {
                     self.file_matches.clear();
+                    self.external_file_match = None;
                 } else {
                     if self.cached_files.is_empty()
                         && let Some(root) = project_root
@@ -383,9 +410,12 @@ impl PaletteState {
                         self.cached_files_root = Some(root.to_path_buf());
                     }
                     self.score_cached_files(&query);
+                    self.external_file_match =
+                        self.detect_external_file_match(&query, project_root);
                 }
             }
             PaletteMode::ContentSearch => {
+                self.external_file_match = None;
                 if query.trim().is_empty() {
                     self.content_matches.clear();
                 } else if let Some(root) = project_root {
@@ -407,6 +437,7 @@ impl PaletteState {
                 }
             }
             PaletteMode::Sessions => {
+                self.external_file_match = None;
                 self.session_matches = self
                     .sessions_root
                     .as_deref()
@@ -415,12 +446,7 @@ impl PaletteState {
             }
         }
         self.bump_source_version();
-        self.selected = self.with_items(|items| {
-            prev_selected
-                .as_ref()
-                .and_then(|prev| items.iter().position(|cur| cur.same_target(prev)))
-                .unwrap_or(0)
-        });
+        self.reconcile_selection(prev_selected);
     }
 
     fn matching_commands(&self, terms: &[String]) -> Vec<&'static CommandDefinition> {
@@ -437,6 +463,43 @@ impl PaletteState {
                 matches_all_terms(&hay, terms)
             })
             .collect()
+    }
+
+    fn detect_external_file_match(
+        &self,
+        raw: &str,
+        project_root: Option<&Path>,
+    ) -> Option<QuickOpenMatch> {
+        let q = raw.trim();
+        if q.is_empty() || (!q.starts_with("~/") && !Path::new(q).is_absolute()) {
+            return None;
+        }
+        let candidate = selt_shared::expand_tilde_path(q);
+        if !candidate.is_absolute() || !std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let effective_root = project_root.or(self.cached_files_root.as_deref());
+        if let Some(root) = effective_root {
+            let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            if let Ok(rel) = canon
+                .strip_prefix(&canon_root)
+                .or_else(|_| canon.strip_prefix(root))
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if self.file_matches.iter().any(|m| m.rel_path == rel_str) {
+                    return None;
+                }
+                return Some(QuickOpenMatch {
+                    rel_path: rel_str,
+                    score: i32::MAX,
+                });
+            }
+        }
+        Some(QuickOpenMatch {
+            rel_path: canon.to_string_lossy().replace('\\', "/"),
+            score: i32::MAX,
+        })
     }
 
     fn matching_projects(&self, terms: &[String]) -> Vec<(usize, String, String)> {
@@ -459,6 +522,7 @@ impl PaletteState {
             .map(str::to_string)
             .collect();
         let gh = detect_github_omnibar_ref(q).map(PaletteItem::Github);
+        let ext_file = self.external_file_match.clone().map(PaletteItem::File);
 
         match self.mode {
             PaletteMode::All => {
@@ -468,6 +532,9 @@ impl PaletteState {
                 if !q.is_empty() {
                     if let Some(g) = gh {
                         out.push(g);
+                    }
+                    if let Some(ext) = ext_file {
+                        out.push(ext);
                     }
                     out.extend(
                         self.file_matches
@@ -516,6 +583,9 @@ impl PaletteState {
                 let mut out = Vec::new();
                 if let Some(g) = gh {
                     out.push(g);
+                }
+                if let Some(ext) = ext_file {
+                    out.push(ext);
                 }
                 if !detect_github_omnibar_ref(q).is_some_and(|g| g.is_url) {
                     out.extend(self.file_matches.iter().cloned().map(PaletteItem::File));

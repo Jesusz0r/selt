@@ -538,7 +538,7 @@ impl EditorState {
                 } = &mut tab.content
             {
                 if tab.dirty {
-                    tab.disk_conflict = true;
+                    tab.disk_conflict = *saved_text != disk_text;
                 } else if edit.text != disk_text {
                     **edit = TextEdit::new(disk_text);
                     *saved_text = disk_text.to_string();

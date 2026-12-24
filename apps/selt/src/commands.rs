@@ -60,16 +60,11 @@ impl TerminalCleanupInfo {
 
 impl AppState {
     pub(crate) fn save_all_files(&mut self) {
-        let Some(project) = self.workspace.active_project() else {
-            return;
-        };
-        let root = project.root.clone();
-        let storage_key = project.storage_key.clone();
         let dirty_tabs: Vec<(String, String, String)> = self
             .editor
             .tabs
             .iter()
-            .filter(|t| t.dirty)
+            .filter(|t| t.dirty && !t.read_only)
             .filter_map(|t| match &t.content {
                 EditorContent::Code { edit, language, .. } => {
                     Some((t.rel_path.clone(), edit.text.clone(), language.clone()))
@@ -80,33 +75,22 @@ impl AppState {
         if dirty_tabs.is_empty() {
             return;
         }
-        let lease = match self.leases.acquire(&root, "editor") {
-            Ok(lease) => lease,
-            Err(err) => {
-                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
-                return;
-            }
-        };
-        for (rel_path, content, language) in dirty_tabs {
-            match WorkspaceManager::write_text_file(&root, &rel_path, &content) {
-                Ok(()) => {
-                    self.editor.mark_saved(&rel_path, &content);
-                    self.pending_draft_writes
-                        .remove(&format!("{storage_key}::{rel_path}"));
-                    self.clear_draft_ordered(&storage_key, &rel_path);
-                    self.lsp.did_save(&root, &rel_path, &language);
-                }
-                Err(err) => {
-                    self.push_toast(
-                        crate::notifications::ToastTone::Error,
-                        format!("Save failed ({rel_path}): {err}"),
-                    );
-                    self.leases.release(&lease);
-                    return;
-                }
-            }
+        let project = self
+            .workspace
+            .active_project()
+            .map(|p| (p.root.clone(), p.storage_key.clone()));
+        if let Err(err) = crate::unsaved::save_tabs_in_editor(
+            &mut self.editor,
+            &mut self.leases,
+            &self.drafts,
+            self.bg_draft_writer.as_ref(),
+            &mut self.pending_draft_writes,
+            &mut self.lsp,
+            project.as_ref().map(|(r, k)| (r.as_path(), k.as_str())),
+            dirty_tabs,
+        ) {
+            self.push_toast(crate::notifications::ToastTone::Error, err);
         }
-        self.leases.release(&lease);
     }
 
     pub(crate) fn toggle_terminal_fullscreen(&mut self) {
@@ -770,7 +754,10 @@ impl AppState {
                         .find(|n| n.rel_path == rel)
                         .is_some_and(|n| n.is_dir);
                     self.start_rename_entry(&rel, is_dir, tx);
-                } else if let Some(tab) = self.editor.active_tab() {
+                } else if let Some(tab) = self.editor.active_tab()
+                    && !tab.read_only
+                    && !std::path::Path::new(&tab.rel_path).is_absolute()
+                {
                     let rel = tab.rel_path.clone();
                     self.start_rename_entry(&rel, false, tx);
                 }
@@ -1700,20 +1687,30 @@ impl AppState {
         let mut refreshed_tree = false;
 
         for (terminal_id, raw_path) in edited {
-            let owner_proj = if terminal_id.is_empty() {
-                active_root
-                    .as_ref()
-                    .map(|r| (active_key.clone(), r.clone()))
+            if !terminal_id.is_empty() && self.worldlines.is_candidate_terminal(&terminal_id) {
+                continue;
+            }
+            let owner_key = if terminal_id.is_empty() {
+                active_key.clone()
             } else if let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == terminal_id) {
+                tab.project_key.clone()
+            } else {
+                continue;
+            };
+            let owner_root = if owner_key == active_key {
+                active_root.clone()
+            } else {
                 self.workspace
                     .projects()
                     .iter()
-                    .find(|p| p.storage_key == tab.project_key)
-                    .map(|p| (p.storage_key.clone(), p.root.clone()))
-            } else {
-                None
+                    .find(|p| p.storage_key == owner_key)
+                    .map(|p| p.root.clone())
             };
-            let Some((owner_key, root)) = owner_proj else {
+            let Some(root) = owner_root else {
+                if raw_path.is_absolute() {
+                    let canon_file = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+                    self.sync_agent_edited_external_file(&owner_key, &active_key, &canon_file);
+                }
                 continue;
             };
             let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
@@ -1727,6 +1724,7 @@ impl AppState {
                 .strip_prefix(&canon_root)
                 .or_else(|_| canon_file.strip_prefix(&root))
             else {
+                self.sync_agent_edited_external_file(&owner_key, &active_key, &canon_file);
                 continue;
             };
             let rel = rel_os.to_string_lossy().replace('\\', "/");
@@ -1759,6 +1757,55 @@ impl AppState {
         }
         if refreshed_tree {
             self.refresh_tree();
+        }
+    }
+
+    fn sync_agent_edited_external_file(
+        &mut self,
+        owner_key: &str,
+        active_key: &str,
+        canon_file: &std::path::Path,
+    ) {
+        if !canon_file.is_file() {
+            return;
+        }
+        let ext_key = canon_file.to_string_lossy().replace('\\', "/");
+        if owner_key == active_key {
+            if self.editor.tabs.iter().any(|t| t.rel_path == ext_key) {
+                if let Ok(text) = std::fs::read_to_string(canon_file) {
+                    self.editor.apply_disk_change(&ext_key, &text);
+                }
+            } else if self.prefs.auto_open_agent_files {
+                self.open_external_file(canon_file, true, false);
+            }
+            return;
+        }
+        let has_open_tab = self
+            .project_editors
+            .get(owner_key)
+            .is_some_and(|ed| ed.tabs.iter().any(|t| t.rel_path == ext_key));
+        if has_open_tab {
+            if let Ok(text) = std::fs::read_to_string(canon_file)
+                && let Some(bg_editor) = self.project_editors.get_mut(owner_key)
+            {
+                bg_editor.apply_disk_change(&ext_key, &text);
+            }
+        } else if self.prefs.auto_open_agent_files
+            && matches!(
+                selt_editor::kit::classify_media(&ext_key),
+                selt_editor::kit::MediaKind::Text
+            )
+            && let Ok(text) = std::fs::read_to_string(canon_file)
+        {
+            let bg_editor = self
+                .project_editors
+                .entry(owner_key.to_string())
+                .or_default();
+            bg_editor.open_text(&ext_key, &text, true);
+            self.project_ui
+                .entry(owner_key.to_string())
+                .or_default()
+                .right_pane = RightPane::Editor;
         }
     }
 }

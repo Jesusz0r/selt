@@ -31,14 +31,16 @@ use regex::{Regex, RegexBuilder};
 use selt_shared::permissions::AgentPermissionMode;
 use serde_json::Value;
 
-use crate::permissions::{is_blocked_selt_internal_path, is_secret_credential_read_path};
+use crate::permissions::{
+    is_blocked_external_read_path, is_blocked_selt_internal_path, is_secret_credential_read_path,
+};
 use crate::skills::{is_under_root, is_valid_path_rule};
 use crate::stall::GREP_NO_MATCHES_PREFIX;
 use crate::tools::fs_index::{
     RefreshMode, extract_trigram_query, get_or_refresh_workspace_index, search_worker_threads,
 };
 use crate::tools::fs_tools::{
-    GREP_CAP_BYTES, MAX_GREP_VISITS, confine_existing_path, confine_existing_path_with_root,
+    GREP_CAP_BYTES, MAX_GREP_VISITS, resolve_read_path, resolve_read_path_with_root,
 };
 use crate::tools::{ToolContext, ToolExecResult};
 
@@ -177,48 +179,55 @@ impl CompiledMatcher {
     }
 }
 
-/// Resolve an `ignore::DirEntry` to `(readable_path, rel_to_root)` while preserving strict
-/// confinement under `root` and blocking Selt internal paths. Regular non-symlink entries
-/// skip `fs::canonicalize` because `walk_start` is canonical and `follow_links(false)` never
-/// traverses directory symlinks; symlinks fall back to `fs::canonicalize` + `is_under_root`.
+/// Resolve an `ignore::DirEntry` to `(readable_path, display_path)` while confining symlinks
+/// under `confine_root`, blocking Selt-internal paths, and blocking sensitive external paths
+/// outside `workspace_root`. Regular non-symlink entries skip `fs::canonicalize` because
+/// `walk_start` is canonical and `follow_links(false)` never traverses directory symlinks.
 fn resolve_walked_file(
     entry: &ignore::DirEntry,
-    root: &Path,
+    confine_root: &Path,
+    workspace_root: &Path,
     max_file_bytes: Option<u64>,
 ) -> Option<(PathBuf, String)> {
     let p = entry.path();
+    let in_workspace = is_under_root(confine_root, workspace_root);
     if entry.path_is_symlink() {
         let canon = fs::canonicalize(p).ok()?;
         let meta = fs::metadata(&canon).ok()?;
         if !meta.is_file() || max_file_bytes.is_some_and(|cap| meta.len() > cap) {
             return None;
         }
-        if !is_under_root(&canon, root) || is_blocked_selt_internal_path(&canon) {
+        if !is_under_root(&canon, confine_root)
+            || is_blocked_selt_internal_path(&canon)
+            || (!in_workspace && is_blocked_external_read_path(&canon))
+        {
             return None;
         }
-        let rel = canon
-            .strip_prefix(root)
-            .ok()?
-            .to_string_lossy()
-            .replace('\\', "/");
-        return Some((canon, rel));
+        let display = canon
+            .strip_prefix(workspace_root)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| canon.to_string_lossy().replace('\\', "/"));
+        return Some((canon, display));
     }
 
     if !entry.file_type().is_some_and(|ft| ft.is_file()) {
         return None;
     }
-    if is_blocked_selt_internal_path(p) {
+    if is_blocked_selt_internal_path(p) || (!in_workspace && is_blocked_external_read_path(p)) {
         return None;
     }
-    let rel = p
-        .strip_prefix(root)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
-    Some((p.to_path_buf(), rel))
+    let display = p
+        .strip_prefix(workspace_root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/"));
+    Some((p.to_path_buf(), display))
 }
 
-fn build_confined_walker(start: &Path, pruned_dirs: Vec<PathBuf>) -> WalkBuilder {
+fn build_confined_walker(
+    start: &Path,
+    workspace_root: PathBuf,
+    pruned_dirs: Vec<PathBuf>,
+) -> WalkBuilder {
     let mut builder = WalkBuilder::new(start);
     builder
         .hidden(false)
@@ -227,14 +236,18 @@ fn build_confined_walker(start: &Path, pruned_dirs: Vec<PathBuf>) -> WalkBuilder
             if e.depth() == 0 {
                 return true;
             }
-            if e.file_name() == OsStr::new(".git") || is_blocked_selt_internal_path(e.path()) {
+            let p = e.path();
+            if e.file_name() == OsStr::new(".git")
+                || is_blocked_selt_internal_path(p)
+                || (!is_under_root(p, &workspace_root) && is_blocked_external_read_path(p))
+            {
                 return false;
             }
-            if !pruned_dirs.is_empty() && e.file_type().is_some_and(|ft| ft.is_dir()) {
-                let p = e.path();
-                if pruned_dirs.iter().any(|dir| p == dir || p.starts_with(dir)) {
-                    return false;
-                }
+            if !pruned_dirs.is_empty()
+                && e.file_type().is_some_and(|ft| ft.is_dir())
+                && pruned_dirs.iter().any(|dir| p == dir || p.starts_with(dir))
+            {
+                return false;
             }
             true
         });
@@ -344,11 +357,23 @@ impl GrepGlobFilter {
         true
     }
 
-    fn pruned_abs_dirs(&self, root: &Path) -> Vec<PathBuf> {
-        self.pruned_dir_rel_prefixes
-            .iter()
-            .map(|rel| root.join(rel))
-            .collect()
+    fn pruned_abs_dirs(&self, workspace_root: &Path, search_roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut bases: Vec<&Path> = vec![workspace_root];
+        for sr in search_roots {
+            if !is_under_root(sr, workspace_root)
+                && sr.is_dir()
+                && !bases.iter().any(|b| *b == sr.as_path())
+            {
+                bases.push(sr.as_path());
+            }
+        }
+        let mut out = Vec::with_capacity(self.pruned_dir_rel_prefixes.len() * bases.len());
+        for base in bases {
+            for rel in &self.pruned_dir_rel_prefixes {
+                out.push(base.join(rel));
+            }
+        }
+        out
     }
 }
 
@@ -391,7 +416,7 @@ fn resolve_grep_roots(ctx: &ToolContext, input: &Value) -> Result<(PathBuf, Vec<
     let workspace_root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
     let mut search_roots: Vec<PathBuf> = Vec::with_capacity(raw_paths.len());
     for raw in raw_paths {
-        let canon = confine_existing_path_with_root(ctx, &workspace_root, raw, false)?;
+        let canon = resolve_read_path_with_root(ctx, &workspace_root, raw)?;
         if !search_roots.contains(&canon) {
             search_roots.push(canon);
         }
@@ -947,7 +972,7 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         let rel = first_root
             .strip_prefix(&root)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| first_root.display().to_string());
+            .unwrap_or_else(|_| first_root.to_string_lossy().replace('\\', "/"));
         if (skip_secrets && is_secret_credential_read_path(&rel))
             || glob_filter.as_ref().is_some_and(|f| !f.matches(&rel))
         {
@@ -964,19 +989,23 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         return format_grep_output(groups, pattern, files_only, false);
     }
 
+    let all_in_workspace = search_roots.iter().all(|p| is_under_root(p, &root));
+
     // Fast path 2: always-fresh Trigram Inverted Index with galloping intersection.
-    if let Some(res) = try_run_grep_indexed(
-        &root,
-        &search_roots,
-        pattern,
-        case_insensitive,
-        &matcher,
-        glob_filter.as_ref(),
-        files_only,
-        context,
-        skip_secrets,
-        &ctx.cancel,
-    ) {
+    if all_in_workspace
+        && let Some(res) = try_run_grep_indexed(
+            &root,
+            &search_roots,
+            pattern,
+            case_insensitive,
+            &matcher,
+            glob_filter.as_ref(),
+            files_only,
+            context,
+            skip_secrets,
+            &ctx.cancel,
+        )
+    {
         return res;
     }
 
@@ -999,14 +1028,15 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
 
     let pruned_dirs = glob_filter
         .as_ref()
-        .map(|f| f.pruned_abs_dirs(&root))
+        .map(|f| f.pruned_abs_dirs(&root, &search_roots))
         .unwrap_or_default();
-    let mut builder = build_confined_walker(first_root, pruned_dirs);
+    let mut builder = build_confined_walker(first_root, root.clone(), pruned_dirs);
     for extra in extra_roots {
         builder.add(extra);
     }
 
     let root_ref = &root;
+    let search_roots_ref = &search_roots;
     let glob_filter_ref = glob_filter.as_ref();
     let seen_files_ref = seen_files.as_ref();
     let matcher_ref = &matcher;
@@ -1057,18 +1087,37 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             let Ok(entry) = entry_res else {
                 return WalkState::Continue;
             };
+            let confine_root: &Path = if all_in_workspace || is_under_root(entry.path(), root_ref) {
+                root_ref.as_path()
+            } else {
+                search_roots_ref
+                    .iter()
+                    .filter(|sr| !is_under_root(sr, root_ref) && entry.path().starts_with(sr))
+                    .min_by_key(|sr| sr.as_os_str().len())
+                    .map(PathBuf::as_path)
+                    .unwrap_or(root_ref.as_path())
+            };
             let Some((path, rel)) =
-                resolve_walked_file(&entry, root_ref, Some(MAX_GREP_FILE_BYTES))
+                resolve_walked_file(&entry, confine_root, root_ref, Some(MAX_GREP_FILE_BYTES))
             else {
                 return WalkState::Continue;
             };
             if skip_secrets && is_secret_credential_read_path(&rel) {
                 return WalkState::Continue;
             }
-            if let Some(filter) = glob_filter_ref
-                && !filter.matches(&rel)
-            {
-                return WalkState::Continue;
+            if let Some(filter) = glob_filter_ref {
+                let glob_rel = if is_under_root(confine_root, root_ref) {
+                    std::borrow::Cow::Borrowed(rel.as_str())
+                } else if let Ok(stripped) = path.strip_prefix(confine_root)
+                    && !stripped.as_os_str().is_empty()
+                {
+                    std::borrow::Cow::Owned(stripped.to_string_lossy().replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(rel.as_str())
+                };
+                if !filter.matches(&glob_rel) {
+                    return WalkState::Continue;
+                }
             }
             if let Some(seen) = seen_files_ref {
                 let is_new = seen
@@ -1128,9 +1177,15 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     };
 
     let sub_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
-    let (root, base_dir) = match confine_existing_path(ctx, sub_path, false) {
+    let (root, base_dir) = match resolve_read_path(ctx, sub_path) {
         Ok(pair) => pair,
         Err(e) => return ToolExecResult::err(e),
+    };
+    let in_workspace = is_under_root(&base_dir, &root);
+    let confine_root = if in_workspace {
+        root.as_path()
+    } else {
+        base_dir.as_path()
     };
     let prefix = literal_glob_prefix(pattern);
     let walk_start = if prefix.as_os_str().is_empty() {
@@ -1139,14 +1194,15 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         let joined = base_dir.join(&prefix);
         match fs::canonicalize(&joined) {
             Ok(canon)
-                if is_under_root(&canon, &root)
+                if is_under_root(&canon, confine_root)
                     && !is_blocked_selt_internal_path(&canon)
+                    && (in_workspace || !is_blocked_external_read_path(&canon))
                     && canon.starts_with(&base_dir) =>
             {
                 canon
             }
-            // If the literal prefix itself is a symlink escaping `root` or pointing at a blocked
-            // path, return no matches instead of walking an unconfined root.
+            // If the literal prefix itself is a symlink escaping `confine_root` or pointing at a
+            // blocked path, return no matches instead of walking an unconfined root.
             Ok(_) => return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX),
             Err(_) => base_dir.clone(),
         }
@@ -1158,8 +1214,9 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
 
     // Fast path: match in-memory against always-fresh indexed file list (paths-only, zero file
     // reads or trigram extraction on cold workspaces, zero String allocations when base_dir == root).
-    if let Some(index_lock) =
-        get_or_refresh_workspace_index(&root, &ctx.cancel, RefreshMode::PathsOnly)
+    if in_workspace
+        && let Some(index_lock) =
+            get_or_refresh_workspace_index(&root, &ctx.cancel, RefreshMode::PathsOnly)
         && let Ok(index) = index_lock.read()
         && index.complete
     {
@@ -1208,7 +1265,7 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let matched_count = AtomicUsize::new(0);
     let matched: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    let builder = build_confined_walker(&walk_start, Vec::new());
+    let builder = build_confined_walker(&walk_start, root.clone(), Vec::new());
 
     let root_ref = &root;
     let base_dir_ref = &base_dir;
@@ -1255,7 +1312,8 @@ pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             let Ok(entry) = entry_res else {
                 return WalkState::Continue;
             };
-            let Some((path, rel_root)) = resolve_walked_file(&entry, root_ref, None) else {
+            let Some((path, rel_root)) = resolve_walked_file(&entry, confine_root, root_ref, None)
+            else {
                 return WalkState::Continue;
             };
             let Ok(rel_base) = path.strip_prefix(base_dir_ref) else {
@@ -1470,15 +1528,35 @@ mod tests {
         assert!(conflict.is_error);
         assert!(conflict.content.contains("cannot combine path with paths"));
 
-        // Escaping path inside `paths` is rejected.
+        // Escaping path inside `paths` is rejected for Worldline candidates, and sensitive
+        // external paths remain rejected for primary sessions.
+        let mut wl_ctx = ctx.clone();
+        wl_ctx.worldline_candidate = true;
         let escaped = run_grep(
-            &ctx,
+            &wl_ctx,
             &serde_json::json!({
                 "pattern": "Estado",
                 "paths": ["docs", "../"]
             }),
         );
         assert!(escaped.is_error);
+
+        let ssh_dir = dir
+            .parent()
+            .unwrap()
+            .join(format!("selt-grep-ssh-{}", uuid::Uuid::new_v4().simple()));
+        let fake_ssh = ssh_dir.join(".ssh");
+        fs::create_dir_all(&fake_ssh).unwrap();
+        fs::write(fake_ssh.join("id_rsa"), "Estado\n").unwrap();
+        let blocked_ext = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "Estado",
+                "paths": ["docs", fake_ssh.to_string_lossy()]
+            }),
+        );
+        assert!(blocked_ext.is_error);
+        let _ = fs::remove_dir_all(&ssh_dir);
 
         let _ = fs::remove_dir_all(&dir);
     }

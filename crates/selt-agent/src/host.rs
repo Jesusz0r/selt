@@ -297,10 +297,11 @@ pub fn admit_host_mutation(
     if trimmed.is_empty() {
         return Ok(());
     }
-    let abs = if Path::new(trimmed).is_absolute() {
-        PathBuf::from(trimmed)
+    let expanded = selt_shared::expand_tilde_path(trimmed);
+    let abs = if expanded.is_absolute() {
+        expanded
     } else {
-        cwd.join(trimmed)
+        cwd.join(expanded)
     };
     let canon = fs::canonicalize(&abs).unwrap_or(abs);
     if protected_paths

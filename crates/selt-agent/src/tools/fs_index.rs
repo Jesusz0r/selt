@@ -1700,12 +1700,12 @@ pub(crate) fn mark_workspace_dirty(root: &Path) {
 
 /// Record in $O(1)$ that one canonical file inside `root` was mutated, deferring delta trigram
 /// patching until the next search so `edit`/`write_file` pay zero index rebuild latency.
-pub(crate) fn notify_file_mutated(root: &Path, canon_file: &Path) {
+pub(crate) fn notify_file_mutated(_root: &Path, canon_file: &Path) {
     let Ok(guard) = workspace_cache().lock() else {
         return;
     };
     for (cached_root, slot) in &guard.entries {
-        if cached_root != root && !is_under_root(canon_file, cached_root) {
+        if !is_under_root(canon_file, cached_root) {
             continue;
         }
         if let Ok(mut pending) = slot.mutated_paths.lock() {

@@ -1179,13 +1179,7 @@ fn run_preview_inner(
     }
 
     let mut preflight_resp: Option<CliResponseEnvelope> = None;
-    let origin_to_gate: Option<String> = if action == "open" {
-        cmd.get("url")
-            .and_then(Value::as_str)
-            .and_then(|u| normalize_preview_url(u).ok())
-            .filter(|n| !n.is_localhost)
-            .and_then(|n| normalize_preview_origin_rule(&n.url))
-    } else if action != "close" {
+    let origin_to_gate: Option<String> = if !matches!(action.as_str(), "open" | "close") {
         if let Some(exp) = cmd.get("expectedOrigin").and_then(Value::as_str) {
             normalize_preview_url(exp)
                 .ok()
@@ -1227,14 +1221,11 @@ fn run_preview_inner(
     };
     let needs_secret_approval = preview_cmd_uses_secret_handle(&action, &cmd)
         && ctx.permission_mode != AgentPermissionMode::Always;
-    let needs_origin_approval = if ctx.permission_mode != AgentPermissionMode::Always {
-        origin_to_gate.filter(|origin| !is_external_origin_allowed(ctx, origin))
-    } else {
-        None
-    };
-    match (needs_secret_approval, needs_origin_approval) {
-        (true, Some(origin)) => {
-            let selector = cmd.get("selector").and_then(Value::as_str).unwrap_or("?");
+    if needs_secret_approval {
+        let unapproved_origin =
+            origin_to_gate.filter(|origin| !is_external_origin_allowed(ctx, origin));
+        let selector = cmd.get("selector").and_then(Value::as_str).unwrap_or("?");
+        if let Some(origin) = unapproved_origin {
             let approved = ctx.approve_bash.as_ref().is_some_and(|hook| {
                 hook(
                     &format!("secret {action}_preview -> {selector} on {origin}"),
@@ -1247,9 +1238,7 @@ fn run_preview_inner(
                 ));
             }
             record_origin_approved_for_session(ctx.current_session_id.as_deref(), &origin);
-        }
-        (true, None) => {
-            let selector = cmd.get("selector").and_then(Value::as_str).unwrap_or("?");
+        } else {
             let origin_suffix = cmd
                 .get("expectedOrigin")
                 .and_then(Value::as_str)
@@ -1267,21 +1256,6 @@ fn run_preview_inner(
                 );
             }
         }
-        (false, Some(origin)) => {
-            let approved = ctx.approve_bash.as_ref().is_some_and(|hook| {
-                hook(
-                    &format!("preview {action} {origin}"),
-                    "external preview origin not in project previewOrigins",
-                )
-            });
-            if !approved {
-                return ToolExecResult::refused(format!(
-                    "error: external preview origin {origin} requires approval"
-                ));
-            }
-            record_origin_approved_for_session(ctx.current_session_id.as_deref(), &origin);
-        }
-        (false, None) => {}
     }
 
     let wants_clear_errors = cmd.get("clearErrors").and_then(Value::as_bool) == Some(true);
@@ -2049,6 +2023,10 @@ mod tests {
                         assert_eq!(cmd["expectedOrigin"], "https://ext.example.com");
                         json!({"ok": true, "exitCode": 0, "message": "reloaded"})
                     }
+                    "fill" => {
+                        assert_eq!(cmd["expectedOrigin"], "https://ext.example.com");
+                        json!({"ok": true, "exitCode": 0, "message": "filled"})
+                    }
                     "close" => {
                         assert!(cmd.get("expectedOrigin").is_none());
                         json!({"ok": true, "exitCode": 0, "message": "closed"})
@@ -2058,20 +2036,25 @@ mod tests {
                 writeln!(s, "{resp}").unwrap();
                 req
             };
-            // 1. status (denied) -> 1 IPC call
+            // 1. status -> 1 IPC call (no prompt, returned directly)
             let r1 = accept_one(&listener);
             assert_eq!(r1["command"]["action"], "status");
-            // 2. status (approved) -> 1 IPC call (returned directly, no second round-trip)
+            // 2. reload -> preflight status + reload with pinned expectedOrigin (no prompt)
             let r2 = accept_one(&listener);
             assert_eq!(r2["command"]["action"], "status");
-            // 3. reload (already approved for session) -> preflight status + reload with pinned expectedOrigin
             let r3 = accept_one(&listener);
-            assert_eq!(r3["command"]["action"], "status");
+            assert_eq!(r3["command"]["action"], "reload");
+            // 3. fill with secret (denied) -> preflight status only (fill refused before IPC)
             let r4 = accept_one(&listener);
-            assert_eq!(r4["command"]["action"], "reload");
-            // 4. close -> 1 IPC call (no preflight)
+            assert_eq!(r4["command"]["action"], "status");
+            // 4. fill with secret (approved) -> preflight status + fill with pinned expectedOrigin
             let r5 = accept_one(&listener);
-            assert_eq!(r5["command"]["action"], "close");
+            assert_eq!(r5["command"]["action"], "status");
+            let r6 = accept_one(&listener);
+            assert_eq!(r6["command"]["action"], "fill");
+            // 5. close -> 1 IPC call (no preflight)
+            let r7 = accept_one(&listener);
+            assert_eq!(r7["command"]["action"], "close");
         });
 
         let target = CliDiscoveryTarget {
@@ -2102,12 +2085,33 @@ mod tests {
             project_key: None,
             memory_root: None,
         };
-        let denied = run_preview_with_target(
+        let ok_status = run_preview_with_target(
             &deny_ctx,
             &json!({"action": "status"}),
             Some(target.clone()),
         );
-        assert!(denied.is_error && !denied.executed);
+        assert!(!ok_status.is_error, "{}", ok_status.content);
+        assert!(ok_status.content.contains("https://ext.example.com/app"));
+        assert_eq!(prompts.load(Ordering::Relaxed), 0);
+
+        let ok_reload = run_preview_with_target(
+            &deny_ctx,
+            &json!({"action": "reload"}),
+            Some(target.clone()),
+        );
+        assert!(!ok_reload.is_error, "{}", ok_reload.content);
+        assert_eq!(prompts.load(Ordering::Relaxed), 0);
+
+        let denied_secret = run_preview_with_target(
+            &deny_ctx,
+            &json!({
+                "action": "fill",
+                "selector": "#pw",
+                "text": "{{secret:sec_12345678}}"
+            }),
+            Some(target.clone()),
+        );
+        assert!(denied_secret.is_error && !denied_secret.executed);
         assert_eq!(prompts.load(Ordering::Relaxed), 1);
 
         let prompts_ref2 = Arc::clone(&prompts);
@@ -2118,21 +2122,16 @@ mod tests {
             })),
             ..deny_ctx
         };
-        let ok_status = run_preview_with_target(
+        let ok_fill = run_preview_with_target(
             &allow_ctx,
-            &json!({"action": "status"}),
+            &json!({
+                "action": "fill",
+                "selector": "#pw",
+                "text": "{{secret:sec_12345678}}"
+            }),
             Some(target.clone()),
         );
-        assert!(!ok_status.is_error, "{}", ok_status.content);
-        assert!(ok_status.content.contains("https://ext.example.com/app"));
-        assert_eq!(prompts.load(Ordering::Relaxed), 2);
-
-        let ok_reload = run_preview_with_target(
-            &allow_ctx,
-            &json!({"action": "reload"}),
-            Some(target.clone()),
-        );
-        assert!(!ok_reload.is_error, "{}", ok_reload.content);
+        assert!(!ok_fill.is_error, "{}", ok_fill.content);
         assert_eq!(prompts.load(Ordering::Relaxed), 2);
 
         let ok_close =

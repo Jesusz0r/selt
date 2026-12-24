@@ -861,10 +861,12 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
             }
         }
         ContextAction::TabCopyFullPath(idx) => {
-            if let Some(tab) = state.editor.tabs.get(idx)
-                && let Some(root) = state.active_root()
-            {
-                tx.copy(root.join(&tab.rel_path).to_string_lossy().to_string());
+            if let Some(tab) = state.editor.tabs.get(idx) {
+                if std::path::Path::new(&tab.rel_path).is_absolute() {
+                    tx.copy(tab.rel_path.clone());
+                } else if let Some(root) = state.active_root() {
+                    tx.copy(root.join(&tab.rel_path).to_string_lossy().to_string());
+                }
             }
         }
         ContextAction::PreviewCopy => state.send_preview_edit_action(PreviewEditAction::Copy),

@@ -17,13 +17,13 @@ use globset::{GlobBuilder, GlobMatcher};
 use selt_shared::permissions::AgentPermissionMode;
 use serde_json::{Value, json};
 
-use crate::permissions::is_secret_credential_read_path;
+use crate::permissions::{is_blocked_external_read_path, is_secret_credential_read_path};
 use crate::skills::{FileStamp, is_under_root, is_valid_path_rule};
 use crate::tool_dispatch::{SchemaType, ToolSchema};
 use crate::tools::fs_index::{
     FxHashMap, RefreshMode, get_or_refresh_workspace_index, search_worker_threads,
 };
-use crate::tools::fs_tools::{confine_existing_path, gate_secret_read, resolve_read_path};
+use crate::tools::fs_tools::{gate_secret_read, resolve_read_path};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
 
 pub const SYMBOLS_TOOL_NAME: &str = "symbols";
@@ -1462,6 +1462,85 @@ fn run_outline(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     res
 }
 
+/// Collect symbol-extraction targets as `(abs_path, match_rel, display_path, stamp)`.
+/// Handles in-workspace scopes, external directories, and single external files (without
+/// indexing the external file's parent directory). External targets emit absolute display paths
+/// so follow-up `read_file`/`edit` calls target the right file.
+fn collect_symbol_targets(
+    ctx: &ToolContext,
+    input: &Value,
+    glob_filter: Option<&(GlobMatcher, bool)>,
+    code_only: bool,
+) -> Result<Vec<(PathBuf, String, String, FileStamp)>, String> {
+    let sub_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
+    let (root, scope_dir) = resolve_read_path(ctx, sub_path)?;
+    let in_workspace = is_under_root(&scope_dir, &root);
+    let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
+
+    if !in_workspace && scope_dir.is_file() {
+        let lang_ok = Language::from_path(&scope_dir).is_some_and(|l| !code_only || l.is_code());
+        if !lang_ok || is_blocked_external_read_path(&scope_dir) {
+            return Ok(Vec::new());
+        }
+        let Ok(meta) = fs::metadata(&scope_dir) else {
+            return Ok(Vec::new());
+        };
+        if !meta.is_file() || meta.len() > MAX_SYMBOL_FILE_BYTES {
+            return Ok(Vec::new());
+        }
+        let display = scope_dir.to_string_lossy().replace('\\', "/");
+        let name = scope_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display.clone());
+        if (skip_secrets && is_secret_credential_read_path(&display))
+            || !glob_matches(glob_filter, &name)
+        {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![(
+            scope_dir,
+            name,
+            display,
+            FileStamp::from_meta(&meta),
+        )]);
+    }
+
+    let index_root = if in_workspace {
+        root
+    } else {
+        scope_dir.clone()
+    };
+    let Some(index_lock) =
+        get_or_refresh_workspace_index(&index_root, &ctx.cancel, RefreshMode::StampsFresh)
+    else {
+        return Err("error: workspace symbol index unavailable or cancelled".to_string());
+    };
+    let Ok(index) = index_lock.read() else {
+        return Err("error: workspace symbol index unavailable or cancelled".to_string());
+    };
+
+    let targets = index
+        .docs
+        .iter()
+        .filter(|d| !d.is_binary && !d.is_oversized)
+        .filter(|d| Language::from_path(&d.abs_path).is_some_and(|l| !code_only || l.is_code()))
+        .filter(|d| is_under_root(&d.abs_path, &scope_dir))
+        .filter(|d| in_workspace || !is_blocked_external_read_path(&d.abs_path))
+        .filter(|d| !(skip_secrets && is_secret_credential_read_path(&d.rel_path)))
+        .filter(|d| glob_matches(glob_filter, &d.rel_path))
+        .map(|d| {
+            let display = if in_workspace {
+                d.rel_path.clone()
+            } else {
+                d.abs_path.to_string_lossy().replace('\\', "/")
+            };
+            (d.abs_path.clone(), d.rel_path.clone(), display, d.stamp)
+        })
+        .collect();
+    Ok(targets)
+}
+
 fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let Some(query) = input
         .get("query")
@@ -1475,9 +1554,8 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Ok(g) => g,
         Err(e) => return ToolExecResult::err(e),
     };
-    let sub_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
-    let (root, scope_dir) = match confine_existing_path(ctx, sub_path, false) {
-        Ok(pair) => pair,
+    let targets = match collect_symbol_targets(ctx, input, glob_filter.as_ref(), false) {
+        Ok(t) => t,
         Err(e) => return ToolExecResult::err(e),
     };
     let kind_filter = input
@@ -1490,27 +1568,6 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, MAX_SEARCH_LIMIT))
         .unwrap_or(DEFAULT_SEARCH_LIMIT);
-    let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
-
-    let Some(index_lock) =
-        get_or_refresh_workspace_index(&root, &ctx.cancel, RefreshMode::StampsFresh)
-    else {
-        return ToolExecResult::err("error: workspace symbol index unavailable or cancelled");
-    };
-    let Ok(index) = index_lock.read() else {
-        return ToolExecResult::err("error: workspace symbol index unavailable or cancelled");
-    };
-
-    let targets: Vec<(&Path, &str, FileStamp)> = index
-        .docs
-        .iter()
-        .filter(|d| !d.is_binary && !d.is_oversized)
-        .filter(|d| Language::from_path(&d.abs_path).is_some())
-        .filter(|d| is_under_root(&d.abs_path, &scope_dir))
-        .filter(|d| !(skip_secrets && is_secret_credential_read_path(&d.rel_path)))
-        .filter(|d| glob_matches(glob_filter.as_ref(), &d.rel_path))
-        .map(|d| (d.abs_path.as_path(), d.rel_path.as_str(), d.stamp))
-        .collect();
 
     struct ScoredHit {
         score: i32,
@@ -1520,45 +1577,46 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     }
 
     let now_secs = selt_shared::now_secs();
-    let scan_chunk = |base: usize, chunk: &[(&Path, &str, FileStamp)]| -> Vec<ScoredHit> {
-        let mut local = Vec::new();
-        let kind_ref = kind_filter.as_deref();
-        let mut qual_buf = String::with_capacity(128);
-        for (off, &(path, _rel, stamp)) in chunk.iter().enumerate() {
-            if ctx.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let Some(cached) = load_cached_file_symbols(path, stamp, false, now_secs) else {
-                continue;
-            };
-            for (sym_idx, sym) in cached.symbols.iter().enumerate() {
-                if let Some(kf) = kind_ref
-                    && !sym.kind.eq_ignore_ascii_case(kf)
-                {
-                    continue;
+    let scan_chunk =
+        |base: usize, chunk: &[(PathBuf, String, String, FileStamp)]| -> Vec<ScoredHit> {
+            let mut local = Vec::new();
+            let kind_ref = kind_filter.as_deref();
+            let mut qual_buf = String::with_capacity(128);
+            for (off, (path, _rel, _display, stamp)) in chunk.iter().enumerate() {
+                if ctx.cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-                let mut best_score = fuzzy_symbol_score(&sym.name, query);
-                if let Some(ref p) = sym.parent {
-                    qual_buf.clear();
-                    qual_buf.push_str(p);
-                    qual_buf.push_str("::");
-                    qual_buf.push_str(&sym.name);
-                    if let Some(qs) = fuzzy_symbol_score(&qual_buf, query) {
-                        best_score = Some(best_score.map_or(qs, |s| s.max(qs)));
+                let Some(cached) = load_cached_file_symbols(path, *stamp, false, now_secs) else {
+                    continue;
+                };
+                for (sym_idx, sym) in cached.symbols.iter().enumerate() {
+                    if let Some(kf) = kind_ref
+                        && !sym.kind.eq_ignore_ascii_case(kf)
+                    {
+                        continue;
+                    }
+                    let mut best_score = fuzzy_symbol_score(&sym.name, query);
+                    if let Some(ref p) = sym.parent {
+                        qual_buf.clear();
+                        qual_buf.push_str(p);
+                        qual_buf.push_str("::");
+                        qual_buf.push_str(&sym.name);
+                        if let Some(qs) = fuzzy_symbol_score(&qual_buf, query) {
+                            best_score = Some(best_score.map_or(qs, |s| s.max(qs)));
+                        }
+                    }
+                    if let Some(score) = best_score {
+                        local.push(ScoredHit {
+                            score,
+                            target_idx: base + off,
+                            cached: Arc::clone(&cached),
+                            sym_idx,
+                        });
                     }
                 }
-                if let Some(score) = best_score {
-                    local.push(ScoredHit {
-                        score,
-                        target_idx: base + off,
-                        cached: Arc::clone(&cached),
-                        sym_idx,
-                    });
-                }
             }
-        }
-        local
-    };
+            local
+        };
 
     let workers = search_worker_threads().min(targets.len().max(1));
 
@@ -1591,7 +1649,7 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let cmp_hit = |a: &ScoredHit, b: &ScoredHit| {
         b.score
             .cmp(&a.score)
-            .then_with(|| targets[a.target_idx].1.cmp(targets[b.target_idx].1))
+            .then_with(|| targets[a.target_idx].2.cmp(&targets[b.target_idx].2))
             .then_with(|| {
                 a.cached.symbols[a.sym_idx]
                     .start_line
@@ -1611,14 +1669,14 @@ fn run_symbol_search(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     );
     for h in hits {
         let sym = &h.cached.symbols[h.sym_idx];
-        let rel_path = targets[h.target_idx].1;
+        let display_path = targets[h.target_idx].2.as_str();
         let qualified = match &sym.parent {
             Some(p) => format!("{p}::{}", sym.name),
             None => sym.name.clone(),
         };
         let line = format!(
             "{}:{:<5} {:<9} {qualified}  |  {}",
-            rel_path, sym.start_line, sym.kind, sym.signature
+            display_path, sym.start_line, sym.kind, sym.signature
         );
         if out.len() + line.len() + 1 > MAX_OUTLINE_BYTES {
             out.push_str("...[truncated]");
@@ -1638,9 +1696,8 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Ok(g) => g,
         Err(e) => return ToolExecResult::err(e),
     };
-    let sub_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
-    let (root, scope_dir) = match confine_existing_path(ctx, sub_path, false) {
-        Ok(pair) => pair,
+    let files = match collect_symbol_targets(ctx, input, glob_filter.as_ref(), true) {
+        Ok(f) => f,
         Err(e) => return ToolExecResult::err(e),
     };
     let max_files = input
@@ -1657,34 +1714,25 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .get("focus_files")
         .and_then(Value::as_array)
         .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().trim_start_matches("./").replace('\\', "/"))
-                .filter(|s| !s.is_empty())
-                .collect()
+            let mut set = HashSet::new();
+            for s in arr.iter().filter_map(Value::as_str) {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let normalized = trimmed.trim_start_matches("./").replace('\\', "/");
+                if !normalized.is_empty() {
+                    set.insert(normalized);
+                }
+                if trimmed.starts_with("~/") || Path::new(trimmed).is_absolute() {
+                    let expanded = selt_shared::expand_tilde_path(trimmed);
+                    let resolved = fs::canonicalize(&expanded).unwrap_or(expanded);
+                    set.insert(resolved.to_string_lossy().replace('\\', "/"));
+                }
+            }
+            set
         })
         .unwrap_or_default();
-    let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
-
-    let Some(index_lock) =
-        get_or_refresh_workspace_index(&root, &ctx.cancel, RefreshMode::StampsFresh)
-    else {
-        return ToolExecResult::err("error: workspace symbol index unavailable or cancelled");
-    };
-    let Ok(index) = index_lock.read() else {
-        return ToolExecResult::err("error: workspace symbol index unavailable or cancelled");
-    };
-
-    let files: Vec<(&Path, &str, FileStamp)> = index
-        .docs
-        .iter()
-        .filter(|d| !d.is_binary && !d.is_oversized)
-        .filter(|d| Language::from_path(&d.abs_path).is_some_and(Language::is_code))
-        .filter(|d| is_under_root(&d.abs_path, &scope_dir))
-        .filter(|d| !(skip_secrets && is_secret_credential_read_path(&d.rel_path)))
-        .filter(|d| glob_matches(glob_filter.as_ref(), &d.rel_path))
-        .map(|d| (d.abs_path.as_path(), d.rel_path.as_str(), d.stamp))
-        .collect();
 
     if files.is_empty() {
         return ToolExecResult::ok("No source files found for repo_map");
@@ -1704,11 +1752,11 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|&(p, _, st)| {
+                        .map(|(p, _, _, st)| {
                             if cancel_ref.load(Ordering::Relaxed) {
                                 None
                             } else {
-                                load_cached_file_symbols(p, st, true, now_secs)
+                                load_cached_file_symbols(p, *st, true, now_secs)
                             }
                         })
                         .collect::<Vec<_>>()
@@ -1780,8 +1828,8 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     // Build personalized teleportation vector (8x weight on focus_files).
     let mut personalization = vec![1.0f64; n];
     if !focus_set.is_empty() {
-        for (idx, &(_, rel, _)) in files.iter().enumerate() {
-            if focus_set.contains(rel) {
+        for (idx, (_, rel, display, _)) in files.iter().enumerate() {
+            if focus_set.contains(rel.as_str()) || focus_set.contains(display.as_str()) {
                 personalization[idx] = 8.0;
             }
         }
@@ -1804,7 +1852,7 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .collect();
     ranked.sort_by(|a, b| {
         b.1.total_cmp(&a.1)
-            .then_with(|| files[a.0].1.cmp(files[b.0].1))
+            .then_with(|| files[a.0].2.cmp(&files[b.0].2))
     });
     let total_ranked = ranked.len();
     ranked.truncate(max_files);
@@ -1815,11 +1863,15 @@ fn run_repo_map(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         total_ranked
     );
     for (file_idx, score) in ranked {
-        let rel = files[file_idx].1;
+        let display = files[file_idx].2.as_str();
         let Some(c) = &extracted[file_idx] else {
             continue;
         };
-        let header = format!("\n{rel} (rank={:.4}, {} symbols)\n", score, c.symbols.len());
+        let header = format!(
+            "\n{display} (rank={:.4}, {} symbols)\n",
+            score,
+            c.symbols.len()
+        );
         if out.len() + header.len() > max_bytes {
             out.push_str("\n...[truncated at byte budget]");
             break;

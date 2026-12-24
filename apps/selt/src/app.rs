@@ -869,7 +869,7 @@ impl AppState {
     }
 
     pub(crate) fn open_file(&mut self, rel_path: &str, preview: bool) {
-        self.open_file_with_focus(rel_path, preview, true);
+        let _ = self.open_file_with_focus(rel_path, preview, true);
     }
 
     pub(crate) fn open_file_with_focus(
@@ -877,47 +877,43 @@ impl AppState {
         rel_path: &str,
         preview: bool,
         focus_editor: bool,
-    ) {
+    ) -> bool {
+        if Path::new(rel_path).is_absolute() {
+            return self.open_path_with_focus(Path::new(rel_path), preview, focus_editor);
+        }
         let Some(root) = self.active_root() else {
-            return;
+            return false;
         };
-        match classify_media(rel_path) {
+        let opened = match classify_media(rel_path) {
             MediaKind::Image => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_image(rel_path, bytes);
-                    self.set_right_pane(RightPane::Editor);
-                    if focus_editor {
-                        self.set_terminal_fullscreen(false);
-                        self.active_pane = ActivePane::Editor;
-                    }
+                    true
                 }
-                Err(err) => self.push_toast(
-                    crate::notifications::ToastTone::Error,
-                    format!("Open image failed: {err}"),
-                ),
+                Err(err) => {
+                    self.push_toast(
+                        crate::notifications::ToastTone::Error,
+                        format!("Open image failed: {err}"),
+                    );
+                    false
+                }
             },
             MediaKind::Pdf => match WorkspaceManager::read_bytes(&root, rel_path) {
                 Ok(bytes) => {
                     self.editor.open_pdf(rel_path, bytes);
-                    self.set_right_pane(RightPane::Editor);
-                    if focus_editor {
-                        self.set_terminal_fullscreen(false);
-                        self.active_pane = ActivePane::Editor;
-                    }
+                    true
                 }
-                Err(err) => self.push_toast(
-                    crate::notifications::ToastTone::Error,
-                    format!("Open PDF failed: {err}"),
-                ),
+                Err(err) => {
+                    self.push_toast(
+                        crate::notifications::ToastTone::Error,
+                        format!("Open PDF failed: {err}"),
+                    );
+                    false
+                }
             },
             MediaKind::Text => match WorkspaceManager::read_text_file(&root, rel_path) {
                 Ok(text) => {
                     let idx = self.editor.open_text(rel_path, &text, preview);
-                    self.set_right_pane(RightPane::Editor);
-                    if focus_editor {
-                        self.set_terminal_fullscreen(false);
-                        self.active_pane = ActivePane::Editor;
-                    }
                     if let Some(tab) = self.editor.tabs.get(idx)
                         && let EditorContent::Code {
                             language, version, ..
@@ -926,13 +922,144 @@ impl AppState {
                         self.lsp
                             .did_open(&root, rel_path, language, *version, &text);
                     }
+                    true
                 }
-                Err(err) => self.push_toast(
-                    crate::notifications::ToastTone::Error,
-                    format!("Open failed: {err}"),
-                ),
+                Err(err) => {
+                    self.push_toast(
+                        crate::notifications::ToastTone::Error,
+                        format!("Open failed: {err}"),
+                    );
+                    false
+                }
             },
+        };
+        if !opened {
+            return false;
         }
+        self.set_right_pane(RightPane::Editor);
+        if focus_editor {
+            self.set_terminal_fullscreen(false);
+            self.active_pane = ActivePane::Editor;
+        }
+        true
+    }
+
+    /// Canonical entry point for opening any absolute filesystem path: routes in-project files
+    /// through `open_file_with_focus` (LSP/drafts/leases) and external files through
+    /// `open_external_file`.
+    pub(crate) fn open_path_with_focus(
+        &mut self,
+        abs_path: &Path,
+        preview: bool,
+        focus_editor: bool,
+    ) -> bool {
+        let canon = std::fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
+        if let Some(root) = self.active_root() {
+            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            if let Ok(rel) = canon
+                .strip_prefix(&canon_root)
+                .or_else(|_| canon.strip_prefix(&root))
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                return self.open_file_with_focus(&rel_str, preview, focus_editor);
+            }
+        }
+        self.open_external_file(&canon, preview, focus_editor)
+    }
+
+    pub(crate) fn open_external_file(
+        &mut self,
+        abs_path: &Path,
+        preview: bool,
+        focus_editor: bool,
+    ) -> bool {
+        let canon = std::fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
+        match std::fs::metadata(&canon) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                self.push_toast(
+                    crate::notifications::ToastTone::Warning,
+                    format!("Not a file: {}", canon.display()),
+                );
+                return false;
+            }
+            Err(err) => {
+                self.push_toast(
+                    crate::notifications::ToastTone::Error,
+                    format!("Open failed ({}): {err}", canon.display()),
+                );
+                return false;
+            }
+        }
+        let key = canon.to_string_lossy().replace('\\', "/");
+        let existing_idx = self.editor.tabs.iter().position(|t| t.rel_path == key);
+        let opened = match classify_media(&key) {
+            MediaKind::Image => {
+                if let Some(idx) = existing_idx {
+                    self.editor.active = Some(idx);
+                    true
+                } else {
+                    match std::fs::read(&canon) {
+                        Ok(bytes) => {
+                            self.editor.open_image(&key, bytes);
+                            true
+                        }
+                        Err(err) => {
+                            self.push_toast(
+                                crate::notifications::ToastTone::Error,
+                                format!("Open image failed: {err}"),
+                            );
+                            false
+                        }
+                    }
+                }
+            }
+            MediaKind::Pdf => {
+                if let Some(idx) = existing_idx {
+                    self.editor.active = Some(idx);
+                    true
+                } else {
+                    match std::fs::read(&canon) {
+                        Ok(bytes) => {
+                            self.editor.open_pdf(&key, bytes);
+                            true
+                        }
+                        Err(err) => {
+                            self.push_toast(
+                                crate::notifications::ToastTone::Error,
+                                format!("Open PDF failed: {err}"),
+                            );
+                            false
+                        }
+                    }
+                }
+            }
+            MediaKind::Text => match std::fs::read_to_string(&canon) {
+                Ok(text) => {
+                    if existing_idx.is_some() {
+                        self.editor.apply_disk_change(&key, &text);
+                    }
+                    self.editor.open_text(&key, &text, preview);
+                    true
+                }
+                Err(err) => {
+                    self.push_toast(
+                        crate::notifications::ToastTone::Error,
+                        format!("Open failed: {err}"),
+                    );
+                    false
+                }
+            },
+        };
+        if !opened {
+            return false;
+        }
+        self.set_right_pane(RightPane::Editor);
+        if focus_editor {
+            self.set_terminal_fullscreen(false);
+            self.active_pane = ActivePane::Editor;
+        }
+        true
     }
 
     pub(crate) fn on_after_editor_edit(&mut self) {
@@ -940,6 +1067,9 @@ impl AppState {
         else {
             return;
         };
+        if Path::new(&rel_path).is_absolute() {
+            return;
+        }
         if let Some(project) = self.workspace.active_project() {
             let root = project.root.clone();
             let storage_key = project.storage_key.clone();
@@ -953,11 +1083,6 @@ impl AppState {
     }
 
     pub(crate) fn save_active_file(&mut self) {
-        let Some(project) = self.workspace.active_project() else {
-            return;
-        };
-        let root = project.root.clone();
-        let storage_key = project.storage_key.clone();
         let Some(tab) = self.editor.active_tab() else {
             return;
         };
@@ -968,37 +1093,25 @@ impl AppState {
             );
             return;
         }
-        let rel_path = tab.rel_path.clone();
         let EditorContent::Code { edit, language, .. } = &tab.content else {
             return;
         };
-        let content = edit.text.clone();
-        let language = language.clone();
-
-        let lease = match self.leases.acquire(&root, "editor") {
-            Ok(lease) => lease,
-            Err(err) => {
-                self.push_toast(crate::notifications::ToastTone::Error, err.to_string());
-                return;
-            }
-        };
-        let write_res = WorkspaceManager::write_text_file(&root, &rel_path, &content);
-        self.leases.release(&lease);
-
-        match write_res {
-            Ok(()) => {
-                self.editor.mark_saved(&rel_path, &content);
-                self.pending_draft_writes
-                    .remove(&format!("{storage_key}::{rel_path}"));
-                self.clear_draft_ordered(&storage_key, &rel_path);
-                self.lsp.did_save(&root, &rel_path, &language);
-            }
-            Err(err) => {
-                self.push_toast(
-                    crate::notifications::ToastTone::Error,
-                    format!("Save failed: {err}"),
-                );
-            }
+        let to_save = vec![(tab.rel_path.clone(), edit.text.clone(), language.clone())];
+        let project = self
+            .workspace
+            .active_project()
+            .map(|p| (p.root.clone(), p.storage_key.clone()));
+        if let Err(err) = crate::unsaved::save_tabs_in_editor(
+            &mut self.editor,
+            &mut self.leases,
+            &self.drafts,
+            self.bg_draft_writer.as_ref(),
+            &mut self.pending_draft_writes,
+            &mut self.lsp,
+            project.as_ref().map(|(r, k)| (r.as_path(), k.as_str())),
+            to_save,
+        ) {
+            self.push_toast(crate::notifications::ToastTone::Error, err);
         }
     }
 

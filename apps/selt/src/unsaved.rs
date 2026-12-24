@@ -673,11 +673,10 @@ impl AppState {
     }
 
     fn save_specific_dirty_paths(&mut self, paths: &[String]) -> bool {
-        let Some(project) = self.workspace.active_project() else {
-            return true;
-        };
-        let root = project.root.clone();
-        let storage_key = project.storage_key.clone();
+        let project = self
+            .workspace
+            .active_project()
+            .map(|p| (p.root.clone(), p.storage_key.clone()));
         let res = save_paths_in_editor(
             &mut self.editor,
             &mut self.leases,
@@ -685,8 +684,7 @@ impl AppState {
             self.bg_draft_writer.as_ref(),
             &mut self.pending_draft_writes,
             &mut self.lsp,
-            &root,
-            &storage_key,
+            project.as_ref().map(|(r, k)| (r.as_path(), k.as_str())),
             paths,
         );
         match res {
@@ -698,6 +696,39 @@ impl AppState {
         }
     }
 
+    fn save_dirty_for_key(
+        &mut self,
+        key: &str,
+        project: Option<(&std::path::Path, &str)>,
+        dirty: &[String],
+    ) -> Result<(), String> {
+        if self.editor_project_key == key {
+            save_paths_in_editor(
+                &mut self.editor,
+                &mut self.leases,
+                &self.drafts,
+                self.bg_draft_writer.as_ref(),
+                &mut self.pending_draft_writes,
+                &mut self.lsp,
+                project,
+                dirty,
+            )
+        } else if let Some(ed) = self.project_editors.get_mut(key) {
+            save_paths_in_editor(
+                ed,
+                &mut self.leases,
+                &self.drafts,
+                self.bg_draft_writer.as_ref(),
+                &mut self.pending_draft_writes,
+                &mut self.lsp,
+                project,
+                dirty,
+            )
+        } else {
+            Ok(())
+        }
+    }
+
     fn save_project_dirty(&mut self, project_idx: usize) -> bool {
         let Some(project) = self.workspace.projects().get(project_idx).cloned() else {
             return true;
@@ -706,34 +737,8 @@ impl AppState {
         if dirty.is_empty() {
             return true;
         }
-        let res = if self.editor_project_key == project.storage_key {
-            save_paths_in_editor(
-                &mut self.editor,
-                &mut self.leases,
-                &self.drafts,
-                self.bg_draft_writer.as_ref(),
-                &mut self.pending_draft_writes,
-                &mut self.lsp,
-                &project.root,
-                &project.storage_key,
-                &dirty,
-            )
-        } else if let Some(ed) = self.project_editors.get_mut(&project.storage_key) {
-            save_paths_in_editor(
-                ed,
-                &mut self.leases,
-                &self.drafts,
-                self.bg_draft_writer.as_ref(),
-                &mut self.pending_draft_writes,
-                &mut self.lsp,
-                &project.root,
-                &project.storage_key,
-                &dirty,
-            )
-        } else {
-            Ok(())
-        };
-        match res {
+        let proj_ref = Some((project.root.as_path(), project.storage_key.as_str()));
+        match self.save_dirty_for_key(&project.storage_key, proj_ref, &dirty) {
             Ok(()) => true,
             Err(err) => {
                 self.push_toast(crate::notifications::ToastTone::Error, err);
@@ -754,37 +759,19 @@ impl AppState {
             if dirty.is_empty() {
                 continue;
             }
-            let res = if self.editor_project_key == key {
-                save_paths_in_editor(
-                    &mut self.editor,
-                    &mut self.leases,
-                    &self.drafts,
-                    self.bg_draft_writer.as_ref(),
-                    &mut self.pending_draft_writes,
-                    &mut self.lsp,
-                    &root,
-                    &key,
-                    &dirty,
-                )
-            } else if let Some(ed) = self.project_editors.get_mut(&key) {
-                save_paths_in_editor(
-                    ed,
-                    &mut self.leases,
-                    &self.drafts,
-                    self.bg_draft_writer.as_ref(),
-                    &mut self.pending_draft_writes,
-                    &mut self.lsp,
-                    &root,
-                    &key,
-                    &dirty,
-                )
-            } else {
-                Ok(())
-            };
-            if let Err(err) = res {
+            let proj_ref = Some((root.as_path(), key.as_str()));
+            if let Err(err) = self.save_dirty_for_key(&key, proj_ref, &dirty) {
                 self.push_toast(crate::notifications::ToastTone::Error, err);
                 return false;
             }
+        }
+        // Also save dirty external tabs in the General ("No folder") workspace.
+        let general_dirty = self.dirty_paths_for_project_key(GENERAL_WORKSPACE_KEY);
+        if !general_dirty.is_empty()
+            && let Err(err) = self.save_dirty_for_key(GENERAL_WORKSPACE_KEY, None, &general_dirty)
+        {
+            self.push_toast(crate::notifications::ToastTone::Error, err);
+            return false;
         }
         true
     }
@@ -851,6 +838,9 @@ impl AppState {
             let key = self.editor_project_key.clone();
             let root = self.active_root();
             for (rel, lang) in closed {
+                if std::path::Path::new(&rel).is_absolute() {
+                    continue;
+                }
                 self.pending_draft_writes.remove(&format!("{key}::{rel}"));
                 self.clear_draft_ordered(&key, &rel);
                 if let Some(ref root) = root {
@@ -896,6 +886,9 @@ impl AppState {
                     .map(|ed| {
                         ed.tabs
                             .iter()
+                            .filter(|t| {
+                                !t.read_only && !std::path::Path::new(&t.rel_path).is_absolute()
+                            })
                             .filter_map(|t| match &t.content {
                                 EditorContent::Code { language, .. } => {
                                     Some((t.rel_path.clone(), language.clone()))
@@ -983,34 +976,53 @@ impl AppState {
     }
 }
 
+fn write_external_file_preserving_mode(
+    path: &std::path::Path,
+    content: &[u8],
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    selt_shared::durable_write::durable_atomic_write_with_mode(path, content, mode, true)
+        .map_err(|err| err.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn save_paths_in_editor(
+pub(crate) fn save_tabs_in_editor(
     editor: &mut EditorState,
     leases: &mut selt_runtime::leases::LeaseManager,
     drafts: &selt_runtime::drafts::DraftStore,
     bg_draft_writer: Option<&crate::bg_ops::BgDraftWriter>,
     pending_draft_writes: &mut HashMap<String, PendingDraftWrite>,
     lsp: &mut selt_runtime::lsp::LspManager,
-    root: &std::path::Path,
-    storage_key: &str,
-    paths: &[String],
+    project: Option<(&std::path::Path, &str)>,
+    to_save: Vec<(String, String, String)>,
 ) -> Result<(), String> {
-    let to_save: Vec<(String, String, String)> = editor
-        .tabs
-        .iter()
-        .filter(|t| t.dirty && paths.iter().any(|p| p == &t.rel_path))
-        .filter_map(|t| match &t.content {
-            EditorContent::Code { edit, language, .. } => {
-                Some((t.rel_path.clone(), edit.text.clone(), language.clone()))
-            }
-            _ => None,
-        })
-        .collect();
     if to_save.is_empty() {
         return Ok(());
     }
+    let (external_tabs, project_tabs): (Vec<_>, Vec<_>) = to_save
+        .into_iter()
+        .partition(|(p, _, _)| std::path::Path::new(p).is_absolute());
+    for (abs_path, content, _) in external_tabs {
+        write_external_file_preserving_mode(std::path::Path::new(&abs_path), content.as_bytes())
+            .map_err(|err| format!("Save failed ({abs_path}): {err}"))?;
+        editor.mark_saved(&abs_path, &content);
+    }
+    if project_tabs.is_empty() {
+        return Ok(());
+    }
+    let Some((root, storage_key)) = project else {
+        return Err("No active project folder for relative file save".to_string());
+    };
     let lease = leases.acquire(root, "editor").map_err(|e| e.to_string())?;
-    for (rel_path, content, language) in to_save {
+    for (rel_path, content, language) in project_tabs {
         match WorkspaceManager::write_text_file(root, &rel_path, &content) {
             Ok(()) => {
                 editor.mark_saved(&rel_path, &content);
@@ -1030,6 +1042,40 @@ fn save_paths_in_editor(
     }
     leases.release(&lease);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_paths_in_editor(
+    editor: &mut EditorState,
+    leases: &mut selt_runtime::leases::LeaseManager,
+    drafts: &selt_runtime::drafts::DraftStore,
+    bg_draft_writer: Option<&crate::bg_ops::BgDraftWriter>,
+    pending_draft_writes: &mut HashMap<String, PendingDraftWrite>,
+    lsp: &mut selt_runtime::lsp::LspManager,
+    project: Option<(&std::path::Path, &str)>,
+    paths: &[String],
+) -> Result<(), String> {
+    let to_save: Vec<(String, String, String)> = editor
+        .tabs
+        .iter()
+        .filter(|t| t.dirty && !t.read_only && paths.iter().any(|p| p == &t.rel_path))
+        .filter_map(|t| match &t.content {
+            EditorContent::Code { edit, language, .. } => {
+                Some((t.rel_path.clone(), edit.text.clone(), language.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    save_tabs_in_editor(
+        editor,
+        leases,
+        drafts,
+        bg_draft_writer,
+        pending_draft_writes,
+        lsp,
+        project,
+        to_save,
+    )
 }
 
 pub(crate) fn unsaved_confirm_overlay(state: &AppState, p: SeltPalette) -> Option<El> {

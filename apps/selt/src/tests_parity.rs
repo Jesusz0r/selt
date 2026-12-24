@@ -901,6 +901,79 @@ fn project_switch_isolates_terminals_and_terminal_links_open_files_and_urls() {
     let urls = rt.take_url_requests();
     assert_eq!(urls, vec!["https://example.com".to_string()]);
 
+    // External absolute file link outside the active project opens editable in Editor and saves
+    // while preserving Unix permissions.
+    let ext_dir = temp_dir("ext-link-dir");
+    let ext_file = ext_dir.join("ui_ux_audit.md");
+    fs::write(&ext_file, "# Audit\nline two\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&ext_file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ext_path_str = ext_file.to_string_lossy().into_owned();
+    rt.update(|s, tx| {
+        crate::terminal_chooser::open_terminal_link(
+            s,
+            selt_terminal::links::TerminalLinkTarget::File {
+                path: ext_path_str.clone(),
+                line: Some(2),
+                column: Some(1),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let active_tab = rt
+        .state
+        .editor
+        .active_tab()
+        .expect("external file tab opened");
+    assert!(!active_tab.read_only);
+    assert_eq!(active_tab.title, "ui_ux_audit.md");
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
+
+    rt.update(|s, _| {
+        if let Some(edit) = s.editor.active_text_edit_mut() {
+            edit.text.push_str("line three\n");
+        }
+        s.on_after_editor_edit();
+        s.save_active_file();
+    });
+    assert_eq!(
+        fs::read_to_string(&ext_file).unwrap(),
+        "# Audit\nline two\nline three\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&ext_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "external save must preserve Unix permissions");
+    }
+
+    // Omnibar surfaces external absolute paths and maps in-project absolute paths to relative ones.
+    rt.update(|s, tx| {
+        s.open_palette(crate::palette::PaletteMode::QuickOpen, tx);
+        s.palette.query.text = ext_path_str.clone();
+        let root = s.active_root();
+        s.palette.refresh_results(root.as_deref());
+    });
+    assert!(matches!(
+        rt.state.palette.selected_item(),
+        Some(PaletteItem::File(m)) if m.rel_path.ends_with("ui_ux_audit.md")
+    ));
+    let in_proj_abs = proj_a.join("src/main.rs").to_string_lossy().into_owned();
+    rt.update(|s, _| {
+        s.palette.query.text = in_proj_abs.clone();
+        let root = s.active_root();
+        s.palette.refresh_results(root.as_deref());
+    });
+    assert!(matches!(
+        rt.state.palette.selected_item(),
+        Some(PaletteItem::File(m)) if m.rel_path == "src/main.rs"
+    ));
+
+    let _ = fs::remove_dir_all(&ext_dir);
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_a);
     let _ = fs::remove_dir_all(&proj_b);
