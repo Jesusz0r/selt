@@ -1357,12 +1357,13 @@ impl AppState {
         if self.poll_secret_clipboard_clear() {
             changed = true;
         }
-        if self.poll_cli_commands() {
-            let _ = self.poll_bg_preview_rpc();
+        changed |= self.drain_external_inbox_enqueued_notifications();
+        if crate::terminal_chooser::poll_external_hooks(self) {
             self.sync_attention_and_notifications();
             changed = true;
         }
-        if crate::terminal_chooser::poll_external_hooks(self) {
+        if self.poll_cli_commands() {
+            let _ = self.poll_bg_preview_rpc();
             self.sync_attention_and_notifications();
             changed = true;
         }

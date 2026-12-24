@@ -523,7 +523,8 @@ pub(crate) fn init_external_hooks(
     let script_path = data_dir.join(HOOK_SCRIPT_NAME);
     let _ = write_hook_script(&script_path);
     let sock_path = hook_socket_path(&data_dir, std::process::id());
-    if let Ok(srv) = HookServer::start(sock_path, waker) {
+    let events_dir = state.terminals.events_dir().cloned();
+    if let Ok(srv) = HookServer::start(sock_path, events_dir, waker) {
         state.hook_server = Some(srv);
     }
 }
@@ -582,6 +583,14 @@ fn spawn_external_cli_tab_with_args(
     let cli_kind = ExternalCli::from_id(cli_id);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut hooks_installed = false;
+    let is_worldline =
+        launch_opts.worldline_candidate || state.worldlines.is_candidate_terminal(&next_id);
+    if is_worldline {
+        env.push((
+            selt_shared::subagent_wire::WORLDLINE_CANDIDATE_ENV.to_string(),
+            "1".to_string(),
+        ));
+    }
     if let Some(cli) = cli_kind
         && let Some(srv) = &state.hook_server
     {
@@ -592,7 +601,11 @@ fn spawn_external_cli_tab_with_args(
             let cmd = hook_command(&node, &script_path);
             hooks_installed = prepare_external_cli(cli, &cmd, home_dir).is_ok();
         }
-        let token = srv.issue(&next_id, next_gen);
+        let token = if is_worldline {
+            srv.issue_isolated(&next_id, next_gen)
+        } else {
+            srv.issue_for_project(&next_id, next_gen, &target_proj_key)
+        };
         env.push((
             "SELT_EXTERNAL_HOOK_SOCKET".to_string(),
             srv.socket_path().to_string_lossy().into_owned(),
@@ -624,6 +637,7 @@ fn spawn_external_cli_tab_with_args(
         effort: launch_opts.effort,
         mcp_bridge_bin: mcp_bridge_bin.as_deref(),
         muse_hooks_path: muse_hooks_path.as_deref(),
+        worldline_candidate: is_worldline,
     };
     let args = cli_kind
         .map(|cli| external_cli_launch_args(cli, &effective_opts))
@@ -879,16 +893,9 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         changed = true;
     }
 
-    let facts = hook_facts(cli, &payload);
-    if selt_runtime::external_cli::activity::is_user_prompt_submit(&payload)
-        && let Some(tab) = state
-            .terminals
-            .tabs
-            .iter_mut()
-            .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
-    {
-        tab.user_input_dirty = false;
-    }
+    let mut facts = hook_facts(cli, &payload);
+    // Reset no-progress hops for successful file-mutating PostToolUse BEFORE applying
+    // hops from any inbox messages synchronously delivered on the same hook (matching HookServer).
     if selt_runtime::external_cli::activity::is_external_file_mutating_tool_success(&payload) {
         state
             .plan_board_ui
@@ -898,6 +905,97 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
             .plan_board_ui
             .recent_session_sends
             .retain(|(src, _, _, _)| src != &msg.terminal_id);
+    }
+    if !msg.delivered_inbox.is_empty() || !msg.undelivered_inbox.is_empty() {
+        let disk_drained = msg.delivered_inbox.len() + msg.undelivered_inbox.len();
+        let cur = state
+            .plan_board_ui
+            .external_inbox_on_disk
+            .get(&msg.terminal_id)
+            .copied()
+            .unwrap_or(0);
+        let next = cur.saturating_sub(disk_drained).max(msg.remaining_on_disk);
+        if next == 0 {
+            state
+                .plan_board_ui
+                .external_inbox_on_disk
+                .remove(&msg.terminal_id);
+        } else {
+            state
+                .plan_board_ui
+                .external_inbox_on_disk
+                .insert(msg.terminal_id.clone(), next);
+        }
+        if !msg.undelivered_inbox.is_empty() {
+            state
+                .plan_board_ui
+                .external_pending_delivery
+                .entry(msg.terminal_id.clone())
+                .or_default()
+                .extend(msg.undelivered_inbox.clone());
+        }
+        if !msg.delivered_inbox.is_empty() {
+            let cur_hops = state
+                .plan_board_ui
+                .external_no_progress_hops
+                .get(&msg.terminal_id)
+                .copied()
+                .unwrap_or(0);
+            let next_hops =
+                selt_shared::session_inbox::apply_inbox_batch_hop(cur_hops, &msg.delivered_inbox);
+            // Update UI hops directly without pushing back into HookServer (HookServer
+            // already recorded this transition atomically on the server thread).
+            if next_hops == 0 {
+                state
+                    .plan_board_ui
+                    .external_no_progress_hops
+                    .remove(&msg.terminal_id);
+            } else {
+                state
+                    .plan_board_ui
+                    .external_no_progress_hops
+                    .insert(msg.terminal_id.clone(), next_hops);
+            }
+        }
+        changed = true;
+    } else if let Some(on_disk) = msg.authoritative_on_disk {
+        let last_enq = state
+            .plan_board_ui
+            .external_inbox_last_enqueued_at
+            .get(&msg.terminal_id)
+            .copied();
+        let can_lower = match (msg.observed_at, last_enq) {
+            (Some(obs), Some(enq)) => obs > enq,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let cur = state
+            .plan_board_ui
+            .external_inbox_on_disk
+            .get(&msg.terminal_id)
+            .copied()
+            .unwrap_or(0);
+        let next = if can_lower { on_disk } else { cur.max(on_disk) };
+        if next == 0 {
+            state
+                .plan_board_ui
+                .external_inbox_on_disk
+                .remove(&msg.terminal_id);
+        } else {
+            state
+                .plan_board_ui
+                .external_inbox_on_disk
+                .insert(msg.terminal_id.clone(), next);
+        }
+    }
+    if selt_runtime::external_cli::activity::is_turn_start_hook(cli, &payload)
+        && let Some(tab) = state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+    {
+        tab.user_input_dirty = false;
     }
     let has_session_end = facts.iter().any(|f| {
         matches!(
@@ -949,6 +1047,16 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         .iter()
         .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
         .is_some_and(|t| t.session_ending);
+    if msg.stop_continued && !session_ending {
+        for fact in &mut facts {
+            if matches!(
+                fact,
+                selt_runtime::external_cli::activity::HookFact::ExternalStop
+            ) {
+                *fact = selt_runtime::external_cli::activity::HookFact::ExternalTurn;
+            }
+        }
+    }
     let has_stop = facts.iter().any(|f| {
         matches!(
             f,
@@ -981,6 +1089,7 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
                 && matches!(
                     f,
                     selt_runtime::external_cli::activity::HookFact::ExternalReady
+                        | selt_runtime::external_cli::activity::HookFact::ExternalTurn
                         | selt_runtime::external_cli::activity::HookFact::ExternalStop
                         | selt_runtime::external_cli::activity::HookFact::ExternalStopFailure
                 )

@@ -209,6 +209,12 @@ fn external_cli_three_consecutive_tool_failures_trigger_blocked_attention() {
             )),
             head: None,
             tail: None,
+            delivered_inbox: Vec::new(),
+            undelivered_inbox: Vec::new(),
+            remaining_on_disk: 0,
+            authoritative_on_disk: None,
+            observed_at: None,
+            stop_continued: false,
         };
         assert!(crate::terminal_chooser::apply_external_hook_message(
             &mut state, &msg
@@ -242,6 +248,12 @@ fn late_external_hook_after_tab_close_does_not_resurrect_working_count() {
         ),
         head: None,
         tail: None,
+        delivered_inbox: Vec::new(),
+        undelivered_inbox: Vec::new(),
+        remaining_on_disk: 0,
+        authoritative_on_disk: None,
+        observed_at: None,
+        stop_continued: false,
     };
     assert!(!crate::terminal_chooser::apply_external_hook_message(
         &mut state, &late_msg
@@ -270,6 +282,12 @@ fn late_external_hook_after_tab_close_does_not_resurrect_working_count() {
         ),
         head: None,
         tail: None,
+        delivered_inbox: Vec::new(),
+        undelivered_inbox: Vec::new(),
+        remaining_on_disk: 0,
+        authoritative_on_disk: None,
+        observed_at: None,
+        stop_continued: false,
     };
     assert!(!crate::terminal_chooser::apply_external_hook_message(
         &mut state,

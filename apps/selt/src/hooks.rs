@@ -307,6 +307,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         on_activate_tab: Rc::new(|s, idx, tx| {
             s.active_pane = ActivePane::Terminal;
             s.activate_terminal_tab(idx);
+            crate::sync_external_inbox_wake(s, tx);
             if !s.terminals.tab_rename.is_open() {
                 s.focus_terminal_if_visible(tx);
             }
@@ -375,12 +376,13 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             crate::sync_external_inbox_wake(s, tx);
             sent
         }),
-        on_paste: Rc::new(|s, txt, _| {
+        on_paste: Rc::new(|s, txt, tx| {
             s.active_pane = ActivePane::Terminal;
             if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
                 s.terminals.activity.clear_failure(&tid);
             }
-            s.terminals.send_paste(&txt)
+            s.terminals.send_paste(&txt);
+            crate::sync_external_inbox_wake(s, tx);
         }),
         on_selection_drag: Rc::new(|s, phase, x, y, start_x, start_y, clicks, shift_held, tx| {
             s.active_pane = ActivePane::Terminal;

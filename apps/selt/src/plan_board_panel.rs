@@ -323,6 +323,8 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) recent_session_sends: VecDeque<(String, String, u64, Instant)>,
     pub(crate) external_no_progress_hops: BTreeMap<String, u8>,
     pub(crate) external_inbox_on_disk: BTreeMap<String, usize>,
+    pub(crate) external_inbox_last_enqueued_at: BTreeMap<String, Instant>,
+    pub(crate) external_deferred_settle_outcome: BTreeMap<String, String>,
     pub(crate) external_pending_delivery: BTreeMap<String, Vec<SessionInboxMessage>>,
     pub(crate) external_drain_in_flight: HashSet<String>,
     pub(crate) external_pending_submits: BTreeMap<String, PendingExternalSubmit>,
@@ -398,6 +400,8 @@ impl Default for PlanBoardUiState {
             recent_session_sends: VecDeque::new(),
             external_no_progress_hops: BTreeMap::new(),
             external_inbox_on_disk: BTreeMap::new(),
+            external_inbox_last_enqueued_at: BTreeMap::new(),
+            external_deferred_settle_outcome: BTreeMap::new(),
             external_pending_delivery: BTreeMap::new(),
             external_drain_in_flight: HashSet::new(),
             external_pending_submits: BTreeMap::new(),
@@ -651,8 +655,22 @@ impl AppState {
 
     pub(crate) fn toggle_collab_paused_for_active_project(&mut self) {
         let proj = self.active_project_key();
-        if !self.plan_board_ui.paused_collab_projects.remove(&proj) {
-            self.plan_board_ui.paused_collab_projects.insert(proj);
+        let now_paused = if self.plan_board_ui.paused_collab_projects.remove(&proj) {
+            false
+        } else {
+            self.plan_board_ui
+                .paused_collab_projects
+                .insert(proj.clone());
+            true
+        };
+        if let Some(srv) = &self.hook_server {
+            srv.set_project_collab_paused(&proj, now_paused);
+        }
+        self.poll_external_inbox_delivery();
+        if self.next_external_inbox_wake_delay().is_some()
+            && let Some(wake) = &self.bg_wake
+        {
+            wake();
         }
     }
 

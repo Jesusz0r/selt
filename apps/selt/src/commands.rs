@@ -197,7 +197,7 @@ impl AppState {
         let key = self.active_project_key();
         self.shells.set_active_project(key);
         let cwd = self.default_terminal_cwd();
-        let env = self.shell_hook_and_cli_env();
+        let env = self.cli_env_vars();
         match self.shells.spawn_shell_path_with_env(cwd, shell, env) {
             Ok(_id) => {
                 self.set_terminal_fullscreen(false);
@@ -567,8 +567,14 @@ impl AppState {
         self.plan_board_ui
             .recent_session_sends
             .retain(|(src, dst, _, _)| src != tid && dst != tid);
-        self.plan_board_ui.external_no_progress_hops.remove(tid);
+        self.set_external_no_progress_hops(tid, 0);
         self.plan_board_ui.external_inbox_on_disk.remove(tid);
+        self.plan_board_ui
+            .external_inbox_last_enqueued_at
+            .remove(tid);
+        self.plan_board_ui
+            .external_deferred_settle_outcome
+            .remove(tid);
         self.plan_board_ui.external_pending_delivery.remove(tid);
         self.plan_board_ui.external_drain_in_flight.remove(tid);
         self.plan_board_ui.external_pending_submits.remove(tid);
@@ -857,6 +863,7 @@ impl AppState {
                     self.shells.send_interrupt();
                 } else {
                     self.terminals.send_interrupt();
+                    crate::sync_external_inbox_wake(self, tx);
                 }
             }
             "toggle-thinking" => {
@@ -1476,7 +1483,7 @@ impl AppState {
                     }
                 }
                 "paste" => {
-                    tx.read_clipboard(|s: &mut AppState, content, _| {
+                    tx.read_clipboard(|s: &mut AppState, content, tx| {
                         let is_agent = s.terminals.active_tab().is_some_and(|t| {
                             matches!(t.kind, selt_terminal::state::TerminalTabKind::Agent { .. })
                         });
@@ -1487,6 +1494,7 @@ impl AppState {
                         let txt = content.text();
                         if !txt.is_empty() {
                             s.terminals.send_paste(txt);
+                            crate::sync_external_inbox_wake(s, tx);
                         }
                     });
                 }

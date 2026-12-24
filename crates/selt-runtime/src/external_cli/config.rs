@@ -46,6 +46,7 @@ const GROK_EVENTS: &[&str] = &[
     "PostToolUse",
     "PostToolUseFailure",
     "Stop",
+    "StopFailure",
     "SubagentStart",
     "SubagentStop",
 ];
@@ -59,6 +60,7 @@ const MUSE_EVENTS: &[&str] = &[
     "PostToolUse",
     "PostToolUseFailure",
     "Stop",
+    "StopFailure",
     "SubagentStart",
     "SubagentStop",
     "Notification",
@@ -68,6 +70,7 @@ const MUSE_EVENTS: &[&str] = &[
 /// Without `managed_hooks_env_vars`, Muse strips all `SELT_*` vars from hooks.
 pub const MUSE_HOOK_ENV_VARS: &[&str] = &[
     "SELT_CLI_SOCK",
+    "SELT_EXTERNAL_CLI",
     "SELT_EXTERNAL_HOOK_SOCKET",
     "SELT_EXTERNAL_HOOK_TOKEN",
     "SELT_TERMINAL_ID",
@@ -79,6 +82,7 @@ import { connect } from "node:net";
 
 const HEAD = 32 * 1024;
 const TAIL = 16 * 1024;
+const MAX_REPLY_BYTES = 128 * 1024;
 
 const SELT_CONTEXT =
   "You are running inside Selt desktop. Use the Selt MCP tools (if attached) or the `selt` CLI on PATH for this workspace:\n" +
@@ -95,15 +99,54 @@ function extractEventName(text) {
   return match ? match[1] : "";
 }
 
+function parseServerReply(rawReply) {
+  if (!rawReply) return null;
+  try {
+    const parsed = JSON.parse(rawReply);
+    if (
+      parsed &&
+      typeof parsed.inboxPrompt === "string" &&
+      parsed.inboxPrompt.length > 0 &&
+      typeof parsed.inboxMode === "string"
+    ) {
+      return { mode: parsed.inboxMode, prompt: parsed.inboxPrompt };
+    }
+  } catch {}
+  return null;
+}
+
 let finished = false;
-function finish(detectedEvent = "") {
+function finish(detectedEvent = "", reply = null) {
   if (finished) return;
   finished = true;
   const event = detectedEvent || process.env.SELT_HOOK_EVENT || "";
   const cli = hookCli();
   const hasCli = Boolean(process.env.SELT_CLI_SOCK);
+  const isClaudeLike =
+    cli === "claude" || cli === "codex" || cli === "muse" || cli === "grok";
   let body = "{}\n";
-  if (cli === "gemini" && (event === "PreToolUse" || event === "Stop")) {
+  if (reply && reply.prompt) {
+    if (reply.mode === "post_tool_use" && isClaudeLike) {
+      body =
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "PostToolUse",
+            additionalContext: reply.prompt,
+          },
+        }) + "\n";
+    } else if (reply.mode === "pre_invocation" && cli === "gemini") {
+      body =
+        JSON.stringify({
+          injectSteps: [{ systemMessage: { systemMessage: reply.prompt } }],
+        }) + "\n";
+    } else if (reply.mode === "stop") {
+      if (cli === "gemini") {
+        body = JSON.stringify({ decision: "continue", reason: reply.prompt }) + "\n";
+      } else if (isClaudeLike) {
+        body = JSON.stringify({ decision: "block", reason: reply.prompt }) + "\n";
+      }
+    }
+  } else if (cli === "gemini" && (event === "PreToolUse" || event === "Stop")) {
     body = '{"decision":"allow"}\n';
   } else if (hasCli && event === "SessionStart") {
     if (cli === "gemini") {
@@ -111,7 +154,7 @@ function finish(detectedEvent = "") {
         JSON.stringify({
           injectSteps: [{ systemMessage: { systemMessage: SELT_CONTEXT } }],
         }) + "\n";
-    } else if (cli === "claude" || cli === "codex" || cli === "muse" || cli === "grok") {
+    } else if (isClaudeLike) {
       body =
         JSON.stringify({
           hookSpecificOutput: {
@@ -132,6 +175,18 @@ function stampEvent(text) {
   const nearStart = text.slice(at, at + 400);
   if (/"(?:hook_event_name|hookEventName|event_name|eventName)"/.test(nearStart)) return text;
   return text.slice(0, at + 1) + '"hook_event_name":' + JSON.stringify(hint) + "," + text.slice(at + 1);
+}
+
+function sliceUtf8Prefix(buf, maxBytes) {
+  let end = Math.min(buf.length, maxBytes);
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function sliceUtf8Suffix(buf, maxBytes) {
+  let start = Math.max(0, buf.length - maxBytes);
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
 }
 
 function hookCli() {
@@ -159,31 +214,49 @@ try {
   } else {
     wire = {
       v: 1, token, terminalId, generation,
-      head: input.subarray(0, HEAD).toString("utf8"),
-      tail: input.subarray(input.length - TAIL).toString("utf8"),
+      head: sliceUtf8Prefix(input, HEAD),
+      tail: sliceUtf8Suffix(input, TAIL),
     };
   }
   if (cli) wire.cli = cli;
   if (!socketPath || !token || !terminalId || !Number.isInteger(generation)) {
-    finish(detectedEvent);
+    finish(detectedEvent, null);
   } else {
     const body = JSON.stringify(wire);
     const sock = connect(socketPath);
+    const replyChunks = [];
+    let replyBytes = 0;
+    let replyOverflow = false;
     let sent = false;
     const done = () => {
       if (sent) return;
       sent = true;
       sock.destroy();
-      finish(detectedEvent);
+      const rawReply =
+        !replyOverflow && replyChunks.length > 0
+          ? Buffer.concat(replyChunks).toString("utf8").trim()
+          : "";
+      finish(detectedEvent, parseServerReply(rawReply));
     };
-    sock.setTimeout(1000);
+    sock.setTimeout(1500);
+    sock.on("data", (chunk) => {
+      if (replyOverflow) return;
+      replyBytes += chunk.length;
+      if (replyBytes > MAX_REPLY_BYTES) {
+        replyOverflow = true;
+        replyChunks.length = 0;
+        done();
+        return;
+      }
+      replyChunks.push(chunk);
+    });
     sock.on("timeout", done);
     sock.on("error", done);
     sock.on("connect", () => sock.end(body));
     sock.on("close", done);
   }
 } catch {
-  finish(detectedEvent);
+  finish(detectedEvent, null);
 }
 "#;
 
@@ -533,7 +606,13 @@ mod tests {
         assert_eq!(saved["hooks"]["Stop"].as_array().unwrap().len(), 2);
 
         install_codex_hooks(&home.join(".codex"), &cmd).unwrap();
-        assert!(home.join(".codex/hooks.json").is_file());
+        let codex_hooks: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        assert!(codex_hooks["hooks"]["PostToolUse"].is_array());
+        assert!(codex_hooks["hooks"]["Stop"].is_array());
+        assert!(codex_hooks["hooks"].get("PostToolUseFailure").is_none());
+        assert!(codex_hooks["hooks"].get("StopFailure").is_none());
         install_agy_hooks(&home.join(".gemini"), &cmd).unwrap();
         let agy_hooks: Value = serde_json::from_str(
             &fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
@@ -542,7 +621,11 @@ mod tests {
         assert!(agy_hooks["selt-observe"]["SessionStart"].is_array());
         assert!(agy_hooks["selt-observe"]["PreInvocation"].is_array());
         install_grok_hooks(&home.join(".grok"), &cmd).unwrap();
-        assert!(home.join(".grok/hooks/selt.json").is_file());
+        let grok_hooks: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".grok/hooks/selt.json")).unwrap())
+                .unwrap();
+        assert!(grok_hooks["hooks"]["StopFailure"].is_array());
+        assert!(grok_hooks["hooks"].get("PermissionRequest").is_none());
 
         // Fresh Muse config sets managed_hooks_path + managed_hooks_env_vars and preserves custom vars.
         let fresh_muse = home.join("fresh-muse");
@@ -590,7 +673,13 @@ mod tests {
                 .unwrap();
         assert_eq!(muse_settings["managed_hooks_path"], "/custom/hooks.json");
         assert_eq!(muse_settings["hooks"]["Stop"].as_array().unwrap().len(), 1);
-        assert!(muse_dir.join("selt-hooks.json").is_file());
+        let muse_hooks: Value =
+            serde_json::from_str(&fs::read_to_string(muse_dir.join("selt-hooks.json")).unwrap())
+                .unwrap();
+        assert!(muse_hooks["hooks"]["StopFailure"].is_array());
+        assert!(HOOK_SCRIPT.contains("inboxMode"));
+        assert!(HOOK_SCRIPT.contains("additionalContext"));
+        assert!(HOOK_SCRIPT.contains("injectSteps"));
 
         // muse_mcp_server_defined detects user settings.json and project .mcp.json definitions.
         let proj = home.join("proj");

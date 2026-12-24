@@ -461,6 +461,19 @@ fn normalized_topic(msg: &SessionInboxMessage) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
+/// Returns `true` for human or system lifecycle inbox messages (`hop == 0`)
+/// that are exempt from inter-agent no-progress hop limits and collaboration pause.
+pub fn is_exempt_inbox_message(msg: &SessionInboxMessage) -> bool {
+    msg.hop == 0
+        && (msg.from_terminal_id.is_none()
+            || matches!(
+                msg.kind,
+                SessionInboxKind::HandoffCompleted
+                    | SessionInboxKind::SubagentCompleted
+                    | SessionInboxKind::TaskUnblocked
+            ))
+}
+
 /// Apply an ordered batch of inbox messages to the caller's no-progress hop counter.
 ///
 /// - Human `BoardNote` (`hop == 0`, `from_terminal_id.is_none()`) resets hops to `0`.

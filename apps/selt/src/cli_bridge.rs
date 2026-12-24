@@ -756,7 +756,7 @@ impl AppState {
         let mut env = self.cli_env_vars();
         let (next_id, next_gen) = self.terminals.next_tab_meta();
         if let Some(srv) = &self.hook_server {
-            let token = srv.issue(&next_id, next_gen);
+            let token = srv.issue_isolated(&next_id, next_gen);
             env.push((
                 "SELT_EXTERNAL_HOOK_SOCKET".to_string(),
                 srv.socket_path().to_string_lossy().into_owned(),
@@ -2077,7 +2077,7 @@ mod tests {
         assert_eq!(
             rx.recv().unwrap().error.as_deref(),
             Some(
-                "Target external CLI session does not support inbox delivery (requires Claude with hooks installed; coordinate via Plan Board notes)"
+                "Target external CLI session does not support inbox delivery (requires hooks installed; coordinate via Plan Board notes)"
             )
         );
 
@@ -2131,6 +2131,12 @@ mod tests {
             payload: Some(payload.to_string()),
             head: None,
             tail: None,
+            delivered_inbox: Vec::new(),
+            undelivered_inbox: Vec::new(),
+            remaining_on_disk: 0,
+            authoritative_on_disk: None,
+            observed_at: None,
+            stop_continued: false,
         };
         crate::terminal_chooser::apply_external_hook_message(&mut state, &hook_msg);
         assert!(

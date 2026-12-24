@@ -187,6 +187,17 @@ fn normalized_from_map(map: &Map<String, Value>) -> Option<Value> {
     if let Some(err) = map.get("error").filter(|v| v.is_string() || v.is_object()) {
         out.insert("error".into(), err.clone());
     }
+    let term_reason = text_field(map, &["terminationReason", "termination_reason"]);
+    if !term_reason.is_empty() {
+        out.insert("terminationReason".into(), Value::String(term_reason));
+    }
+    if let Some(inv_num) = map
+        .get("invocationNum")
+        .or_else(|| map.get("invocation_num"))
+        .and_then(Value::as_i64)
+    {
+        out.insert("invocationNum".into(), json!(inv_num));
+    }
     for key in ["session_id", "sessionId", "conversationId"] {
         let v = text_field(map, &[key]);
         if !v.is_empty() {
@@ -245,6 +256,17 @@ pub fn parse_hook_payload(
     }
     if let Some(err) = extract_str_field(&both, "error") {
         out.insert("error".into(), Value::String(err));
+    }
+    if let Some(reason) = extract_any_field(&both, &["terminationReason", "termination_reason"]) {
+        out.insert("terminationReason".into(), Value::String(reason));
+    }
+    if let Some(inv_num) = Regex::new(r#""(?:invocationNum|invocation_num)"\s*:\s*(\d+)"#)
+        .ok()
+        .and_then(|re| re.captures(&both))
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+    {
+        out.insert("invocationNum".into(), json!(inv_num));
     }
     for key in ["session_id", "sessionId", "conversationId"] {
         if let Some(val) = extract_str_field(&both, key) {
@@ -334,12 +356,25 @@ fn tool_end_facts(cli: ExternalCli, map: &Map<String, Value>, force_error: bool)
     facts
 }
 
-/// Returns `true` when an external CLI hook payload represents `UserPromptSubmit`.
-pub fn is_user_prompt_submit(payload: &Value) -> bool {
-    payload
-        .as_object()
-        .and_then(event_name)
-        .is_some_and(|name| name == "UserPromptSubmit")
+/// Returns `true` when an external CLI hook payload represents a turn start
+/// (`UserPromptSubmit` for Claude/Codex/Muse/Grok, or `PreInvocation` with
+/// `invocationNum == 0` / omitted for Gemini/`agy`).
+pub fn is_turn_start_hook(cli: ExternalCli, payload: &Value) -> bool {
+    let Some(map) = payload.as_object() else {
+        return false;
+    };
+    match event_name(map) {
+        Some("UserPromptSubmit") => true,
+        Some("PreInvocation") => {
+            cli == ExternalCli::Gemini
+                && map
+                    .get("invocationNum")
+                    .or_else(|| map.get("invocation_num"))
+                    .and_then(Value::as_i64)
+                    .is_none_or(|n| n == 0)
+        }
+        _ => false,
+    }
 }
 
 /// Derive canonical observational `HookFact`s from one external CLI hook payload.
@@ -564,12 +599,13 @@ mod tests {
     }
 
     #[test]
-    fn splits_lifecycle_hooks_and_gates_phase3_opt_in_to_claude() {
-        assert!(ExternalCli::Claude.supports_idle_pty_injection());
-        assert!(!ExternalCli::Codex.supports_idle_pty_injection());
-        assert!(!ExternalCli::Grok.supports_idle_pty_injection());
-        assert!(!ExternalCli::Gemini.supports_idle_pty_injection());
-        assert!(!ExternalCli::Muse.supports_idle_pty_injection());
+    fn splits_lifecycle_hooks_and_enables_all_five_external_clis() {
+        for cli in ExternalCli::ALL {
+            assert!(
+                cli.supports_idle_pty_injection(),
+                "{cli:?} should support bidirectional inbox delivery"
+            );
+        }
 
         let prompt_submit = parse_hook_payload(
             Some(r#"{"hook_event_name":"UserPromptSubmit"}"#),
@@ -577,7 +613,22 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(is_user_prompt_submit(&prompt_submit));
+        assert!(is_turn_start_hook(ExternalCli::Claude, &prompt_submit));
+        let pre_inv = parse_hook_payload(
+            Some(r#"{"hookEventName":"PreInvocation","invocationNum":0}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_turn_start_hook(ExternalCli::Gemini, &pre_inv));
+        assert!(!is_turn_start_hook(ExternalCli::Claude, &pre_inv));
+        let mid_turn_inv = parse_hook_payload(
+            Some(r#"{"hookEventName":"PreInvocation","invocationNum":1}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!is_turn_start_hook(ExternalCli::Gemini, &mid_turn_inv));
         assert_eq!(
             hook_facts(ExternalCli::Claude, &prompt_submit),
             vec![HookFact::ExternalTurn]
@@ -589,7 +640,7 @@ mod tests {
 
         let session_start =
             parse_hook_payload(Some(r#"{"hook_event_name":"SessionStart"}"#), None, None).unwrap();
-        assert!(!is_user_prompt_submit(&session_start));
+        assert!(!is_turn_start_hook(ExternalCli::Claude, &session_start));
         assert_eq!(
             hook_facts(ExternalCli::Claude, &session_start),
             vec![HookFact::ExternalReady]
@@ -626,6 +677,10 @@ mod tests {
                 critical_class: None,
             }
         );
+
+        let raw_snake_pre =
+            serde_json::json!({"hook_event_name": "PreInvocation", "invocation_num": 1});
+        assert!(!is_turn_start_hook(ExternalCli::Gemini, &raw_snake_pre));
 
         let session_end =
             parse_hook_payload(Some(r#"{"hook_event_name":"SessionEnd"}"#), None, None).unwrap();

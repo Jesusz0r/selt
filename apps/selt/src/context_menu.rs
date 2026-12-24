@@ -785,7 +785,7 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
             }
         }
         ContextAction::TerminalPaste => {
-            tx.read_clipboard(|s: &mut AppState, content, _| {
+            tx.read_clipboard(|s: &mut AppState, content, tx| {
                 let is_agent = s.terminals.active_tab().is_some_and(|t| {
                     matches!(t.kind, selt_terminal::state::TerminalTabKind::Agent { .. })
                 });
@@ -796,6 +796,7 @@ pub(crate) fn execute_context_action(state: &mut AppState, action: ContextAction
                 let txt = content.text();
                 if !txt.is_empty() {
                     s.terminals.send_paste(txt);
+                    crate::sync_external_inbox_wake(s, tx);
                 }
             });
         }

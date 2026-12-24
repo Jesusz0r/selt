@@ -851,6 +851,7 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn sync_external_inbox_wake(state: &mut AppState, tx: &mut Tx) {
+    state.flush_external_deferred_settles();
     if let Some(delay) = state.next_external_inbox_wake_delay() {
         state.external_inbox_wake_armed = true;
         tx.wake_after_key(rune::WakeKey::new(7), delay);

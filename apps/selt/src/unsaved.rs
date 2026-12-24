@@ -145,6 +145,7 @@ impl AppState {
                 tx.focus_when_shown("terminal-viewport", false);
             }
         }
+        crate::sync_external_inbox_wake(self, tx);
     }
 
     pub(crate) fn has_focused_text_input(&self) -> bool {
@@ -923,6 +924,9 @@ impl AppState {
             self.plan_board_ui.loaded_note_projects.remove(&key);
             self.plan_board_ui.board_notes_load_errors.remove(&key);
             self.plan_board_ui.paused_collab_projects.remove(&key);
+            if let Some(srv) = &self.hook_server {
+                srv.set_project_collab_paused(&key, false);
+            }
             self.plan_board_ui.collab_grace_until.remove(&key);
             self.plan_board_ui
                 .peer_exchanges

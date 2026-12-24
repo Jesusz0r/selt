@@ -168,6 +168,21 @@ impl AppState {
             })
     }
 
+    pub(crate) fn set_external_no_progress_hops(&mut self, terminal_id: &str, hops: u8) {
+        if hops == 0 {
+            self.plan_board_ui
+                .external_no_progress_hops
+                .remove(terminal_id);
+        } else {
+            self.plan_board_ui
+                .external_no_progress_hops
+                .insert(terminal_id.to_string(), hops.min(MAX_NO_PROGRESS_HOPS));
+        }
+        if let Some(srv) = &self.hook_server {
+            srv.set_terminal_hops(terminal_id, hops);
+        }
+    }
+
     pub(crate) fn reset_external_hops_on_terminal_enter(&mut self, ev: &rune::KeyEvent) {
         if ev.key == rune::Key::Enter
             && !ev.mods.shift
@@ -175,9 +190,9 @@ impl AppState {
             && !ev.mods.alt
             && !ev.mods.cmd
             && !ev.mods.logo
-            && let Some(tid) = self.terminals.active_tab().map(|t| t.id.as_str())
+            && let Some(tid) = self.terminals.active_tab().map(|t| t.id.clone())
         {
-            self.plan_board_ui.external_no_progress_hops.remove(tid);
+            self.set_external_no_progress_hops(&tid, 0);
         }
     }
 
@@ -373,7 +388,7 @@ impl AppState {
             }
             if !tab_can_receive_inbox(target) {
                 let err = if matches!(target.kind, TerminalTabKind::ExternalCli { .. }) {
-                    "Target external CLI session does not support inbox delivery (requires Claude with hooks installed; coordinate via Plan Board notes)"
+                    "Target external CLI session does not support inbox delivery (requires hooks installed; coordinate via Plan Board notes)"
                 } else {
                     "Target terminal is not a live Selt agent session"
                 };
@@ -443,9 +458,7 @@ impl AppState {
                 return;
             }
             hop = hop.max(next_hop);
-            self.plan_board_ui
-                .external_no_progress_hops
-                .insert(stid.clone(), hop);
+            self.set_external_no_progress_hops(stid, hop);
         }
 
         let (arm_parent, disarm_parent_tid, rollback_waiter_tid) = if notify_on_done
@@ -491,25 +504,33 @@ impl AppState {
             self.arm_collab_grace(&source_project);
             let reply_tx = pending.reply_tx;
             let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
+            let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
             let target_tid_for_outcome = target_tid.clone();
             let _ = std::thread::Builder::new()
                 .name("selt-session-send".into())
                 .spawn(move || {
                     let (ok, resp) =
                         match append_session_inbox_message(&events_dir, &target_tid, &msg) {
-                            Ok(msg_id) => (
-                                true,
-                                CliControlResponse::ok_msg(
-                                    ok_msg_text,
-                                    Some(json!({
-                                        "targetTerminalId": target_tid,
-                                        "targetSessionId": target_sid,
-                                        "messageId": msg_id,
-                                        "hop": hop,
-                                        "notifyOnDone": arm_parent,
-                                    })),
-                                ),
-                            ),
+                            Ok(msg_id) => {
+                                let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                                    terminal_id: target_tid.clone(),
+                                    added: 1,
+                                    enqueued_at: Instant::now(),
+                                });
+                                (
+                                    true,
+                                    CliControlResponse::ok_msg(
+                                        ok_msg_text,
+                                        Some(json!({
+                                            "targetTerminalId": target_tid,
+                                            "targetSessionId": target_sid,
+                                            "messageId": msg_id,
+                                            "hop": hop,
+                                            "notifyOnDone": arm_parent,
+                                        })),
+                                    ),
+                                )
+                            }
                             Err(err) => (false, CliControlResponse::err(err)),
                         };
                     let _ = outcome_tx.send(BgSessionSendOutcome {
@@ -1387,7 +1408,7 @@ impl AppState {
                     .map(|t| t.id.clone())
                     .collect();
                 for tid in project_tids {
-                    self.plan_board_ui.external_no_progress_hops.remove(&tid);
+                    self.set_external_no_progress_hops(&tid, 0);
                 }
             }
             self.persist_board_notes_for_project(project_key);
@@ -1774,9 +1795,7 @@ impl AppState {
                     && !notified.is_empty()
                     && let Some(ref stid) = source_tid
                 {
-                    self.plan_board_ui
-                        .external_no_progress_hops
-                        .insert(stid.clone(), hop);
+                    self.set_external_no_progress_hops(stid, hop);
                 }
                 let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                     format!(
@@ -2764,9 +2783,7 @@ impl AppState {
                 vec![(rtid, msg)],
             );
             if source_is_external {
-                self.plan_board_ui
-                    .external_no_progress_hops
-                    .insert(source_tid, hop);
+                self.set_external_no_progress_hops(&source_tid, hop);
             }
             notified_reviewer = true;
         }
@@ -3016,9 +3033,7 @@ impl AppState {
                         vec![(owner_tid_owned, msg)],
                     );
                     if source_is_external {
-                        self.plan_board_ui
-                            .external_no_progress_hops
-                            .insert(source_tid, hop);
+                        self.set_external_no_progress_hops(&source_tid, hop);
                     }
                     notified_owner = true;
                 }
@@ -3231,21 +3246,14 @@ impl AppState {
                         .copied()
                         .unwrap_or(0);
                     let next_hops = apply_inbox_batch_hop(cur_hops, &res.messages);
-                    if next_hops == 0 {
-                        self.plan_board_ui
-                            .external_no_progress_hops
-                            .remove(&res.terminal_id);
-                    } else {
-                        self.plan_board_ui
-                            .external_no_progress_hops
-                            .insert(res.terminal_id.clone(), next_hops);
-                    }
+                    self.set_external_no_progress_hops(&res.terminal_id, next_hops);
                 }
             } else {
                 self.plan_board_ui
                     .external_inbox_on_disk
                     .remove(&res.terminal_id);
             }
+            let _ = self.flush_external_deferred_settles();
         }
         let formatted = if res.messages.is_empty() {
             String::new()
@@ -3313,9 +3321,25 @@ impl AppState {
                     .is_some_and(|events_dir| has_pending_session_inbox(events_dir, child_tid))
             };
             if has_pending {
+                if is_external_child {
+                    let child = &self.terminals.tabs[child_idx];
+                    let has_armed = child
+                        .handoff_parent
+                        .as_ref()
+                        .is_some_and(|hp| hp.notify_on_settle)
+                        || child.settle_waiters.iter().any(|w| w.notify_on_settle);
+                    if has_armed {
+                        self.plan_board_ui
+                            .external_deferred_settle_outcome
+                            .insert(child_tid.to_string(), outcome.to_string());
+                    }
+                }
                 return false;
             }
         }
+        self.plan_board_ui
+            .external_deferred_settle_outcome
+            .remove(child_tid);
         let mut raw_recipients: Vec<(String, bool)> = Vec::new();
         let mut primary_tid: Option<String> = None;
         {
@@ -3477,6 +3501,7 @@ impl AppState {
                             let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
                                 terminal_id: recipient_tid,
                                 added: 1,
+                                enqueued_at: Instant::now(),
                             });
                         }
                     }

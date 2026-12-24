@@ -68,8 +68,11 @@ impl ExternalCli {
     }
 
     /// Returns `true` for external CLIs with verified hook coverage for
-    /// idle-gated Phase 3 PTY inbox delivery.
+    /// bidirectional inbox delivery (mid-turn hooks, Stop continuation, and
+    /// idle-gated PTY injection guarded by `BRACKETED_PASTE` + user typing checks).
     pub fn supports_idle_pty_injection(self) -> bool {
-        matches!(self, Self::Claude)
+        match self {
+            Self::Claude | Self::Codex | Self::Grok | Self::Gemini | Self::Muse => true,
+        }
     }
 }

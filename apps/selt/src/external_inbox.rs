@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::plan_board::BoardSessionStatus;
 use selt_shared::session_inbox::{
-    InboxPromptFooterStyle, SessionInboxMessage, append_session_inbox_message,
-    apply_inbox_batch_hop, count_unread_session_inbox, drain_session_inbox,
-    format_inbox_messages_for_prompt_with_style,
+    InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, SessionInboxMessage,
+    append_session_inbox_message, apply_inbox_batch_hop, count_unread_session_inbox,
+    drain_session_inbox, format_inbox_messages_for_prompt_with_style, is_exempt_inbox_message,
 };
 use selt_terminal::state::TerminalTabKind;
 
@@ -40,12 +40,14 @@ pub(crate) struct BgExternalDrainResult {
     pub(crate) generation: u64,
     pub(crate) messages: Vec<SessionInboxMessage>,
     pub(crate) remaining_on_disk: usize,
+    pub(crate) observed_at: Instant,
 }
 
 #[derive(Debug)]
 pub(crate) struct BgInboxEnqueued {
     pub(crate) terminal_id: String,
     pub(crate) added: usize,
+    pub(crate) enqueued_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,20 +88,82 @@ impl AppState {
                 .contains(terminal_id)
     }
 
+    fn external_tab_exempt_only(&self, terminal_id: &str) -> bool {
+        let paused = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == terminal_id)
+            .is_some_and(|t| self.is_collab_paused(&t.project_key));
+        paused
+            || self
+                .plan_board_ui
+                .external_no_progress_hops
+                .get(terminal_id)
+                .copied()
+                .unwrap_or(0)
+                >= MAX_NO_PROGRESS_HOPS
+    }
+
+    fn external_has_deliverable_in_memory(&self, terminal_id: &str) -> bool {
+        let exempt_only = self.external_tab_exempt_only(terminal_id);
+        self.plan_board_ui
+            .external_pending_delivery
+            .get(terminal_id)
+            .is_some_and(|m| {
+                if exempt_only {
+                    m.iter().any(is_exempt_inbox_message)
+                } else {
+                    !m.is_empty()
+                }
+            })
+    }
+
     /// Purely in-memory check for whether an external CLI tab has deliverable
     /// inbox work that should defer settle notifications. Held-back messages
-    /// waiting on `user_input_dirty` do not stall parent notifications.
+    /// waiting on `user_input_dirty`, disabled bracketed paste, collaboration
+    /// pause, or hop cap do not stall parent notifications.
     pub(crate) fn external_tab_has_deliverable_inbox(&self, terminal_id: &str) -> bool {
         let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == terminal_id) else {
             return false;
         };
-        if !tab_can_receive_inbox(tab) || tab.user_input_dirty {
+        if !tab_can_receive_inbox(tab)
+            || tab.user_input_dirty
+            || !tab.emulator.bracketed_paste_enabled()
+        {
             return false;
+        }
+        if self.external_tab_exempt_only(terminal_id) {
+            let on_disk = self
+                .plan_board_ui
+                .external_inbox_on_disk
+                .get(terminal_id)
+                .copied()
+                .unwrap_or(0);
+            return on_disk > 0
+                || self.external_has_deliverable_in_memory(terminal_id)
+                || self
+                    .plan_board_ui
+                    .external_pending_submits
+                    .contains_key(terminal_id)
+                || self
+                    .plan_board_ui
+                    .external_drain_in_flight
+                    .contains(terminal_id);
         }
         self.external_tab_has_pending_inbox_work(terminal_id)
     }
 
     pub(crate) fn note_external_inbox_enqueued(&mut self, terminal_id: &str, added: usize) {
+        self.note_external_inbox_enqueued_at(terminal_id, added, Instant::now());
+    }
+
+    pub(crate) fn note_external_inbox_enqueued_at(
+        &mut self,
+        terminal_id: &str,
+        added: usize,
+        enqueued_at: Instant,
+    ) {
         if added == 0 {
             return;
         }
@@ -115,7 +179,21 @@ impl AppState {
                 .entry(terminal_id.to_string())
                 .or_insert(0);
             *entry = entry.saturating_add(added);
+            self.plan_board_ui
+                .external_inbox_last_enqueued_at
+                .entry(terminal_id.to_string())
+                .and_modify(|prev| *prev = (*prev).max(enqueued_at))
+                .or_insert(enqueued_at);
         }
+    }
+
+    pub(crate) fn drain_external_inbox_enqueued_notifications(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(enq) = self.plan_board_ui.bg_external_inbox_rx.try_recv() {
+            self.note_external_inbox_enqueued_at(&enq.terminal_id, enq.added, enq.enqueued_at);
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn dispatch_inbox_writes(
@@ -141,6 +219,7 @@ impl AppState {
                             let _ = inbox_tx.send(BgInboxEnqueued {
                                 terminal_id: tid,
                                 added: 1,
+                                enqueued_at: Instant::now(),
                             });
                         }
                     }
@@ -196,6 +275,17 @@ impl AppState {
         if tab.user_input_dirty {
             return ExternalGateStatus::Blocked;
         }
+        if self.external_tab_exempt_only(terminal_id) {
+            let on_disk = self
+                .plan_board_ui
+                .external_inbox_on_disk
+                .get(terminal_id)
+                .copied()
+                .unwrap_or(0);
+            if on_disk == 0 && !self.external_has_deliverable_in_memory(terminal_id) {
+                return ExternalGateStatus::Blocked;
+            }
+        }
         let is_active_tab = self.terminals.active == Some(tab_idx);
         if is_active_tab && self.terminals.has_active_ime_session() {
             return ExternalGateStatus::Blocked;
@@ -224,10 +314,7 @@ impl AppState {
         let mut changed = false;
 
         // Step A: drain background enqueue notifications into in-memory counters.
-        while let Ok(enq) = self.plan_board_ui.bg_external_inbox_rx.try_recv() {
-            self.note_external_inbox_enqueued(&enq.terminal_id, enq.added);
-            changed = true;
-        }
+        changed |= self.drain_external_inbox_enqueued_notifications();
 
         // Step B: drain completed background inbox reads, retaining messages on
         // the UI thread so closing gates never lose drained messages.
@@ -256,7 +343,13 @@ impl AppState {
                     .or_default()
                     .extend(res.messages);
             }
-            if msg_count == 0 && res.remaining_on_disk == 0 {
+            let can_clear = self
+                .plan_board_ui
+                .external_inbox_last_enqueued_at
+                .get(&res.terminal_id)
+                .copied()
+                .is_none_or(|enq| res.observed_at > enq);
+            if msg_count == 0 && res.remaining_on_disk == 0 && can_clear {
                 self.plan_board_ui
                     .external_inbox_on_disk
                     .remove(&res.terminal_id);
@@ -333,6 +426,9 @@ impl AppState {
             if now >= pending.submit_at {
                 self.plan_board_ui.external_pending_submits.remove(&tid);
                 if self.write_external_inbox_submit(&tid) {
+                    self.plan_board_ui
+                        .external_deferred_settle_outcome
+                        .remove(&tid);
                     self.terminals.activity.mark_working_optimistic(&tid);
                     if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == tid) {
                         tab.last_injected_at = Some(now);
@@ -367,12 +463,7 @@ impl AppState {
             if self.external_inbox_gate_status(&tid, now) != ExternalGateStatus::Ready {
                 continue;
             }
-            if self
-                .plan_board_ui
-                .external_pending_delivery
-                .get(&tid)
-                .is_some_and(|m| !m.is_empty())
-            {
+            if self.external_has_deliverable_in_memory(&tid) {
                 if self.stage1_paste_external_inbox(&tid, generation, now) {
                     changed = true;
                 }
@@ -397,6 +488,7 @@ impl AppState {
                 let spawn_res = std::thread::Builder::new()
                     .name("selt-ext-inbox-drain".into())
                     .spawn(move || {
+                        let observed_at = Instant::now();
                         let messages = drain_session_inbox(&events_dir, &tid_bg, &claimer);
                         let remaining_on_disk = count_unread_session_inbox(&events_dir, &tid_bg);
                         let _ = drain_tx.send(BgExternalDrainResult {
@@ -404,6 +496,7 @@ impl AppState {
                             generation,
                             messages,
                             remaining_on_disk,
+                            observed_at,
                         });
                         wake();
                     });
@@ -433,13 +526,68 @@ impl AppState {
             }
         }
 
+        changed |= self.flush_external_deferred_settles();
+        changed
+    }
+
+    pub(crate) fn flush_external_deferred_settles(&mut self) -> bool {
+        if self
+            .plan_board_ui
+            .external_deferred_settle_outcome
+            .is_empty()
+        {
+            return false;
+        }
+        let tids: Vec<String> = self
+            .plan_board_ui
+            .external_deferred_settle_outcome
+            .keys()
+            .cloned()
+            .collect();
+        let mut changed = false;
+        for tid in tids {
+            if let Some(act) = self.terminals.activity.activity_for(&tid)
+                && act.status == ActivityStatus::Idle
+                && !act.run_active
+                && !self.external_tab_has_deliverable_inbox(&tid)
+                && let Some(outcome) = self
+                    .plan_board_ui
+                    .external_deferred_settle_outcome
+                    .remove(&tid)
+            {
+                let _ = self.notify_handoff_parent_if_armed(&tid, &outcome);
+                changed = true;
+            }
+        }
         changed
     }
 
     fn stage1_paste_external_inbox(&mut self, tid: &str, generation: u64, now: Instant) -> bool {
-        let Some(msgs) = self.plan_board_ui.external_pending_delivery.remove(tid) else {
+        let Some(all_msgs) = self.plan_board_ui.external_pending_delivery.remove(tid) else {
             return false;
         };
+        if all_msgs.is_empty() {
+            return false;
+        }
+        let exempt_only = self.external_tab_exempt_only(tid);
+        let cur_hops = self
+            .plan_board_ui
+            .external_no_progress_hops
+            .get(tid)
+            .copied()
+            .unwrap_or(0);
+        let (msgs, deferred): (Vec<_>, Vec<_>) = if exempt_only {
+            all_msgs.into_iter().partition(is_exempt_inbox_message)
+        } else {
+            (all_msgs, Vec::new())
+        };
+        if !deferred.is_empty() {
+            self.plan_board_ui
+                .external_pending_delivery
+                .entry(tid.to_string())
+                .or_default()
+                .extend(deferred);
+        }
         if msgs.is_empty() {
             return false;
         }
@@ -454,20 +602,8 @@ impl AppState {
                 .splice(0..0, msgs);
             return false;
         }
-        let cur_hops = self
-            .plan_board_ui
-            .external_no_progress_hops
-            .get(tid)
-            .copied()
-            .unwrap_or(0);
         let next_hops = apply_inbox_batch_hop(cur_hops, &msgs);
-        if next_hops == 0 {
-            self.plan_board_ui.external_no_progress_hops.remove(tid);
-        } else {
-            self.plan_board_ui
-                .external_no_progress_hops
-                .insert(tid.to_string(), next_hops);
-        }
+        self.set_external_no_progress_hops(tid, next_hops);
         self.plan_board_ui.external_pending_submits.insert(
             tid.to_string(),
             PendingExternalSubmit {
@@ -536,11 +672,7 @@ impl AppState {
             {
                 continue;
             }
-            let has_retained = self
-                .plan_board_ui
-                .external_pending_delivery
-                .get(&tab.id)
-                .is_some_and(|m| !m.is_empty());
+            let has_retained = self.external_has_deliverable_in_memory(&tab.id);
             if !has_retained && self.terminals.events_dir().is_none() {
                 continue;
             }
@@ -630,6 +762,12 @@ mod tests {
             payload: Some(payload.to_string()),
             head: None,
             tail: None,
+            delivered_inbox: Vec::new(),
+            undelivered_inbox: Vec::new(),
+            remaining_on_disk: 0,
+            authoritative_on_disk: None,
+            observed_at: None,
+            stop_continued: false,
         }
     }
 
@@ -868,27 +1006,30 @@ mod tests {
         let (gemini, _) = seed_ext_tab(&mut state, "Gemini", "gemini", true, None);
         let (muse, _) = seed_ext_tab(&mut state, "Muse", "muse", true, None);
 
-        assert!(tab_can_receive_inbox(
-            state
-                .terminals
-                .tabs
-                .iter()
-                .find(|t| t.id == claude_ok)
-                .unwrap()
-        ));
-        for blocked_id in [&claude_no_hooks, &codex, &grok, &gemini, &muse] {
+        for enabled_id in [&claude_ok, &codex, &grok, &gemini, &muse] {
             assert!(
-                !tab_can_receive_inbox(
+                tab_can_receive_inbox(
                     state
                         .terminals
                         .tabs
                         .iter()
-                        .find(|t| t.id == *blocked_id)
+                        .find(|t| t.id == *enabled_id)
                         .unwrap()
                 ),
-                "{blocked_id} must not opt into Phase 3"
+                "{enabled_id} with hooks installed must opt into bidirectional inbox delivery"
             );
         }
+        assert!(
+            !tab_can_receive_inbox(
+                state
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == claude_no_hooks)
+                    .unwrap()
+            ),
+            "{claude_no_hooks} without hooks installed must remain blocked"
+        );
 
         let now = Instant::now();
         // Unknown status -> Blocked.
@@ -1388,6 +1529,7 @@ mod tests {
                 generation: ext_gen,
                 messages: vec![drained_msg],
                 remaining_on_disk: 0,
+                observed_at: now,
             })
             .unwrap();
         assert!(state.poll_external_inbox_delivery_at(now));
@@ -1809,6 +1951,108 @@ mod tests {
                 resp.error
             );
         }
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn stop_continuation_keeps_working_and_undelivered_inbox_is_retained() {
+        let data_dir = temp_dir("stop-cont-data");
+        let proj_dir = temp_dir("stop-cont-proj");
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.open_project_dir(&proj_dir).unwrap();
+        let events_dir = state.terminals.events_dir().unwrap().clone();
+
+        let (muse_tid, muse_gen) = seed_ext_tab(&mut state, "Muse", "muse", true, Some("m-1"));
+        let (agy_tid, agy_gen) = seed_ext_tab(&mut state, "Gemini", "gemini", true, Some("g-1"));
+        let parent_tid = state.terminals.seed_demo_tab("Parent", b"");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == muse_tid) {
+            tab.handoff_parent = Some(TerminalHandoffParent {
+                terminal_id: parent_tid.clone(),
+                session_id: None,
+                notify_on_settle: true,
+            });
+        }
+        state.note_external_inbox_enqueued(&muse_tid, 1);
+
+        // Stop with stop_continued=true must keep tab Working, bump hops, and NOT notify parent.
+        let mut delivered =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Keep going");
+        delivered.hop = 2;
+        delivered.from_terminal_id = Some(parent_tid.clone());
+        let mut stop_cont = hook_msg(
+            &muse_tid,
+            muse_gen,
+            ExternalCli::Muse,
+            r#"{"hook_event_name":"Stop"}"#,
+        );
+        stop_cont.delivered_inbox = vec![delivered];
+        stop_cont.stop_continued = true;
+        apply_external_hook_message(&mut state, &stop_cont);
+
+        assert_eq!(
+            state.terminals.activity.status_for(&muse_tid),
+            ActivityStatus::Working
+        );
+        assert_eq!(
+            state
+                .plan_board_ui
+                .external_no_progress_hops
+                .get(&muse_tid)
+                .copied(),
+            Some(2)
+        );
+        assert!(
+            !selt_shared::session_inbox::has_pending_session_inbox(&events_dir, &parent_tid),
+            "stop_continued must not prematurely trigger HandoffCompleted"
+        );
+
+        // Undelivered inbox fallback preserves messages in external_pending_delivery.
+        let undeliv = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Retry via PTY");
+        let mut failed_write = hook_msg(
+            &muse_tid,
+            muse_gen,
+            ExternalCli::Muse,
+            r#"{"hook_event_name":"PostToolUse","tool_name":"read_file"}"#,
+        );
+        failed_write.undelivered_inbox = vec![undeliv];
+        apply_external_hook_message(&mut state, &failed_write);
+        assert_eq!(
+            state
+                .plan_board_ui
+                .external_pending_delivery
+                .get(&muse_tid)
+                .map(Vec::len),
+            Some(1)
+        );
+
+        // Gemini PreInvocation clears user_input_dirty.
+        state
+            .terminals
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == agy_tid)
+            .unwrap()
+            .user_input_dirty = true;
+        apply_external_hook_message(
+            &mut state,
+            &hook_msg(
+                &agy_tid,
+                agy_gen,
+                ExternalCli::Gemini,
+                r#"{"hookEventName":"PreInvocation","invocationNum":0}"#,
+            ),
+        );
+        assert!(
+            !state
+                .terminals
+                .tabs
+                .iter()
+                .find(|t| t.id == agy_tid)
+                .unwrap()
+                .user_input_dirty
+        );
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&proj_dir);

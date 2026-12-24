@@ -99,6 +99,9 @@ impl AppState {
     pub(crate) fn handle_sidecar_workflow_event(&mut self, ev: &SidecarEvent) {
         match &ev.kind {
             SidecarEventKind::AgentStart { .. } => {
+                self.plan_board_ui
+                    .external_deferred_settle_outcome
+                    .remove(&ev.terminal_id);
                 let root = self
                     .terminals
                     .tabs
@@ -730,7 +733,6 @@ impl AppState {
         }
         while let Ok(outcome) = self.plan_board_ui.bg_session_send_rx.try_recv() {
             if outcome.ok {
-                self.note_external_inbox_enqueued(&outcome.target_tid, 1);
                 if let Some(key) = outcome.dedupe_key {
                     let now = Instant::now();
                     self.plan_board_ui

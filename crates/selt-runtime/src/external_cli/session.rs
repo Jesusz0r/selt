@@ -15,6 +15,7 @@ pub struct ExternalCliLaunchOpts<'a> {
     pub effort: Option<&'a str>,
     pub mcp_bridge_bin: Option<&'a str>,
     pub muse_hooks_path: Option<&'a str>,
+    pub worldline_candidate: bool,
 }
 
 fn toml_basic_string(value: &str) -> String {
@@ -51,10 +52,9 @@ pub fn is_external_session_id(value: &str) -> bool {
 
 fn field_for_cli(cli: ExternalCli) -> Option<&'static str> {
     match cli {
-        ExternalCli::Claude | ExternalCli::Codex => Some("session_id"),
+        ExternalCli::Claude | ExternalCli::Codex | ExternalCli::Muse => Some("session_id"),
         ExternalCli::Grok => Some("sessionId"),
         ExternalCli::Gemini => Some("conversationId"),
-        ExternalCli::Muse => None,
     }
 }
 
@@ -160,15 +160,21 @@ pub fn external_cli_launch_args(cli: ExternalCli, opts: &ExternalCliLaunchOpts<'
         }
         ExternalCli::Muse => {
             if let Some(bin) = mcp_bin {
+                let mut env_obj = serde_json::Map::new();
+                env_obj.insert("SELT_CLI_SOCK".into(), json!("${SELT_CLI_SOCK}"));
+                env_obj.insert("SELT_CLI_TOKEN".into(), json!("${SELT_CLI_TOKEN}"));
+                env_obj.insert("SELT_TERMINAL_ID".into(), json!("${SELT_TERMINAL_ID}"));
+                env_obj.insert("SELT_PROJECT_KEY".into(), json!("${SELT_PROJECT_KEY}"));
+                if opts.worldline_candidate {
+                    env_obj.insert(
+                        "SELT_WORLDLINE_CANDIDATE".into(),
+                        json!("${SELT_WORLDLINE_CANDIDATE}"),
+                    );
+                }
                 let cfg = json!({
                     "command": bin,
                     "args": ["--mcp-bridge"],
-                    "env": {
-                        "SELT_CLI_SOCK": "${SELT_CLI_SOCK}",
-                        "SELT_CLI_TOKEN": "${SELT_CLI_TOKEN}",
-                        "SELT_TERMINAL_ID": "${SELT_TERMINAL_ID}",
-                        "SELT_PROJECT_KEY": "${SELT_PROJECT_KEY}",
-                    }
+                    "env": Value::Object(env_obj),
                 });
                 args.push("-c".into());
                 args.push(format!("mcpServers.selt={cfg}"));
@@ -186,7 +192,19 @@ pub fn external_cli_launch_args(cli: ExternalCli, opts: &ExternalCliLaunchOpts<'
                     json!(super::config::MUSE_HOOK_ENV_VARS)
                 ));
             }
-            if let Some(p) = prompt {
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            if let Some(e) = effort {
+                let mapped = if e == "off" { "none" } else { e };
+                args.push("--effort".into());
+                args.push(mapped.into());
+            }
+            if let Some(id) = session_id {
+                args.push("resume".into());
+                args.push(id.into());
+            } else if let Some(p) = prompt {
                 args.push("--".into());
                 args.push(p.into());
             }
@@ -272,7 +290,14 @@ mod tests {
             external_cli_resume_args(ExternalCli::Gemini, Some("c3")),
             vec!["--conversation", "c3"]
         );
-        assert!(external_cli_resume_args(ExternalCli::Muse, Some("m1")).is_empty());
+        assert_eq!(
+            hook_session_id(ExternalCli::Muse, &json!({"session_id": "muse-42"})),
+            Some("muse-42".into())
+        );
+        assert_eq!(
+            external_cli_resume_args(ExternalCli::Muse, Some("m1")),
+            vec!["resume", "m1"]
+        );
         assert!(external_cli_resume_args(ExternalCli::Claude, Some("-bad")).is_empty());
 
         assert_eq!(
@@ -367,13 +392,16 @@ mod tests {
         assert_eq!(codex_ho[0], "-c");
         assert_eq!(&codex_ho[2..], &["--", "ship it"]);
 
-        // Muse: per-launch `-c mcpServers.selt=...` + managed hook overrides when provided.
+        // Muse: per-launch `-c mcpServers.selt=...`, managed hook overrides, model/effort, and resume.
         let muse = external_cli_launch_args(
             ExternalCli::Muse,
             &ExternalCliLaunchOpts {
                 mcp_bridge_bin: Some(bin),
                 muse_hooks_path: Some("/tmp/selt-hooks.json"),
+                model: Some("claude-sonnet-4-6"),
+                effort: Some("off"),
                 prompt: Some("hi"),
+                worldline_candidate: true,
                 ..Default::default()
             },
         );
@@ -386,13 +414,57 @@ mod tests {
         assert_eq!(muse_mcp["env"]["SELT_CLI_TOKEN"], "${SELT_CLI_TOKEN}");
         assert_eq!(muse_mcp["env"]["SELT_TERMINAL_ID"], "${SELT_TERMINAL_ID}");
         assert_eq!(muse_mcp["env"]["SELT_PROJECT_KEY"], "${SELT_PROJECT_KEY}");
+        assert_eq!(
+            muse_mcp["env"]["SELT_WORLDLINE_CANDIDATE"],
+            "${SELT_WORLDLINE_CANDIDATE}"
+        );
         assert_eq!(muse[2], "-c");
         assert_eq!(muse[3], r#"managed_hooks_path="/tmp/selt-hooks.json""#);
         assert_eq!(muse[4], "-c");
         assert!(muse[5].starts_with("managed_hooks_env_vars="));
         assert!(muse[5].contains("SELT_CLI_SOCK"));
+        assert!(muse[5].contains("SELT_EXTERNAL_CLI"));
         assert!(muse[5].contains("SELT_EXTERNAL_HOOK_SOCKET"));
-        assert_eq!(&muse[6..], &["--", "hi"]);
+        assert_eq!(
+            &muse[6..],
+            &[
+                "--model",
+                "claude-sonnet-4-6",
+                "--effort",
+                "none",
+                "--",
+                "hi"
+            ]
+        );
+
+        let muse_resume = external_cli_launch_args(
+            ExternalCli::Muse,
+            &ExternalCliLaunchOpts {
+                session_id: Some("muse-99"),
+                model: Some("claude-opus-4-6"),
+                effort: Some("high"),
+                mcp_bridge_bin: Some(bin),
+                ..Default::default()
+            },
+        );
+        let muse_resume_mcp: Value =
+            serde_json::from_str(muse_resume[1].strip_prefix("mcpServers.selt=").unwrap()).unwrap();
+        assert!(
+            muse_resume_mcp["env"]
+                .get("SELT_WORLDLINE_CANDIDATE")
+                .is_none()
+        );
+        assert_eq!(
+            &muse_resume[2..],
+            &[
+                "--model",
+                "claude-opus-4-6",
+                "--effort",
+                "high",
+                "resume",
+                "muse-99"
+            ]
+        );
 
         // Grok and Gemini receive zero MCP flags.
         for cli in [ExternalCli::Grok, ExternalCli::Gemini] {
