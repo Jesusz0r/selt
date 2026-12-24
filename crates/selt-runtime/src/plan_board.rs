@@ -472,6 +472,8 @@ pub fn settle_dispatch_task(
     });
     task.worker_id = None;
     task.claimed = None;
+    task.owner_terminal_id = None;
+    task.owner_session_id = None;
     outcome
 }
 
@@ -1078,7 +1080,9 @@ pub fn submit_plan_task_review<'a>(
     if task.state == PlanTaskState::Done {
         return Err("cannot submit a completed plan task for review".to_string());
     }
-    if let Some(wid) = task.worker_id.as_deref() {
+    if let Some(wid) = task.worker_id.as_deref()
+        && task.owner_terminal_id.as_deref() != Some(caller_terminal_id)
+    {
         return Err(format!(
             "plan task is currently dispatched to worker '{wid}'"
         ));
@@ -1097,6 +1101,8 @@ pub fn submit_plan_task_review<'a>(
         return Err("reviewer cannot be the same session as the task owner".to_string());
     }
     task.state = PlanTaskState::Review;
+    task.worker_id = None;
+    task.claimed = None;
     if task.owner_terminal_id.is_none() {
         task.owner_terminal_id = Some(caller_terminal_id.to_string());
     }
@@ -1153,7 +1159,9 @@ pub fn complete_plan_task<'a>(
             if task.state == PlanTaskState::Done {
                 return Err("cannot mark a completed plan task as blocked".to_string());
             }
-            if let Some(wid) = task.worker_id.as_deref() {
+            if let Some(wid) = task.worker_id.as_deref()
+                && owner != Some(caller_terminal_id)
+            {
                 return Err(format!(
                     "plan task is currently dispatched to worker '{wid}'"
                 ));
@@ -1175,6 +1183,8 @@ pub fn complete_plan_task<'a>(
                     "blocked reason exceeds {MAX_BLOCKED_REASON_CHARS} characters"
                 ));
             }
+            task.worker_id = None;
+            task.claimed = None;
             if task.state == PlanTaskState::Pending {
                 task.state = PlanTaskState::Active;
             }
@@ -1235,18 +1245,20 @@ pub fn preserve_task_collab_metadata(next_tasks: &mut [PlanTask], previous: &[Pl
     }
 }
 
-pub fn pick_dispatch_tasks(
+pub fn pick_dispatch_tasks_indexed(
     plan: &[PlanTask],
     in_flight_paths: &[String],
-    task_text: Option<&str>,
-) -> Result<Vec<PlanTask>, String> {
-    if let Some(needle) = task_text {
+    single_idx: Option<usize>,
+) -> Result<Vec<(usize, PlanTask)>, String> {
+    if let Some(idx) = single_idx {
         let task = plan
-            .iter()
-            .find(|t| t.text == needle)
+            .get(idx)
             .ok_or_else(|| "that task is not on the plan board".to_string())?;
         if dispatch_unavailable(task) {
             return Err("that task is already dispatched".to_string());
+        }
+        if !task_dependencies_satisfied(plan, idx) {
+            return Err("that task is blocked by incomplete dependencies".to_string());
         }
         if is_review_task(task) && task.paths.is_empty() {
             return Err(
@@ -1261,13 +1273,16 @@ pub fn pick_dispatch_tasks(
         {
             return Err("that task overlaps a running dispatch".to_string());
         }
-        return Ok(vec![task.clone()]);
+        return Ok(vec![(idx, task.clone())]);
     }
 
     let mut used = in_flight_paths.to_vec();
     let mut chosen = Vec::new();
-    for task in plan {
-        if dispatch_unavailable(task) || task.paths.is_empty() {
+    for (idx, task) in plan.iter().enumerate() {
+        if dispatch_unavailable(task)
+            || task.paths.is_empty()
+            || !task_dependencies_satisfied(plan, idx)
+        {
             continue;
         }
         if task
@@ -1278,12 +1293,30 @@ pub fn pick_dispatch_tasks(
             continue;
         }
         used.extend(task.paths.iter().cloned());
-        chosen.push(task.clone());
+        chosen.push((idx, task.clone()));
     }
     if chosen.is_empty() {
-        return Err("no task mentions a file to scope it".to_string());
+        return Err("no ready task mentions a file to scope it".to_string());
     }
     Ok(chosen)
+}
+
+pub fn pick_dispatch_tasks(
+    plan: &[PlanTask],
+    in_flight_paths: &[String],
+    task_text: Option<&str>,
+) -> Result<Vec<PlanTask>, String> {
+    let single_idx = if let Some(needle) = task_text {
+        let idx = plan
+            .iter()
+            .position(|t| t.text == needle)
+            .ok_or_else(|| "that task is not on the plan board".to_string())?;
+        Some(idx)
+    } else {
+        None
+    };
+    pick_dispatch_tasks_indexed(plan, in_flight_paths, single_idx)
+        .map(|items| items.into_iter().map(|(_, t)| t).collect())
 }
 
 pub fn format_dispatch_briefing(

@@ -279,9 +279,23 @@ pub(crate) struct BgSessionCloseCheck {
     pub(crate) reply_tx: mpsc::Sender<CliControlResponse>,
 }
 
+pub(crate) struct BgInboxReadResult {
+    pub(crate) terminal_id: String,
+    pub(crate) drained: bool,
+    pub(crate) messages: Vec<SessionInboxMessage>,
+    pub(crate) disk_drained: usize,
+    pub(crate) remaining_on_disk: usize,
+    pub(crate) reply_tx: mpsc::Sender<CliControlResponse>,
+}
+
 pub(crate) struct PlanBoardUiState {
     pub(crate) source_file: Option<String>,
     pub(crate) tasks: Vec<PlanTask>,
+    /// Cached `(source_file, tasks)` for non-active projects so background projects
+    /// support full `plan_task_*` DAG mutations and preserve live task state across switches.
+    pub(crate) project_tasks: BTreeMap<String, (Option<String>, Vec<PlanTask>)>,
+    /// Target runtime for UI Plan Board dispatch (`"agent"`, `"claude"`, `"codex"`, `"muse"`, `"grok"`, `"gemini"`).
+    pub(crate) dispatch_target: String,
     pub(crate) new_task_input: TextEdit,
     pub(crate) board_sessions: Vec<BoardSessionEntry>,
     pub(crate) collab_grace_until: BTreeMap<String, Instant>,
@@ -326,6 +340,9 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) bg_session_send_rx: mpsc::Receiver<BgSessionSendOutcome>,
     pub(crate) bg_session_close_tx: mpsc::Sender<BgSessionCloseCheck>,
     pub(crate) bg_session_close_rx: mpsc::Receiver<BgSessionCloseCheck>,
+    pub(crate) bg_inbox_read_tx: mpsc::Sender<BgInboxReadResult>,
+    pub(crate) bg_inbox_read_rx: mpsc::Receiver<BgInboxReadResult>,
+    pub(crate) deferred_inbox_reads: Vec<selt_runtime::cli_server::PendingCliCommand>,
     pub(crate) bg_claims_writer_tx:
         Option<mpsc::Sender<crate::project_claims_ipc::BgProjectClaimsOp>>,
     pub(crate) pending_approvals: Vec<SubagentApprovalRequest>,
@@ -346,11 +363,14 @@ impl Default for PlanBoardUiState {
     fn default() -> Self {
         let (bg_session_send_tx, bg_session_send_rx) = mpsc::channel();
         let (bg_session_close_tx, bg_session_close_rx) = mpsc::channel();
+        let (bg_inbox_read_tx, bg_inbox_read_rx) = mpsc::channel();
         let (bg_external_drain_tx, bg_external_drain_rx) = mpsc::channel();
         let (bg_external_inbox_tx, bg_external_inbox_rx) = mpsc::channel();
         Self {
             source_file: None,
             tasks: Vec::new(),
+            project_tasks: BTreeMap::new(),
+            dispatch_target: "agent".to_string(),
             new_task_input: TextEdit::new(""),
             board_sessions: Vec::new(),
             collab_grace_until: BTreeMap::new(),
@@ -392,6 +412,9 @@ impl Default for PlanBoardUiState {
             bg_session_send_rx,
             bg_session_close_tx,
             bg_session_close_rx,
+            bg_inbox_read_tx,
+            bg_inbox_read_rx,
+            deferred_inbox_reads: Vec::new(),
             bg_claims_writer_tx: None,
             pending_approvals: Vec::new(),
             selected_approval_request_id: None,
@@ -452,18 +475,111 @@ impl AppState {
         self.close_right_pane_completely();
     }
 
+    pub(crate) fn project_root_for_key(&self, project_key: &str) -> Option<PathBuf> {
+        if project_key == self.active_project_key() {
+            return self.active_root();
+        }
+        self.workspace
+            .projects()
+            .iter()
+            .find(|p| p.storage_key == project_key)
+            .map(|p| p.root.clone())
+    }
+
+    pub(crate) fn ensure_plan_tasks_loaded_for_project(&mut self, project_key: &str) {
+        if project_key == self.active_project_key() {
+            if self.plan_board_ui.tasks.is_empty() {
+                self.refresh_plan_board();
+            }
+            return;
+        }
+        if self
+            .plan_board_ui
+            .project_tasks
+            .get(project_key)
+            .is_some_and(|(_, t)| !t.is_empty())
+        {
+            return;
+        }
+        let Some(root) = self.project_root_for_key(project_key) else {
+            return;
+        };
+        for rel in PLAN_CANDIDATE_FILES {
+            if let Ok(content) = WorkspaceManager::read_text_file(&root, rel) {
+                let mut parsed = parse_plan_tasks(&content, Some(&root));
+                if parsed.is_empty() {
+                    let wrapped = format!("## Plan\n{content}");
+                    parsed = parse_plan_tasks(&wrapped, Some(&root));
+                }
+                if !parsed.is_empty() {
+                    if let Some((_, existing)) = self.plan_board_ui.project_tasks.get(project_key) {
+                        preserve_task_collab_metadata(&mut parsed, existing);
+                    }
+                    self.plan_board_ui
+                        .project_tasks
+                        .insert(project_key.to_string(), (Some(rel.to_string()), parsed));
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn tasks_for_project(&self, project_key: &str) -> &[PlanTask] {
+        if project_key == self.active_project_key() {
+            &self.plan_board_ui.tasks
+        } else {
+            self.plan_board_ui
+                .project_tasks
+                .get(project_key)
+                .map(|(_, t)| t.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    pub(crate) fn tasks_for_project_mut(&mut self, project_key: &str) -> &mut Vec<PlanTask> {
+        if project_key == self.active_project_key() {
+            &mut self.plan_board_ui.tasks
+        } else {
+            &mut self
+                .plan_board_ui
+                .project_tasks
+                .entry(project_key.to_string())
+                .or_default()
+                .1
+        }
+    }
+
     pub(crate) fn persist_plan_file(&mut self) {
-        self.persist_plan_file_with_removed(&[]);
+        let active_key = self.active_project_key();
+        self.persist_plan_file_for_project(&active_key, &[]);
     }
 
     pub(crate) fn persist_plan_file_with_removed(&mut self, removed_texts: &[&str]) {
-        let Some(src) = self.plan_board_ui.source_file.clone() else {
+        let active_key = self.active_project_key();
+        self.persist_plan_file_for_project(&active_key, removed_texts);
+    }
+
+    pub(crate) fn persist_plan_file_for_project(
+        &mut self,
+        project_key: &str,
+        removed_texts: &[&str],
+    ) {
+        let active_key = self.active_project_key();
+        let src = if project_key == active_key {
+            self.plan_board_ui.source_file.clone()
+        } else {
+            self.plan_board_ui
+                .project_tasks
+                .get(project_key)
+                .and_then(|(s, _)| s.clone())
+        };
+        let Some(src) = src else {
             return;
         };
         if src.is_empty() || src.starts_with('/') {
             return;
         }
-        let Some(root) = self.active_root() else {
+        let Some(root) = self.project_root_for_key(project_key) else {
             return;
         };
         let lease = match self.leases.acquire(&root, "plan-board") {
@@ -475,11 +591,8 @@ impl AppState {
         };
         let path = root.join(&src);
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let next = update_plan_markdown_preserving_prose(
-            &existing,
-            &self.plan_board_ui.tasks,
-            removed_texts,
-        );
+        let tasks_snapshot = self.tasks_for_project(project_key).to_vec();
+        let next = update_plan_markdown_preserving_prose(&existing, &tasks_snapshot, removed_texts);
         let write_res = selt_shared::durable_write::durable_atomic_write(&path, next.as_bytes());
         self.leases.release(&lease);
         if let Err(err) = write_res {
@@ -488,6 +601,21 @@ impl AppState {
                 format!("Failed to save {src}: {err}"),
             );
         }
+    }
+
+    pub(crate) fn cycle_plan_dispatch_target(&mut self) {
+        let mut candidates = vec!["agent".to_string()];
+        for opt in selt_runtime::terminal::external_cli_options() {
+            if opt.resolved_path.is_some() {
+                candidates.push(opt.id.to_string());
+            }
+        }
+        let next_idx = candidates
+            .iter()
+            .position(|c| c == &self.plan_board_ui.dispatch_target)
+            .map(|i| (i + 1) % candidates.len())
+            .unwrap_or(0);
+        self.plan_board_ui.dispatch_target = candidates[next_idx].clone();
     }
 
     pub(crate) fn add_plan_board_task(&mut self) {
@@ -710,8 +838,14 @@ impl AppState {
     }
 
     pub(crate) fn mark_plan_progress_for_path(&mut self, rel_path: &str) {
-        if !self.plan_board_ui.tasks.is_empty() {
-            let _ = mark_plan_progress(&mut self.plan_board_ui.tasks, rel_path);
+        let active_key = self.active_project_key();
+        self.mark_plan_progress_for_project(&active_key, rel_path);
+    }
+
+    pub(crate) fn mark_plan_progress_for_project(&mut self, project_key: &str, rel_path: &str) {
+        let tasks = self.tasks_for_project_mut(project_key);
+        if !tasks.is_empty() {
+            let _ = mark_plan_progress(tasks, rel_path);
         }
     }
 
@@ -810,7 +944,10 @@ impl AppState {
     ) -> Vec<BoardSessionEntry> {
         let mut out = Vec::new();
         for tab in &self.terminals.tabs {
-            if tab.project_key != project_key || tab.exited_code.is_some() {
+            if tab.project_key != project_key
+                || tab.exited_code.is_some()
+                || self.worldlines.is_candidate_terminal(&tab.id)
+            {
                 continue;
             }
             let (messageable, tab_session_id) = match &tab.kind {
@@ -852,16 +989,16 @@ impl AppState {
     }
 
     pub(crate) fn load_plan_tasks_for_project(&self, project_key: &str) -> Vec<PlanTask> {
-        if project_key == self.active_project_key() && !self.plan_board_ui.tasks.is_empty() {
-            return self.plan_board_ui.tasks.clone();
+        if project_key == self.active_project_key() {
+            if !self.plan_board_ui.tasks.is_empty() {
+                return self.plan_board_ui.tasks.clone();
+            }
+        } else if let Some((_, cached)) = self.plan_board_ui.project_tasks.get(project_key)
+            && !cached.is_empty()
+        {
+            return cached.clone();
         }
-        let Some(root) = self
-            .workspace
-            .projects()
-            .iter()
-            .find(|p| p.storage_key == project_key)
-            .map(|p| p.root.clone())
-        else {
+        let Some(root) = self.project_root_for_key(project_key) else {
             return Vec::new();
         };
         for rel in PLAN_CANDIDATE_FILES {
@@ -934,18 +1071,19 @@ impl AppState {
         }) {
             return true;
         }
-        if project_key == self.active_project_key()
-            && self
-                .plan_board_ui
-                .tasks
-                .iter()
-                .any(|t| matches!(t.state, PlanTaskState::Active | PlanTaskState::Review))
+        if self
+            .tasks_for_project(project_key)
+            .iter()
+            .any(|t| matches!(t.state, PlanTaskState::Active | PlanTaskState::Review))
         {
             return true;
         }
         let events_dir = self.terminals.events_dir();
         for tab in &self.terminals.tabs {
-            if tab.project_key != project_key || tab.exited_code.is_some() {
+            if tab.project_key != project_key
+                || tab.exited_code.is_some()
+                || self.worldlines.is_candidate_terminal(&tab.id)
+            {
                 continue;
             }
             if self.is_terminal_busy(&tab.id) {

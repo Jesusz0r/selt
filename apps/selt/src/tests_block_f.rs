@@ -2143,6 +2143,8 @@ fn close_terminal_tab_cleans_board_state_and_resets_active_tasks() {
     state.plan_board_ui.workers.insert(
         format!("{tid}:w1"),
         crate::plan_board_workers::DispatchedWorker {
+            project_key: state.active_project_key(),
+            owner_terminal_id: None,
             paths: vec!["src/lib.rs".into()],
             tool_outcomes: std::collections::BTreeMap::new(),
         },

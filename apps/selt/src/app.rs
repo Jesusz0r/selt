@@ -1482,6 +1482,7 @@ impl AppState {
         }
         changed |= self.poll_block_f_workflows();
         changed |= self.poll_external_inbox_delivery();
+        changed |= self.poll_inbox_read_results();
         changed |= self.poll_app_update();
         changed |= self.flush_pending_drafts(false);
         changed |= self.step_timeline_replay();

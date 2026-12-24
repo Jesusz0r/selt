@@ -1375,10 +1375,17 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     let action = inp.get("action").and_then(Value::as_str).map(str::trim);
                     let counts_hop = match action {
                         Some("send") => true,
-                        Some("board_post") => inp
-                            .get("broadcast")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true),
+                        Some("board_post") => {
+                            let broadcast = inp
+                                .get("broadcast")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            let has_targets = inp
+                                .get("notify_terminals")
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| !arr.is_empty());
+                            broadcast || has_targets
+                        }
                         Some("plan_submit_review") => inp
                             .get("reviewer_terminal_id")
                             .and_then(Value::as_str)

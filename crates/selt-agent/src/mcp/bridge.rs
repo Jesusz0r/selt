@@ -152,7 +152,9 @@ fn tool_definitions() -> Value {
                         "topic": { "type": "string", "description": "Note topic (default: 'general')." },
                         "kind": { "type": "string", "enum": ["contract", "decision", "status", "blocker"], "description": "Optional note kind." },
                         "message": { "type": "string", "description": "Note body text." },
-                        "broadcast": { "type": "boolean", "description": "Whether to notify active peers (default: true). Pass false for passive status notes." }
+                        "broadcast": { "type": "boolean", "description": "Whether to notify active peers (default: true). Pass false for passive status notes." },
+                        "expected_revision": { "type": "integer", "minimum": 0, "description": "Optional optimistic concurrency revision check (CAS)." },
+                        "notify_terminals": { "type": "array", "items": { "type": "string" }, "description": "Optional list of specific terminal IDs to notify instead of broadcasting to all peers." }
                     },
                     "required": ["message"],
                     "additionalProperties": false
@@ -264,6 +266,186 @@ fn tool_definitions() -> Value {
                     "readOnlyHint": false,
                     "openWorldHint": true
                 }
+            },
+            {
+                "name": "board_delete",
+                "description": "Delete a shared note from the current project's Selt Plan Board by note_id or topic.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "note_id": { "type": "string", "description": "Exact note ID to delete." },
+                        "topic": { "type": "string", "description": "Topic name to delete (case-insensitive)." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "plan_add",
+                "description": "Add (or replace) structured DAG tasks on the current project's Selt Plan Board.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "text": { "type": "string", "description": "Task description." },
+                                    "id": { "type": "string", "description": "Optional stable DAG task ID." },
+                                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional file/directory paths this task owns." },
+                                    "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite task IDs." },
+                                    "model": { "type": "string", "description": "Optional preferred model for dispatch." }
+                                },
+                                "required": ["text"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "replace": { "type": "boolean", "description": "Replace existing non-external tasks instead of appending (default: false)." }
+                    },
+                    "required": ["tasks"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "plan_claim",
+                "description": "Claim a specific pending Plan Board task (acquiring its file claims and returning published contracts).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string", "description": "Task DAG ID." },
+                        "task_index": { "type": "integer", "minimum": 0, "description": "0-based task index." },
+                        "task_text": { "type": "string", "description": "Task text substring." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "plan_claim_next",
+                "description": "Claim the next ready, unclaimed Plan Board DAG task (returns contracts or blocking dependencies).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "plan_wait",
+                "description": "Enter StandBy waiting on prerequisite Plan Board task IDs; wakes automatically when they complete.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Prerequisite task IDs to wait on." },
+                        "reason": { "type": "string", "description": "Optional human-readable wait reason." }
+                    },
+                    "required": ["task_ids"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "plan_submit_review",
+                "description": "Submit a claimed Plan Board task for review, releasing its file claims and optionally notifying a reviewer session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "task_index": { "type": "integer", "minimum": 0 },
+                        "task_text": { "type": "string" },
+                        "reviewer_terminal_id": { "type": "string", "description": "Optional peer terminal ID to notify for review." },
+                        "summary": { "type": "string", "description": "Short review summary." },
+                        "message": { "type": "string", "description": "Alias for summary." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "plan_complete",
+                "description": "Mark a Plan Board task done, reopen it with reviewer feedback, or mark it blocked; wakes waiting peers on done.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "task_index": { "type": "integer", "minimum": 0 },
+                        "task_text": { "type": "string" },
+                        "outcome": { "type": "string", "enum": ["done", "reopen", "blocked"], "description": "Task transition outcome (default: done)." },
+                        "reason": { "type": "string", "description": "Optional reason (required/helpful for blocked)." },
+                        "message": { "type": "string", "description": "Optional feedback message sent to owner when outcome='reopen'." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "plan_dispatch",
+                "description": "Dispatch one Plan Board task (by selector) or the next non-overlapping ready batch as live worker tab(s) using Selt agent or an external CLI.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "enum": ["agent", "claude", "codex", "grok", "gemini", "agy", "muse"], "description": "Worker runtime target (defaults to Plan Board target setting)." },
+                        "task_id": { "type": "string", "description": "Optional single task ID to dispatch (omit to dispatch a ready batch)." },
+                        "task_index": { "type": "integer", "minimum": 0, "description": "Optional 0-based task index." },
+                        "task_text": { "type": "string", "description": "Optional task text." },
+                        "model": { "type": "string", "description": "Optional model override for dispatched worker(s)." },
+                        "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "max"], "description": "Optional reasoning effort override." },
+                        "focus": { "type": "boolean", "description": "Whether to focus the spawned tab (default: false)." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "claims_list",
+                "description": "List active project file/directory ownership claims held by live sessions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "openWorldHint": false }
+            },
+            {
+                "name": "claims_acquire",
+                "description": "Acquire exclusive project file/directory ownership claims for this session before editing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Relative file or directory paths to claim." },
+                        "reason": { "type": "string", "description": "Optional claim reason." }
+                    },
+                    "required": ["paths"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "claims_release",
+                "description": "Release project file/directory claims held by this session (omit paths to release all).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional specific paths to release; omit to release all." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "inbox_read",
+                "description": "Read (and optionally drain) unread peer messages, Plan Board broadcasts, handoff completions, and task-unblocked notifications queued for this session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "drain": { "type": "boolean", "description": "Consume messages after reading (default: true). Pass false to peek without draining." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
             }
         ]
     })
@@ -273,6 +455,80 @@ fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn parse_opt_string<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => Err(format!("'{field}' must be a string")),
+    }
+}
+
+fn parse_opt_u64(args: &Value, field: &str) -> Result<Option<u64>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{field}' must be a non-negative integer")),
+    }
+}
+
+fn parse_opt_bool(args: &Value, field: &str) -> Result<Option<bool>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("'{field}' must be a boolean")),
+    }
+}
+
+fn parse_opt_string_array(args: &Value, field: &str) -> Result<Option<Vec<String>>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(format!("'{field}' must be an array of non-empty strings"));
+                };
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!("'{field}' must be an array of strings")),
+    }
+}
+
+fn insert_plan_task_selector(
+    cmd: &mut serde_json::Map<String, Value>,
+    args: &Value,
+    tool_name: &str,
+    required: bool,
+) -> Result<(), String> {
+    let task_id = parse_opt_string(args, "task_id")?;
+    let task_index = parse_opt_u64(args, "task_index")?;
+    let task_text = parse_opt_string(args, "task_text")?;
+    if required && task_id.is_none() && task_index.is_none() && task_text.is_none() {
+        return Err(format!(
+            "{tool_name} requires one of task_id, task_index, or task_text"
+        ));
+    }
+    if let Some(id) = task_id {
+        cmd.insert("taskId".into(), json!(id));
+    }
+    if let Some(idx) = task_index {
+        cmd.insert("taskIndex".into(), json!(idx));
+    }
+    if let Some(t) = task_text {
+        cmd.insert("taskText".into(), json!(t));
+    }
+    Ok(())
 }
 
 fn build_tool_command<E: Fn(&str) -> Option<String>>(
@@ -287,7 +543,21 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
     };
     let is_mutating = matches!(
         tool_name,
-        "board_post" | "sessions_send" | "sessions_close" | HANDOFF_TOOL_NAME
+        "board_post"
+            | "board_delete"
+            | "plan_add"
+            | "plan_claim"
+            | "plan_claim_next"
+            | "plan_wait"
+            | "plan_submit_review"
+            | "plan_complete"
+            | "plan_dispatch"
+            | "claims_acquire"
+            | "claims_release"
+            | "inbox_read"
+            | "sessions_send"
+            | "sessions_close"
+            | HANDOFF_TOOL_NAME
     );
     let project_key = get_env("SELT_PROJECT_KEY");
     let terminal_id = get_env("SELT_TERMINAL_ID");
@@ -310,31 +580,159 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
     match tool_name {
         "board_read" => {
             cmd.insert("type".into(), json!("plan_board_read"));
-            if let Some(topic) = non_empty_trimmed(args.get("topic")) {
+            if let Some(topic) = parse_opt_string(args, "topic")? {
                 cmd.insert("topic".into(), json!(topic));
             }
-            if let Some(kind) = non_empty_trimmed(args.get("kind")) {
+            if let Some(kind) = parse_opt_string(args, "kind")? {
                 cmd.insert("kind".into(), json!(kind));
             }
         }
         "board_post" => {
-            let Some(message) = non_empty_trimmed(args.get("message")) else {
+            let Some(message) = parse_opt_string(args, "message")? else {
                 return Err("board_post requires non-empty 'message'".to_string());
             };
-            let topic = non_empty_trimmed(args.get("topic")).unwrap_or("general");
-            let broadcast = args
-                .get("broadcast")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let topic = parse_opt_string(args, "topic")?.unwrap_or("general");
+            let broadcast = parse_opt_bool(args, "broadcast")?.unwrap_or(true);
             cmd.insert("type".into(), json!("plan_board_post"));
             cmd.insert("topic".into(), json!(topic));
             cmd.insert("message".into(), json!(message));
             cmd.insert("broadcast".into(), json!(broadcast));
-            if let Some(kind) = non_empty_trimmed(args.get("kind")) {
+            if let Some(kind) = parse_opt_string(args, "kind")? {
                 cmd.insert("kind".into(), json!(kind));
+            }
+            if let Some(rev) = parse_opt_u64(args, "expected_revision")? {
+                cmd.insert("expectedRevision".into(), json!(rev));
+            }
+            if let Some(clean) = parse_opt_string_array(args, "notify_terminals")?
+                && !clean.is_empty()
+            {
+                cmd.insert("notifyTerminals".into(), json!(clean));
             }
             // Deliberately omit `hop` so broadcast:false stays uncounted and broadcast:true
             // lets the host stamp from `external_no_progress_hops`.
+        }
+        "board_delete" => {
+            let note_id = parse_opt_string(args, "note_id")?;
+            let topic = parse_opt_string(args, "topic")?;
+            if note_id.is_none() && topic.is_none() {
+                return Err("board_delete requires either note_id or topic".to_string());
+            }
+            cmd.insert("type".into(), json!("plan_board_delete"));
+            if let Some(id) = note_id {
+                cmd.insert("noteId".into(), json!(id));
+            }
+            if let Some(t) = topic {
+                cmd.insert("topic".into(), json!(t));
+            }
+        }
+        "plan_add" => {
+            let Some(tasks) = args.get("tasks").and_then(Value::as_array) else {
+                return Err("plan_add requires a non-empty 'tasks' array".to_string());
+            };
+            if tasks.is_empty() {
+                return Err("plan_add requires at least one task".to_string());
+            }
+            cmd.insert("type".into(), json!("plan_task_add"));
+            cmd.insert("tasks".into(), Value::Array(tasks.clone()));
+            if let Some(replace) = parse_opt_bool(args, "replace")? {
+                cmd.insert("replace".into(), json!(replace));
+            }
+        }
+        "plan_claim" => {
+            cmd.insert("type".into(), json!("plan_task_claim"));
+            insert_plan_task_selector(&mut cmd, args, "plan_claim", true)?;
+        }
+        "plan_claim_next" => {
+            cmd.insert("type".into(), json!("plan_task_claim_next"));
+        }
+        "plan_wait" => {
+            let Some(ids) = parse_opt_string_array(args, "task_ids")? else {
+                return Err("plan_wait requires a non-empty 'task_ids' array".to_string());
+            };
+            if ids.is_empty() {
+                return Err("plan_wait requires at least one task_id".to_string());
+            }
+            cmd.insert("type".into(), json!("plan_task_wait"));
+            cmd.insert("taskIds".into(), json!(ids));
+            if let Some(reason) = parse_opt_string(args, "reason")? {
+                cmd.insert("reason".into(), json!(reason));
+            }
+        }
+        "plan_submit_review" => {
+            cmd.insert("type".into(), json!("plan_task_submit_review"));
+            insert_plan_task_selector(&mut cmd, args, "plan_submit_review", true)?;
+            if let Some(rtid) = parse_opt_string(args, "reviewer_terminal_id")? {
+                cmd.insert("reviewerTerminalId".into(), json!(rtid));
+            }
+            let summary = match parse_opt_string(args, "summary")? {
+                Some(s) => Some(s),
+                None => parse_opt_string(args, "message")?,
+            };
+            if let Some(s) = summary {
+                cmd.insert("summary".into(), json!(s));
+            }
+        }
+        "plan_complete" => {
+            cmd.insert("type".into(), json!("plan_task_complete"));
+            insert_plan_task_selector(&mut cmd, args, "plan_complete", true)?;
+            if let Some(o) = parse_opt_string(args, "outcome")? {
+                cmd.insert("outcome".into(), json!(o));
+            }
+            if let Some(r) = parse_opt_string(args, "reason")? {
+                cmd.insert("reason".into(), json!(r));
+            }
+            if let Some(m) = parse_opt_string(args, "message")? {
+                cmd.insert("message".into(), json!(m));
+            }
+        }
+        "plan_dispatch" => {
+            cmd.insert("type".into(), json!("plan_task_dispatch"));
+            if let Some(t) = parse_opt_string(args, "target")? {
+                cmd.insert("target".into(), json!(t));
+            }
+            insert_plan_task_selector(&mut cmd, args, "plan_dispatch", false)?;
+            if let Some(m) = parse_opt_string(args, "model")? {
+                cmd.insert("model".into(), json!(m));
+            }
+            if let Some(e) = parse_opt_string(args, "effort")? {
+                let norm = e.to_ascii_lowercase();
+                if !matches!(norm.as_str(), "off" | "low" | "medium" | "high" | "max") {
+                    return Err(format!(
+                        "Invalid 'effort' '{e}' (expected off, low, medium, high, or max)"
+                    ));
+                }
+                cmd.insert("effort".into(), json!(norm));
+            }
+            if let Some(f) = parse_opt_bool(args, "focus")? {
+                cmd.insert("focus".into(), json!(f));
+            }
+        }
+        "claims_list" => {
+            cmd.insert("type".into(), json!("claims_list"));
+        }
+        "claims_acquire" => {
+            let Some(paths) = parse_opt_string_array(args, "paths")? else {
+                return Err("claims_acquire requires a non-empty 'paths' array".to_string());
+            };
+            if paths.is_empty() {
+                return Err("claims_acquire requires at least one path".to_string());
+            }
+            cmd.insert("type".into(), json!("claims_acquire"));
+            cmd.insert("paths".into(), json!(paths));
+            if let Some(r) = parse_opt_string(args, "reason")? {
+                cmd.insert("reason".into(), json!(r));
+            }
+        }
+        "claims_release" => {
+            cmd.insert("type".into(), json!("claims_release"));
+            if let Some(paths) = parse_opt_string_array(args, "paths")? {
+                cmd.insert("paths".into(), json!(paths));
+            }
+        }
+        "inbox_read" => {
+            cmd.insert("type".into(), json!("inbox_read"));
+            let drain = parse_opt_bool(args, "drain")?.unwrap_or(true);
+            cmd.insert("drain".into(), json!(drain));
         }
         "sessions_list" => {
             cmd.insert("type".into(), json!("session_list_live"));
@@ -589,16 +987,30 @@ where
     };
     match dispatch(&cmd, BRIDGE_CLIENT_TIMEOUT) {
         Ok(resp) if resp.ok => {
-            let text = if name == HANDOFF_TOOL_NAME {
-                let msg = resp
-                    .message
-                    .unwrap_or_else(|| "Opened new Selt session tab".to_string());
+            let text = if matches!(name, HANDOFF_TOOL_NAME | "plan_claim" | "plan_claim_next") {
+                let msg = resp.message.unwrap_or_else(|| "ok".to_string());
                 match resp.data {
-                    Some(data) => format!(
-                        "{msg}\n{}",
-                        serde_json::to_string(&data).unwrap_or_else(|_| data.to_string())
+                    Some(data) => bound_utf8(
+                        &format!(
+                            "{msg}\n{}",
+                            serde_json::to_string(&data).unwrap_or_else(|_| data.to_string())
+                        ),
+                        MAX_OUTPUT_BYTES,
                     ),
-                    None => msg,
+                    None => bound_utf8(&msg, MAX_OUTPUT_BYTES),
+                }
+            } else if name == "inbox_read" {
+                let formatted = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("formatted"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                match formatted {
+                    Some(text) => bound_utf8(text, MAX_OUTPUT_BYTES),
+                    None => resp
+                        .message
+                        .unwrap_or_else(|| "Inbox is empty.".to_string()),
                 }
             } else if name == "board_read" {
                 let raw = resp
@@ -617,11 +1029,7 @@ where
                 bound_utf8(transcript, MAX_OUTPUT_BYTES)
             } else if let Some(data) = resp.data {
                 let raw = serde_json::to_string(&data).unwrap_or_else(|_| data.to_string());
-                if name == "sessions_search" {
-                    bound_utf8(&raw, MAX_OUTPUT_BYTES)
-                } else {
-                    raw
-                }
+                bound_utf8(&raw, MAX_OUTPUT_BYTES)
             } else {
                 resp.message.unwrap_or_else(|| "ok".to_string())
             };
@@ -837,7 +1245,7 @@ mod tests {
         assert_eq!(resps[2]["result"], json!({}));
 
         let tools = resps[3]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 21);
         for t in tools {
             assert!(t.get("inputSchema").is_some());
             assert!(t.get("input_schema").is_none());
@@ -855,6 +1263,26 @@ mod tests {
         assert_eq!(tools[8]["name"], "preview");
         assert_eq!(tools[8]["annotations"]["readOnlyHint"], false);
         assert_eq!(tools[8]["annotations"]["openWorldHint"], true);
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        for expected in [
+            "board_delete",
+            "plan_add",
+            "plan_claim",
+            "plan_claim_next",
+            "plan_wait",
+            "plan_submit_review",
+            "plan_complete",
+            "plan_dispatch",
+            "claims_list",
+            "claims_acquire",
+            "claims_release",
+            "inbox_read",
+        ] {
+            assert!(names.contains(&expected), "missing MCP tool {expected}");
+        }
         assert_eq!(resps[4]["error"]["code"], -32601);
     }
 
@@ -1183,5 +1611,123 @@ mod tests {
             |_, _| unreachable!(),
         );
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn phase1_plan_board_claims_and_inbox_tools_build_expected_commands_and_block_worldlines() {
+        let env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-1".to_string()),
+            "SELT_TERMINAL_ID" => Some("term-4".to_string()),
+            _ => None,
+        };
+        let post = build_tool_command(
+            "board_post",
+            &json!({
+                "topic": "contracts",
+                "message": "v2",
+                "expected_revision": 1,
+                "notify_terminals": ["term-2"],
+            }),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(post["type"], "plan_board_post");
+        assert_eq!(post["expectedRevision"], 1);
+        assert_eq!(post["notifyTerminals"], json!(["term-2"]));
+
+        let del =
+            build_tool_command("board_delete", &json!({ "topic": "contracts" }), &env).unwrap();
+        assert_eq!(del["type"], "plan_board_delete");
+
+        let add = build_tool_command(
+            "plan_add",
+            &json!({ "tasks": [{ "text": "Build", "id": "t1" }], "replace": true }),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(add["type"], "plan_task_add");
+        assert_eq!(add["replace"], true);
+
+        let dispatch = build_tool_command(
+            "plan_dispatch",
+            &json!({ "target": "muse", "task_id": "t1" }),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(dispatch["type"], "plan_task_dispatch");
+        assert_eq!(dispatch["target"], "muse");
+        assert_eq!(dispatch["taskId"], "t1");
+
+        let acq = build_tool_command(
+            "claims_acquire",
+            &json!({ "paths": ["src/lib.rs"], "reason": "edit" }),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(acq["type"], "claims_acquire");
+
+        let inbox = build_tool_command("inbox_read", &json!({ "drain": false }), &env).unwrap();
+        assert_eq!(inbox["type"], "inbox_read");
+        assert_eq!(inbox["drain"], false);
+
+        // Mistyped non-null optional fields must be rejected instead of silently dropped.
+        assert!(
+            build_tool_command("claims_release", &json!({ "paths": "src/a.rs" }), &env).is_err()
+        );
+        assert!(
+            build_tool_command(
+                "board_post",
+                &json!({ "message": "hi", "expected_revision": "2" }),
+                &env
+            )
+            .is_err()
+        );
+        assert!(
+            build_tool_command(
+                "board_post",
+                &json!({ "message": "hi", "broadcast": "false" }),
+                &env
+            )
+            .is_err()
+        );
+        assert!(build_tool_command("inbox_read", &json!({ "drain": "false" }), &env).is_err());
+        assert!(
+            build_tool_command(
+                "plan_add",
+                &json!({ "tasks": [{ "text": "x" }], "replace": "yes" }),
+                &env
+            )
+            .is_err()
+        );
+        assert!(build_tool_command("plan_dispatch", &json!({ "task_index": "0" }), &env).is_err());
+        assert!(build_tool_command("plan_dispatch", &json!({ "task_id": 42 }), &env).is_err());
+        assert!(
+            build_tool_command(
+                "plan_complete",
+                &json!({ "task_id": "t1", "outcome": 1 }),
+                &env
+            )
+            .is_err()
+        );
+
+        let wl_env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-1".to_string()),
+            "SELT_TERMINAL_ID" => Some("term-wl".to_string()),
+            "SELT_WORLDLINE_CANDIDATE" => Some("1".to_string()),
+            _ => None,
+        };
+        for tool in [
+            "board_delete",
+            "plan_add",
+            "plan_claim_next",
+            "plan_dispatch",
+            "claims_acquire",
+            "inbox_read",
+        ] {
+            assert!(
+                build_tool_command(tool, &json!({}), &wl_env).is_err(),
+                "{tool} must be blocked in Worldline candidates"
+            );
+        }
     }
 }

@@ -726,8 +726,10 @@ fn handle_cli_client(
 /// arguments into a canonical JSON command for `CliControlServer`. Returns `None` ONLY when
 /// the arguments represent a legitimate GUI launch (empty args, `--project`, `--snap`,
 /// `--scene`, `--tree`, `--size`, or macOS LaunchServices `-psn_*`).
-pub const CLI_USAGE: &str = "Usage:\n  selt open <path[:line[:col]]> [--no-focus]\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions (list|read|search|send|close|spawn) ...\n  selt board (read|post) ...\n  selt preview ...\n  selt verify [--wait] [--json]\n  selt attention\n  selt --help | --version";
-const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--no-broadcast] (--stdin | <message...>)";
+pub const CLI_USAGE: &str = "Usage:\n  selt open <path[:line[:col]]> [--no-focus]\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions (list|read|search|send|close|spawn) ...\n  selt board (read|post|delete|task|dispatch) ...\n  selt claims (list|acquire|release) ...\n  selt inbox [--peek] [--json]\n  selt preview ...\n  selt verify [--wait] [--json]\n  selt attention\n  selt --help | --version";
+const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--expected-revision <n>] [--notify <tid>]... [--no-broadcast] [--json] (--stdin | <message...>)\n  selt board delete (--id <note-id> | --topic <t>) [--json]\n  selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--model <m>] [--replace] [--json] (--tasks-json <json> | --stdin | <text...>)\n  selt board task claim (--id <id> | --index <n> | --text <t>) [--json]\n  selt board task claim-next [--json]\n  selt board task wait --task-id <id>... [--reason <r>] [--json]\n  selt board task review (--id <id> | --index <n> | --text <t>) [--reviewer <tid>] [--json] [--stdin | <summary...>]\n  selt board task complete (--id <id> | --index <n> | --text <t>) [--outcome done|reopen|blocked] [--reason <r>] [--message <m>] [--json]\n  selt board task dispatch [--target <agent|claude|codex|grok|gemini|agy|muse>] [--id <id> | --index <n> | --text <t>] [--model <m>] [--effort <e>] [--focus] [--json]\n  selt board dispatch [same flags as 'selt board task dispatch']";
+const CLAIMS_USAGE: &str = "Usage:\n  selt claims list [--json]\n  selt claims acquire [--reason <r>] [--json] <path>...\n  selt claims release [--json] [path...]";
+const INBOX_USAGE: &str = "Usage:\n  selt inbox [--peek] [--json]";
 const HANDOFF_USAGE: &str = "Usage:\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--provider <id>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions spawn [same flags] (--stdin | <prompt...>)";
 const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions read (<session-id> | --session <id> | --terminal <id>) [--limit <n>] [--offset <n>] [--include-tool-results] [--json]\n  selt sessions search <query...> [--limit <n>] [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions spawn [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
 const PREVIEW_USAGE: &str = "Usage:\n  selt preview [open] <url> [--new-tab] [--clear-errors] [--preview-id <id>]\n  selt preview [status|reload|back|forward|close] [--preview-id <id>] [--all] [--clear-errors] [--expected-origin <origin>]\n  selt preview screenshot [--format png|jpeg] [--full-scale] [--selector <sel>] [--preview-id <id>]\n  selt preview snapshot [--interactive] [--compact] [--urls] [--selector <sel>] [--preview-id <id>]\n  selt preview (click|hover) <selector> [--preview-id <id>]\n  selt preview (fill|type) <selector> <text> [--preview-id <id>]\n  selt preview press <key> [selector] [--preview-id <id>]\n  selt preview select_option <selector> (--value <v> | --label <l>) [--preview-id <id>]\n  selt preview get <text|html|value|title|url> [selector] [--preview-id <id>]\n  selt preview wait (<ms>|<selector>|--text <t>|--url-contains <u>) [--state visible|hidden|detached] [--timeout-ms <ms>]\n  selt preview scroll <up|down|left|right|top|bottom> [px] [--selector <sel>]\n  selt preview viewport <desktop|tablet|mobile> [--preview-id <id>]\n  selt preview logs [all|console|network|errors] [--clear] [--preview-id <id>]\n  selt preview handoff <reason> [--preview-id <id>]";
@@ -827,7 +829,10 @@ fn parse_board_subcommand<F: FnOnce() -> Result<String, String>>(
         "post" => {
             let mut topic = "general";
             let mut kind: Option<&str> = None;
+            let mut expected_revision: Option<u64> = None;
+            let mut notify_terminals: Vec<String> = Vec::new();
             let mut broadcast = true;
+            let mut want_json = false;
             let mut use_stdin = false;
             let mut after_double_dash = false;
             let mut pos: Vec<&str> = Vec::new();
@@ -847,13 +852,34 @@ fn parse_board_subcommand<F: FnOnce() -> Result<String, String>>(
                     }
                     "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
                     "--topic" => {
-                        topic = take_flag_value(args, &mut i, flag, inline)?;
+                        topic = take_non_empty_flag_value(args, &mut i, flag, inline, BOARD_USAGE)?;
                     }
                     "--kind" => {
-                        kind = Some(take_flag_value(args, &mut i, flag, inline)?);
+                        kind = Some(take_non_empty_flag_value(
+                            args,
+                            &mut i,
+                            flag,
+                            inline,
+                            BOARD_USAGE,
+                        )?);
+                    }
+                    "--expected-revision" => {
+                        let v = take_flag_value(args, &mut i, flag, inline)?;
+                        let n = v.parse::<u64>().map_err(|_| {
+                            format!("Invalid integer for --expected-revision: {v}\n{BOARD_USAGE}")
+                        })?;
+                        expected_revision = Some(n);
+                    }
+                    "--notify" => {
+                        let v = take_non_empty_flag_value(args, &mut i, flag, inline, BOARD_USAGE)?;
+                        notify_terminals.push(v.to_string());
                     }
                     "--no-broadcast" if inline.is_none() => {
                         broadcast = false;
+                        i += 1;
+                    }
+                    "--json" if inline.is_none() => {
+                        want_json = true;
                         i += 1;
                     }
                     "--stdin" if inline.is_none() => {
@@ -877,15 +903,734 @@ fn parse_board_subcommand<F: FnOnce() -> Result<String, String>>(
             obj.insert("topic".into(), json!(topic));
             obj.insert("broadcast".into(), json!(broadcast));
             obj.insert("message".into(), json!(message));
+            obj.insert("json".into(), json!(want_json));
             if let Some(k) = kind {
                 obj.insert("kind".into(), json!(k));
             }
+            if let Some(rev) = expected_revision {
+                obj.insert("expectedRevision".into(), json!(rev));
+            }
+            if !notify_terminals.is_empty() {
+                obj.insert("notifyTerminals".into(), json!(notify_terminals));
+            }
             Ok(Value::Object(obj))
         }
+        "delete" => {
+            let mut note_id: Option<&str> = None;
+            let mut topic: Option<&str> = None;
+            let mut want_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                let (flag, inline) = split_flag(&args[i]);
+                match flag {
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--id" => {
+                        note_id = Some(take_non_empty_flag_value(
+                            args,
+                            &mut i,
+                            flag,
+                            inline,
+                            BOARD_USAGE,
+                        )?);
+                    }
+                    "--topic" => {
+                        topic = Some(take_non_empty_flag_value(
+                            args,
+                            &mut i,
+                            flag,
+                            inline,
+                            BOARD_USAGE,
+                        )?);
+                    }
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown argument for 'selt board delete': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                }
+            }
+            if note_id.is_none() && topic.is_none() {
+                return Err(format!(
+                    "'selt board delete' requires --id or --topic\n{BOARD_USAGE}"
+                ));
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("plan_board_delete"));
+            obj.insert("json".into(), json!(want_json));
+            if let Some(id) = note_id {
+                obj.insert("noteId".into(), json!(id));
+            }
+            if let Some(t) = topic {
+                obj.insert("topic".into(), json!(t));
+            }
+            Ok(Value::Object(obj))
+        }
+        "dispatch" => parse_board_task_dispatch(&args[2..]),
+        "task" => parse_board_task_subcommand(&args[2..], read_stdin),
         other => Err(format!(
             "Unknown 'selt board' subcommand: {other}\n{BOARD_USAGE}"
         )),
     }
+}
+
+fn take_non_empty_flag_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+    usage: &str,
+) -> Result<&'a str, String> {
+    let raw = take_flag_value(args, i, flag, inline)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Flag {flag} requires a non-empty value\n{usage}"));
+    }
+    Ok(trimmed)
+}
+
+#[derive(Default)]
+struct CliTaskSelector<'a> {
+    task_id: Option<&'a str>,
+    task_index: Option<u64>,
+    task_text: Option<&'a str>,
+}
+
+impl<'a> CliTaskSelector<'a> {
+    fn try_parse_flag(
+        &mut self,
+        args: &'a [String],
+        i: &mut usize,
+        flag: &str,
+        inline: Option<&'a str>,
+    ) -> Result<bool, String> {
+        match flag {
+            "--id" => {
+                self.task_id = Some(take_non_empty_flag_value(
+                    args,
+                    i,
+                    flag,
+                    inline,
+                    BOARD_USAGE,
+                )?);
+                Ok(true)
+            }
+            "--index" => {
+                let v = take_flag_value(args, i, flag, inline)?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid integer for --index: {v}\n{BOARD_USAGE}"))?;
+                self.task_index = Some(n);
+                Ok(true)
+            }
+            "--text" => {
+                self.task_text = Some(take_non_empty_flag_value(
+                    args,
+                    i,
+                    flag,
+                    inline,
+                    BOARD_USAGE,
+                )?);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn require_any(&self, cmd_label: &str) -> Result<(), String> {
+        if self.task_id.is_none() && self.task_index.is_none() && self.task_text.is_none() {
+            return Err(format!(
+                "'{cmd_label}' requires --id, --index, or --text\n{BOARD_USAGE}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn insert_into(&self, obj: &mut serde_json::Map<String, Value>) {
+        if let Some(id) = self.task_id {
+            obj.insert("taskId".into(), json!(id));
+        }
+        if let Some(idx) = self.task_index {
+            obj.insert("taskIndex".into(), json!(idx));
+        }
+        if let Some(text) = self.task_text {
+            obj.insert("taskText".into(), json!(text));
+        }
+    }
+}
+
+fn parse_board_task_dispatch(args: &[String]) -> Result<Value, String> {
+    let mut target: Option<&str> = None;
+    let mut selector = CliTaskSelector::default();
+    let mut model: Option<&str> = None;
+    let mut effort: Option<String> = None;
+    let mut focus = false;
+    let mut want_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        if selector.try_parse_flag(args, &mut i, flag, inline)? {
+            continue;
+        }
+        match flag {
+            "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+            "--target" => {
+                target = Some(take_non_empty_flag_value(
+                    args,
+                    &mut i,
+                    flag,
+                    inline,
+                    BOARD_USAGE,
+                )?);
+            }
+            "--model" => {
+                model = Some(take_non_empty_flag_value(
+                    args,
+                    &mut i,
+                    flag,
+                    inline,
+                    BOARD_USAGE,
+                )?);
+            }
+            "--effort" => {
+                let raw = take_non_empty_flag_value(args, &mut i, flag, inline, BOARD_USAGE)?;
+                let norm = raw.to_ascii_lowercase();
+                if !matches!(norm.as_str(), "off" | "low" | "medium" | "high" | "max") {
+                    return Err(format!(
+                        "Invalid effort '{raw}' (expected off, low, medium, high, or max)\n{BOARD_USAGE}"
+                    ));
+                }
+                effort = Some(norm);
+            }
+            "--focus" if inline.is_none() => {
+                focus = true;
+                i += 1;
+            }
+            "--json" if inline.is_none() => {
+                want_json = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument for 'selt board task dispatch': {other}\n{BOARD_USAGE}"
+                ));
+            }
+        }
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), json!("plan_task_dispatch"));
+    obj.insert("focus".into(), json!(focus));
+    obj.insert("json".into(), json!(want_json));
+    if let Some(t) = target {
+        obj.insert("target".into(), json!(t));
+    }
+    selector.insert_into(&mut obj);
+    if let Some(m) = model {
+        obj.insert("model".into(), json!(m));
+    }
+    if let Some(e) = effort {
+        obj.insert("effort".into(), json!(e));
+    }
+    Ok(Value::Object(obj))
+}
+
+fn parse_board_task_subcommand<F: FnOnce() -> Result<String, String>>(
+    args: &[String],
+    read_stdin: F,
+) -> Result<Value, String> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(BOARD_USAGE.to_string());
+    };
+    let rest = &args[1..];
+    match action {
+        "-h" | "--help" => Err(BOARD_USAGE.to_string()),
+        "dispatch" => parse_board_task_dispatch(rest),
+        "claim-next" => {
+            let mut want_json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--json" => want_json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown argument for 'selt board task claim-next': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                }
+            }
+            Ok(json!({ "type": "plan_task_claim_next", "json": want_json }))
+        }
+        "add" => {
+            let mut id: Option<String> = None;
+            let mut paths: Vec<String> = Vec::new();
+            let mut depends_on: Vec<String> = Vec::new();
+            let mut model: Option<String> = None;
+            let mut replace = false;
+            let mut want_json = false;
+            let mut tasks_json: Option<String> = None;
+            let mut use_stdin = false;
+            let mut after_double_dash = false;
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let raw = rest[i].as_str();
+                if after_double_dash {
+                    pos.push(raw);
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag(raw);
+                match flag {
+                    "--" if inline.is_none() => {
+                        after_double_dash = true;
+                        i += 1;
+                    }
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--id" => {
+                        id = Some(
+                            take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?
+                                .to_string(),
+                        );
+                    }
+                    "--path" => {
+                        let v = take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?;
+                        paths.push(v.to_string());
+                    }
+                    "--depends-on" => {
+                        let v = take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?;
+                        depends_on.push(v.to_string());
+                    }
+                    "--model" => {
+                        model = Some(
+                            take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?
+                                .to_string(),
+                        );
+                    }
+                    "--tasks-json" => {
+                        tasks_json = Some(take_flag_value(rest, &mut i, flag, inline)?.to_string());
+                    }
+                    "--replace" if inline.is_none() => {
+                        replace = true;
+                        i += 1;
+                    }
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    "--stdin" if inline.is_none() => {
+                        use_stdin = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag for 'selt board task add': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                    _ => {
+                        pos.push(raw);
+                        i += 1;
+                    }
+                }
+            }
+            let tasks_val = if let Some(raw_json) = tasks_json {
+                if id.is_some()
+                    || !paths.is_empty()
+                    || !depends_on.is_empty()
+                    || model.is_some()
+                    || use_stdin
+                    || !pos.is_empty()
+                {
+                    return Err(format!(
+                        "--tasks-json cannot be combined with --id, --path, --depends-on, --model, --stdin, or positional task text\n{BOARD_USAGE}"
+                    ));
+                }
+                let parsed: Value = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("Invalid --tasks-json: {e}\n{BOARD_USAGE}"))?;
+                let Some(arr) = parsed.as_array() else {
+                    return Err(format!("--tasks-json must be a JSON array\n{BOARD_USAGE}"));
+                };
+                if arr.is_empty() {
+                    return Err(format!(
+                        "--tasks-json must contain at least one task\n{BOARD_USAGE}"
+                    ));
+                }
+                parsed
+            } else {
+                let text = resolve_message_arg(use_stdin, pos, BOARD_USAGE, read_stdin)?;
+                let mut item = serde_json::Map::new();
+                item.insert("text".into(), json!(text));
+                if let Some(id) = id {
+                    item.insert("id".into(), json!(id));
+                }
+                if !paths.is_empty() {
+                    item.insert("paths".into(), json!(paths));
+                }
+                if !depends_on.is_empty() {
+                    item.insert("dependsOn".into(), json!(depends_on));
+                }
+                if let Some(m) = model {
+                    item.insert("model".into(), json!(m));
+                }
+                Value::Array(vec![Value::Object(item)])
+            };
+            Ok(json!({
+                "type": "plan_task_add",
+                "tasks": tasks_val,
+                "replace": replace,
+                "json": want_json,
+            }))
+        }
+        "claim" => {
+            let mut selector = CliTaskSelector::default();
+            let mut want_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                if selector.try_parse_flag(rest, &mut i, flag, inline)? {
+                    continue;
+                }
+                match flag {
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown argument for 'selt board task claim': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                }
+            }
+            selector.require_any("selt board task claim")?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("plan_task_claim"));
+            obj.insert("json".into(), json!(want_json));
+            selector.insert_into(&mut obj);
+            Ok(Value::Object(obj))
+        }
+        "wait" => {
+            let mut task_ids: Vec<String> = Vec::new();
+            let mut reason: Option<&str> = None;
+            let mut want_json = false;
+            let mut after_double_dash = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let raw = rest[i].as_str();
+                if after_double_dash {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(format!("Task ID must not be empty\n{BOARD_USAGE}"));
+                    }
+                    task_ids.push(trimmed.to_string());
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag(raw);
+                match flag {
+                    "--" if inline.is_none() => {
+                        after_double_dash = true;
+                        i += 1;
+                    }
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--task-id" | "--id" => {
+                        let v = take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?;
+                        task_ids.push(v.to_string());
+                    }
+                    "--reason" => reason = Some(take_flag_value(rest, &mut i, flag, inline)?),
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') => {
+                        let trimmed = other.trim();
+                        if trimmed.is_empty() {
+                            return Err(format!("Task ID must not be empty\n{BOARD_USAGE}"));
+                        }
+                        task_ids.push(trimmed.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown flag for 'selt board task wait': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                }
+            }
+            if task_ids.is_empty() {
+                return Err(format!(
+                    "'selt board task wait' requires at least one --task-id\n{BOARD_USAGE}"
+                ));
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("plan_task_wait"));
+            obj.insert("taskIds".into(), json!(task_ids));
+            obj.insert("json".into(), json!(want_json));
+            if let Some(r) = reason {
+                obj.insert("reason".into(), json!(r));
+            }
+            Ok(Value::Object(obj))
+        }
+        "review" => {
+            let mut selector = CliTaskSelector::default();
+            let mut reviewer: Option<&str> = None;
+            let mut want_json = false;
+            let mut use_stdin = false;
+            let mut after_double_dash = false;
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let raw = rest[i].as_str();
+                if after_double_dash {
+                    pos.push(raw);
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag(raw);
+                if selector.try_parse_flag(rest, &mut i, flag, inline)? {
+                    continue;
+                }
+                match flag {
+                    "--" if inline.is_none() => {
+                        after_double_dash = true;
+                        i += 1;
+                    }
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--reviewer" => {
+                        reviewer = Some(take_non_empty_flag_value(
+                            rest,
+                            &mut i,
+                            flag,
+                            inline,
+                            BOARD_USAGE,
+                        )?);
+                    }
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    "--stdin" if inline.is_none() => {
+                        use_stdin = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag for 'selt board task review': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                    _ => {
+                        pos.push(raw);
+                        i += 1;
+                    }
+                }
+            }
+            selector.require_any("selt board task review")?;
+            let summary = if use_stdin || !pos.is_empty() {
+                Some(resolve_message_arg(
+                    use_stdin,
+                    pos,
+                    BOARD_USAGE,
+                    read_stdin,
+                )?)
+            } else {
+                None
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("plan_task_submit_review"));
+            obj.insert("json".into(), json!(want_json));
+            selector.insert_into(&mut obj);
+            if let Some(r) = reviewer {
+                obj.insert("reviewerTerminalId".into(), json!(r));
+            }
+            if let Some(s) = summary {
+                obj.insert("summary".into(), json!(s));
+            }
+            Ok(Value::Object(obj))
+        }
+        "complete" => {
+            let mut selector = CliTaskSelector::default();
+            let mut outcome: Option<&str> = None;
+            let mut reason: Option<&str> = None;
+            let mut message: Option<&str> = None;
+            let mut want_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                if selector.try_parse_flag(rest, &mut i, flag, inline)? {
+                    continue;
+                }
+                match flag {
+                    "-h" | "--help" => return Err(BOARD_USAGE.to_string()),
+                    "--outcome" => {
+                        outcome = Some(take_non_empty_flag_value(
+                            rest,
+                            &mut i,
+                            flag,
+                            inline,
+                            BOARD_USAGE,
+                        )?);
+                    }
+                    "--reason" => reason = Some(take_flag_value(rest, &mut i, flag, inline)?),
+                    "--message" => message = Some(take_flag_value(rest, &mut i, flag, inline)?),
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown argument for 'selt board task complete': {other}\n{BOARD_USAGE}"
+                        ));
+                    }
+                }
+            }
+            selector.require_any("selt board task complete")?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("plan_task_complete"));
+            obj.insert("json".into(), json!(want_json));
+            selector.insert_into(&mut obj);
+            if let Some(o) = outcome {
+                obj.insert("outcome".into(), json!(o));
+            }
+            if let Some(r) = reason {
+                obj.insert("reason".into(), json!(r));
+            }
+            if let Some(m) = message {
+                obj.insert("message".into(), json!(m));
+            }
+            Ok(Value::Object(obj))
+        }
+        other => Err(format!(
+            "Unknown 'selt board task' subcommand: {other}\n{BOARD_USAGE}"
+        )),
+    }
+}
+
+fn parse_claims_subcommand(args: &[String]) -> Result<Value, String> {
+    let Some(action) = args.get(1).map(String::as_str) else {
+        return Err(CLAIMS_USAGE.to_string());
+    };
+    let rest = &args[2..];
+    match action {
+        "-h" | "--help" => Err(CLAIMS_USAGE.to_string()),
+        "list" => {
+            let mut want_json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "-h" | "--help" => return Err(CLAIMS_USAGE.to_string()),
+                    "--json" => want_json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown argument for 'selt claims list': {other}\n{CLAIMS_USAGE}"
+                        ));
+                    }
+                }
+            }
+            Ok(json!({ "type": "claims_list", "json": want_json }))
+        }
+        "acquire" => {
+            let mut reason: Option<&str> = None;
+            let mut want_json = false;
+            let mut after_double_dash = false;
+            let mut paths: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let raw = rest[i].as_str();
+                if after_double_dash {
+                    paths.push(raw.to_string());
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag(raw);
+                match flag {
+                    "--" if inline.is_none() => {
+                        after_double_dash = true;
+                        i += 1;
+                    }
+                    "-h" | "--help" => return Err(CLAIMS_USAGE.to_string()),
+                    "--reason" => reason = Some(take_flag_value(rest, &mut i, flag, inline)?),
+                    "--json" if inline.is_none() => {
+                        want_json = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag for 'selt claims acquire': {other}\n{CLAIMS_USAGE}"
+                        ));
+                    }
+                    other => {
+                        paths.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            if paths.is_empty() {
+                return Err(format!(
+                    "'selt claims acquire' requires at least one path\n{CLAIMS_USAGE}"
+                ));
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("claims_acquire"));
+            obj.insert("paths".into(), json!(paths));
+            obj.insert("json".into(), json!(want_json));
+            if let Some(r) = reason {
+                obj.insert("reason".into(), json!(r));
+            }
+            Ok(Value::Object(obj))
+        }
+        "release" => {
+            let mut want_json = false;
+            let mut after_double_dash = false;
+            let mut paths: Vec<String> = Vec::new();
+            for arg in rest {
+                if after_double_dash {
+                    paths.push(arg.clone());
+                    continue;
+                }
+                match arg.as_str() {
+                    "--" => after_double_dash = true,
+                    "-h" | "--help" => return Err(CLAIMS_USAGE.to_string()),
+                    "--json" => want_json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "Unknown flag for 'selt claims release': {other}\n{CLAIMS_USAGE}"
+                        ));
+                    }
+                    other => paths.push(other.to_string()),
+                }
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("claims_release"));
+            obj.insert("json".into(), json!(want_json));
+            if !paths.is_empty() {
+                obj.insert("paths".into(), json!(paths));
+            }
+            Ok(Value::Object(obj))
+        }
+        other => Err(format!(
+            "Unknown 'selt claims' subcommand: {other}\n{CLAIMS_USAGE}"
+        )),
+    }
+}
+
+fn parse_inbox_subcommand(args: &[String]) -> Result<Value, String> {
+    let mut drain = true;
+    let mut want_json = false;
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => return Err(INBOX_USAGE.to_string()),
+            "--peek" => drain = false,
+            "--json" => want_json = true,
+            other => {
+                return Err(format!(
+                    "Unknown argument for 'selt inbox': {other}\n{INBOX_USAGE}"
+                ));
+            }
+        }
+    }
+    Ok(json!({ "type": "inbox_read", "drain": drain, "json": want_json }))
 }
 
 fn is_gui_launch_args(args: &[String]) -> bool {
@@ -1418,6 +2163,8 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
     let sub = args.first()?.as_str();
     match sub {
         "board" => Some(parse_board_subcommand(args, read_stdin)),
+        "claims" => Some(parse_claims_subcommand(args)),
+        "inbox" => Some(parse_inbox_subcommand(args)),
         "sessions" => Some(parse_sessions_subcommand(args, read_stdin)),
         "handoff" => Some(parse_handoff_subcommand(args, read_stdin)),
         "open" => {
@@ -2341,5 +3088,185 @@ mod tests {
                 "expected None for GUI args {gui:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_board_tasks_claims_and_inbox_subcommands() {
+        let s = |items: &[&str]| -> Vec<String> { items.iter().map(|v| v.to_string()).collect() };
+
+        let post = parse_cli_subcommand(&s(&[
+            "board",
+            "post",
+            "--topic",
+            "api",
+            "--kind",
+            "contract",
+            "--expected-revision",
+            "2",
+            "--notify",
+            "term-2",
+            "--json",
+            "Schema",
+            "ready",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(post["type"], "plan_board_post");
+        assert_eq!(post["expectedRevision"], 2);
+        assert_eq!(post["notifyTerminals"], json!(["term-2"]));
+        assert_eq!(post["json"], true);
+
+        let del = parse_cli_subcommand(&s(&["board", "delete", "--topic", "api", "--json"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(del["type"], "plan_board_delete");
+        assert_eq!(del["topic"], "api");
+
+        let add = parse_cli_subcommand(&s(&[
+            "board",
+            "task",
+            "add",
+            "--id",
+            "t-api",
+            "--path",
+            "src/api.rs",
+            "--depends-on",
+            "t-schema",
+            "--model",
+            "muse-ember-1.1",
+            "--replace",
+            "Build",
+            "API",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(add["type"], "plan_task_add");
+        assert_eq!(add["replace"], true);
+        assert_eq!(add["tasks"][0]["id"], "t-api");
+        assert_eq!(add["tasks"][0]["paths"], json!(["src/api.rs"]));
+        assert_eq!(add["tasks"][0]["dependsOn"], json!(["t-schema"]));
+        assert_eq!(add["tasks"][0]["text"], "Build API");
+
+        let claim_next = parse_cli_subcommand(&s(&["board", "task", "claim-next", "--json"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim_next["type"], "plan_task_claim_next");
+
+        let wait = parse_cli_subcommand(&s(&[
+            "board",
+            "task",
+            "wait",
+            "--task-id",
+            "t-schema",
+            "--reason",
+            "waiting",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(wait["type"], "plan_task_wait");
+        assert_eq!(wait["taskIds"], json!(["t-schema"]));
+
+        let review = parse_cli_subcommand(&s(&[
+            "board",
+            "task",
+            "review",
+            "--id",
+            "t-api",
+            "--reviewer",
+            "term-3",
+            "All",
+            "tests",
+            "green",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(review["type"], "plan_task_submit_review");
+        assert_eq!(review["reviewerTerminalId"], "term-3");
+        assert_eq!(review["summary"], "All tests green");
+
+        let done = parse_cli_subcommand(&s(&[
+            "board",
+            "task",
+            "complete",
+            "--id",
+            "t-api",
+            "--outcome",
+            "done",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(done["type"], "plan_task_complete");
+        assert_eq!(done["outcome"], "done");
+
+        let dispatch = parse_cli_subcommand(&s(&[
+            "board", "dispatch", "--target", "muse", "--id", "t-api", "--focus",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(dispatch["type"], "plan_task_dispatch");
+        assert_eq!(dispatch["target"], "muse");
+        assert_eq!(dispatch["taskId"], "t-api");
+        assert_eq!(dispatch["focus"], true);
+
+        let claims_acq = parse_cli_subcommand(&s(&[
+            "claims", "acquire", "--reason", "refactor", "src/a.rs", "src/b.rs",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(claims_acq["type"], "claims_acquire");
+        assert_eq!(claims_acq["paths"], json!(["src/a.rs", "src/b.rs"]));
+        assert_eq!(claims_acq["reason"], "refactor");
+
+        let claims_rel = parse_cli_subcommand(&s(&["claims", "release"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claims_rel["type"], "claims_release");
+
+        let inbox_peek = parse_cli_subcommand(&s(&["inbox", "--peek", "--json"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(inbox_peek["type"], "inbox_read");
+        assert_eq!(inbox_peek["drain"], false);
+        assert_eq!(inbox_peek["json"], true);
+
+        // Edge cases: `--` passthrough, empty flag values, and conflicting `--tasks-json`.
+        let dash_acquire = parse_cli_subcommand(&s(&["claims", "acquire", "--", "-weird.rs"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dash_acquire["paths"], json!(["-weird.rs"]));
+
+        let dash_release = parse_cli_subcommand(&s(&["claims", "release", "--", "-weird.rs"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dash_release["paths"], json!(["-weird.rs"]));
+
+        let dash_wait = parse_cli_subcommand(&s(&["board", "task", "wait", "--", "-id-1"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dash_wait["taskIds"], json!(["-id-1"]));
+
+        assert!(
+            parse_cli_subcommand(&s(&["board", "task", "add", "--tasks-json", "[]"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            parse_cli_subcommand(&s(&[
+                "board",
+                "task",
+                "add",
+                "--tasks-json",
+                r#"[{"text":"a"}]"#,
+                "--id",
+                "t1",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            parse_cli_subcommand(&s(&["board", "post", "--notify", "   ", "hello"]))
+                .unwrap()
+                .is_err()
+        );
     }
 }

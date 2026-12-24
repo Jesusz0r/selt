@@ -241,14 +241,14 @@ impl AppState {
         &self,
         cmd: &Value,
     ) -> Result<(Option<String>, String, String), String> {
-        let source_tid = non_empty_trimmed(
-            cmd.get("sourceTerminalId")
-                .or_else(|| cmd.get("terminalId")),
-        )
-        .map(ToString::to_string);
-        let explicit_project =
-            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
-                .map(canonicalize_project_key);
+        let source_tid = ["sourceTerminalId", "source_terminal_id", "terminalId"]
+            .into_iter()
+            .find_map(|k| non_empty_trimmed(cmd.get(k)))
+            .map(ToString::to_string);
+        let explicit_project = ["projectKey", "project_key"]
+            .into_iter()
+            .find_map(|k| non_empty_trimmed(cmd.get(k)))
+            .map(canonicalize_project_key);
 
         let source_tab = source_tid
             .as_deref()
@@ -267,7 +267,7 @@ impl AppState {
         Ok((source_tid, source_project, source_title))
     }
 
-    fn validate_claim_paths_under_project(
+    pub(crate) fn validate_claim_paths_under_project(
         &self,
         project_key: &str,
         terminal_id: &str,
@@ -487,6 +487,12 @@ impl AppState {
             ));
             return;
         };
+        if self.worldlines.is_candidate_terminal(&owner_tid) {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "claims_release is disabled in worldline candidates",
+            ));
+            return;
+        }
         let raw_paths: Option<Vec<String>> = match cmd.get("paths") {
             None | Some(Value::Null) => None,
             Some(val) => {

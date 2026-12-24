@@ -534,22 +534,24 @@ impl AppState {
         for wid in &removed_wids {
             self.plan_board_ui.workers.remove(wid);
         }
-        if !removed_wids.is_empty() {
-            for task in &mut self.plan_board_ui.tasks {
-                if task
+        for task in self.plan_board_ui.tasks.iter_mut().chain(
+            self.plan_board_ui
+                .project_tasks
+                .values_mut()
+                .flat_map(|(_, tasks)| tasks.iter_mut()),
+        ) {
+            if !removed_wids.is_empty()
+                && task
                     .worker_id
                     .as_deref()
                     .is_some_and(|wid| removed_wids.iter().any(|r| r == wid))
-                {
-                    task.worker_id = None;
-                    task.claimed = None;
-                    if task.state == selt_runtime::plan_board::PlanTaskState::Active {
-                        task.state = selt_runtime::plan_board::PlanTaskState::Pending;
-                    }
+            {
+                task.worker_id = None;
+                task.claimed = None;
+                if task.state == selt_runtime::plan_board::PlanTaskState::Active {
+                    task.state = selt_runtime::plan_board::PlanTaskState::Pending;
                 }
             }
-        }
-        for task in &mut self.plan_board_ui.tasks {
             if task.owner_terminal_id.as_deref() == Some(tid.as_str()) {
                 task.owner_terminal_id = None;
                 task.owner_session_id = None;

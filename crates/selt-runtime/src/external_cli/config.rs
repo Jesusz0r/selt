@@ -83,7 +83,8 @@ const TAIL = 16 * 1024;
 const SELT_CONTEXT =
   "You are running inside Selt desktop. Use the Selt MCP tools (if attached) or the `selt` CLI on PATH for this workspace:\n" +
   "- Web Preview: `selt preview <url|open|status|screenshot|snapshot|click|fill|type|press|wait|scroll|viewport|logs|handoff|close>` (`selt preview --help`).\n" +
-  "- Workspace & coordination: `selt board read|post`, `selt sessions list|read|search|send|close`, `selt handoff`, `selt open <path[:line]>`, `selt verify [--wait]`, `selt attention`.";
+  "- Plan Board, claims & delegation: `selt board read|post|delete|dispatch`, `selt board task add|claim|claim-next|wait|review|complete|dispatch`, `selt claims list|acquire|release`, `selt handoff`.\n" +
+  "- Sessions & inbox: `selt sessions list|read|search|send|spawn|close`, `selt inbox [--peek]`, `selt open <path[:line]>`, `selt verify [--wait]`, `selt attention`.";
 
 function extractEventName(text) {
   const hint = process.env.SELT_HOOK_EVENT || "";

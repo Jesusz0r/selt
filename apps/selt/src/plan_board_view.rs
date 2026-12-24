@@ -2070,6 +2070,22 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
             section_label(format!("TASKS · {}", state.plan_board_ui.tasks.len()), p).shrink_by(0.0),
         )
         .child(spacer());
+    let target_label = match state.plan_board_ui.dispatch_target.as_str() {
+        "agent" | "selt" | "core" => "Agent",
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "muse" => "Muse",
+        "grok" => "Grok",
+        "gemini" | "agy" => "Gemini",
+        other => other,
+    };
+    header_row = header_row.child(action_pill(
+        "plan-dispatch-target-btn",
+        format!("Target: {target_label}"),
+        ButtonStyle::Secondary,
+        p,
+        |s| s.cycle_plan_dispatch_target(),
+    ));
     if has_done {
         header_row = header_row.child(action_pill(
             "plan-tasks-clear-done",

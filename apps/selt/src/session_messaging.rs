@@ -21,8 +21,10 @@ use selt_runtime::plan_board::{
 use selt_runtime::project_claims::AcquireClaimError;
 use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::session_inbox::{
-    MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS, SessionInboxKind, SessionInboxMessage,
-    append_session_inbox_message, has_pending_session_inbox,
+    InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS, SessionInboxKind,
+    SessionInboxMessage, append_session_inbox_message, apply_inbox_batch_hop,
+    count_unread_session_inbox, drain_session_inbox, format_inbox_messages_for_prompt_with_style,
+    has_pending_session_inbox, peek_session_inbox,
 };
 use selt_shared::session_meta::read_last_assistant_message_from_bundle;
 use selt_shared::subagent_wire::{
@@ -34,7 +36,9 @@ use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 use serde_json::{Value, json};
 
 use crate::app::AppState;
-use crate::plan_board_panel::{BgSessionCloseCheck, BgSessionSendOutcome, PeerExchangeEvent};
+use crate::plan_board_panel::{
+    BgInboxReadResult, BgSessionCloseCheck, BgSessionSendOutcome, PeerExchangeEvent,
+};
 
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
 const MAX_RECENT_SESSION_SENDS: usize = 32;
@@ -127,10 +131,14 @@ fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-struct PlanTaskSelector<'a> {
-    index: Option<usize>,
-    id: Option<&'a str>,
-    text: Option<&'a str>,
+fn first_non_empty_trimmed<'a>(cmd: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| non_empty_trimmed(cmd.get(*k)))
+}
+
+pub(crate) struct PlanTaskSelector<'a> {
+    pub(crate) index: Option<usize>,
+    pub(crate) id: Option<&'a str>,
+    pub(crate) text: Option<&'a str>,
 }
 
 pub(crate) fn tab_can_receive_inbox(tab: &selt_terminal::state::TerminalTab) -> bool {
@@ -214,20 +222,17 @@ impl AppState {
 
         let notify_on_done = cmd
             .get("notifyOnDone")
+            .filter(|v| !v.is_null())
             .or_else(|| cmd.get("notify_on_done"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let target_session_id = non_empty_trimmed(
-            cmd.get("targetSessionId")
-                .or_else(|| cmd.get("target_session_id")),
-        )
-        .map(ToString::to_string);
-        let target_terminal_id = non_empty_trimmed(
-            cmd.get("targetTerminalId")
-                .or_else(|| cmd.get("target_terminal_id")),
-        )
-        .map(ToString::to_string);
+        let target_session_id =
+            first_non_empty_trimmed(cmd, &["targetSessionId", "target_session_id"])
+                .map(ToString::to_string);
+        let target_terminal_id =
+            first_non_empty_trimmed(cmd, &["targetTerminalId", "target_terminal_id"])
+                .map(ToString::to_string);
 
         if target_session_id.is_none() && target_terminal_id.is_none() {
             let _ = pending.reply_tx.send(CliControlResponse::err(
@@ -236,10 +241,9 @@ impl AppState {
             return;
         }
 
-        let source_tid = non_empty_trimmed(
-            cmd.get("sourceTerminalId")
-                .or_else(|| cmd.get("source_terminal_id"))
-                .or_else(|| cmd.get("terminalId")),
+        let source_tid = first_non_empty_trimmed(
+            cmd,
+            &["sourceTerminalId", "source_terminal_id", "terminalId"],
         )
         .map(ToString::to_string);
         if source_tid
@@ -251,14 +255,10 @@ impl AppState {
             ));
             return;
         }
-        let source_sid = non_empty_trimmed(
-            cmd.get("sourceSessionId")
-                .or_else(|| cmd.get("source_session_id")),
-        )
-        .map(ToString::to_string);
-        let explicit_project =
-            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
-                .map(canonicalize_project_key);
+        let source_sid = first_non_empty_trimmed(cmd, &["sourceSessionId", "source_session_id"])
+            .map(ToString::to_string);
+        let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
+            .map(canonicalize_project_key);
 
         let source_tab_info = source_tid.as_deref().and_then(|stid| {
             self.terminals.tabs.iter().find(|t| t.id == stid).map(|t| {
@@ -343,6 +343,12 @@ impl AppState {
             if target.project_key != source_project {
                 let _ = pending.reply_tx.send(CliControlResponse::err(
                     "Cannot send messages across different projects",
+                ));
+                return;
+            }
+            if self.worldlines.is_candidate_terminal(&target.id) {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Cannot send peer messages into an isolated Worldline candidate terminal.",
                 ));
                 return;
             }
@@ -564,16 +570,12 @@ impl AppState {
 
     pub(crate) fn handle_cli_session_close(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
-        let target_session_id = non_empty_trimmed(
-            cmd.get("targetSessionId")
-                .or_else(|| cmd.get("target_session_id")),
-        )
-        .map(ToString::to_string);
-        let target_terminal_id = non_empty_trimmed(
-            cmd.get("targetTerminalId")
-                .or_else(|| cmd.get("target_terminal_id")),
-        )
-        .map(ToString::to_string);
+        let target_session_id =
+            first_non_empty_trimmed(cmd, &["targetSessionId", "target_session_id"])
+                .map(ToString::to_string);
+        let target_terminal_id =
+            first_non_empty_trimmed(cmd, &["targetTerminalId", "target_terminal_id"])
+                .map(ToString::to_string);
 
         if target_session_id.is_none() && target_terminal_id.is_none() {
             let _ = pending.reply_tx.send(CliControlResponse::err(
@@ -582,10 +584,9 @@ impl AppState {
             return;
         }
 
-        let source_tid = non_empty_trimmed(
-            cmd.get("sourceTerminalId")
-                .or_else(|| cmd.get("source_terminal_id"))
-                .or_else(|| cmd.get("terminalId")),
+        let source_tid = first_non_empty_trimmed(
+            cmd,
+            &["sourceTerminalId", "source_terminal_id", "terminalId"],
         )
         .map(ToString::to_string);
         if source_tid
@@ -597,14 +598,10 @@ impl AppState {
             ));
             return;
         }
-        let source_sid = non_empty_trimmed(
-            cmd.get("sourceSessionId")
-                .or_else(|| cmd.get("source_session_id")),
-        )
-        .map(ToString::to_string);
-        let explicit_project =
-            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
-                .map(canonicalize_project_key);
+        let source_sid = first_non_empty_trimmed(cmd, &["sourceSessionId", "source_session_id"])
+            .map(ToString::to_string);
+        let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
+            .map(canonicalize_project_key);
         let force = cmd.get("force").and_then(Value::as_bool).unwrap_or(false);
 
         let source_tab_project = source_tid.as_deref().and_then(|stid| {
@@ -1116,15 +1113,13 @@ impl AppState {
     }
 
     fn resolve_cli_source_project(&self, cmd: &Value) -> (Option<String>, String) {
-        let source_tid = non_empty_trimmed(
-            cmd.get("terminalId")
-                .or_else(|| cmd.get("sourceTerminalId"))
-                .or_else(|| cmd.get("source_terminal_id")),
+        let source_tid = first_non_empty_trimmed(
+            cmd,
+            &["terminalId", "sourceTerminalId", "source_terminal_id"],
         )
         .map(ToString::to_string);
-        let explicit_project =
-            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
-                .map(canonicalize_project_key);
+        let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
+            .map(canonicalize_project_key);
         let source_project = source_tid
             .as_deref()
             .and_then(|tid| {
@@ -1146,7 +1141,9 @@ impl AppState {
             .terminals
             .tabs
             .iter()
-            .filter(|t| t.project_key == source_project)
+            .filter(|t| {
+                t.project_key == source_project && !self.worldlines.is_candidate_terminal(&t.id)
+            })
             .map(|tab| {
                 let (kind, session_id, cli_id) = match &tab.kind {
                     TerminalTabKind::Agent { session_id, .. } => {
@@ -1185,15 +1182,15 @@ impl AppState {
     pub(crate) fn handle_cli_session_read(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
         let (_, source_project) = self.resolve_cli_source_project(cmd);
-        let target_tid = non_empty_trimmed(
-            cmd.get("targetTerminalId")
-                .or_else(|| cmd.get("target_terminal_id")),
-        );
-        let target_sid = non_empty_trimmed(
-            cmd.get("targetSessionId")
-                .or_else(|| cmd.get("target_session_id"))
-                .or_else(|| cmd.get("sessionId"))
-                .or_else(|| cmd.get("session_id")),
+        let target_tid = first_non_empty_trimmed(cmd, &["targetTerminalId", "target_terminal_id"]);
+        let target_sid = first_non_empty_trimmed(
+            cmd,
+            &[
+                "targetSessionId",
+                "target_session_id",
+                "sessionId",
+                "session_id",
+            ],
         );
         let session_id = match (target_tid, target_sid) {
             (Some(_), Some(_)) => {
@@ -1242,6 +1239,7 @@ impl AppState {
             .map(|n| n as usize);
         let include_tool_results = cmd
             .get("includeToolResults")
+            .filter(|v| !v.is_null())
             .or_else(|| cmd.get("include_tool_results"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
@@ -1347,7 +1345,9 @@ impl AppState {
         is_human_post: bool,
         notify_terminals: Option<&[String]>,
     ) -> Result<(BoardNote, Vec<String>, bool), BoardNoteUpsertError> {
-        if broadcast && hop > MAX_NO_PROGRESS_HOPS {
+        let has_explicit_targets = notify_terminals.is_some_and(|list| !list.is_empty());
+        let should_notify = broadcast || has_explicit_targets;
+        if should_notify && hop > MAX_NO_PROGRESS_HOPS {
             return Err(BoardNoteUpsertError::Invalid(format!(
                 "hop limit exceeded ({hop}/{MAX_NO_PROGRESS_HOPS})"
             )));
@@ -1392,8 +1392,6 @@ impl AppState {
             }
             self.persist_board_notes_for_project(project_key);
         }
-        let has_explicit_targets = notify_terminals.is_some_and(|list| !list.is_empty());
-        let should_notify = broadcast || has_explicit_targets;
         let broadcast_suppressed =
             changed && should_notify && !is_human_post && self.is_collab_paused(project_key);
         let mut notified_tids = Vec::new();
@@ -1420,6 +1418,7 @@ impl AppState {
                 .filter(|t| {
                     if t.project_key != project_key
                         || !tab_can_receive_inbox(t)
+                        || self.worldlines.is_candidate_terminal(&t.id)
                         || Some(t.id.as_str()) == author_terminal_id
                     {
                         return false;
@@ -1509,14 +1508,12 @@ impl AppState {
 
     pub(crate) fn handle_cli_plan_board_read(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
-        let source_tid = non_empty_trimmed(
-            cmd.get("terminalId")
-                .or_else(|| cmd.get("sourceTerminalId"))
-                .or_else(|| cmd.get("source_terminal_id")),
+        let source_tid = first_non_empty_trimmed(
+            cmd,
+            &["terminalId", "sourceTerminalId", "source_terminal_id"],
         );
-        let explicit_project =
-            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
-                .map(canonicalize_project_key);
+        let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
+            .map(canonicalize_project_key);
         let active_project = self.active_project_key();
         let source_project = source_tid
             .and_then(|tid| {
@@ -1628,6 +1625,7 @@ impl AppState {
         };
         let expected_revision = match cmd
             .get("expectedRevision")
+            .filter(|v| !v.is_null())
             .or_else(|| cmd.get("expected_revision"))
         {
             None | Some(Value::Null) => None,
@@ -1646,10 +1644,25 @@ impl AppState {
             .get("broadcast")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let notify_terminals: Option<Vec<String>> = cmd
+            .get("notifyTerminals")
+            .filter(|v| !v.is_null())
+            .or_else(|| cmd.get("notify_terminals"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            });
+        let has_explicit_targets = notify_terminals.as_ref().is_some_and(|l| !l.is_empty());
+        let will_notify = broadcast || has_explicit_targets;
         let mut hop: u8 = match cmd.get("hop") {
             None => 1,
             Some(v) => match v.as_u64() {
-                Some(n) if !broadcast && n <= u64::from(u8::MAX) => n as u8,
+                Some(n) if !will_notify && n <= u64::from(u8::MAX) => n as u8,
                 Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
                 _ => {
                     let _ = pending.reply_tx.send(CliControlResponse::err(format!(
@@ -1670,10 +1683,9 @@ impl AppState {
             return;
         }
         let topic = non_empty_trimmed(cmd.get("topic"));
-        let source_tid = non_empty_trimmed(
-            cmd.get("terminalId")
-                .or_else(|| cmd.get("sourceTerminalId"))
-                .or_else(|| cmd.get("source_terminal_id")),
+        let source_tid = first_non_empty_trimmed(
+            cmd,
+            &["terminalId", "sourceTerminalId", "source_terminal_id"],
         )
         .map(ToString::to_string);
         if source_tid
@@ -1685,14 +1697,10 @@ impl AppState {
             ));
             return;
         }
-        let source_sid = non_empty_trimmed(
-            cmd.get("sourceSessionId")
-                .or_else(|| cmd.get("source_session_id")),
-        )
-        .map(ToString::to_string);
-        let explicit_project =
-            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
-                .map(canonicalize_project_key);
+        let source_sid = first_non_empty_trimmed(cmd, &["sourceSessionId", "source_session_id"])
+            .map(ToString::to_string);
+        let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
+            .map(canonicalize_project_key);
         let source_tab_info = source_tid.as_deref().and_then(|stid| {
             self.terminals.tabs.iter().find(|t| t.id == stid).map(|t| {
                 let sid = match &t.kind {
@@ -1726,21 +1734,8 @@ impl AppState {
         let source_is_external = source_tab_info
             .as_ref()
             .is_some_and(|(_, _, _, is_ext)| *is_ext);
-        let notify_terminals: Option<Vec<String>> = cmd
-            .get("notifyTerminals")
-            .or_else(|| cmd.get("notify_terminals"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            });
-        let has_explicit_targets = notify_terminals.as_ref().is_some_and(|l| !l.is_empty());
         if source_is_external
-            && (broadcast || has_explicit_targets)
+            && will_notify
             && let Some(ref stid) = source_tid
         {
             let current = self
@@ -1829,16 +1824,20 @@ impl AppState {
 
     pub(crate) fn handle_cli_plan_board_delete(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
-        let note_id = non_empty_trimmed(cmd.get("noteId").or_else(|| cmd.get("note_id")));
+        let note_id = first_non_empty_trimmed(cmd, &["noteId", "note_id"]);
         let topic = non_empty_trimmed(cmd.get("topic"));
-        let source_tid = non_empty_trimmed(
-            cmd.get("terminalId")
-                .or_else(|| cmd.get("sourceTerminalId"))
-                .or_else(|| cmd.get("source_terminal_id")),
+        let source_tid = first_non_empty_trimmed(
+            cmd,
+            &["terminalId", "sourceTerminalId", "source_terminal_id"],
         );
-        let explicit_project =
-            non_empty_trimmed(cmd.get("projectKey").or_else(|| cmd.get("project_key")))
-                .map(canonicalize_project_key);
+        if source_tid.is_some_and(|stid| self.worldlines.is_candidate_terminal(stid)) {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal.",
+            ));
+            return;
+        }
+        let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
+            .map(canonicalize_project_key);
         let source_tab_project = source_tid.and_then(|stid| {
             self.terminals
                 .tabs
@@ -1897,23 +1896,19 @@ impl AppState {
         }
     }
 
-    fn resolve_plan_task_caller(
+    pub(crate) fn resolve_plan_task_caller(
         &self,
         cmd: &Value,
         action: &str,
     ) -> Result<(String, Option<String>, String, String), String> {
-        let source_tid = non_empty_trimmed(
-            cmd.get("sourceTerminalId")
-                .or_else(|| cmd.get("source_terminal_id"))
-                .or_else(|| cmd.get("terminalId")),
+        let source_tid = first_non_empty_trimmed(
+            cmd,
+            &["sourceTerminalId", "source_terminal_id", "terminalId"],
         )
         .ok_or_else(|| format!("{action} requires sourceTerminalId"))?
         .to_string();
-        let source_sid = non_empty_trimmed(
-            cmd.get("sourceSessionId")
-                .or_else(|| cmd.get("source_session_id")),
-        )
-        .map(ToString::to_string);
+        let source_sid = first_non_empty_trimmed(cmd, &["sourceSessionId", "source_session_id"])
+            .map(ToString::to_string);
         let tab = self
             .terminals
             .tabs
@@ -1926,27 +1921,63 @@ impl AppState {
         if self.worldlines.is_candidate_terminal(&source_tid) {
             return Err(format!("{action} is disabled in worldline candidates"));
         }
-        if tab.project_key != self.active_project_key() {
-            return Err("Plan task actions require the active project".to_string());
-        }
+        let resolved_sid = source_sid.or_else(|| match &tab.kind {
+            TerminalTabKind::Agent { session_id, .. }
+            | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+            TerminalTabKind::Shell { .. } => None,
+        });
         Ok((
             source_tid,
-            source_sid,
+            resolved_sid,
             tab.project_key.clone(),
             tab.title.clone(),
         ))
     }
 
-    fn parse_plan_task_selector(cmd: &Value) -> Result<PlanTaskSelector<'_>, String> {
-        let index = match cmd.get("taskIndex").or_else(|| cmd.get("task_index")) {
+    fn enforce_external_hop_limit(
+        &self,
+        source_tid: &str,
+        hop: u8,
+        action_label: &str,
+    ) -> Result<(bool, u8), String> {
+        let is_external = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == source_tid)
+            .is_some_and(|t| matches!(t.kind, TerminalTabKind::ExternalCli { .. }));
+        if !is_external {
+            return Ok((false, hop));
+        }
+        let current = self
+            .plan_board_ui
+            .external_no_progress_hops
+            .get(source_tid)
+            .copied()
+            .unwrap_or(0);
+        let next_hop = current.saturating_add(1);
+        if next_hop > MAX_NO_PROGRESS_HOPS {
+            return Err(format!(
+                "External CLI {action_label} hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); edit a file or wait for user input"
+            ));
+        }
+        Ok((true, hop.max(next_hop)))
+    }
+
+    pub(crate) fn parse_plan_task_selector(cmd: &Value) -> Result<PlanTaskSelector<'_>, String> {
+        let index = match cmd
+            .get("taskIndex")
+            .filter(|v| !v.is_null())
+            .or_else(|| cmd.get("task_index"))
+        {
             None | Some(Value::Null) => None,
             Some(v) => match v.as_u64() {
                 Some(n) => Some(n as usize),
                 None => return Err("taskIndex must be a non-negative integer".to_string()),
             },
         };
-        let id = non_empty_trimmed(cmd.get("taskId").or_else(|| cmd.get("task_id")));
-        let text = non_empty_trimmed(cmd.get("taskText").or_else(|| cmd.get("task_text")));
+        let id = first_non_empty_trimmed(cmd, &["taskId", "task_id"]);
+        let text = first_non_empty_trimmed(cmd, &["taskText", "task_text"]);
         Ok(PlanTaskSelector { index, id, text })
     }
 
@@ -2005,7 +2036,7 @@ impl AppState {
 
     pub(crate) fn handle_cli_plan_task_add(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
-        let (_source_tid, _source_sid, _source_project, _source_title) =
+        let (_source_tid, _source_sid, source_project, _source_title) =
             match self.resolve_plan_task_caller(cmd, "plan_task_add") {
                 Ok(v) => v,
                 Err(err) => {
@@ -2014,12 +2045,9 @@ impl AppState {
                 }
             };
         let replace = cmd.get("replace").and_then(Value::as_bool).unwrap_or(false);
-        if !replace && self.plan_board_ui.tasks.is_empty() {
-            self.refresh_plan_board();
-        }
+        self.ensure_plan_tasks_loaded_for_project(&source_project);
         let replaced_texts: Vec<String> = if replace {
-            self.plan_board_ui
-                .tasks
+            self.tasks_for_project(&source_project)
                 .iter()
                 .filter(|t| t.source.is_none())
                 .map(|t| t.text.clone())
@@ -2035,7 +2063,13 @@ impl AppState {
         };
         let mut specs = Vec::with_capacity(raw_tasks.len());
         for (i, item) in raw_tasks.iter().enumerate() {
-            let text = item
+            let Some(obj) = item.as_object() else {
+                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                    "tasks[{i}] must be a JSON object"
+                )));
+                return;
+            };
+            let text = obj
                 .get("text")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -2046,33 +2080,80 @@ impl AppState {
                 )));
                 return;
             }
-            let id = non_empty_trimmed(item.get("id")).map(ToString::to_string);
-            let paths = item
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let depends_on = item
+            let id = match obj.get("id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                Some(_) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "tasks[{i}].id must be a string"
+                    )));
+                    return;
+                }
+            };
+            let paths = match obj.get("paths") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for raw in arr {
+                        let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                                "tasks[{i}].paths entries must be non-empty strings"
+                            )));
+                            return;
+                        };
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+                Some(_) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "tasks[{i}].paths must be an array of strings"
+                    )));
+                    return;
+                }
+            };
+            let depends_on = match obj
                 .get("dependsOn")
-                .or_else(|| item.get("depends_on"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let model = non_empty_trimmed(item.get("model")).map(ToString::to_string);
+                .filter(|v| !v.is_null())
+                .or_else(|| obj.get("depends_on"))
+            {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for raw in arr {
+                        let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                                "tasks[{i}].dependsOn entries must be non-empty strings"
+                            )));
+                            return;
+                        };
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+                Some(_) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "tasks[{i}].dependsOn must be an array of strings"
+                    )));
+                    return;
+                }
+            };
+            let model = match obj.get("model") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                Some(_) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "tasks[{i}].model must be a string"
+                    )));
+                    return;
+                }
+            };
             specs.push(NewPlanTaskSpec {
                 text: text.to_string(),
                 id,
@@ -2082,9 +2163,9 @@ impl AppState {
             });
         }
 
-        let root = self.active_root();
+        let root = self.project_root_for_key(&source_project);
         let added_indices = match add_plan_tasks(
-            &mut self.plan_board_ui.tasks,
+            self.tasks_for_project_mut(&source_project),
             &specs,
             root.as_deref(),
             replace,
@@ -2095,21 +2176,24 @@ impl AppState {
                 return;
             }
         };
-        self.sync_plan_scheduler();
+        if source_project == self.active_project_key() {
+            self.sync_plan_scheduler();
+        }
         if replace && !replaced_texts.is_empty() {
             let removed_refs: Vec<&str> = replaced_texts.iter().map(String::as_str).collect();
-            self.persist_plan_file_with_removed(&removed_refs);
+            self.persist_plan_file_for_project(&source_project, &removed_refs);
         } else {
-            self.persist_plan_file();
+            self.persist_plan_file_for_project(&source_project, &[]);
         }
-        let ready_count = ready_plan_task_indices(&self.plan_board_ui.tasks).len();
-        let parallel_width = compute_dag_parallel_width(&self.plan_board_ui.tasks);
+        let tasks = self.tasks_for_project(&source_project);
+        let ready_count = ready_plan_task_indices(tasks).len();
+        let parallel_width = compute_dag_parallel_width(tasks);
         let recommended_workers = parallel_width;
         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
             format!("Added {} plan task(s)", added_indices.len()),
             Some(json!({
                 "addedIndices": added_indices,
-                "tasks": self.plan_board_ui.tasks,
+                "tasks": tasks,
                 "readyCount": ready_count,
                 "parallelWidth": parallel_width,
                 "recommendedWorkers": recommended_workers,
@@ -2127,15 +2211,15 @@ impl AppState {
                     return;
                 }
             };
-        if self.plan_board_ui.tasks.is_empty() {
-            self.refresh_plan_board();
-        }
-        let ready_indices = ready_plan_task_indices(&self.plan_board_ui.tasks);
+        self.ensure_plan_tasks_loaded_for_project(&source_project);
+        let ready_indices = ready_plan_task_indices(self.tasks_for_project(&source_project));
         for idx in ready_indices {
-            if validate_claim_plan_task(&self.plan_board_ui.tasks, idx, &source_tid).is_err() {
+            if validate_claim_plan_task(self.tasks_for_project(&source_project), idx, &source_tid)
+                .is_err()
+            {
                 continue;
             }
-            let task_paths = self.plan_board_ui.tasks[idx].paths.clone();
+            let task_paths = self.tasks_for_project(&source_project)[idx].paths.clone();
             let acquired_claim = if !task_paths.is_empty() {
                 match self.acquire_project_claims_for_terminal(
                     &source_project,
@@ -2155,7 +2239,7 @@ impl AppState {
                 None
             };
             let task_snapshot = match claim_plan_task(
-                &mut self.plan_board_ui.tasks,
+                self.tasks_for_project_mut(&source_project),
                 idx,
                 &source_tid,
                 source_sid.as_deref(),
@@ -2214,33 +2298,26 @@ impl AppState {
             return;
         }
 
-        let all_done = !self.plan_board_ui.tasks.is_empty()
-            && self
-                .plan_board_ui
-                .tasks
-                .iter()
-                .all(|t| t.state == PlanTaskState::Done);
-        let remaining_open = self
-            .plan_board_ui
-            .tasks
+        let tasks = self.tasks_for_project(&source_project);
+        let all_done = !tasks.is_empty() && tasks.iter().all(|t| t.state == PlanTaskState::Done);
+        let remaining_open = tasks
             .iter()
             .filter(|t| t.state != PlanTaskState::Done)
             .count();
-        let blockers: Vec<Value> =
-            blocking_dependencies_for_pending_tasks(&self.plan_board_ui.tasks)
-                .into_iter()
-                .map(|b| {
-                    json!({
-                        "taskIndex": b.task_index,
-                        "taskId": b.task_id,
-                        "taskText": b.task_text,
-                        "blockedById": b.blocked_by_id,
-                        "blockedByIndex": b.blocked_by_index,
-                        "ownerTerminalId": b.owner_terminal_id,
-                        "ownerSessionId": b.owner_session_id,
-                    })
+        let blockers: Vec<Value> = blocking_dependencies_for_pending_tasks(tasks)
+            .into_iter()
+            .map(|b| {
+                json!({
+                    "taskIndex": b.task_index,
+                    "taskId": b.task_id,
+                    "taskText": b.task_text,
+                    "blockedById": b.blocked_by_id,
+                    "blockedByIndex": b.blocked_by_index,
+                    "ownerTerminalId": b.owner_terminal_id,
+                    "ownerSessionId": b.owner_session_id,
                 })
-                .collect();
+            })
+            .collect();
         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
             if all_done {
                 "All plan tasks are done".to_string()
@@ -2266,11 +2343,10 @@ impl AppState {
                     return;
                 }
             };
-        if self.plan_board_ui.tasks.is_empty() {
-            self.refresh_plan_board();
-        }
+        self.ensure_plan_tasks_loaded_for_project(&source_project);
         let Some(raw_ids) = cmd
             .get("taskIds")
+            .filter(|v| !v.is_null())
             .or_else(|| cmd.get("task_ids"))
             .and_then(Value::as_array)
         else {
@@ -2307,30 +2383,34 @@ impl AppState {
 
         let mut pending_wait_ids = Vec::new();
         let mut blocking_owners = Vec::new();
-        for id in &normalized_ids {
-            let Some((idx, task)) = self.plan_board_ui.tasks.iter().enumerate().find(|(_, t)| {
-                t.id.as_deref()
-                    .is_some_and(|tid| tid.eq_ignore_ascii_case(id))
-            }) else {
-                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                    "Unknown plan task ID '{id}'"
-                )));
-                return;
-            };
-            if task.state != PlanTaskState::Done {
-                pending_wait_ids.push(id.clone());
-                blocking_owners.push(json!({
-                    "taskId": id,
-                    "taskIndex": idx,
-                    "taskText": task.text,
-                    "ownerTerminalId": task.owner_terminal_id,
-                    "ownerSessionId": task.owner_session_id,
-                }));
+        {
+            let tasks = self.tasks_for_project(&source_project);
+            for id in &normalized_ids {
+                let Some((idx, task)) = tasks.iter().enumerate().find(|(_, t)| {
+                    t.id.as_deref()
+                        .is_some_and(|tid| tid.eq_ignore_ascii_case(id))
+                }) else {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "Unknown plan task ID '{id}'"
+                    )));
+                    return;
+                };
+                if task.state != PlanTaskState::Done {
+                    pending_wait_ids.push(id.clone());
+                    blocking_owners.push(json!({
+                        "taskId": id,
+                        "taskIndex": idx,
+                        "taskText": task.text,
+                        "ownerTerminalId": task.owner_terminal_id,
+                        "ownerSessionId": task.owner_session_id,
+                    }));
+                }
             }
         }
 
         if pending_wait_ids.is_empty() {
-            let ready_count = ready_plan_task_indices(&self.plan_board_ui.tasks).len();
+            let ready_count =
+                ready_plan_task_indices(self.tasks_for_project(&source_project)).len();
             let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                 "All requested tasks are already done",
                 Some(json!({
@@ -2403,11 +2483,9 @@ impl AppState {
                 return;
             }
         };
-        if self.plan_board_ui.tasks.is_empty() {
-            self.refresh_plan_board();
-        }
+        self.ensure_plan_tasks_loaded_for_project(&source_project);
         let idx = match resolve_plan_task_selector(
-            &self.plan_board_ui.tasks,
+            self.tasks_for_project(&source_project),
             task_index,
             task_id,
             task_text,
@@ -2418,11 +2496,13 @@ impl AppState {
                 return;
             }
         };
-        if let Err(err) = validate_claim_plan_task(&self.plan_board_ui.tasks, idx, &source_tid) {
+        if let Err(err) =
+            validate_claim_plan_task(self.tasks_for_project(&source_project), idx, &source_tid)
+        {
             let _ = pending.reply_tx.send(CliControlResponse::err(err));
             return;
         }
-        let task_paths = self.plan_board_ui.tasks[idx].paths.clone();
+        let task_paths = self.tasks_for_project(&source_project)[idx].paths.clone();
         let acquired_claim = if !task_paths.is_empty() {
             match self.acquire_project_claims_for_terminal(
                 &source_project,
@@ -2461,7 +2541,7 @@ impl AppState {
         };
 
         let task_snapshot = match claim_plan_task(
-            &mut self.plan_board_ui.tasks,
+            self.tasks_for_project_mut(&source_project),
             idx,
             &source_tid,
             source_sid.as_deref(),
@@ -2541,11 +2621,9 @@ impl AppState {
                 return;
             }
         };
-        let reviewer_tid = non_empty_trimmed(
-            cmd.get("reviewerTerminalId")
-                .or_else(|| cmd.get("reviewer_terminal_id")),
-        )
-        .map(ToString::to_string);
+        let reviewer_tid =
+            first_non_empty_trimmed(cmd, &["reviewerTerminalId", "reviewer_terminal_id"])
+                .map(ToString::to_string);
         let reviewer_info = if let Some(ref rtid) = reviewer_tid {
             let Some(rtab) = self.terminals.tabs.iter().find(|t| t.id == *rtid) else {
                 let _ = pending
@@ -2556,6 +2634,12 @@ impl AppState {
             if rtab.project_key != source_project {
                 let _ = pending.reply_tx.send(CliControlResponse::err(
                     "Reviewer terminal must be in the same project",
+                ));
+                return;
+            }
+            if self.worldlines.is_candidate_terminal(rtid) {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Reviewer terminal cannot be an isolated Worldline candidate",
                 ));
                 return;
             }
@@ -2588,15 +2672,13 @@ impl AppState {
                 }
             },
         };
-        let raw_summary = non_empty_trimmed(cmd.get("summary").or_else(|| cmd.get("message")))
-            .unwrap_or("Ready for review");
+        let raw_summary =
+            first_non_empty_trimmed(cmd, &["summary", "message"]).unwrap_or("Ready for review");
         let summary = self.secret_vault.redact_str(raw_summary);
 
-        if self.plan_board_ui.tasks.is_empty() {
-            self.refresh_plan_board();
-        }
+        self.ensure_plan_tasks_loaded_for_project(&source_project);
         let idx = match resolve_plan_task_selector(
-            &self.plan_board_ui.tasks,
+            self.tasks_for_project(&source_project),
             task_index,
             task_id,
             task_text,
@@ -2607,8 +2689,26 @@ impl AppState {
                 return;
             }
         };
+        let will_notify = reviewer_info.is_some()
+            && !self.is_collab_paused(&source_project)
+            && self.terminals.events_dir().is_some();
+        let (source_is_external, hop) = if will_notify {
+            match self.enforce_external_hop_limit(&source_tid, hop, "review notification") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            }
+        } else {
+            (false, hop)
+        };
+        let old_worker_id = self
+            .tasks_for_project(&source_project)
+            .get(idx)
+            .and_then(|t| t.worker_id.clone());
         let task_snapshot = match submit_plan_task_review(
-            &mut self.plan_board_ui.tasks,
+            self.tasks_for_project_mut(&source_project),
             idx,
             &source_tid,
             reviewer_tid.as_deref(),
@@ -2619,6 +2719,9 @@ impl AppState {
                 return;
             }
         };
+        if let Some(wid) = old_worker_id {
+            self.plan_board_ui.workers.remove(&wid);
+        }
 
         let released_claims = if !task_snapshot.paths.is_empty() {
             self.release_project_claims_for_terminal(
@@ -2660,6 +2763,11 @@ impl AppState {
                 events_dir,
                 vec![(rtid, msg)],
             );
+            if source_is_external {
+                self.plan_board_ui
+                    .external_no_progress_hops
+                    .insert(source_tid, hop);
+            }
             notified_reviewer = true;
         }
 
@@ -2724,11 +2832,9 @@ impl AppState {
             },
         };
 
-        if self.plan_board_ui.tasks.is_empty() {
-            self.refresh_plan_board();
-        }
+        self.ensure_plan_tasks_loaded_for_project(&source_project);
         let idx = match resolve_plan_task_selector(
-            &self.plan_board_ui.tasks,
+            self.tasks_for_project(&source_project),
             task_index,
             task_id,
             task_text,
@@ -2739,8 +2845,39 @@ impl AppState {
                 return;
             }
         };
+        let will_notify_owner = outcome == PlanTaskCompleteOutcome::Reopen
+            && redacted_message.is_some()
+            && !self.is_collab_paused(&source_project)
+            && self.terminals.events_dir().is_some()
+            && self
+                .tasks_for_project(&source_project)
+                .get(idx)
+                .and_then(|t| t.owner_terminal_id.as_deref())
+                .is_some_and(|owner_tid| {
+                    owner_tid != source_tid
+                        && self.terminals.tabs.iter().any(|t| {
+                            t.id == owner_tid
+                                && t.project_key == source_project
+                                && tab_can_receive_inbox(t)
+                        })
+                });
+        let (source_is_external, hop) = if will_notify_owner {
+            match self.enforce_external_hop_limit(&source_tid, hop, "reopen notification") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            }
+        } else {
+            (false, hop)
+        };
+        let old_worker_id = self
+            .tasks_for_project(&source_project)
+            .get(idx)
+            .and_then(|t| t.worker_id.clone());
         let task_snapshot = match complete_plan_task(
-            &mut self.plan_board_ui.tasks,
+            self.tasks_for_project_mut(&source_project),
             idx,
             &source_tid,
             outcome,
@@ -2752,6 +2889,11 @@ impl AppState {
                 return;
             }
         };
+        if outcome != PlanTaskCompleteOutcome::Reopen
+            && let Some(wid) = old_worker_id
+        {
+            self.plan_board_ui.workers.remove(&wid);
+        }
 
         let mut notified_owner = false;
         let mut unblocked_terminals: Vec<String> = Vec::new();
@@ -2766,8 +2908,10 @@ impl AppState {
                         Some(&task_snapshot.paths),
                     );
                 }
-                self.persist_plan_file();
-                self.sync_plan_scheduler();
+                self.persist_plan_file_for_project(&source_project, &[]);
+                if source_project == self.active_project_key() {
+                    self.sync_plan_scheduler();
+                }
                 if let Some(ref completed_id) = task_snapshot.id {
                     let mut wake_tids = Vec::new();
                     for entry in &mut self.plan_board_ui.board_sessions {
@@ -2781,12 +2925,15 @@ impl AppState {
                         if entry.waiting_on_tasks.len() < before
                             && entry.waiting_on_tasks.is_empty()
                         {
-                            let is_live_agent = self.terminals.tabs.iter().any(|t| {
+                            let is_live_session = self.terminals.tabs.iter().any(|t| {
                                 t.id == entry.terminal_id
                                     && t.project_key == source_project
-                                    && tab_can_receive_inbox(t)
+                                    && t.exited_code.is_none()
+                                    && !t.session_ending
+                                    && !matches!(t.kind, TerminalTabKind::Shell { .. })
+                                    && !self.worldlines.is_candidate_terminal(&t.id)
                             });
-                            if is_live_agent {
+                            if is_live_session {
                                 entry.status = BoardSessionStatus::Working;
                                 wake_tids.push(entry.terminal_id.clone());
                             }
@@ -2856,7 +3003,7 @@ impl AppState {
                     msg.hop = hop;
                     self.record_peer_exchange(PeerExchangeEvent::new(
                         source_project.clone(),
-                        Some(source_tid),
+                        Some(source_tid.clone()),
                         source_title,
                         owner_tid_owned.clone(),
                         owner_title,
@@ -2868,6 +3015,11 @@ impl AppState {
                         events_dir,
                         vec![(owner_tid_owned, msg)],
                     );
+                    if source_is_external {
+                        self.plan_board_ui
+                            .external_no_progress_hops
+                            .insert(source_tid, hop);
+                    }
                     notified_owner = true;
                 }
                 self.sync_attention_and_notifications();
@@ -2890,6 +3042,235 @@ impl AppState {
                 "task": task_snapshot,
                 "notifiedOwner": notified_owner,
                 "unblockedTerminals": unblocked_terminals,
+            })),
+        ));
+    }
+
+    pub(crate) fn handle_cli_inbox_read(&mut self, pending: PendingCliCommand) {
+        let cmd = &pending.command;
+        let (source_tid, _source_sid, _source_project, _source_title) =
+            match self.resolve_plan_task_caller(cmd, "inbox_read") {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
+            };
+        let drain = match cmd.get("drain") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::err("drain must be a boolean"));
+                return;
+            }
+        };
+        if self
+            .plan_board_ui
+            .external_drain_in_flight
+            .contains(&source_tid)
+        {
+            self.plan_board_ui.deferred_inbox_reads.push(pending);
+            return;
+        }
+        let events_dir = self.terminals.events_dir().cloned();
+        if let Some(wake) = self.bg_wake.clone() {
+            let mem_msgs: Vec<SessionInboxMessage> = self
+                .plan_board_ui
+                .external_pending_delivery
+                .get(&source_tid)
+                .cloned()
+                .unwrap_or_default();
+            let tx = self.plan_board_ui.bg_inbox_read_tx.clone();
+            let reply_tx = pending.reply_tx;
+            let tid_bg = source_tid.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("selt-inbox-read".into())
+                .spawn(move || {
+                    let mut msgs = mem_msgs;
+                    let mut disk_drained = 0usize;
+                    let mut remaining_on_disk = 0usize;
+                    if let Some(dir) = events_dir {
+                        if drain {
+                            let disk_msgs = drain_session_inbox(
+                                &dir,
+                                &tid_bg,
+                                &format!("cli-{}", std::process::id()),
+                            );
+                            disk_drained = disk_msgs.len();
+                            msgs.extend(disk_msgs);
+                            remaining_on_disk = count_unread_session_inbox(&dir, &tid_bg);
+                        } else {
+                            let disk_msgs = peek_session_inbox(&dir, &tid_bg);
+                            remaining_on_disk = disk_msgs.len();
+                            msgs.extend(disk_msgs);
+                        }
+                    }
+                    let _ = tx.send(BgInboxReadResult {
+                        terminal_id: tid_bg,
+                        drained: drain,
+                        messages: msgs,
+                        disk_drained,
+                        remaining_on_disk,
+                        reply_tx,
+                    });
+                    wake();
+                });
+            if spawn_res.is_ok() && drain {
+                self.plan_board_ui
+                    .external_pending_delivery
+                    .remove(&source_tid);
+                self.plan_board_ui
+                    .external_drain_in_flight
+                    .insert(source_tid);
+            }
+        } else {
+            let mem_msgs: Vec<SessionInboxMessage> = if drain {
+                self.plan_board_ui
+                    .external_pending_delivery
+                    .remove(&source_tid)
+                    .unwrap_or_default()
+            } else {
+                self.plan_board_ui
+                    .external_pending_delivery
+                    .get(&source_tid)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let mut msgs = mem_msgs;
+            let mut disk_drained = 0usize;
+            let mut remaining_on_disk = 0usize;
+            if let Some(dir) = events_dir {
+                if drain {
+                    let disk_msgs = drain_session_inbox(
+                        &dir,
+                        &source_tid,
+                        &format!("cli-{}", std::process::id()),
+                    );
+                    disk_drained = disk_msgs.len();
+                    msgs.extend(disk_msgs);
+                    remaining_on_disk = count_unread_session_inbox(&dir, &source_tid);
+                } else {
+                    let disk_msgs = peek_session_inbox(&dir, &source_tid);
+                    remaining_on_disk = disk_msgs.len();
+                    msgs.extend(disk_msgs);
+                }
+            }
+            self.finish_inbox_read_result(BgInboxReadResult {
+                terminal_id: source_tid,
+                drained: drain,
+                messages: msgs,
+                disk_drained,
+                remaining_on_disk,
+                reply_tx: pending.reply_tx,
+            });
+        }
+    }
+
+    pub(crate) fn poll_inbox_read_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(res) = self.plan_board_ui.bg_inbox_read_rx.try_recv() {
+            if res.drained {
+                self.plan_board_ui
+                    .external_drain_in_flight
+                    .remove(&res.terminal_id);
+            }
+            self.finish_inbox_read_result(res);
+            changed = true;
+        }
+        if !self.plan_board_ui.deferred_inbox_reads.is_empty() {
+            let queued = std::mem::take(&mut self.plan_board_ui.deferred_inbox_reads);
+            for pending in queued {
+                let tid = first_non_empty_trimmed(
+                    &pending.command,
+                    &["sourceTerminalId", "source_terminal_id", "terminalId"],
+                );
+                if tid.is_some_and(|t| self.plan_board_ui.external_drain_in_flight.contains(t)) {
+                    self.plan_board_ui.deferred_inbox_reads.push(pending);
+                } else {
+                    self.handle_cli_inbox_read(pending);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn finish_inbox_read_result(&mut self, res: BgInboxReadResult) {
+        if res.drained {
+            let is_live_external = self.terminals.tabs.iter().any(|t| {
+                t.id == res.terminal_id
+                    && t.exited_code.is_none()
+                    && matches!(t.kind, TerminalTabKind::ExternalCli { .. })
+            });
+            if is_live_external {
+                let cur = self
+                    .plan_board_ui
+                    .external_inbox_on_disk
+                    .get(&res.terminal_id)
+                    .copied()
+                    .unwrap_or(0);
+                let next = cur
+                    .saturating_sub(res.disk_drained)
+                    .max(res.remaining_on_disk);
+                if next == 0 {
+                    self.plan_board_ui
+                        .external_inbox_on_disk
+                        .remove(&res.terminal_id);
+                } else {
+                    self.plan_board_ui
+                        .external_inbox_on_disk
+                        .insert(res.terminal_id.clone(), next);
+                }
+                if !res.messages.is_empty() {
+                    let cur_hops = self
+                        .plan_board_ui
+                        .external_no_progress_hops
+                        .get(&res.terminal_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let next_hops = apply_inbox_batch_hop(cur_hops, &res.messages);
+                    if next_hops == 0 {
+                        self.plan_board_ui
+                            .external_no_progress_hops
+                            .remove(&res.terminal_id);
+                    } else {
+                        self.plan_board_ui
+                            .external_no_progress_hops
+                            .insert(res.terminal_id.clone(), next_hops);
+                    }
+                }
+            } else {
+                self.plan_board_ui
+                    .external_inbox_on_disk
+                    .remove(&res.terminal_id);
+            }
+        }
+        let formatted = if res.messages.is_empty() {
+            String::new()
+        } else {
+            format_inbox_messages_for_prompt_with_style(
+                &res.messages,
+                InboxPromptFooterStyle::ExternalCli,
+            )
+        };
+        let count = res.messages.len();
+        let msg = if count == 0 {
+            "Inbox is empty.".to_string()
+        } else if res.drained {
+            format!("Drained {count} inbox message(s).")
+        } else {
+            format!("{count} unread inbox message(s).")
+        };
+        let _ = res.reply_tx.send(CliControlResponse::ok_msg(
+            msg,
+            Some(json!({
+                "terminalId": res.terminal_id,
+                "drained": res.drained,
+                "count": count,
+                "messages": res.messages,
+                "formatted": formatted,
             })),
         ));
     }

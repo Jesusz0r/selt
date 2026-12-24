@@ -38,11 +38,41 @@ fn prepare_cli_command_with_env(
     };
     let mut want_json = false;
     match cmd_type.as_str() {
-        "plan_board_read" | "plan_board_post" | "session_list_live" | "session_read"
-        | "session_search" | "session_send" | "session_close" => {
+        "plan_board_read"
+        | "plan_board_post"
+        | "plan_board_delete"
+        | "plan_task_add"
+        | "plan_task_claim"
+        | "plan_task_claim_next"
+        | "plan_task_wait"
+        | "plan_task_submit_review"
+        | "plan_task_complete"
+        | "plan_task_dispatch"
+        | "claims_list"
+        | "claims_acquire"
+        | "claims_release"
+        | "inbox_read"
+        | "session_list_live"
+        | "session_read"
+        | "session_search"
+        | "session_send"
+        | "session_close" => {
             let is_mutating = matches!(
                 cmd_type.as_str(),
-                "plan_board_post" | "session_send" | "session_close"
+                "plan_board_post"
+                    | "plan_board_delete"
+                    | "plan_task_add"
+                    | "plan_task_claim"
+                    | "plan_task_claim_next"
+                    | "plan_task_wait"
+                    | "plan_task_submit_review"
+                    | "plan_task_complete"
+                    | "plan_task_dispatch"
+                    | "claims_acquire"
+                    | "claims_release"
+                    | "inbox_read"
+                    | "session_send"
+                    | "session_close"
             );
             let project_key = get_non_empty("SELT_PROJECT_KEY");
             let terminal_id = get_non_empty("SELT_TERMINAL_ID");
@@ -309,6 +339,41 @@ fn format_session_search_text(data: &Value) -> String {
     lines.join("\n")
 }
 
+fn format_claims_list_text(data: &Value) -> String {
+    let Some(claims) = data.get("claims").and_then(Value::as_array) else {
+        return "No active file claims in this project.".to_string();
+    };
+    if claims.is_empty() {
+        return "No active file claims in this project.".to_string();
+    }
+    let mut lines = Vec::with_capacity(claims.len());
+    for c in claims {
+        let tid = c
+            .get("ownerTerminalId")
+            .or_else(|| c.get("owner_terminal_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let title = c
+            .get("ownerTitle")
+            .or_else(|| c.get("owner_title"))
+            .and_then(Value::as_str)
+            .unwrap_or("session");
+        let paths: Vec<&str> = c
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let reason = c
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default();
+        lines.push(format!("- {tid} ({title}): [{}]{reason}", paths.join(", ")));
+    }
+    lines.join("\n")
+}
+
 fn format_cli_response_output(
     cmd_type: &str,
     want_json: bool,
@@ -328,6 +393,17 @@ fn format_cli_response_output(
             .and_then(Value::as_str)
             .map(ToString::to_string),
         ("session_search", Some(data)) => Some(format_session_search_text(data)),
+        ("claims_list", Some(data)) => Some(format_claims_list_text(data)),
+        ("inbox_read", Some(data)) => {
+            let formatted = data
+                .get("formatted")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            match formatted {
+                Some(text) => Some(text.to_string()),
+                None => resp.message.clone(),
+            }
+        }
         _ => resp.message.clone().or_else(|| {
             resp.data
                 .as_ref()
@@ -1254,33 +1330,52 @@ impl AppState {
                     .map(PathBuf::from)
                     .and_then(|p| std::fs::canonicalize(p).ok())
                     .filter(|p| p.is_dir());
-                let source_tid = pending
-                    .command
-                    .get("terminalId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                let source_tid = ["sourceTerminalId", "source_terminal_id", "terminalId"]
+                    .into_iter()
+                    .find_map(|k| {
+                        pending
+                            .command
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .map(ToString::to_string);
-                let source_session_id = pending
-                    .command
-                    .get("sourceSessionId")
-                    .or_else(|| pending.command.get("source_session_id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if source_tid
+                    .as_deref()
+                    .is_some_and(|stid| self.worldlines.is_candidate_terminal(stid))
+                {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        "Cannot dispatch handoff sessions from an isolated Worldline candidate terminal.",
+                    ));
+                    return;
+                }
+                let source_session_id = ["sourceSessionId", "source_session_id"]
+                    .into_iter()
+                    .find_map(|k| {
+                        pending
+                            .command
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .map(ToString::to_string);
                 let notify_parent = pending
                     .command
                     .get("notifyParent")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let explicit_project = pending
-                    .command
-                    .get("projectKey")
-                    .or_else(|| pending.command.get("project_key"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                let explicit_project = ["projectKey", "project_key"]
+                    .into_iter()
+                    .find_map(|k| {
+                        pending
+                            .command
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .map(ToString::to_string);
                 let active_project = self.active_project_key();
                 let target_project = source_tid
@@ -1353,8 +1448,25 @@ impl AppState {
                         }
                     }
                 }
-                if !handoff_paths.is_empty()
-                    && let Err(err) = self
+                if !handoff_paths.is_empty() {
+                    if let Err(err) = self.validate_claim_paths_under_project(
+                        &target_project,
+                        source_tid.as_deref().unwrap_or(""),
+                        &handoff_paths,
+                    ) {
+                        let msg = match err {
+                            selt_runtime::project_claims::AcquireClaimError::Invalid(e) => e,
+                            selt_runtime::project_claims::AcquireClaimError::Conflict(c) => {
+                                format!(
+                                    "Claim conflict on '{}' held by '{}' ({})",
+                                    c.path, c.held_by_title, c.held_by_terminal_id
+                                )
+                            }
+                        };
+                        let _ = pending.reply_tx.send(CliControlResponse::err(msg));
+                        return;
+                    }
+                    if let Err(err) = self
                         .plan_board_ui
                         .project_claims
                         .check_conflict_for_handoff(
@@ -1362,33 +1474,27 @@ impl AppState {
                             source_tid.as_deref(),
                             &handoff_paths,
                         )
-                {
-                    let msg = match err {
-                        selt_runtime::project_claims::AcquireClaimError::Invalid(e) => e,
-                        selt_runtime::project_claims::AcquireClaimError::Conflict(c) => format!(
-                            "Claim conflict on '{}' held by '{}' ({})",
-                            c.path, c.held_by_title, c.held_by_terminal_id
-                        ),
-                    };
-                    let _ = pending.reply_tx.send(CliControlResponse::err(msg));
-                    return;
+                    {
+                        let msg = match err {
+                            selt_runtime::project_claims::AcquireClaimError::Invalid(e) => e,
+                            selt_runtime::project_claims::AcquireClaimError::Conflict(c) => {
+                                format!(
+                                    "Claim conflict on '{}' held by '{}' ({})",
+                                    c.path, c.held_by_title, c.held_by_terminal_id
+                                )
+                            }
+                        };
+                        let _ = pending.reply_tx.send(CliControlResponse::err(msg));
+                        return;
+                    }
                 }
                 let source_tid_for_notify = source_tid.clone();
 
                 if matches!(target.as_str(), "agent" | "selt" | "core") {
                     let (norm_provider, norm_model) = match (provider.clone(), model.clone()) {
                         (None, Some(raw_model)) => {
-                            if let Some((head, tail)) = raw_model.split_once('/')
-                                && let Some(pid) = selt_agent::providers::ProviderId::from_id(head)
-                                && !tail.trim().is_empty()
-                            {
-                                (
-                                    Some(pid.as_str().to_string()),
-                                    Some(tail.trim().to_string()),
-                                )
-                            } else {
-                                (None, Some(raw_model))
-                            }
+                            let (p, m) = split_provider_model(&raw_model);
+                            (p, Some(m))
                         }
                         other => other,
                     };
@@ -1423,50 +1529,14 @@ impl AppState {
                     ) {
                         Ok((term_id, session_id)) => {
                             let resolved_title = tab_title.as_deref().unwrap_or("Agent · Handoff");
-                            if !handoff_paths.is_empty() {
-                                if let Ok((_, carved)) = self.acquire_project_claims_for_handoff(
-                                    &target_project,
-                                    source_tid_for_notify.as_deref(),
-                                    &term_id,
-                                    resolved_title,
-                                    &handoff_paths,
-                                    Some("handoff paths".to_string()),
-                                ) {
-                                    if !carved.is_empty()
-                                        && let Some(ref ptid) = source_tid_for_notify
-                                        && let Some(parent_entry) = self
-                                            .plan_board_ui
-                                            .board_sessions
-                                            .iter_mut()
-                                            .find(|s| s.terminal_id == *ptid)
-                                    {
-                                        parent_entry.paths.retain(|p| !carved.contains(p));
-                                    }
-                                    self.persist_project_claims(&target_project);
-                                }
-                                if let Some(entry) = self
-                                    .plan_board_ui
-                                    .board_sessions
-                                    .iter_mut()
-                                    .find(|s| s.terminal_id == term_id)
-                                {
-                                    for p in &handoff_paths {
-                                        if !entry.paths.contains(p) {
-                                            entry.paths.push(p.clone());
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(ref ptid) = source_tid_for_notify {
-                                self.notify_existing_handoff_siblings(
-                                    &target_project,
-                                    ptid,
-                                    &term_id,
-                                    Some(&session_id),
-                                    resolved_title,
-                                    &handoff_paths,
-                                );
-                            }
+                            self.finalize_handoff_spawn(
+                                &target_project,
+                                source_tid_for_notify.as_deref(),
+                                &term_id,
+                                Some(&session_id),
+                                resolved_title,
+                                &handoff_paths,
+                            );
                             if effective_focus {
                                 self.pending_focus_terminal = true;
                             }
@@ -1510,6 +1580,20 @@ impl AppState {
                         },
                     ) {
                         Ok(term_id) => {
+                            let fallback_title = format!("{} · Handoff", cli.label());
+                            let resolved_title = title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&fallback_title);
+                            self.finalize_handoff_spawn(
+                                &target_project,
+                                source_tid_for_notify.as_deref(),
+                                &term_id,
+                                None,
+                                resolved_title,
+                                &handoff_paths,
+                            );
                             if effective_focus {
                                 self.pending_focus_terminal = true;
                             }
@@ -1524,6 +1608,7 @@ impl AppState {
                                     "title": title,
                                     "focused": effective_focus,
                                     "notifyParent": notify_parent,
+                                    "paths": handoff_paths,
                                 })),
                             ));
                         }
@@ -1586,6 +1671,9 @@ impl AppState {
             "plan_task_complete" => {
                 self.handle_cli_plan_task_complete(pending);
             }
+            "plan_task_dispatch" => {
+                self.handle_cli_plan_task_dispatch(pending);
+            }
             "claims_acquire" => {
                 self.handle_cli_claims_acquire(pending);
             }
@@ -1595,6 +1683,9 @@ impl AppState {
             "claims_list" => {
                 self.handle_cli_claims_list(pending);
             }
+            "inbox_read" => {
+                self.handle_cli_inbox_read(pending);
+            }
             other => {
                 let _ = pending.reply_tx.send(CliControlResponse::err(format!(
                     "Unknown CLI command: {other}"
@@ -1602,6 +1693,127 @@ impl AppState {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_spawned_child_claims_and_board_entry(
+        &mut self,
+        project_key: &str,
+        source_tid: Option<&str>,
+        child_tid: &str,
+        child_sid: Option<&str>,
+        resolved_title: &str,
+        task_text: Option<&str>,
+        paths: &[String],
+        claim_reason: &str,
+    ) -> bool {
+        let mut claims_ok = paths.is_empty();
+        if !paths.is_empty()
+            && let Ok((_, carved)) = self.acquire_project_claims_for_handoff(
+                project_key,
+                source_tid,
+                child_tid,
+                resolved_title,
+                paths,
+                Some(claim_reason.to_string()),
+            )
+        {
+            claims_ok = true;
+            if !carved.is_empty()
+                && let Some(ptid) = source_tid
+                && let Some(parent_entry) = self
+                    .plan_board_ui
+                    .board_sessions
+                    .iter_mut()
+                    .find(|s| s.project_key == project_key && s.terminal_id == ptid)
+            {
+                parent_entry.paths.retain(|p| !carved.contains(p));
+            }
+            self.persist_project_claims(project_key);
+        }
+        let acquired_paths: &[String] = if claims_ok { paths } else { &[] };
+        if task_text.is_some() || !acquired_paths.is_empty() {
+            if let Some(entry) = self
+                .plan_board_ui
+                .board_sessions
+                .iter_mut()
+                .find(|s| s.project_key == project_key && s.terminal_id == child_tid)
+            {
+                if let Some(tt) = task_text {
+                    entry.task_text = Some(tt.to_string());
+                }
+                for p in acquired_paths {
+                    if !entry.paths.contains(p) {
+                        entry.paths.push(p.clone());
+                    }
+                }
+            } else {
+                let messageable = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == child_tid)
+                    .is_some_and(crate::session_messaging::tab_can_receive_inbox);
+                self.plan_board_ui.board_sessions.push(
+                    selt_runtime::plan_board::BoardSessionEntry {
+                        terminal_id: child_tid.to_string(),
+                        project_key: project_key.to_string(),
+                        session_id: child_sid.map(ToString::to_string),
+                        title: resolved_title.to_string(),
+                        parent_terminal_id: source_tid.map(ToString::to_string),
+                        task_text: task_text.map(ToString::to_string),
+                        paths: acquired_paths.to_vec(),
+                        status: selt_runtime::plan_board::BoardSessionStatus::Working,
+                        waiting_on_tasks: Vec::new(),
+                        messageable,
+                    },
+                );
+            }
+        }
+        claims_ok
+    }
+
+    fn finalize_handoff_spawn(
+        &mut self,
+        target_project: &str,
+        source_tid: Option<&str>,
+        child_tid: &str,
+        child_sid: Option<&str>,
+        resolved_title: &str,
+        handoff_paths: &[String],
+    ) {
+        let claims_ok = self.register_spawned_child_claims_and_board_entry(
+            target_project,
+            source_tid,
+            child_tid,
+            child_sid,
+            resolved_title,
+            None,
+            handoff_paths,
+            "handoff paths",
+        );
+        let announced_paths: &[String] = if claims_ok { handoff_paths } else { &[] };
+        if let Some(ptid) = source_tid {
+            self.notify_existing_handoff_siblings(
+                target_project,
+                ptid,
+                child_tid,
+                child_sid,
+                resolved_title,
+                announced_paths,
+            );
+        }
+    }
+}
+
+pub(crate) fn split_provider_model(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some((head, tail)) = trimmed.split_once('/')
+        && let Some(pid) = selt_agent::providers::ProviderId::from_id(head.trim())
+        && !tail.trim().is_empty()
+    {
+        return (Some(pid.as_str().to_string()), tail.trim().to_string());
+    }
+    (None, trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -2270,5 +2482,41 @@ mod tests {
         assert!(search_text.contains("circular symlink"), "{search_text}");
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn phase1_prepare_cli_command_guards_plan_claims_and_inbox_commands() {
+        let ok_env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-a".to_string()),
+            "SELT_TERMINAL_ID" => Some("term-2".to_string()),
+            _ => None,
+        };
+        let (cmd, want_json) = prepare_cli_command_with_env(
+            json!({ "type": "plan_task_dispatch", "target": "muse", "json": true }),
+            ok_env,
+        )
+        .unwrap();
+        assert!(want_json);
+        assert_eq!(cmd["projectKey"], "proj-a");
+        assert_eq!(cmd["sourceTerminalId"], "term-2");
+
+        let wl_env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-a".to_string()),
+            "SELT_TERMINAL_ID" => Some("term-wl".to_string()),
+            "SELT_WORLDLINE_CANDIDATE" => Some("1".to_string()),
+            _ => None,
+        };
+        for ty in [
+            "plan_board_delete",
+            "plan_task_add",
+            "plan_task_dispatch",
+            "claims_acquire",
+            "inbox_read",
+        ] {
+            assert!(
+                prepare_cli_command_with_env(json!({ "type": ty }), wl_env).is_err(),
+                "{ty} must reject Worldline candidate"
+            );
+        }
     }
 }

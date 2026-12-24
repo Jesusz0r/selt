@@ -103,8 +103,6 @@ impl AppState {
         }
         self.refresh_project_permissions();
         self.refresh_settings_memories();
-        self.plan_board_ui.source_file = None;
-        self.plan_board_ui.tasks.clear();
         if restore_roster {
             crate::terminal_chooser::sync_terminals_for_active_project(self);
         } else {
@@ -113,8 +111,10 @@ impl AppState {
             self.shells.set_active_project(key);
         }
         self.refresh_review_hunks();
-        if self.right_pane == RightPane::PlanBoard {
+        if self.right_pane == RightPane::PlanBoard && self.plan_board_ui.tasks.is_empty() {
             self.refresh_plan_board();
+        } else {
+            self.sync_plan_scheduler();
         }
     }
 
@@ -270,18 +270,31 @@ impl AppState {
     }
 
     pub(crate) fn swap_editor_for_active_project_discarding(&mut self, discard_key: Option<&str>) {
+        if let Some(dk) = discard_key {
+            self.project_editors.remove(dk);
+            self.project_ui.remove(dk);
+            self.plan_board_ui.project_tasks.remove(dk);
+        }
         let next_key = self.active_editor_key();
         self.ensure_board_notes_loaded_for_project(&next_key);
         if self.editor_project_key == next_key {
             self.set_preview_active_project(next_key);
             return;
         }
-        if let Some(dk) = discard_key {
-            self.project_editors.remove(dk);
-            self.project_ui.remove(dk);
-        }
         let prev_key = std::mem::replace(&mut self.editor_project_key, next_key.clone());
         let discard_prev = discard_key == Some(prev_key.as_str());
+        let (next_plan_src, next_plan_tasks) = self
+            .plan_board_ui
+            .project_tasks
+            .remove(&next_key)
+            .unwrap_or((None, Vec::new()));
+        let prev_plan_src = std::mem::replace(&mut self.plan_board_ui.source_file, next_plan_src);
+        let prev_plan_tasks = std::mem::replace(&mut self.plan_board_ui.tasks, next_plan_tasks);
+        if !discard_prev && (prev_plan_src.is_some() || !prev_plan_tasks.is_empty()) {
+            self.plan_board_ui
+                .project_tasks
+                .insert(prev_key.clone(), (prev_plan_src, prev_plan_tasks));
+        }
         let mut next_editor = self.project_editors.remove(&next_key).unwrap_or_default();
         if let Some(wake) = self.bg_wake.clone() {
             next_editor.set_waker(wake);
@@ -350,7 +363,6 @@ impl AppState {
         self.review_ui.snapshot_view = None;
         self.review_ui.cached_hunks.clear();
         self.review_ui.undo_revert = None;
-        self.plan_board_ui.tasks.clear();
         self.timeline_ui.selected_seq = None;
         self.timeline_ui.replaying = false;
         self.activity_ui.confirm_clear_files = false;
@@ -915,6 +927,9 @@ impl AppState {
             self.plan_board_ui
                 .peer_exchanges
                 .retain(|e| e.project_key != key);
+            self.plan_board_ui
+                .workers
+                .retain(|_, w| w.project_key != key);
             self.plan_board_ui.project_claims.release_project(&key);
             self.remove_project_claims_snapshot(&key);
             self.terminals.close_project_tabs(&key);
@@ -964,6 +979,7 @@ impl AppState {
                 self.preview_drawer_filter = TextEdit::new("");
             } else {
                 self.project_editors.remove(&key);
+                self.plan_board_ui.project_tasks.remove(&key);
             }
             self.pending_draft_writes
                 .retain(|_, w| w.storage_key != key);

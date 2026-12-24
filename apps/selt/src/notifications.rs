@@ -226,21 +226,47 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
         }
     }
 
-    // 6. Stale or unverified Plan Board active tasks in active project.
-    if let Some(proj) = state.workspace.active_project() {
-        let active_tid = state
-            .terminals
-            .active_tab()
-            .map(|t| t.id.clone())
-            .unwrap_or_default();
-        for (idx, task) in state.plan_board_ui.tasks.iter().enumerate() {
+    // 6. Stale or unverified Plan Board active tasks across all open projects.
+    let active_proj_key = state.active_project_key();
+    let active_tab_non_candidate = state
+        .terminals
+        .active_tab()
+        .filter(|t| {
+            t.project_key == active_proj_key
+                && t.exited_code.is_none()
+                && !state.worldlines.is_candidate_terminal(&t.id)
+        })
+        .map(|t| t.id.clone());
+    for proj in state.workspace.projects() {
+        let fallback_tid = if proj.storage_key == active_proj_key
+            && let Some(ref tid) = active_tab_non_candidate
+        {
+            tid.clone()
+        } else {
+            state
+                .terminals
+                .tabs
+                .iter()
+                .find(|t| {
+                    t.project_key == proj.storage_key
+                        && t.exited_code.is_none()
+                        && !state.worldlines.is_candidate_terminal(&t.id)
+                })
+                .map(|t| t.id.clone())
+                .unwrap_or_default()
+        };
+        for (idx, task) in state
+            .tasks_for_project(&proj.storage_key)
+            .iter()
+            .enumerate()
+        {
             if task.state != PlanTaskState::Done
                 && let Some(ref reason) = task.blocked_reason
             {
                 let tid = task
                     .owner_terminal_id
                     .clone()
-                    .unwrap_or_else(|| active_tid.clone());
+                    .unwrap_or_else(|| fallback_tid.clone());
                 entries.push(AttentionEntry {
                     kind: AttentionKind::PlanAttention,
                     key: format!("plan-blocked::{}::{idx}", proj.storage_key),
@@ -253,7 +279,7 @@ pub(crate) fn collect_attention_entries(state: &AppState) -> Vec<AttentionEntry>
                 });
                 continue;
             }
-            let owner_tid = task.owner_terminal_id.as_deref().unwrap_or(&active_tid);
+            let owner_tid = task.owner_terminal_id.as_deref().unwrap_or(&fallback_tid);
             if task.state == PlanTaskState::Active
                 && !owner_tid.is_empty()
                 && matches!(
@@ -881,6 +907,15 @@ impl AppState {
                 self.checks_ui.show_report = true;
             }
             AttentionKind::PlanAttention => {
+                if entry.terminal_id.is_empty()
+                    || !self
+                        .terminals
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == entry.terminal_id)
+                {
+                    self.select_project_by_key(&entry.project_key);
+                }
                 self.focus_attention_terminal(&entry.terminal_id);
                 self.open_plan_board_panel();
             }

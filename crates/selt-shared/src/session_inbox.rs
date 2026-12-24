@@ -300,6 +300,46 @@ pub fn has_pending_session_inbox(events_dir: &Path, terminal_id: &str) -> bool {
     has_unread_session_inbox(events_dir, terminal_id)
 }
 
+fn sorted_unread_inbox_names(dir: &Path) -> Vec<String> {
+    if !is_non_symlink_dir(dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            is_valid_inbox_json_file(&entry.path(), &name).then_some(name)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Non-mutating FIFO read of all unread, valid messages currently on disk for `terminal_id`.
+pub fn peek_session_inbox(events_dir: &Path, terminal_id: &str) -> Vec<SessionInboxMessage> {
+    let Some(dir) = session_inbox_dir(events_dir, terminal_id) else {
+        return Vec::new();
+    };
+    let mut messages = Vec::new();
+    for name in sorted_unread_inbox_names(&dir) {
+        let path = dir.join(&name);
+        let BoundedRead::Ok(raw) = read_bounded_file(&path, MAX_SESSION_INBOX_FILE_BYTES) else {
+            continue;
+        };
+        let Ok(msg) = serde_json::from_str::<SessionInboxMessage>(&raw) else {
+            continue;
+        };
+        if validate_inbox_message(&msg).is_err() {
+            continue;
+        }
+        messages.push(msg);
+    }
+    messages
+}
+
 /// Atomically claim, read, remove, and validate all unread messages in FIFO order.
 pub fn drain_session_inbox(
     events_dir: &Path,
@@ -312,21 +352,7 @@ pub fn drain_session_inbox(
     let Some(dir) = session_inbox_dir(events_dir, terminal_id) else {
         return Vec::new();
     };
-    if !is_non_symlink_dir(&dir) {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            is_valid_inbox_json_file(&entry.path(), &name).then_some(name)
-        })
-        .collect();
-    names.sort();
+    let names = sorted_unread_inbox_names(&dir);
 
     let mut messages = Vec::new();
     for name in names {
@@ -789,7 +815,7 @@ pub fn format_inbox_messages_for_prompt_with_style(
                         "Call sessions(action=\"board_read\") to inspect published contracts and sessions(action=\"plan_claim_next\") to claim the next ready task."
                     }
                     InboxPromptFooterStyle::ExternalCli => {
-                        "Use `selt board read` (or MCP `board_read`) to inspect published contracts and check ready tasks."
+                        "Use `selt board read` (or MCP `board_read`) to inspect published contracts and `selt board task claim-next` (or MCP `plan_claim_next`) to claim the next ready task."
                     }
                 };
                 format!(

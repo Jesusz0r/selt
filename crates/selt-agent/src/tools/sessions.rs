@@ -2190,18 +2190,6 @@ fn run_sessions_board_post(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    let hop_to_send = if broadcast {
-        let next_hop = current_hop.saturating_add(1);
-        if next_hop > MAX_NO_PROGRESS_HOPS {
-            return ToolExecResult::refused(format!(
-                "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits. Do not send pure acknowledgments; proceed with your own edits or summarize status for the user."
-            ));
-        }
-        next_hop
-    } else {
-        0
-    };
-
     let kind = match input
         .get("kind")
         .and_then(Value::as_str)
@@ -2248,6 +2236,18 @@ fn run_sessions_board_post(
             }
             out
         }
+    };
+
+    let hop_to_send = if broadcast || !notify_terminals.is_empty() {
+        let next_hop = current_hop.saturating_add(1);
+        if next_hop > MAX_NO_PROGRESS_HOPS {
+            return ToolExecResult::refused(format!(
+                "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits. Do not send pure acknowledgments; proceed with your own edits or summarize status for the user."
+            ));
+        }
+        next_hop
+    } else {
+        0
     };
 
     let Some(target) = cli_target else {
