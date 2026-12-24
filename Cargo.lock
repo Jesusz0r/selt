@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "selt"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "rune",
  "rune-kit-core",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "selt-agent"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -3632,7 +3632,7 @@ dependencies = [
 
 [[package]]
 name = "selt-browser-engine"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "base64 0.22.1",
  "cef",
@@ -3661,7 +3661,7 @@ dependencies = [
 
 [[package]]
 name = "selt-editor"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "rune",
  "rune-kit-core",
@@ -3670,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "selt-runtime"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -3698,7 +3698,7 @@ dependencies = [
 
 [[package]]
 name = "selt-shared"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "libc",
  "serde",
@@ -3708,7 +3708,7 @@ dependencies = [
 
 [[package]]
 name = "selt-terminal"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "alacritty_terminal",
  "rune",
