@@ -68,166 +68,201 @@
         <li><a href="#worldlines-guide">Worldlines: fork, compare, promote</a></li>
         <li><a href="#files">Explorer, editor, and Mine marks</a></li>
         <li><a href="#settings">Settings</a></li>
+        <li><a href="#cli">The <code>selt</code> CLI</a></li>
         <li><a href="#shortcuts">Keyboard shortcuts</a></li>
         <li><a href="#privacy">Privacy and safety model</a></li>
         <li><a href="#troubleshooting">Troubleshooting</a></li>
       </ol>
     </nav>
 
-    <!-- ============ 1. GETTING STARTED ============ -->
     <section id="getting-started" class="guide-section">
       <h2>1 · Getting started</h2>
       <h3 id="install">Install</h3>
-      <p>Download the signed <code>.dmg</code> (macOS Apple Silicon) or <code>.tar.gz</code> (Linux x64) from the <a class="link" href="https://github.com/Jesusz0r/selt/releases" target="_blank">releases page</a>. Everything is 100% native Rust: the GPU desktop app, snapshot core, in-house agent, and isolated Chromium preview engine — no Electron or Node runtime to install.</p>
-      <p>Download new versions directly from the <a class="link" href="https://github.com/Jesusz0r/selt/releases" target="_blank">GitHub Releases</a> page.</p>
+      <p>Download the signed <code>.dmg</code> (macOS Apple Silicon) or <code>.tar.gz</code> (Linux x64) from the <a class="link" href="https://github.com/Jesusz0r/selt/releases" target="_blank" rel="noopener">releases page</a>. Everything is 100% native Rust: the GPU desktop app, the Rust snapshot core, the in-house agent, and the isolated Chromium preview engine — no Electron or Node runtime to install.</p>
+      <p>Packaged builds check GitHub Releases automatically on startup and every 6 hours, download updates in the background with SHA-256 (and macOS code-signing) verification, and show a <b><code>↻ Update v…</code></b> pill in the status bar when ready to swap and restart. You can also check manually via <b>Selt → Check for Updates…</b> or download releases directly from <a class="link" href="https://github.com/Jesusz0r/selt/releases" target="_blank" rel="noopener">GitHub Releases</a>.</p>
       <h3 id="first-launch">First launch</h3>
       <p>A fresh install starts empty:</p>
       <ol>
-        <li>Click <b>Open folder</b> (or press <code>Cmd/Ctrl+O</code>) and pick a project folder.</li>
+        <li>Click <b><code>+ New project</code></b> (or press <code>Cmd/Ctrl+O</code>) and pick a project folder. You can also use the standalone <b>General</b> (<code>No folder</code>) workspace to run agents or shells without opening a repository.</li>
         <li>In the terminal, run <code>/login</code> to configure your model provider.</li>
         <li>Run <code>/models</code> to pick the default model.</li>
       </ol>
       <p>The empty editor tells you about <code>/login</code> and <code>/models</code> when the agent has no provider configured yet.</p>
       <p>Opening a folder adds it to the project rail and starts one agent terminal in it. Your open projects restore on the next launch — including each terminal's plan board and last verify verdict. Dispatched worker assignments never survive a restart; their tasks return to pending.</p>
       <h3 id="project-rail">Project rail</h3>
-      <p>The persistent left rail lists your folders, each with its own explorer, editor, terminals, timeline, and worldlines. Switching projects never interrupts a running agent. Reopening an existing folder reactivates it instead of creating a duplicate. Folder paths distinguish projects with the same name.</p>
+      <p>The persistent left rail lists the standalone <b>General</b> (<code>No folder</code>) workspace above your open <b>Workspaces</b>, each with its own explorer, editor, terminals, timeline, and worldlines. Switching projects never interrupts a running agent. Reopening an existing folder reactivates it instead of creating a duplicate. Folder paths distinguish projects with the same name.</p>
       <p>Each project shows separate counts for recorded working agents and unresolved attention items. These counts come from current work facts, not unseen notifications; an idle agent is not proof of completion. A failure or outdated check still counts after inspection. If facts cannot be loaded, the counts say <b>unknown</b> rather than implying there is no work or attention.</p>
-      <p>Use <code>Tab</code> to reach a project button, <code>↑</code>/<code>↓</code> or <code>Home</code>/<code>End</code> to browse, and <code>Enter</code> or <code>Space</code> to activate. The rail always opens that project's real workspace. When a live agent has a recorded pending permission, project entry focuses the one waiting longest; otherwise it returns to the last-used terminal that is still available, or another available terminal if that session closed. Explicitly selecting a terminal always opens that exact terminal. Background notifications never change your project, terminal, or keyboard focus. If no terminal is available, the workspace offers agent and shell creation; selecting the project does not create a session.</p>
-      <p>Drag vertically or use <code>Alt+↑</code>/<code>↓</code> to reorder projects; the order uses the existing project preferences. The persistent <b>Attention</b> section above <b>Projects</b> shows recorded issues across projects without interrupting background work.</p>
-      <p>Settling or blocking still plays a short chime and a named toast (<code>pi-editor is idle</code>, or <code>pi-editor · dispatch needs you</code> when that project has more than one agent) unless that terminal already has keyboard focus in the project you are looking at. Click the toast to jump to that project and terminal.</p>
+      <p>Use <code>Tab</code> to reach a project button, <code>↑</code>/<code>↓</code> or <code>Home</code>/<code>End</code> to browse, and <code>Enter</code> or <code>Space</code> to activate (or <code>Ctrl+1</code> … <code>Ctrl+9</code> to jump directly). The rail always opens that project's real workspace. When a live agent has a recorded pending permission, project entry focuses the one waiting longest; otherwise it returns to the last-used terminal that is still available, or another available terminal if that session closed. Explicitly selecting a terminal always opens that exact terminal. Background notifications never change your project, terminal, or keyboard focus. If no terminal is available, the workspace offers agent and shell creation; selecting the project does not create a session.</p>
+      <p>Drag vertically or use <code>Alt+↑</code>/<code>↓</code> to reorder projects. Blocking or failing runs play a sound alert when unfocused (configurable per event under <b>Settings → Agent &amp; Alerts → Sound Alerts</b>; by default <b>Blocked / Approval</b> plays <code>Ping</code>, <b>Run failed</b> plays <code>Basso</code>, and <b>Turn finished</b> is <code>Off</code>) and raise a stacked toast at the bottom-right with a jump action and a <b>Copy</b> button.</p>
     </section>
 
-    <!-- ============ 2. THE LAYOUT ============ -->
     <section id="layout" class="guide-section">
       <h2>2 · The layout</h2>
       <table>
         <thead><tr><th>Area</th><th>What lives there</th></tr></thead>
         <tbody>
-          <tr><td>Project rail</td><td>Direct workspace navigation, factual work/attention counts, Attention, and <code>＋</code> to open another folder</td></tr>
-          <tr><td>Explorer</td><td>File tree beside the rail, collapsible with <code>Cmd/Ctrl+B</code></td></tr>
-          <tr><td>Terminal pane</td><td>Terminal tabs and on-demand Checks, Timeline, Plan Board, Worldlines, and Modified files tools</td></tr>
-          <tr><td>Editor pane</td><td>Editor tabs, the native GPU editor, and Change Review</td></tr>
-          <tr><td>Status bar</td><td>Current folder, the Verify button, and the Git handoff buttons</td></tr>
+          <tr><td>Top bar</td><td>Explorer toggle (<code>◧</code>), active project and Git branch pill, central <b>Omnibar</b> (<code>Cmd/Ctrl+K</code>), and the <b>Attention</b> pill and popover</td></tr>
+          <tr><td>Project rail</td><td>Standalone <b>General</b> (<code>No folder</code>) workspace, open <b>Workspaces</b> with <code>working</code> and <code>attention</code> counts, and <b><code>+ New project</code></b></td></tr>
+          <tr><td>Files explorer</td><td>Collapsible file tree (<code>Cmd/Ctrl+B</code>) with filter box, inline create/rename/delete, and pinned content-search results</td></tr>
+          <tr><td>Terminal pane</td><td>Agent terminal tabs, urgent subagent approval banner (when pending), and the compact <b>Session Timeline</b> strip (<code>‹</code> <code>▶</code> <code>›</code>, turn-grouped dots, and <code>Review N ↗</code>)</td></tr>
+          <tr><td>Right pane</td><td>Mutually exclusive workspace surface: <b>Editor</b> (native GPU code editor, diff, image/PDF preview), <b>Browser</b> (Web Preview), <b>Terminal</b> (standalone shell), <b>Plan Board</b>, <b>Review</b>, <b>Checks</b>, <b>Worldlines</b>, or <b>Schedules</b></td></tr>
+          <tr><td>Right rail</td><td>Vertical icon rail on the far right edge to switch or collapse the right pane, with status dots and a modified-file count badge on <b>Review</b></td></tr>
+          <tr><td>Status bar</td><td>Restore pill (when terminal is hidden or fullscreen), current folder path, <b>Verify</b> status button, Web Preview viewport/zoom indicator, agent token/cost usage, update pill (when an update is downloading or ready), and clickable activity/attention status</td></tr>
         </tbody>
       </table>
-      <p>Panes resize by dragging the dividers. Each pane minimizes with its <code>–</code> button:</p>
+      <p>Drag the dividers to resize the explorer (160–480 px) or split panes (20%–80%); double-click a divider to reset it. You can also place the terminal on the <b>Left</b>, <b>Right</b>, <b>Top</b>, or <b>Bottom</b> via <b>View → Terminal Layout</b>, <b>Settings → General</b>, or the Command Palette.</p>
+      <p>Pane toggles:</p>
       <ul>
-        <li><code>Cmd/Ctrl+B</code> toggles the explorer.</li>
-        <li><code>Cmd/Ctrl+Shift+E</code> toggles the terminal.</li>
-        <li><code>Cmd/Ctrl+E</code> toggles the editor.</li>
-        <li><code>Cmd/Ctrl+Shift+F</code> makes the terminal fullscreen (the work area shows only the terminal; project navigation remains visible).</li>
+        <li><code>Cmd/Ctrl+B</code> toggles the Files explorer.</li>
+        <li><code>Cmd/Ctrl+Shift+E</code> toggles the terminal pane.</li>
+        <li><code>Cmd/Ctrl+E</code> toggles the Editor pane.</li>
+        <li><code>Cmd/Ctrl+Shift+F</code> toggles terminal fullscreen (hides the rails, explorer, right pane, and timeline strip; click <b>Exit Fullscreen</b> in the status bar or press the shortcut again to restore).</li>
       </ul>
-      <p>Terminal and editor cannot both be minimized. The editor stays minimized while no file or review is open.</p>
-      <p>The compact strip below the terminal opens tools on demand: <b>Checks</b>, <b>Timeline</b>, <b>Plan</b>, <b>Worldlines</b>, and <b>Modified</b>. Panels start closed, even when a preferred tab was saved. New content updates count badges without opening or switching tools.</p>
-      <p><code>Tab</code> enters the strip as a single stop. <code>Enter</code> or <code>Space</code> opens its tool; <code>←</code>/<code>→</code> (<code>Home</code>/<code>End</code> for the ends) select and open another. <b>Close</b> or <code>Escape</code> within a tool closes the panel, retains its content, and returns focus to its tab. <code>Escape</code> in the terminal remains terminal input.</p>
+      <p>Clicking the active icon on the right rail collapses the right pane and returns focus to the terminal. Pressing <code>Escape</code> outside the terminal closes active modals, popovers, or right-side tool panels (<b>Checks</b>, <b>Review</b>, <b>Plan Board</b>, <b>Worldlines</b>, <b>Schedules</b>). <code>Escape</code> inside the terminal remains terminal input.</p>
     </section>
 
-    <!-- ============ 3. WORKING WITH THE AGENT ============ -->
     <section id="agent" class="guide-section">
       <h2>3 · Working with the agent</h2>
       <h3 id="terminals">Terminals</h3>
-      <p>Click <code>＋</code> (<b>New terminal</b>) next to the terminal tabs, or press <code>Cmd/Ctrl+T</code>, to choose what to open: <b>Agent</b> (Selt's in-house agent), an original agent TUI when its program is on <code>PATH</code> (<b>Codex</b>, <b>Claude</b>, <b>Grok</b>, <b>Gemini</b> via <code>agy</code>, or <b>Muse</b>), or a detected shell (<code>zsh</code>, <code>bash</code>, …). Nothing starts until you pick a row. The new agent reuses the active agent's model when available; isolated sessions also inherit its effort. Main retains the existing admission policy: when a live terminal overlaps the project source, another agent opens in a separate sandboxed work area. Creation does not submit a prompt or apply changes.</p>
-      <p>Each external CLI keeps its own login and conversation. Selt does not fork or promote that session. External CLI tabs reopen with your project on the next launch; Claude, Codex, Grok, and Gemini resume the conversation their own hooks reported, and Muse starts a new one. Activity (working, waiting for permission, or an unconfirmed stop) comes from an observational hook. A prompt alone does not count as started work, and a stop event does not mean the task succeeded. Grok has no documented permission hook, so a Grok approval may not show as waiting. File changes still come from the project watcher. The menu supports arrow keys, Home/End and Enter; Escape cancels and returns focus to <code>＋</code>. Shell tabs show the shell name as a badge. A refused creation shows the actual error and permits an explicit retry; it never falls back to a shell or shared-source agent.</p>
-      <p>Opening a folder starts one <b>Agent (core)</b> tab. Agent terminal tabs carry idle / working / blocked status dots; the project rail shows separate factual work and attention counts.</p>
-      <p>Cycle without the mouse: <code>Ctrl+Tab</code> / <code>Ctrl+Shift+Tab</code> move between terminal tabs, <code>Cmd/Ctrl+Shift+[</code> / <code>]</code> move between projects, and scrolling over a terminal tab strip cycles its tabs. The project rail scrolls vertically without changing the selected project.</p>
+      <p>Click <code>＋</code> (<b>New terminal</b>) next to the terminal tabs, or press <code>Cmd/Ctrl+T</code>, to choose an agent to open: <b>Agent (core)</b> (Selt's in-house agent) or an installed external agent CLI detected on <code>PATH</code> (<b>Codex</b>, <b>Claude</b>, <b>Grok</b>, <b>Gemini</b> via <code>agy</code>, or <b>Muse</b>). Press <code>Cmd/Ctrl+Shift+T</code> to open a new <b>Agent (core)</b> tab directly. For a standalone interactive shell (<code>zsh</code>, <code>bash</code>, …), click the <b>Terminal</b> icon on the right rail.</p>
+      <p>Nothing starts until you pick a row. A new core agent reuses the active agent's model when available; isolated sessions also inherit its effort. Main retains the existing admission policy: when a live terminal overlaps the project source, another agent opens in a separate sandboxed work area. Creation does not submit a prompt or apply changes.</p>
+      <p>Each external CLI keeps its own login and conversation. Selt does not fork or promote that session. External CLI tabs reopen with your project on the next launch; Claude, Codex, Grok, and Gemini resume the conversation their own hooks reported, and Muse starts a new one. Activity (working, waiting for permission, or an unconfirmed stop) comes from observational hooks Selt installs alongside any hooks you already have (requires <code>node</code> on <code>PATH</code>). A prompt alone does not count as started work, and a stop event does not mean the task succeeded. Grok has no documented permission hook, so a Grok approval may not show as waiting. File changes still come from the project watcher.</p>
+      <p><b>Claude</b> and <b>Codex</b> tabs automatically connect to Selt's stdio MCP bridge per launch (without modifying their global MCP config), exposing 9 tools: <code>board_read</code>, <code>board_post</code>, <code>sessions_list</code>, <code>sessions_read</code>, <code>sessions_search</code>, <code>sessions_send</code>, <code>sessions_close</code>, <code>handoff</code>, and <code>preview</code> (with multimodal screenshots). All external CLI tabs — including <b>Grok</b>, <b>Gemini</b> (<code>agy</code>), and <b>Muse</b> — can also run <code>selt preview</code>, <code>selt board</code>, <code>selt sessions</code>, and <code>selt handoff</code> from the terminal (see <a class="link" href="#cli">The <code>selt</code> CLI</a>). External CLI preview access allows <code>localhost</code> automatically and checks non-localhost origins against the project's <b>Settings → Agent &amp; Alerts → Saved Project Allow Rules</b> (<b>Preview origin</b> rules); vaulted <code>{{secret:...}}</code> handles are blocked for external CLIs.</p>
+      <p>Only <b>Claude</b> tabs with hooks installed receive live peer messages (<code>sessions_send</code> and Plan Board broadcasts) directly into their terminal: Selt waits until the tab has been idle with no unsent typing, pastes the queued messages with bracketed paste, and submits them 100 ms later (cancelling submission if you start typing). Codex, Grok, Gemini, and Muse are board-only for incoming messages — coordinate with them via Plan Board notes or <code>selt handoff</code> (which includes current Plan Board context in the initial prompt).</p>
+      <p>The chooser supports arrow keys, <code>Home</code>/<code>End</code>, and <code>Enter</code>; <code>Escape</code> cancels and returns focus to <code>＋</code>. A refused creation shows the actual error and permits an explicit retry; it never falls back to a shell or shared-source agent.</p>
+      <p>Opening a folder starts one <b>Agent (core)</b> tab. Agent terminal tabs carry idle / working / blocked status dots. Cycle without the mouse: <code>Ctrl+Tab</code> / <code>Ctrl+Shift+Tab</code> move between terminal tabs, <code>Cmd/Ctrl+Shift+[</code> / <code>]</code> or <code>Ctrl+1</code> … <code>Ctrl+9</code> move between projects, and scrolling over a terminal tab strip cycles its tabs.</p>
       <h3 id="talking-to-the-agent">Talking to the agent</h3>
-      <p>A core tab is a full-screen TUI: <code>/login</code>, <code>/models</code>, <code>/clear</code>, <code>/compact</code>, <code>/resume</code>, <code>/effort</code>, <code>/skills</code>. Every turn starts with a bounded project snapshot (top of the tree first), so the agent is oriented without spending tool calls on discovery — file tools always see live state.</p>
-      <p>Type <code>@</code> to pick a project file; keep typing to filter. Tab completes, Enter inserts the path, Enter again submits. Esc closes the picker and keeps what you typed. Ctrl+R searches prompt history. Drag to select transcript text; Cmd/Ctrl+C copies. Reasoning starts at medium; <code>/effort</code> shows the levels available for the current model, and your last choice sticks: new tabs reopen on it (clamped to what each model supports). Type <code>/skills</code> to pick a discovered skill (<code>~/.agents/skills</code>, then <code>.agents/skills</code> in the project); selecting one starts a turn that reads that skill and follows it. A skill with a <code>paths</code> field in its front matter is a path-scoped rule: its body is attached to the agent's file reads and edits of matching project files. The optional <a class="link" href="https://github.com/Jesusz0r/selt/blob/main/docs/examples/skills/notes/SKILL.md" target="_blank">notes skill</a> saves working notes under <code>.selt-notes/</code> and reads them back only when asked; notes are not verified work. Ctrl+J inserts a newline; Enter submits. Paste keeps newlines. <code>/help</code> lists keys. <code>/doctor</code> reports how many skills were omitted from the frozen index, whether the skill scan was capped, whether user/project <code>AGENTS.md</code> was truncated, and the latest MCP connection failures by server name and error code. It reads the existing loader results without reconnecting or starting a model turn. It does not print instruction bodies, credentials, MCP environment values, or raw errors. Paste a screenshot (Cmd/Ctrl+V) to attach it to the next prompt — up to four images, about 4 MB each. The composer keeps that count above whatever you have already typed, and the status line shows it too. Drop files anywhere on the terminal: onto a tab for that terminal, anywhere else for the active one. Dropped images attach like pasted screenshots, and a non-image project file inserts <code>@path</code> in the composer. Files outside the project, or names the composer cannot tag (spaces, <code>@</code>), paste as a quoted path. Extra images past that cap paste as paths too.</p>
-      <p>Multi-line input:</p>
+      <p>A core tab is a full-screen TUI with slash commands and direct shell execution (<code>!&lt;cmd&gt;</code> runs a command from the composer and records its output in the session). Every turn starts with a bounded project snapshot (top of the tree first), so the agent is oriented without spending tool calls on discovery — file tools always see live state.</p>
+      <table>
+        <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>/login [provider] [key|oauth|device]</code></td><td>Sign in to a model provider (interactive picker if no args)</td></tr>
+          <tr><td><code>/logout [provider]</code></td><td>Remove stored credentials for a provider</td></tr>
+          <tr><td><code>/models [refresh] [query]</code></td><td>List and filter live models (<code>Ctrl+L</code> opens picker; <code>Ctrl+P</code> cycles)</td></tr>
+          <tr><td><code>/model [&lt;provider&gt;/&lt;id&gt;]</code></td><td>Show or switch the active model</td></tr>
+          <tr><td><code>/effort [off|minimal|low|medium|high|xhigh|max]</code></td><td>Show or set reasoning effort (clamped per model)</td></tr>
+          <tr><td><code>/permissions [ask|dangerous|always|reset]</code></td><td>Set the approval policy or clear saved project allow rules</td></tr>
+          <tr><td><code>/skills [&lt;name&gt; [request]]</code></td><td>List or run a discovered skill (or type <code>/&lt;skill-name&gt;</code>)</td></tr>
+          <tr><td><code>/memory [list|show|delete|clear]</code></td><td>Inspect or manage persistent <code>user</code> and <code>project</code> memories</td></tr>
+          <tr><td><code>/plan [&lt;request&gt;|off]</code></td><td>Start read-only planning for the Plan Board, or exit <code>/plan</code> mode</td></tr>
+          <tr><td><code>/schedule [...]</code></td><td>Create or manage persistent scheduled tasks</td></tr>
+          <tr><td><code>/rename [&lt;name&gt;]</code></td><td>Show or set a custom session title (custom titles survive <code>/clear</code>)</td></tr>
+          <tr><td><code>/copy [last|all]</code></td><td>Copy selection, last reply, or full transcript (up to 4 MiB)</td></tr>
+          <tr><td><code>/compact</code></td><td>Compact conversation context</td></tr>
+          <tr><td><code>/clear</code> / <code>/new</code></td><td>Archive the current session and start fresh</td></tr>
+          <tr><td><code>/resume</code></td><td>Replay stored session messages into an idle conversation</td></tr>
+          <tr><td><code>/mcp [...]</code></td><td>List, add, authenticate, enable/disable, or reconnect MCP servers</td></tr>
+          <tr><td><code>/doctor</code></td><td>Show skill/instruction truncation and MCP connection diagnostics</td></tr>
+          <tr><td><code>/help</code> / <code>/quit</code> (<code>/exit</code>)</td><td>Show commands and shortcuts / exit the TUI</td></tr>
+        </tbody>
+      </table>
+      <p>Type <code>@</code> to pick a project file; keep typing to filter. <code>Tab</code> completes, <code>Enter</code> inserts the path, <code>Enter</code> again submits. <code>Esc</code> closes the picker and keeps what you typed. <code>Ctrl+R</code> searches prompt history. Drag to select transcript text; <code>Cmd/Ctrl+C</code> copies. Reasoning starts at medium; <code>/effort</code> shows the levels available for the current model, and your last choice sticks across new tabs (clamped to what each model supports).</p>
+      <p>Type <code>/skills</code> (or <code>/&lt;skill-name&gt;</code>) to run a discovered skill (<code>~/.agents/skills</code>, then <code>.agents/skills</code> in the project). A skill with a <code>paths</code> field in its front matter is a path-scoped rule: its body is attached to the agent's file reads and edits of matching project files. The optional <a class="link" href="https://github.com/Jesusz0r/selt/blob/main/docs/examples/skills/notes/SKILL.md" target="_blank" rel="noopener">notes skill</a> saves working notes under <code>.selt-notes/</code> and reads them back only when asked; notes are not verified work.</p>
+      <p><code>/doctor</code> reports how many skills were omitted from the frozen index, whether the skill scan was capped, whether user/project <code>AGENTS.md</code> was truncated, and the latest MCP connection failures by server name and error code. It reads the existing loader results without reconnecting or starting a model turn, and never prints instruction bodies, credentials, MCP environment values, or raw errors.</p>
+      <p>Paste a screenshot (<code>Cmd/Ctrl+V</code>) to attach it to the next prompt — up to four images, about 4 MB each. The composer keeps that count above whatever you have already typed, and the status line shows it too. Drop files anywhere on the terminal: onto a tab for that terminal, anywhere else for the active one. Dropped images attach like pasted screenshots, and a non-image project file inserts <code>@path</code> in the composer. Files outside the project, or names the composer cannot tag (spaces, <code>@</code>), paste as a quoted path. Extra images past that cap paste as paths too.</p>
+      <p>Multi-line input and TUI keys:</p>
       <ul>
-        <li><code>Shift+Enter</code>, <code>Ctrl+Enter</code>, or <code>Cmd+Enter</code> (macOS) inserts a newline.</li>
+        <li><code>Shift+Enter</code>, <code>Ctrl+Enter</code>, <code>Ctrl+J</code>, or <code>Cmd+Enter</code> (macOS) inserts a newline.</li>
         <li><code>Option+Enter</code> (macOS) queues a follow-up message while the agent runs.</li>
+        <li><code>Ctrl+Shift+H</code> toggles thinking blocks; <code>Ctrl+L</code> opens the model picker; <code>Ctrl+P</code> cycles models; <code>PgUp</code>/<code>PgDn</code> scroll the transcript.</li>
       </ul>
       <p><code>Cmd/Ctrl+.</code> sends Ctrl+C to the selected terminal. <code>Cmd/Ctrl+Shift+W</code> closes that terminal. When work may be affected, these commands ask for confirmation naming the terminal, project, and current task. Shell command activity is not inferred from output: closing or natively interrupting a live shell always asks. Direct Ctrl+C in the terminal and the emergency-stop chord remain immediate.</p>
       <p><b>Interrupt is not close.</b> Ctrl+C targets the selected terminal's foreground work. It does not directly stop background child runs, separate dispatch workers, or a separate verification command. If the owner exits, its background child runs are terminated.</p>
       <p><b>Close is not detach.</b> Closing ends that terminal session, stops its background child runs, cancels its verification command, and removes its terminal-local Change Review state. Other terminal tabs, including separate dispatch workers, remain open. Running commands are interrupted or terminated; separately detached processes are not guaranteed to stop. Files already written are not reverted. Cancel leaves the terminal pane and work intact. If the target or affected work changes during confirmation, the close is rejected; review it and close again.</p>
       <p>Closing a project applies this warning to that project's terminals and candidate work, while other projects keep running. Quitting or restarting for an update applies it to all projects. Unsaved editor buffers have their separate Save / Discard / Cancel gate; a later cancellation does not delete their recovery copies.</p>
-      <p>Closing the window keeps the app and its terminal sessions alive on every platform. Open Selt again to reconnect to the same sessions. Model responses and reads can continue with the window closed. A new core-agent action that could write waits for you to reconnect and choose <b>Approve once</b> in its terminal, even if that terminal uses automatic approval. The window hides at once; an action already running finishes before it closes, and opening Selt in the meantime brings the same window back. Quitting the app stops the agents.</p>
+      <p>Closing the window keeps the app and its terminal sessions alive on every platform. Open Selt again to reconnect to the same sessions. Model responses and reads can continue with the window closed. A new core-agent action that could write waits for you to reconnect and choose <b>Approve once</b> in its terminal, even if that terminal uses automatic approval. Quitting the app stops the agents.</p>
+      <h3 id="providers-and-permissions">Providers and permissions</h3>
+      <p><b>Providers (<code>/login</code>).</b> Selt supports 11 providers: <b>Anthropic</b> (API key), <b>OpenAI</b> (ChatGPT Plus/Pro OAuth via Codex, or API key), <b>GitHub Copilot</b> (device-code OAuth or GitHub token), <b>xAI</b> (device-code OAuth or API key), <b>OpenRouter</b> (browser OAuth or API key), <b>Google Gemini</b> (API key), <b>Mistral AI</b> (browser OIDC or device-code OAuth for Pro/Team, or API key), <b>Alibaba Coding Plan</b> (Coding Plan API key), <b>OpenCode Go</b> (API key), and <b>OpenCode Zen</b> (API key). Run <code>/login</code> for the interactive picker or <code>/login &lt;provider&gt; [key|oauth|device|browser]</code>; entered API keys are masked.</p>
+      <p><b>Permissions (<code>/permissions</code>).</b> Bash approval defaults to <b>Ask</b> (<code>ask</code>), prompting before every command unless matched by a saved rule. Switch to <b>Dangerous</b> (<code>dangerous</code>) to allow safe checks automatically while prompting on destructive/privileged commands, redirections, or subshells, or <b>Always</b> (<code>always</code>) to approve bash commands without prompting. Approval prompts can save per-project allow rules (up to 100 each for bash prefixes, MCP <code>server/tool</code> pairs, and preview origins); run <code>/permissions reset</code> or manage them in <b>Settings → Agent &amp; Alerts</b>.</p>
+      <h3 id="persistent-memory-memory">Persistent memory (<code>/memory</code>)</h3>
+      <p>Selt stores durable memories as human-editable Markdown files outside your Git tree under <code>~/.selt/app/memories/</code> in two scopes: <code>user</code> (cross-project preferences) and <code>project</code> (repo-specific decisions and gotchas; unavailable in the General workspace). Each scope holds up to 50 memories (8 KiB max per entry), and a compact index (up to 4 KiB) loads into new sessions.</p>
+      <p>The agent can read, search, save, and delete memories (<code>read</code>/<code>list</code>/<code>search</code> work in <code>/plan</code> and read-only subagents; <code>save</code>/<code>delete</code> only in primary interactive sessions). A built-in secret guard blocks saving private keys, <code>{{secret:...}}</code> handles, JWTs, Bearer tokens, and common API keys. Manage memories via <code>/memory</code>, <code>/memory show &lt;user|project&gt; &lt;slug&gt;</code>, <code>/memory delete &lt;user|project&gt; &lt;slug&gt;</code>, <code>/memory clear &lt;user|project&gt;</code>, or <b>Settings → Agent &amp; Alerts → Saved Memories</b>.</p>
+      <h3 id="subagents-and-sub-sessions">Subagents and sub-sessions</h3>
+      <p>For parallel workstreams, the core agent can spawn silent background subagents (no hardcoded concurrency cap; up to one nesting level deep; disabled in Worldline candidates) with optional read-only mode, exclusive write-path claims, and model/effort overrides. Active subagents appear in the terminal status line as <code>&lt;N&gt; sub</code>, and delegated runs appear beside session cost as <code>(+&lt;N&gt;)</code>. Default subagent model and effort can be configured in <b>Settings → Agent &amp; Alerts → Agent Models</b>.</p>
+      <p>For interactive or long-running parallel work, the agent can also open visible terminal tabs (native Selt agent or installed external CLIs) via <code>handoff</code> and coordinate across tabs using session messaging, file claims, and Plan Board notes.</p>
+      <h3 id="secret-vault-secret">Secret vault (<code>{{secret:...}}</code>)</h3>
+      <p>Selt maintains a RAM-only secret vault inside the desktop app (up to 64 secrets, 16 KiB each, zeroed on exit). The core agent can capture sensitive values from Web Preview DOM elements, the OS clipboard (auto-cleared afterward), or <code>.env</code> files and receives only opaque handles (<code>sec_&lt;8hex&gt;</code> / <code>{{secret:sec_&lt;8hex&gt;}}</code>) plus safe metadata — raw values never enter model context, session logs, or command output.</p>
+      <p>The agent can inject handles into Web Preview inputs, <code>0600</code> secret files or <code>.env</code> entries, provider API keys, temporary clipboard copies (auto-cleared after 30 seconds), or shell commands whose output is automatically redacted. Vaulted handles are disabled in Worldline candidates and external CLIs.</p>
+      <h3 id="rich-terminal-rendering-and-browser-control">Rich terminal rendering and browser control</h3>
+      <p>Assistant replies render GitHub-Flavored Markdown pipe tables as aligned Unicode boxes, syntax-highlight fenced code blocks (Rust, TypeScript/JavaScript, Python, Shell, Go, SQL, JSON, YAML/TOML, diff/patch, and generic code), render <code>mermaid</code> (<code>flowchart</code>/<code>graph</code>) and <code>flowchart</code> blocks as inline Unicode diagrams (up to 32 nodes / 64 edges, falling back to vertical layout on narrow terminals), and convert LaTeX math to readable Unicode.</p>
+      <p>Inside Selt desktop, the core agent has a built-in <code>preview</code> tool connected to the Web Preview pane (navigation, DOM snapshots, screenshots, clicks, form filling, viewports, console/network logs, and human handoffs). Outside Selt desktop, if <code>agent-browser</code> is installed on <code>PATH</code>, the agent falls back to an isolated headless browser tool.</p>
       <h3 id="mcp-servers-core">MCP servers (core)</h3>
-      <p>A core tab can call MCP tools listed in the user-owned <code>~/.selt/agent/mcp.json</code>. Project files cannot start MCP processes.</p>
-      <p>Use the Claude/Cursor <code>mcpServers</code> shape with <code>command</code>, <code>args</code>, and <code>env</code> for local servers, or a <code>url</code> with <code>type: "http"</code> / <code>"sse"</code> (https only) for remote Streamable HTTP and SSE servers. The kernel starts those processes when the tab starts and keeps the tool list frozen until <code>/clear</code> or a new tab. MCP is a program you installed. It is not limited to the project jail.</p>
+      <p>A core tab reads MCP servers from <code>~/.selt/agent/mcp.json</code> and, if present, the project's <code>.mcp.json</code> (user-level entries take precedence on name collisions). Both local <code>stdio</code> servers (<code>command</code>, <code>args</code>, <code>env</code>) and remote Streamable HTTP / SSE servers (<code>url</code>, HTTPS only) are supported (up to 8 active servers in Settings).</p>
+      <p>Use <code>/mcp</code> to inspect servers, <code>/mcp presets</code> to browse built-in presets, <code>/mcp add &lt;preset&gt; [--token &lt;tok&gt;]</code> (or <code>/mcp add http ...</code> / <code>/mcp add stdio ...</code>) to install one, <code>/mcp auth &lt;name&gt;</code> and <code>/mcp logout &lt;name&gt;</code> for browser OAuth 2.1, <code>/mcp enable|disable|remove &lt;name&gt;</code> to manage entries, and <code>/mcp reconnect</code> to reconnect live without restarting the tab. Naming a configured server in a prompt also connects it on demand. You can manage the same configuration visually under <b>Settings → MCP Servers</b>. MCP servers run as external programs or endpoints you configured and are not restricted to the project folder.</p>
     </section>
 
-    <!-- ============ 4. WATCHING WORK LIVE ============ -->
     <section id="live" class="guide-section">
       <h2>4 · Watching work live</h2>
       <p>While the agent works:</p>
       <ul>
-        <li>The file watcher pushes every disk change into open editor models. You see edits land as the agent writes them.</li>
-        <li>Files the agent touches auto-open in a replaceable preview tab mid-run, so you can follow along without hunting for paths — a long run never pins a tab per file. Edit, double-click, or Keep Open to pin one. Turn this off in Settings → General → <b>Open files the agent edits</b>.</li>
-        <li>The Modified files panel (bottom of the terminal pane) lists every file the current run changed, with a badge per file: <code>A</code> created, <code>M</code> modified, <code>D</code> deleted.</li>
+        <li>The file watcher pushes every disk change into open editor buffers. You see edits land as the agent writes them.</li>
+        <li>Files the agent touches auto-open in a replaceable preview tab mid-run, so you can follow along without hunting for paths — a long run never pins a tab per file. Edit or double-click the tab to pin it. Turn this off in <b>Settings → Agent &amp; Alerts → Agent Behavior → Auto-open agent edited files</b>.</li>
+        <li>The <b>Review</b> pane on the right (opened from the right rail, the timeline strip's <code>Review N ↗</code> pill, or <code>Cmd/Ctrl+Shift+R</code>) lists every file the current run changed with an <code>A</code> (created), <code>M</code> (modified), or <code>D</code> (deleted) badge.</li>
       </ul>
-      <p>Files larger than 2 MB cannot be opened in the editor; the terminal stays the place to inspect them.</p>
+      <h3 id="web-preview-and-visual-inspector">Web Preview and Visual Inspector</h3>
+      <p>Press <code>Cmd/Ctrl+Shift+L</code> or click <b>Browser</b> on the right rail to open an isolated Chromium Web Preview beside your agent. Use the quick buttons for <code>localhost:3000</code> / <code>localhost:5173</code> or enter any <code>http://localhost</code> or <code>https://</code> URL.</p>
+      <ul>
+        <li><b>Inspect &amp; send to terminal:</b> Click <b>Inspect</b> and click any element (or drag a rectangle over a region) on the page. Add an optional note, toggle <b><code>+ Errors</code></b> to include recent console/page errors, and click <b>Send to terminal</b> to attach a cropped PNG screenshot and element details directly to the active agent.</li>
+        <li><b>Viewports &amp; zoom:</b> Cycle <b>Desktop</b> (<code>1280×800</code>), <b>Tablet</b> (<code>768×1024</code>), and <b>Mobile</b> (<code>390×844</code>) from the toolbar. Use <code>Cmd/Ctrl+=</code>, <code>Cmd/Ctrl+-</code>, and <code>Cmd/Ctrl+0</code> to zoom while the preview is focused, and click <code>⤢</code> / <code>⤡</code> to expand or collapse the preview. Middle-click closes a preview tab.</li>
+        <li><b>DevTools drawer:</b> Click <b>DevTools</b> to inspect <b>Errors</b>, <b>Console</b>, and <b>Network</b> logs with live filtering, line copy, and <b>Send to terminal</b> for errors.</li>
+        <li><b>Private tabs &amp; site data:</b> Open <b><code>•••</code></b> to toggle <b>Private</b> mode (isolated cookies and storage) or clear site data.</li>
+        <li><b>Manual handoff:</b> When an agent pauses for manual action (such as sign-in or a CAPTCHA), a yellow banner displays the reason with <b>Continue</b> and <b>Cancel</b> buttons and raises an <b>Attention</b> item.</li>
+      </ul>
+      <h3 id="github-issue-pr-intake">GitHub Issue / PR Intake</h3>
+      <p>Open <b>View → Import from GitHub Issue / PR…</b>, run <code>Import from GitHub Issue / PR…</code> in the Command Palette, or paste a GitHub URL or <code>owner/repo#123</code> (or <code>#123</code> inside a GitHub repo) directly into the Omnibar (<code>Cmd/Ctrl+K</code>). Selt fetches the issue or pull request title, body preview, and Markdown checklist items so you can toggle tasks, add an optional instruction, and either <b>Import to Plan Board</b> or <b>Send to Terminal</b>.</p>
     </section>
 
-    <!-- ============ 5. CHANGE REVIEW ============ -->
     <section id="review" class="guide-section">
       <h2>5 · Change Review</h2>
       <p>Every run gets a <b>baseline</b>: the content of each file at the moment the run started. Change Review compares against that baseline, not against Git.</p>
-      <p>To review a change:</p>
+      <p>Open <b>Review</b> from the right rail, the timeline strip's <code>Review N ↗</code> button, or <code>Cmd/Ctrl+Shift+R</code>:</p>
       <ol>
-        <li>Click a file in the Modified files panel. Change Review opens a side-by-side diff: baseline on the left, current content on the right.</li>
-        <li>Choose an action:
-          <ul>
-            <li><b>Accept</b> — mark the change as reviewed (<code>✓</code> mark in the list, with the review time). The mark drops if the file changes again — it reviewed the bytes the file no longer has.</li>
-            <li><b>Revert</b> — restore the pre-run version (<code>↩</code> mark in the list).</li>
-            <li><b>Open file</b> — leave the diff and edit the file as a normal tab.</li>
-          </ul>
+        <li>Switch between modified files using the file tabs (<code>A</code>, <code>M</code>, <code>D</code> badges).</li>
+        <li>Review diffs in <b>Unified</b> per-hunk card mode (default) or toggle <b>Split</b> for side-by-side diffs. Step between hunks with <code>↑</code> / <code>↓</code> in the bar or <code>Alt+↑</code> / <code>Alt+↓</code>.</li>
+        <li>Act per hunk or per file:
+          <ul><li><b>Accept hunk</b> / <b>Revert hunk</b> — accept or restore a single diff hunk.</li><li><b>Accept</b> / <b>Revert</b> — accept or restore the entire file. Reverting a file shows a one-click <b>Undo</b> banner.</li><li><b>Open</b> — leave Review and open the file in the editor.</li></ul>
         </li>
-        <li>Use <b>Accept all</b> in the panel header to accept every change at once, or <b>Clear</b> to forget review state. Clear only hides the list — files stay changed on disk, and their review marks are dropped.</li>
+        <li>Use <b>Accept all</b> or two-step <b>Revert all</b> (<code>Confirm Revert all</code>) in the header. Click <code>×</code> or press <code>Esc</code> (outside the terminal) to close Review and return focus to the terminal.</li>
       </ol>
-      <p><code>Esc</code> and the <code>←</code> button both leave the diff and return to the editor. <code>Esc</code> stays with the terminal while keyboard focus is in it.</p>
       <h3 id="handing-off-to-git">Handing off to Git</h3>
-      <p>Selt never writes your Git repository — no staging, no commits, no refs. After a green Verify or after you Accept changes, the status bar shows two handoff actions:</p>
-      <ul>
-        <li><b>Copy commit subject</b> — copies a commit subject derived from the last run's prompt.</li>
-        <li><b>Open shell</b> — opens a shell in the project so you can commit yourself.</li>
-      </ul>
+      <p>Selt never writes your Git repository — no staging, no commits, no refs. Click <b>Commit</b> in the Review header (or <b>Draft Commit Message</b> once all changes are reviewed) to open the <b>Commit Message</b> modal with an editable subject (with <code>72</code>-character counter) and body. Choose <b>Copy message</b> to copy it to your clipboard, or <b>Paste git commit</b> to paste a <code>git commit</code> command into your terminal. You can also open a standalone shell anytime from the <b>Terminal</b> icon on the right rail.</p>
     </section>
 
-    <!-- ============ 6. VERIFY & ITERATE ============ -->
     <section id="verify" class="guide-section">
       <h2>6 · Verify &amp; Iterate</h2>
-      <p>The <b>Verify</b> button in the status bar runs your tests in a background process and feeds the result back to the agent on its next turn. The agent sees the failure output and can fix it without you relaying anything.</p>
-      <p>Selt detects the test command automatically from <code>package.json</code> scripts, pytest, cargo, or go. The button's tooltip shows the detected command.</p>
+      <p>The <b>Verify</b> button in the status bar (or the <b>Checks</b> pane on the right rail, <code>Cmd/Ctrl+Shift+V</code>) runs your tests in a background process and feeds the result back to the agent on its next turn. The agent sees the failure output and can fix it without you relaying anything.</p>
+      <p>Selt detects the test command automatically from <code>package.json</code> scripts, pytest, cargo, or go. Inside the <b>Checks</b> pane you can click <b><code>Edit ▾</code></b> to enter a custom command, toggle <b><code>Sandbox</code> / <code>Sandbox Off</code></b> (offline sandbox is on by default), filter output between <b><code>All</code></b> and <b><code>Errors</code></b>, and click <b><code>Send to Terminal</code></b> to paste the check report into the active terminal.</p>
       <p>States you will see:</p>
       <table>
         <thead><tr><th>Badge</th><th>Meaning</th></tr></thead>
         <tbody>
-          <tr><td><i>(none)</i></td><td>Not tested yet</td></tr>
-          <tr><td>spinner <code>verifying · …</code></td><td>Running. Click to cancel.</td></tr>
-          <tr><td><code>✓ …</code></td><td>Passed. The Git handoff buttons appear.</td></tr>
-          <tr><td><code>✗ …</code></td><td>Failed. The summary explains why.</td></tr>
-          <tr><td><code>⏰ …</code></td><td>Timed out.</td></tr>
-          <tr><td><code>⏸ …</code></td><td>Cancelled.</td></tr>
+          <tr><td><code>Verify</code></td><td>Not tested yet</td></tr>
+          <tr><td><code>⟳ Verify</code></td><td>Running. Click to cancel.</td></tr>
+          <tr><td><code>✓ Verify</code></td><td>Passed.</td></tr>
+          <tr><td><code>✗ Verify</code></td><td>Failed. Open <b>Checks</b> for the summary and output.</td></tr>
+          <tr><td><code>! Verify</code></td><td>Timed out or cancelled.</td></tr>
         </tbody>
       </table>
-      <p>A failure on a background terminal tab dots that tab red (amber for timeout) until you look at it, so an idle terminal's verdict never sits unseen. The project rail and global attention also show the recorded issue, including for background projects. Opening a terminal clears only its unseen notification; it does not clear the failure or its factual attention count.</p>
+      <p>A failure on a background terminal tab dots that tab red (amber for timeout) until you look at it, so an idle terminal's verdict never sits unseen. The project rail and <b>Attention</b> popover also show the recorded issue, including for background projects. Opening a terminal clears only its unseen notification; it does not clear the failure or its factual attention count.</p>
       <h3 id="attention-across-all-projects">Attention across all projects</h3>
-      <p><b>Attention</b> is a non-interactive level-two heading above <b>Projects</b> in the project rail, not a button. Its rows remain visible for every open project while another project is selected. The heading shows the total current item count, not just the loaded page; canonical updates refresh that count, and a read failure makes it <b>unknown</b> rather than zero. Choose <b>View → Attention across all projects</b> or press <code>Cmd/Ctrl+Alt+A</code> to focus this persistent section. Starting work opens the terminal/editor directly. There is no Attention popover to open or close and no dedicated close button.</p>
-      <p>Items identify their exact project path, task assignment when one is recorded, agent/model, work area, and reason. Blockers and unavailable workers appear before failed/incomplete/interrupted attempts, followed by check issues and <b>Result pending review</b>. A separate candidate tree is labelled separately from shared project files; it is not automatically a sandbox.</p>
-      <p><b>Result pending review</b> means a task has a recorded completed attempt, not that an idle agent, a checked task box, or a passing check proves acceptance. Independent results additionally require an available captured candidate; the item names that result's root and version, not the source owner's checks. Inspection does not record human acceptance. A candidate that is explicitly promoted or discarded leaves this queue; a new attempt replaces its previous result. Shared-file results are historical completion records and do not claim that those files remain unapplied. Recording persistent human acceptance is not yet supported.</p>
-      <p>In <b>Attention</b>, <b>Inspect terminal</b>, <b>Inspect plan</b>, and <b>Inspect check</b> navigate directly to the exact current owner through main. <b>Inspect plan</b> reveals the owner's Plan Board and <b>Inspect check</b> reveals its Checks tool. A check without a single recorded task opens its terminal's Checks; it is not attributed to the first task on that Plan Board. Stale, closed, or superseded targets are rejected rather than opening a different project or terminal. Inspection never runs or cancels checks, retries a task, accepts changes, or resolves the item. Historical passing output remains <b>Outdated</b> when it no longer applies to current files.</p>
-      <p>The section initially shows up to 50 items; <b>Show more</b> reveals the next page. Session, task, file, check, and project changes update the section automatically. A loading failure is explicit, the count becomes <b>unknown</b>, and retained rows are marked potentially outdated, not replaced with a false empty-success state. Attention retries failed reads automatically; there is no manual refresh button.</p>
-      <h3 id="jump-to-work">Jump to work</h3>
-      <p>Open the <b>Command palette</b> with <code>Cmd/Ctrl+K</code> to find an open project or an existing Plan Board task, as well as run commands. Search by project name, full path, or task text. Words are matched without case sensitivity; results include the project path and Plan Board owner to distinguish repeated names. Use <code>↑</code> / <code>↓</code>, <code>Home</code> / <code>End</code>, and <code>Enter</code>, or click a result. <code>Escape</code> cancels and restores focus to the opener.</p>
-      <p>A project result activates that project's existing workspace. A task result opens its exact owner's <b>Plan Board</b> in the real workspace and focuses the existing task row. It does not start the task or automatically open its worker. Use the existing Plan Board controls for dispatch, retry, or worker navigation. Previous projects retain their editor buffers and background work when you switch back.</p>
-      <p>Navigation never creates tasks or terminals, dispatches or retries work, answers permissions, or marks anything reviewed. Targets are checked again before opening. If the project, owner, assigned source, or task changed or closed, search again to choose its current context. The palette shows at most 50 matching project/task results and asks you to refine broader searches; commands remain usable if project/task data is unavailable.</p>
+      <p>Click the <b>Attention</b> pill in the top bar, click the activity pill in the status bar, or press <code>Cmd/Ctrl+Alt+A</code> to toggle the <b>Attention</b> popover. It aggregates live issues across all open projects (including <b>General</b>): blocked agents, failed runs, pending subagent approvals, pending Web Preview handoffs, failed or timed-out Verify runs, blocked/failing Plan Board tasks, and missed scheduled tasks.</p>
+      <p>Each row identifies its project, work area, and reason, includes a <b>Copy</b> button, and jumps directly to the owning terminal, preview, or schedule when clicked. Inspection never runs or cancels checks, retries a task, accepts changes, or resolves the item. Historical passing output remains <b>Outdated</b> when it no longer applies to current files.</p>
+      <h3 id="omnibar-jump-to-work">Omnibar &amp; Jump to work</h3>
+      <p>Open the <b>Omnibar</b> with <code>Cmd/Ctrl+K</code> (or click the center bar in the top bar). Five mode tabs let you filter across <b>All</b>, <b>Files</b>, <b>Commands</b>, <b>Contents</b>, and <b>Sessions</b>. You can also paste a GitHub Issue/PR URL or <code>owner/repo#123</code> directly into the Omnibar to launch GitHub Intake.</p>
+      <p>Use <code>↑</code> / <code>↓</code>, <code>Home</code> / <code>End</code>, and <code>Enter</code>, or click a result. <code>Escape</code> cancels and restores focus to the opener. Selecting a project activates its existing workspace without creating tasks or terminals.</p>
       <h3 id="factual-work-context">Factual work context</h3>
-      <p>Use the project rail and terminal tabs to select the real workspace, then open its <b>Plan</b>, <b>Checks</b>, <b>Worldlines</b>, or <b>Modified</b> tool as needed. The persistent <b>Attention</b> section identifies recorded issues and their assigned work areas across projects. Shared project files and a separate candidate tree are labelled differently; a separate tree alone is not a claim of filesystem sandboxing.</p>
+      <p>Use the project rail and terminal tabs to select the real workspace, then open <b>Plan Board</b>, <b>Checks</b>, <b>Worldlines</b>, <b>Review</b>, or <b>Schedules</b> on the right rail as needed. Shared project files and a separate candidate tree are labelled differently; a separate tree alone is not a claim of filesystem sandboxing.</p>
       <p>An idle terminal is not proof of task completion. An incomplete, failed, or interrupted dispatch remains visible on its owner's Plan Board after its worker closes. Inspection and navigation never retry work automatically; retry remains an explicit Plan Board action.</p>
-      <p>Open <b>Checks</b> below the terminal, then <b>Check details</b>, for the exact recorded command, tested source, timing, exit outcome, and retained bounded output. If source validity is lost, the check says <b>Outdated</b> even when the historical execution passed. Loaded reports are invalidated when their terminal, workspace, generation, or exact evidence changes. Inspecting a report does not run or cancel tests. The <b>Modified</b> tool opens the existing Change Review controls; its cumulative tracked paths are not proof of a clean tree or completed human review.</p>
       <p>TypeScript projects get background typechecks: after your run settles, <code>tsc --noEmit</code> refreshes silently into the agent's next-turn context when the tree moved since the last clean run, at most once a minute per workspace. Other stacks stay manual for now.</p>
       <p>Candidate terminals (see Worldlines) detect their own test command from their own copy of the project.</p>
     </section>
 
-    <!-- ============ 7. SESSION TIMELINE ============ -->
     <section id="timeline" class="guide-section">
       <h2>7 · Session Timeline</h2>
-      <p>Below the terminal sits a dot strip: one dot per stable action the agent took, with a running count. This is the record of what happened, in order.</p>
+      <p>Below the terminal sits the compact <b>Session Timeline</b> strip: turn-grouped dots recording every stable action the agent (or its delegated subagents and sub-sessions) took, with a running count and a <code>Review N ↗</code> pill when files are modified.</p>
       <ul>
         <li><b>Hover a dot</b> for the time, the tool, the file, and an on-demand diff of what changed at that point.</li>
-        <li><b>▶ Replay</b> walks through the run's snapshots step by step.</li>
+        <li><b>▶ Replay</b> walks through the run's snapshots step by step (<code>‹</code> / <code>›</code> step manually).</li>
         <li><b>Restore captured file</b> in a dot's right-click menu restores only that file from its retained source capture in the primary project. <code>Shift+F10</code> opens the same menu from a focused dot. A preview without a retained capture cannot restore a file. Open unsaved edits to that file go through the usual Save / Discard / Cancel check; unrelated editor buffers stay open. Restore requires active writes to finish and keeps the terminal conversation intact.</li>
         <li><b>Cmd/Ctrl+Click a forkable dot</b> to fork a candidate from that exact source state — any moment of any run becomes a branch point. See <a class="link" href="#fork-any-moment">Fork Any Moment</a>.</li>
         <li><b>Keyboard</b>: <code>Tab</code> enters the strip once (not once per dot), <code>←</code>/<code>→</code> move the selection a moment at a time, <code>Home</code>/<code>End</code> go to the oldest and newest moment, <code>Enter</code> opens the selected moment, and <code>Cmd/Ctrl+Enter</code> forks a candidate from it. <code>Esc</code> stops a running replay.</li>
@@ -243,30 +278,39 @@
       <p>Only dots with a retained source capture can fork or restore. A dot whose capture was evicted may still have a read-only file preview.</p>
     </section>
 
-    <!-- ============ 8. PLAN BOARD AND DISPATCH ============ -->
     <section id="plan" class="guide-section">
       <h2>8 · Plan Board and Dispatch</h2>
-      <p>When the agent plans multi-step work — type <b><code>/plan</code></b> or <b><code>/plan &lt;request&gt;</code></b> in the terminal — the Plan Board (below the timeline) shows the task list with live progress: <code>○</code> pending, <code>◐</code> active, <code>✓</code> done. Ordinary replies do not fill the board. A <code>/plan</code> turn publishes its reply; if that reply only asks what to plan, later replies keep publishing until one contains the list. The list stays until the next <code>/plan</code> or <code>/clear</code>.</p>
+      <p>When the agent plans multi-step work — type <b><code>/plan</code></b> or <b><code>/plan &lt;request&gt;</code></b> in the terminal — the <b>Plan Board</b> (right rail or <code>Cmd/Ctrl+Shift+M</code>) shows the task list with live progress: <code>○</code> pending, <code>◐</code> active, <code>✓</code> done. Ordinary replies do not fill the board. A <code>/plan</code> turn publishes its reply; if that reply only asks what to plan, later replies keep publishing until one contains the list. The list stays until the next <code>/plan</code> or <code>/clear</code>.</p>
       <p>An agent's checked box or claim that tests passed does not complete a task. Tasks become done after a current, passing Verify and successful file-tool outcomes for every declared task path. A passing check does not complete unrelated or pathless tasks. Failed, cancelled, timed-out, and outdated checks leave unfinished tasks open. Existing completed marks survive repeated plan replies only while the task's paths remain the same.</p>
-      <p>A <code>/plan</code> request can read files, search, fetch a URL, and discover available MCP tools. It cannot edit files, run shell commands, call MCP tools, or spawn or redirect a worker. Producing a task list does not unlock those tools during that request. Send an ordinary message such as “implement this plan” to allow implementation; this works even if a plan list is still owed. A new ordinary message can also steer an active planning run at its next safe boundary. <code>/clear</code> (or <code>/new</code>) resets both the planning restriction and pending plan publication. This restriction applies to the agent's tools, not manual editor changes or clicking Dispatch.</p>
+      <p>A <code>/plan</code> request can read files, search, fetch a URL, read/search persistent memories, discover available MCP tools, and spawn or message <b>read-only</b> research subagents. It cannot edit files, run shell commands, call MCP tools, or spawn writable subagents. Producing a task list does not unlock those tools during that request. Send an ordinary message such as "implement this plan" to allow implementation, or run <code>/plan off</code> to exit planning mode. A new ordinary message can also steer an active planning run at its next safe boundary. <code>/clear</code> (or <code>/new</code>) resets both the planning restriction and pending plan publication. This restriction applies to the agent's tools, not manual editor changes or clicking Dispatch.</p>
       <h3 id="dispatching-tasks">Dispatching tasks</h3>
       <ul>
         <li><b>Click any pending task</b> to send it to a parallel worker — a separate agent that works on the same project simultaneously. The row updates with the worker; failures toast.</li>
         <li><b>Pick a worker model</b> on the row chip. The default is <b>Inherit</b> (this tab's current <code>/model</code>). Recent models and other live agent tabs are listed too. A task may also name <code>@model provider/id</code>; Inherit still wins if you choose it.</li>
-        <li><b>Schedule a task</b> with a trailing <code>@every 30m</code> / <code>@every 2h</code> / <code>@at 09:30</code> marker: while its terminal stays open and idle, Selt dispatches it to a worker on cadence through the same briefing, settle-note, and auto-verify loop. Intervals below 5 minutes are ignored. Scheduled workers inherit this tab's model unless the task has <code>@model</code>.</li>
+        <li><b>Schedule a task</b> inline with a trailing <code>@every 30m</code> / <code>@every 2h</code> / <code>@at 09:30</code> marker: while its terminal stays open and idle, Selt dispatches it to a worker on cadence through the same briefing, settle-note, and auto-verify loop. Intervals below 5 minutes are ignored. Scheduled workers inherit this tab's model unless the task has <code>@model</code>.</li>
         <li><b>⇉ Dispatch</b> sends the plan's tasks out, each with its row's model.</li>
-        <li><b>Review files</b> by adding <code>@review</code> to a task that names existing project files, for example <code>Review src/auth.ts src/session.ts @review</code>. Its worker can only read and search; it reports findings in its terminal and never edits, runs commands, or completes the task. The optional <a class="link" href="https://github.com/Jesusz0r/selt/blob/main/docs/examples/skills/review/SKILL.md" target="_blank">review skill</a> writes such tasks for you.</li>
+        <li><b>Review files</b> by adding <code>@review</code> to a task that names existing project files, for example <code>Review src/auth.ts src/session.ts @review</code>. Its worker can only read and search; it reports findings in its terminal and never edits, runs commands, or completes the task. The optional <a class="link" href="https://github.com/Jesusz0r/selt/blob/main/docs/examples/skills/review/SKILL.md" target="_blank" rel="noopener">review skill</a> writes such tasks for you.</li>
       </ul>
-      <p>Dispatched tasks show their worker and claimed files on the board. Clicking a dispatched task jumps to that worker's terminal (tabs are named <code>dispatch</code>). Workers receive a mailbox briefing with their task, and settle notes flow back to siblings so they stay aware of each other's results. A completed worker attempt retains its successful paths, but the task waits for Verify. When the owner is idle and no sibling worker is still running, Selt automatically runs Verify once (when the project has a detectable test command) and reports the verdict to your next turn — cancellable like any verify run. Shared-file tasks use the owner's check; independent tasks use their own candidate's check. For shared-file attempts, retained paths allow a later check to complete the task after its worker closes. A failing verify — manual or automatic — re-runs automatically when your next run settles, up to 3 consecutive failed attempts; then it stops and asks for attention instead of burning more test runs. Timed-out suites never auto-retry: a hang would just burn three 10-minute runs.</p>
+      <p>Dispatched tasks show their worker and claimed files on the board. Clicking a dispatched task jumps to that worker's terminal (tabs are named <code>dispatch</code>). Workers receive a mailbox briefing with their task, and settle notes flow back to siblings so they stay aware of each other's results. A completed worker attempt retains its successful paths, but the task waits for Verify. When the owner is idle and no sibling worker is still running, Selt automatically runs Verify once (when the project has a detectable test command) and reports the verdict to your next turn — cancellable like any verify run. Shared-file tasks use the owner's check; independent tasks use their own candidate's check. A failing verify — manual or automatic — re-runs automatically when your next run settles, up to 3 consecutive failed attempts; then it stops and asks for attention. Timed-out suites never auto-retry.</p>
+      <h3 id="scheduled-tasks">Scheduled Tasks</h3>
+      <p>In addition to inline Plan Board markers, Selt includes a persistent <b>Scheduled Tasks</b> manager stored in <code>~/.selt/app/schedules.json</code> (up to 100 tasks). Open <b>Schedules</b> from the right rail or <b>Open Scheduled Tasks</b> from the Command Palette (<code>Cmd/Ctrl+K</code>), or manage them from any core terminal with <code>/schedule</code>:</p>
+      <ul>
+        <li><code>/schedule</code> or <code>/schedule list [all]</code> — list tasks for this project (or all projects)</li>
+        <li><code>/schedule in &lt;15m|2h|1d&gt; &lt;prompt&gt;</code> or <code>/schedule at &lt;YYYY-MM-DD HH:MM|HH:MM&gt; &lt;prompt&gt;</code> — one-time task</li>
+        <li><code>/schedule every &lt;15m|1h|1d&gt; &lt;prompt&gt;</code> — repeating interval (1m to 30d)</li>
+        <li><code>/schedule daily &lt;HH:MM&gt; &lt;prompt&gt;</code> — daily at local time</li>
+        <li><code>/schedule weekly &lt;mon,wed,fri|weekdays&gt; &lt;HH:MM&gt; &lt;prompt&gt;</code> — weekly on chosen days</li>
+        <li><code>/schedule pause|resume|run|delete &lt;id&gt;</code> — control an existing task</li>
+      </ul>
+      <p>When a scheduled task fires, Selt opens a background agent tab and notifies you. If a task was missed while Selt was closed (past a 2-minute grace window), Selt raises an alert on startup so you can run or dismiss it. The <b>Schedules</b> panel lets you filter by <b>All</b>, <b>Active</b>, <b>Missed</b>, or <b>Paused</b>, toggle global pause/resume, edit schedules, or trigger <b>Run now</b>.</p>
     </section>
 
-    <!-- ============ 9. WORLDLINES: FORK, COMPARE, PROMOTE ============ -->
     <section id="worldlines-guide" class="guide-section">
       <h2>9 · Worldlines: fork, compare, promote</h2>
       <p>Worldlines answer one question: <i>what if the agent had done it differently?</i> A completed run can be forked into isolated candidates — full copies of the project with their own agent sessions — that run side by side with the original.</p>
       <p>Requirements: the project must be inside a Git repository, on macOS with the candidate sandbox helpers available (<code>sandbox-exec</code>, <code>taskpolicy</code>). Candidates are not supported on other platforms yet. Otherwise the feature disables itself with a precise reason.</p>
       <h3 id="fork-run">Fork Run</h3>
-      <p>When a terminal's last run completes, a <b>⇉ Fork Run</b> button appears above the timeline. It forks the run into two candidates:</p>
+      <p>When a terminal's last run completes, a <b>⇉ Fork Run</b> button appears above the timeline (or in the <b>Worldlines</b> pane, <code>Cmd/Ctrl+Shift+B</code>). It forks the run into two candidates:</p>
       <ul>
         <li><b>Candidate A — Reference</b>: the run's final result, preserved exactly.</li>
         <li><b>Candidate B — Alternative</b>: the project at the run's start, with the original prompt loaded. Text prompts arrive editable, so you can change the instructions and get a different implementation of the same task.</li>
@@ -290,7 +334,7 @@
         </tbody>
       </table>
       <p>Promotion merges source changes only — never commits, branches, or staging state. It refuses on conflicts before touching anything, journals every step so a crash recovers cleanly, and opens the merged result in Change Review plus a fresh terminal continuing the candidate's conversation.</p>
-      <p>Candidates are temporary. The project-close warning includes candidates with source changes or session activity. Confirmed closes and quitting Selt discard their normal work areas; recovery files may be retained when cleanup cannot safely finish. Export anything you need before closing.</p>
+      <p>Candidates are temporary. The project-close or quit warning includes candidates with source changes or session activity. Confirmed closes discard their normal work areas; recovery files may be retained when cleanup cannot safely finish. Export anything you need before closing.</p>
       <h3 id="challenge-mode">Challenge Mode</h3>
       <p>When candidate A has settled, the comparison header offers <b>Challenge</b>: it relaunches candidate B as an automatic challenger that replays the original task under one fixed constraint:</p>
       <table>
@@ -305,101 +349,167 @@
       <p>Ranking never asks a model for opinions. Selt measures deterministic evidence (tests, dependency counts, API manifests, footprint, benchmark samples) and labels the result an <b>evidence winner</b> — a measurement, not a claim that one implementation is objectively better. Equal or noisy measurements report a tie.</p>
     </section>
 
-    <!-- ============ 10. EXPLORER, EDITOR, AND MINE MARKS ============ -->
     <section id="files" class="guide-section">
       <h2>10 · Explorer, editor, and Mine marks</h2>
       <h3 id="explorer">Explorer</h3>
-      <p>Full file tree with VS Code-style interactions: right-click context menu, New File / New Folder, Cut / Copy / Paste, Copy Path and Copy Relative Path, Rename (<code>F2</code>), Delete, and Refresh. The <b>Filter files</b> box narrows the tree as you type; click × or press <code>Escape</code> to clear.</p>
+      <p>Full file tree with right-click context menu: New File / New Folder, Cut / Copy / Paste, Copy Path and Copy Relative Path, Rename (<code>F2</code>), Delete, Mark as Mine, and Refresh. The <b>Filter files</b> box narrows the tree as you type; click <code>×</code> or press <code>Escape</code> to clear. Opening a match from <b>Search file contents</b> (<code>Cmd/Ctrl+Alt+F</code>, regex search skipping files larger than 2 MB) pins up to 200 results in a drawer inside the explorer.</p>
       <h3 id="editor">Editor</h3>
       <ul>
-        <li>Preview tabs: single-click opens a replaceable preview; editing the file or double-clicking the tab pins it. Middle-click closes; drag reorders; tab context menus offer close and pin actions.</li>
-        <li>Unsaved edits show a dot on the tab; <b>Save</b> is <code>Cmd/Ctrl+S</code>, <b>Save all</b> is <code>Cmd/Ctrl+Alt+S</code>.</li>
-        <li>Word wrap and minimap follow your Settings preferences.</li>
+        <li><b>Tabs:</b> Single-click opens a replaceable preview tab (italic title); editing or double-clicking pins it. Drag tabs horizontally to reorder; right-click for <b>Pin Tab</b>, <b>Close</b>, <b>Close Others</b>, <b>Close to the Left/Right</b>, <b>Close All</b>, <b>Copy Relative Path</b>, and <b>Copy Path</b>.</li>
+        <li><b>Unsaved state:</b> Modified tabs show an <code>M</code> badge and highlight <code>Save*</code> in the toolbar. <b>Save</b> is <code>Cmd/Ctrl+S</code>; <b>Save all</b> is <code>Cmd/Ctrl+Alt+S</code>.</li>
+        <li><b>In-file tools:</b> Code tabs include <b>Save</b>, <b>Find</b> (<code>Cmd/Ctrl+F</code> with match counter and <code>↑</code>/<code>↓</code> navigation), <b>Diff</b> (inline diff toggle), and <b>Wrap</b>. A bottom diagnostics strip shows LSP error/warning counts and external disk-change conflicts.</li>
+        <li><b>Interactive minimap:</b> When enabled in Settings (on by default), a syntax-colored minimap on the right edge displays your caret, selection, LSP diagnostics, and Find matches. Click or drag to scrub without moving your caret (press <code>Esc</code> while dragging to cancel), or scroll with the wheel.</li>
       </ul>
       <h3 id="unsaved-draft-recovery">Unsaved draft recovery</h3>
-      <p>Selt writes asynchronous recovery copies of editable text to its private application-data directory, not to your project files. Hover the unsaved dot to see whether the latest copy is saved, pending, or unavailable. A failed copy also shows a warning; do not rely on recovery while that warning persists.</p>
-      <p>After a renderer reload or application restart, opening the owning project restores its available drafts as pinned, <b>unsaved</b> tabs. Candidate drafts can be recovered only while their original candidate workspace still exists; recovery does not recreate a discarded candidate. Recovered text is marked for review against the current file. If the file was deleted, saving requires the explicit restore confirmation. Recovery never applies text automatically.</p>
-      <p>Recovery retains the last confirmed copy, not edits still pending when the process dies. It does not restore undo history, selections, or scroll position. There are at most 64 recovery copies, each limited to 2 MiB of UTF-8 text. Saving or explicitly discarding a buffer removes its copy; cancelling a close keeps it. Copies may contain sensitive text and remain in local application data until saved or discarded.</p>
+      <p>Selt asynchronously writes debounced recovery copies of unsaved editor buffers to its private application-data directory (<code>drafts/</code>), never modifying your project files. Reopening a project after a restart restores available drafts as unsaved tabs. Saving or discarding a buffer removes its recovery copy; cancelling a close keeps it. Recovery never applies text automatically.</p>
       <h3 id="file-previews">File previews</h3>
-      <p>Images open with <b>− / +</b>, a zoom percentage, <b>Fit</b>, and <b>100%</b> controls. Scroll or drag to move around an enlarged image. Use <code>Ctrl/Cmd</code> + scroll or a trackpad pinch to zoom at the pointer. With the image area focused, <code>+</code> / <code>−</code> zoom, <code>0</code> restores actual size, and <code>F</code> fits the image to the pane. Fit does not enlarge small images. Pinned image tabs retain their zoom and scroll position when you switch tabs.</p>
-      <p>PDFs use the built-in viewer's zoom, fit, rotation, and page-number controls. They are read-only previews, not editable text.</p>
-      <p>Code, Markdown, HTML, and other UTF-8 text files open in the text editor; Markdown and HTML are not rendered. Binary files without a supported preview, and unsupported text encodings, show an error instead of opening as editable text. There are no dedicated Office, archive, audio, or video viewers.</p>
+      <ul>
+        <li><b>Images:</b> Read-only viewer with <b><code>-</code></b>, <b><code>100%</code></b>, and <b><code>+</code></b> zoom controls (25%–400%) and two-axis scrolling when zoomed.</li>
+        <li><b>PDFs:</b> Read-only viewer with <b><code>-</code></b>, <b><code>100%</code></b>, and <b><code>+</code></b> zoom controls (25%–400%), <b><code>Prev</code></b> / <b><code>Next</code></b> page buttons, and <code>←</code>/<code>PageUp</code> and <code>→</code>/<code>PageDown</code> keyboard page navigation.</li>
+      </ul>
+      <p>Code, Markdown, HTML, and other UTF-8 text files open in the text editor; Markdown and HTML are not rendered. Binary files without a supported preview, and unsupported text encodings, show an error instead of opening as editable text.</p>
       <h3 id="mine-marks">Mine marks</h3>
-      <p>Every editor tab has an <code>M</code> marker: click it to mark the file as yours. Mine marks matter to Worldlines: a candidate that modifies a file marked as yours is disqualified from automatic challenge ranking, and promotion checks your current Mine set before merging.</p>
+      <p>Right-click any file or folder in the <b>Files</b> explorer and choose <b>Mark as Mine</b> (or <b>Unmark Mine</b>). Marked entries display a vertical accent bar on the right edge of their explorer row. Mine marks matter to Worldlines: a candidate that modifies a Mine-marked file is disqualified from automatic challenge ranking, and promotion warns and requires explicit override confirmation before merging.</p>
     </section>
 
-    <!-- ============ 11. SETTINGS ============ -->
     <section id="settings" class="guide-section">
       <h2>11 · Settings</h2>
-      <p>Open with <code>Cmd/Ctrl+,</code> or <b>Selt → Settings</b>. It opens on <b>General</b>. Settings has three sections: <b>General</b>, <b>Appearance</b>, and <b>Keyboard</b>.</p>
-      <p><b>General</b></p>
+      <p>Open Settings with <code>Cmd/Ctrl+,</code>, <b>Selt → Settings…</b>, or <b>Open settings</b> in the Command Palette (<code>Cmd/Ctrl+K</code>). Pressing <code>Cmd/Ctrl+,</code> again closes it. Settings opens on <b>General</b> the first time and remembers your last tab during the session. Use the <b>Search settings…</b> box in the left rail to filter tabs or jump straight to matching MCP servers.</p>
+      <p>Preferences save automatically and apply immediately. Use <b>Reset Defaults</b> in the footer to restore all settings, shortcuts, and layout splits to defaults without closing your open projects.</p>
+      <h3 id="general">General</h3>
       <table>
-        <thead><tr><th>Setting</th><th>Options</th></tr></thead>
+        <thead><tr><th>Setting</th><th>Options &amp; default</th></tr></thead>
         <tbody>
-          <tr><td>Open files the agent edits</td><td>On / off. When on, a file opens as a replaceable preview tab as the agent starts editing it. On by default.</td></tr>
+          <tr><td>Theme</td><td><b>Dark</b> (default), <b>Light</b>, <b>High Contrast</b>, <b>Atom</b></td></tr>
+          <tr><td>Terminal layout</td><td><b>Left</b> (default), <b>Right</b>, <b>Top</b>, <b>Bottom</b></td></tr>
+          <tr><td>Code font family</td><td><b>System Mono</b> (default), or 12 curated monospace fonts (<code>Departure Mono</code>, <code>SF Mono</code>, <code>Menlo</code>, <code>Monaco</code>, <code>JetBrains Mono</code>, <code>Cascadia Code</code>, <code>Cascadia Mono</code>, <code>Fira Code</code>, <code>IBM Plex Mono</code>, <code>Source Code Pro</code>, <code>Consolas</code>, <code>Courier New</code>)</td></tr>
+          <tr><td><code>selt</code> CLI in PATH</td><td><b>Install CLI</b> / <b>Uninstall CLI</b> — links or removes <code>~/.local/bin/selt</code> (never overwrites a non-symlink file). Inside Selt's own terminals, <code>selt</code> is always on <code>PATH</code> automatically.</td></tr>
+          <tr><td>Browser cookies &amp; site data</td><td><b>Clear Browser Data</b> (two-step confirmation) — closes open preview tabs and clears shared preview cookies and site data</td></tr>
+          <tr><td>Updates</td><td>Shows the installed version and lets packaged builds check for or restart to apply updates</td></tr>
         </tbody>
       </table>
-      <p><b>Appearance</b></p>
+      <h3 id="editor-terminal">Editor &amp; Terminal</h3>
       <table>
-        <thead><tr><th>Setting</th><th>Options</th></tr></thead>
+        <thead><tr><th>Setting</th><th>Options &amp; default</th></tr></thead>
         <tbody>
-          <tr><td>Theme</td><td>Obsidian (dark), Atom (One Dark), Paper (light), Signal (high contrast)</td></tr>
-          <tr><td>Editor font size</td><td>Pixels</td></tr>
-          <tr><td>Terminal font size</td><td>Pixels</td></tr>
-          <tr><td>Font family</td><td>Curated monospace picker, applies to editor, terminal, and diffs</td></tr>
-          <tr><td>Word wrap</td><td>On / off</td></tr>
-          <tr><td>Minimap</td><td>On / off</td></tr>
+          <tr><td>Editor Font Size</td><td><code>10px</code>–<code>20px</code> (default <code>13px</code>)</td></tr>
+          <tr><td>Terminal Font Size</td><td><code>10px</code>–<code>20px</code> (default <code>13px</code>)</td></tr>
+          <tr><td>Word Wrap</td><td>On / off (default off)</td></tr>
+          <tr><td>Minimap</td><td>On / off (default on)</td></tr>
         </tbody>
       </table>
-      <p><b>Shortcuts</b> — every command is remappable, including layout toggles and terminal management. Press Escape while recording to cancel.</p>
-      <p>Preferences apply immediately and persist across launches.</p>
+      <h3 id="agent-alerts">Agent &amp; Alerts</h3>
+      <ul>
+        <li><b>Agent Models</b> — Choose a <b>Compaction &amp; summary model</b> (default: <b>Same as session</b>), a default model for <b>Subagents &amp; spawned sessions</b> (default: <b>Same as parent</b>), and their default <b>reasoning effort</b> (<b>Same as parent</b>, or any level supported by the selected model: <code>Off</code>, <code>Minimal</code>, <code>Low</code>, <code>Medium</code>, <code>High</code>, <code>XHigh</code>, <code>Max</code>). Pickers list models from your authenticated providers.</li>
+        <li><b>Default Permissions</b> — <b>Ask</b> (default), <b>Dangerous</b>, or <b>Always</b>.</li>
+        <li><b>Saved Project Allow Rules</b> — Per-project allowlists (up to 100 rules per kind) for <b>Bash prefix</b> (e.g. <code>cargo test</code>), <b>MCP tool</b> (<code>server/tool</code>), and <b>Preview origin</b> (<code>http://</code> or <code>https://</code> origin). Add rules inline, remove individual rules, or click <b>Clear all</b>.</li>
+        <li><b>Agent Behavior</b> — <b>Show thinking blocks</b> (default on) and <b>Auto-open agent edited files</b> (default on).</li>
+        <li><b>Saved Memories</b> — Browse, expand, remove, or clear persistent <b>Project</b> and <b>User</b> memories.</li>
+        <li><b>Notifications</b> — Check or request OS notification permission, send a <b>Test</b> banner, and toggle <b>Notify when blocked</b> (default on), <b>Notify on verify result</b> (default on), <b>Notify on task done</b> (default off), and <b>Only notify when unfocused</b> (default on).</li>
+        <li><b>Sound Alerts</b> — Toggle <b>Sound alerts</b> (default on) and <b>Only play sounds when unfocused</b> (default on). Assign and preview sounds (<code>Off</code>, <code>Ping</code>, <code>Glass</code>, <code>Hero</code>, <code>Pop</code>, <code>Tink</code>, <code>Submarine</code>, <code>Purr</code>, <code>Funk</code>, <code>Sosumi</code>, <code>Basso</code>) per event: <b>Blocked / Approval</b> (default <code>Ping</code>), <b>Turn finished</b> (<code>Off</code>), <b>Run failed</b> (<code>Basso</code>), <b>Verify passed</b> (<code>Off</code>), <b>Verify failed</b> (<code>Off</code>), <b>Scheduled task</b> (<code>Off</code>), and <b>Terminal bell</b> (<code>Off</code>).</li>
+      </ul>
+      <h3 id="mcp-servers">MCP Servers</h3>
+      <p>Manage servers stored in <code>~/.selt/agent/mcp.json</code> (up to 8 active servers):</p>
+      <ul>
+        <li><b>Catalog</b> — Search or filter 20 built-in remote presets by category (<code>Observability</code>, <code>Cloud</code>, <code>Data &amp; Auth</code>, <code>Code &amp; Work</code>, <code>Design &amp; Docs</code>, <code>Payments</code>) and add them in one click.</li>
+        <li><b>Installed</b> — Sign in or out with OAuth, set or clear a Bearer <b>Token</b>, <b>Test</b> connectivity, <b>Enable</b> / <b>Disable</b>, or <b>Remove</b> servers.</li>
+        <li><b>+ Custom</b> — Add any <b>Remote HTTP</b> endpoint (URL + optional Bearer token) or <b>Local stdio</b> server (command + arguments).</li>
+      </ul>
+      <h3 id="remote">Remote</h3>
+      <p>Opt-in <b>Remote Companion</b> HTTP + SSE dashboard for checking project status from another device. Disabled by default (zero listening sockets); if left enabled, it restarts automatically when Selt launches:</p>
+      <ul>
+        <li><b>Bind mode</b> — <b>Loopback (<code>127.0.0.1</code>)</b> (default) for local-only access, or <b>Tailscale (<code>100.64/10</code>)</b> to bind your Tailscale IPv4 address (falls back to <code>127.0.0.1</code> if Tailscale is unavailable; there is no open LAN bind).</li>
+        <li><b>Port</b> — <code>0</code> for automatic (default), or a fixed port (<code>1024</code>–<code>65535</code>).</li>
+        <li><b>Pairing &amp; sessions</b> — Click <b>Start</b> and <b>Generate Pairing Code</b> to mint a single-use <code>XXXX-XXXX</code> code valid for 2 minutes (rate-limited to 5 failed attempts per 5 minutes). Open the shown URL (<b>Copy URL</b>) and enter the code. Sessions use an in-memory <code>HttpOnly</code> cookie (up to 32 active sessions, never persisted to disk). Click <b>Revoke All</b> to sign out every device.</li>
+        <li><b>Scope</b> — Streams live project counts, terminal states, and pending subagent approvals, and never exposes raw terminal output or project files.</li>
+      </ul>
+      <h3 id="shortcuts">Shortcuts</h3>
+      <p>Every command (grouped under <b>File</b>, <b>Edit</b>, <b>Terminal</b>, <b>View</b>, and <b>Settings</b>) is remappable. Click a binding to record a new chord; press <code>Backspace</code> or <code>Delete</code> to clear it, or <code>Esc</code> to cancel. Conflicting chords are rejected. Click <b>Restore defaults</b> to reset all shortcuts.</p>
     </section>
 
-    <!-- ============ 12. KEYBOARD SHORTCUTS ============ -->
+    <section id="cli" class="guide-section">
+      <h2>12 · The <code>selt</code> CLI</h2>
+      <p>Install <code>selt</code> onto your <code>PATH</code> from <b>Settings → General → Command Line → Install CLI</b> (creates <code>~/.local/bin/selt</code>). Inside Selt's own terminals, <code>selt</code> is available automatically even when Selt was launched from Finder or the Dock.</p>
+      <p>Launching <code>selt --project &lt;dir&gt;</code> opens <code>&lt;dir&gt;</code> in the desktop app. When Selt is already running, subcommands communicate over a local authenticated Unix socket:</p>
+      <table>
+        <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>selt open &lt;path[:line[:col]]&gt; [--no-focus]</code></td><td>Open a folder as a project, or open a file at an optional line and column.</td></tr>
+          <tr><td><code>selt verify [--wait] [--json]</code></td><td>Run Verify for the active terminal (<code>--wait</code> blocks up to 5 min and exits <code>0</code> on pass, <code>1</code> on failure).</td></tr>
+          <tr><td><code>selt attention</code></td><td>Print the count of current attention items across open projects.</td></tr>
+          <tr><td><code>selt board read [--topic &lt;t&gt;] [--kind &lt;k&gt;] [--json]</code></td><td>Read active sessions, open tasks, and shared Plan Board notes (<code>contract</code>, <code>decision</code>, <code>status</code>, <code>blocker</code>).</td></tr>
+          <tr><td><code>selt board post [--topic &lt;t&gt;] [--kind &lt;k&gt;] [--no-broadcast] (--stdin | &lt;msg...&gt;)</code></td><td>Post or update a Plan Board note (must run inside a Selt terminal; blocked in Worldline candidates).</td></tr>
+          <tr><td><code>selt sessions list [--json]</code></td><td>List live agent, external CLI, and shell tabs in the current project.</td></tr>
+          <tr><td><code>selt sessions read (&lt;session-id&gt; | --session &lt;id&gt; | --terminal &lt;id&gt;) [--limit &lt;n&gt;] [--offset &lt;n&gt;] [--include-tool-results] [--json]</code></td><td>Read a saved agent session transcript.</td></tr>
+          <tr><td><code>selt sessions search &lt;query...&gt; [--limit &lt;n&gt;] [--json]</code></td><td>Search saved agent session transcripts in the current project.</td></tr>
+          <tr><td><code>selt sessions send (--terminal &lt;id&gt; | --session &lt;id&gt;) [--notify-on-done] (--stdin | &lt;msg...&gt;)</code></td><td>Send a message to a live Selt agent or hook-backed Claude tab in the same project.</td></tr>
+          <tr><td><code>selt sessions close (--terminal &lt;id&gt; | --session &lt;id&gt;) [--force]</code></td><td>Close a descendant or orphaned agent/CLI tab (refuses while busy or holding unread mail unless <code>--force</code>).</td></tr>
+          <tr><td><code>selt handoff [--target &lt;agent|claude|codex|grok|gemini|agy|muse&gt;] [--provider &lt;id&gt;] [--model &lt;id&gt;] [--effort &lt;level&gt;] [--title &lt;t&gt;] [--no-focus] [--no-notify] [--path &lt;p&gt;]... [--cwd &lt;dir&gt;] [--json] (--stdin | &lt;prompt...&gt;)</code></td><td>Open a new interactive tab with an initial prompt (also <code>selt sessions spawn</code>; max 8 <code>--path</code> claims, max depth 1, blocked in Worldline candidates).</td></tr>
+          <tr><td><code>selt preview &lt;action|url&gt; ...</code></td><td>Control Web Preview (<code>open</code>, <code>status</code>, <code>reload</code>, <code>back</code>, <code>forward</code>, <code>close</code>, <code>screenshot</code>, <code>snapshot</code>, <code>click</code>, <code>hover</code>, <code>fill</code>, <code>type</code>, <code>press</code>, <code>select_option</code>, <code>get</code>, <code>wait</code>, <code>scroll</code>, <code>viewport</code>, <code>logs</code>, <code>handoff</code>). Run <code>selt preview --help</code> for all flags.</td></tr>
+          <tr><td><code>selt mcp-bridge</code></td><td>Stdio MCP bridge used by external CLIs (requires <code>SELT_CLI_SOCK</code> and <code>SELT_CLI_TOKEN</code> in the environment).</td></tr>
+          <tr><td><code>selt --help</code> / <code>selt --version</code></td><td>Print CLI usage or version.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
     <section id="shortcuts" class="guide-section">
-      <h2>12 · Keyboard shortcuts</h2>
-      <p>Defaults (all remappable in Settings; most use <code>Cmd</code> on macOS, <code>Ctrl</code> elsewhere — <code>Ctrl+Tab</code> is literal <code>Ctrl</code> on every platform):</p>
+      <h2>13 · Keyboard shortcuts</h2>
+      <p>Defaults (all remappable in <b>Settings → Shortcuts</b>; most use <code>Cmd</code> on macOS, <code>Ctrl</code> elsewhere — <code>Ctrl+Tab</code> and <code>Ctrl+1</code>…<code>9</code> use literal <code>Ctrl</code> on every platform):</p>
       <table>
         <thead><tr><th>Shortcut</th><th>Command</th></tr></thead>
         <tbody>
           <tr><td><code>Cmd/Ctrl+O</code></td><td>Open folder</td></tr>
-          <tr><td><code>Cmd/Ctrl+T</code></td><td>Choose a new terminal in the current project</td></tr>
+          <tr><td><code>Cmd/Ctrl+W</code></td><td>Close window</td></tr>
+          <tr><td><code>Cmd/Ctrl+T</code></td><td>Choose a new agent terminal in the current project</td></tr>
+          <tr><td><code>Cmd/Ctrl+Shift+T</code></td><td>New Agent (core) terminal</td></tr>
           <tr><td><code>Cmd/Ctrl+Shift+W</code></td><td>Close terminal</td></tr>
           <tr><td><code>Ctrl+Tab</code> / <code>Ctrl+Shift+Tab</code></td><td>Next / previous terminal tab</td></tr>
+          <tr><td><code>Cmd/Ctrl+.</code></td><td>Interrupt (abort) the active terminal</td></tr>
+          <tr><td><code>Cmd/Ctrl+Shift+H</code></td><td>Toggle Thinking in core terminals</td></tr>
+          <tr><td><code>Cmd/Ctrl+F</code></td><td>Find in terminal or active editor</td></tr>
           <tr><td><code>Cmd/Ctrl+Shift+[</code> / <code>]</code></td><td>Previous / next project</td></tr>
-          <tr><td><code>Cmd/Ctrl+Alt+A</code></td><td>Attention across all projects</td></tr>
-          <tr><td><code>Cmd/Ctrl+.</code></td><td>Interrupt the active terminal</td></tr>
+          <tr><td><code>Ctrl+1</code> … <code>Ctrl+9</code></td><td>Switch to project 1–9</td></tr>
+          <tr><td><code>Cmd/Ctrl+Alt+A</code></td><td>Toggle Attention popover</td></tr>
           <tr><td><code>Cmd/Ctrl+Alt+N</code></td><td>New file</td></tr>
           <tr><td><code>Cmd/Ctrl+Alt+Shift+N</code></td><td>New folder</td></tr>
           <tr><td><code>F2</code></td><td>Rename selected explorer entry</td></tr>
           <tr><td><code>Cmd/Ctrl+S</code></td><td>Save the active editor file</td></tr>
           <tr><td><code>Cmd/Ctrl+Alt+S</code></td><td>Save all dirty editors</td></tr>
-          <tr><td><code>Cmd/Ctrl+B</code></td><td>Toggle explorer</td></tr>
-          <tr><td><code>Cmd/Ctrl+Shift+E</code></td><td>Toggle terminal</td></tr>
-          <tr><td><code>Cmd/Ctrl+E</code></td><td>Toggle editor</td></tr>
+          <tr><td><code>Cmd/Ctrl+Z</code> / <code>Cmd/Ctrl+Shift+Z</code></td><td>Undo / Redo</td></tr>
+          <tr><td><code>Cmd/Ctrl+X</code> / <code>C</code> / <code>V</code> / <code>A</code></td><td>Cut / Copy / Paste / Select all</td></tr>
+          <tr><td><code>Cmd/Ctrl+B</code></td><td>Toggle Files explorer</td></tr>
+          <tr><td><code>Cmd/Ctrl+Shift+E</code></td><td>Toggle terminal pane</td></tr>
+          <tr><td><code>Cmd/Ctrl+E</code></td><td>Toggle editor pane</td></tr>
           <tr><td><code>Cmd/Ctrl+Shift+F</code></td><td>Terminal fullscreen</td></tr>
-          <tr><td><code>Cmd/Ctrl+P</code></td><td>Quick Open (open a project file by name; in a focused core terminal, Ctrl+P cycles models instead)</td></tr>
-          <tr><td><code>Cmd/Ctrl+K</code></td><td>Command palette</td></tr>
-          <tr><td><code>Cmd/Ctrl+Alt+F</code></td><td>Search file contents</td></tr>
+          <tr><td><code>Cmd/Ctrl+Shift+L</code></td><td>Open Web Preview</td></tr>
+          <tr><td><code>Cmd/Ctrl+Shift+R</code></td><td>Open Change Review</td></tr>
+          <tr><td><code>Cmd/Ctrl+Shift+V</code></td><td>Open Checks</td></tr>
+          <tr><td><code>Cmd/Ctrl+Shift+B</code></td><td>Open Worldlines</td></tr>
+          <tr><td><code>Cmd/Ctrl+Shift+M</code></td><td>Open Plan Board</td></tr>
+          <tr><td><code>Cmd/Ctrl+K</code></td><td>Omnibar / Command palette (files, commands, projects, GitHub refs)</td></tr>
+          <tr><td><code>Cmd/Ctrl+P</code></td><td>Quick Open (in a focused core terminal, <code>Ctrl+P</code> cycles models instead)</td></tr>
+          <tr><td><code>Cmd/Ctrl+Alt+F</code></td><td>Search file contents (regex; opening a hit pins up to 200 matches in the Explorer)</td></tr>
           <tr><td><code>Cmd/Ctrl+Shift+P</code></td><td>Search sessions</td></tr>
           <tr><td><code>Cmd/Ctrl+,</code></td><td>Open settings</td></tr>
+          <tr><td><code>Cmd/Ctrl+=</code> / <code>Cmd/Ctrl+-</code> / <code>Cmd/Ctrl+0</code></td><td>Zoom in / out / reset (Web Preview zoom, or active terminal/editor font size)</td></tr>
+          <tr><td><code>Alt+↑</code> / <code>Alt+↓</code></td><td>Previous / next diff hunk in Change Review</td></tr>
           <tr><td><code>Shift+Enter</code> / <code>Ctrl+Enter</code></td><td>Newline in the terminal input</td></tr>
           <tr><td><code>Option+Enter</code> (macOS)</td><td>Queue a follow-up while the agent runs</td></tr>
           <tr><td><code>Cmd/Ctrl+Click</code> / <code>Cmd/Ctrl+Enter</code> on a timeline dot</td><td>Fork a candidate at that moment</td></tr>
-          <tr><td><code>Esc</code></td><td>Dismiss Change Review, or stop a timeline replay (never while focus is in the terminal)</td></tr>
+          <tr><td><code>Esc</code></td><td>Close active modal/popover/find bar/right-side tool panel, cancel inspect/loading in Web Preview, or stop timeline replay</td></tr>
         </tbody>
       </table>
       <h3 id="session-search">Session Search</h3>
-      <p><code>Cmd/Ctrl+Shift+P</code> opens a full-text search over past agent sessions of the project. Results list the matching moments; clicking one opens the file it mentions. Type at least two characters. Closing a core tab keeps that session on disk. <code>/clear</code> in a core tab starts a fresh session and leaves the previous one searchable.</p>
+      <p><code>Cmd/Ctrl+Shift+P</code> searches past core agent sessions for the active project across prompts, replies, and tool inputs/outputs (up to 50 recent sessions). Leave the query empty to browse recent sessions, or type terms to filter; press <code>Enter</code> on a result to resume that session in a new terminal tab. Closing a core tab keeps that session on disk; <code>/clear</code> starts a fresh session and leaves the previous one searchable.</p>
     </section>
 
-    <!-- ============ 13. PRIVACY AND SAFETY MODEL ============ -->
     <section id="privacy" class="guide-section">
-      <h2>13 · Privacy and safety model</h2>
+      <h2>14 · Privacy and safety model</h2>
       <ul>
-        <li><b>Local first.</b> Sessions, snapshots, preferences, and events live on your machine. The only network traffic is your chosen model provider (and the update check in packaged builds).</li>
+        <li><b>Local first.</b> Sessions, snapshots, preferences, drafts, memories, and events live on your machine. Outbound network traffic goes only to your configured model providers, any remote MCP servers or URLs you open in Web Preview / GitHub Intake, and — in packaged builds — GitHub Releases for background update checks (on startup and every 6 hours, verified with SHA-256 and macOS code signing).</li>
+        <li><b>Opt-in Remote Companion.</b> Disabled by default (zero listening sockets). When started, it binds only to <code>127.0.0.1</code> or your Tailscale <code>100.64.0.0/10</code> IPv4 address and uses single-use pairing codes with in-memory cookies.</li>
         <li><b>Your Git is read-only to Selt.</b> Snapshots live in an app-owned store outside your repository. Promotion writes files, never Git history.</li>
-        <li><b>Renderer isolation.</b> The editor UI never talks to the agent directly; it renders state the main process pushes.</li>
+        <li><b>Process isolation.</b> Agents and shells run in child PTY processes, Web Preview runs in an isolated out-of-process Chromium sidecar, LSP servers run as stdio child processes, and workspace writes are coordinated through write leases.</li>
         <li><b>Clean environments.</b> Host session variables are stripped before the agent starts, so a host session can never attach to a terminal.</li>
         <li><b>Primary terminals are unsandboxed.</b> Your main agent and shell tabs run with your normal user access, including network.</li>
         <li><b>Candidate sandboxes (macOS only).</b> Worldline candidates run under OS-level profiles that deny writes outside their own tree. Live candidates keep network access; candidate Verify and evidence runs execute fully offline.</li>
@@ -407,15 +517,16 @@
       </ul>
     </section>
 
-    <!-- ============ 14. TROUBLESHOOTING ============ -->
     <section id="troubleshooting" class="guide-section">
-      <h2>14 · Troubleshooting</h2>
+      <h2>15 · Troubleshooting</h2>
       <p><b>The editor says to run <code>/login</code> and <code>/models</code>.</b> The agent has no provider configured yet. Run <code>/login</code> in the terminal, then pick a model with <code>/models</code>.</p>
       <p><b>Worldlines is unavailable.</b> The opened folder must be inside a Git repository, on macOS with the sandbox helpers available — candidates are not supported on other platforms yet. Submodules, sparse checkouts, content-transforming Git filters, unresolved merge states, or unsupported file types also disable it — the UI names the specific reason.</p>
       <p><b>Fork Run is greyed out.</b> Hover the button: it states the reason. Most often the run had steering messages or follow-ups, another writer overlapped the workspace, or the run was interrupted.</p>
       <p><b>A timeline dot is missing or marked evicted.</b> Recording pauses when the event budget fills, and captures skip themselves when the filesystem could not settle. The terminal keeps working either way; only the forkable record is affected.</p>
-      <p><b>Verification says no test command detected.</b> Add a <code>test</code> script to <code>package.json</code>, or use pytest / cargo / go so the detector finds your suite.</p>
-      <p><b>The window is blank.</b> Relaunch Selt — terminal sessions and unsaved editor drafts recover from the last confirmed on-disk copy (with the <a class="link" href="#unsaved-draft-recovery">draft recovery limits</a> above).</p>
+      <p><b>Verification says no test command detected.</b> Add a <code>test</code> script to <code>package.json</code>, or use pytest / cargo / go so the detector finds your suite — or open <b>Checks</b> and click <b><code>Edit ▾</code></b> to set a custom command.</p>
+      <p><b>Web Preview shows "Preview engine stopped" or "Page failed to load".</b> Click <b>Restart Preview Engine</b> (or <b>Retry</b>) on the overlay card. Every error card, banner, and toast includes a <b>Copy</b> button so you can copy the exact error text when filing a bug report.</p>
+      <p><b>Selt crashed unexpectedly — where are crash logs?</b> Crash reports with stack traces are written as private (<code>0600</code>) files in <code>~/.selt/app/logs</code> (or <code>$SELT_CRASH_LOG_DIR</code> if set). Selt keeps the 25 most recent <code>crash-*.log</code> files.</p>
+      <p><b>An update failed or stalled.</b> Packaged builds download updates in the background and show a <b><code>↻ Update v…</code></b> pill in the status bar when ready to swap and restart. If a check or download fails, click <b><code>! Retry update</code></b> in the status bar or choose <b>Selt → Check for Updates…</b>.</p>
     </section>
 
     <div class="guide-end">
