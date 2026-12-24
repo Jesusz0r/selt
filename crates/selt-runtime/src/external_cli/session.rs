@@ -14,6 +14,7 @@ pub struct ExternalCliLaunchOpts<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub mcp_bridge_bin: Option<&'a str>,
+    pub muse_hooks_path: Option<&'a str>,
 }
 
 fn toml_basic_string(value: &str) -> String {
@@ -66,8 +67,8 @@ pub fn hook_session_id(cli: ExternalCli, payload: &Value) -> Option<String> {
 
 /// Build canonical CLI launch arguments across fresh launch, resume, and handoff.
 ///
-/// Only Claude and Codex accept per-launch MCP flags without mutating global config;
-/// Grok, Gemini (`agy`), and Muse cleanly fall back to Phase 1 `selt board`/`selt sessions`.
+/// Claude, Codex, and Muse accept per-launch MCP overrides without mutating global config;
+/// Grok and Gemini (`agy`) cleanly fall back to Phase 1 `selt board`/`selt sessions`/`selt preview`.
 pub fn external_cli_launch_args(cli: ExternalCli, opts: &ExternalCliLaunchOpts<'_>) -> Vec<String> {
     let mut args = Vec::new();
     let session_id = opts.session_id.filter(|s| is_external_session_id(s));
@@ -158,6 +159,33 @@ pub fn external_cli_launch_args(cli: ExternalCli, opts: &ExternalCliLaunchOpts<'
             }
         }
         ExternalCli::Muse => {
+            if let Some(bin) = mcp_bin {
+                let cfg = json!({
+                    "command": bin,
+                    "args": ["--mcp-bridge"],
+                    "env": {
+                        "SELT_CLI_SOCK": "${SELT_CLI_SOCK}",
+                        "SELT_CLI_TOKEN": "${SELT_CLI_TOKEN}",
+                        "SELT_TERMINAL_ID": "${SELT_TERMINAL_ID}",
+                        "SELT_PROJECT_KEY": "${SELT_PROJECT_KEY}",
+                    }
+                });
+                args.push("-c".into());
+                args.push(format!("mcpServers.selt={cfg}"));
+            }
+            if let Some(hooks_path) = opts
+                .muse_hooks_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.push("-c".into());
+                args.push(format!("managed_hooks_path={}", json!(hooks_path)));
+                args.push("-c".into());
+                args.push(format!(
+                    "managed_hooks_env_vars={}",
+                    json!(super::config::MUSE_HOOK_ENV_VARS)
+                ));
+            }
             if let Some(p) = prompt {
                 args.push("--".into());
                 args.push(p.into());
@@ -339,8 +367,35 @@ mod tests {
         assert_eq!(codex_ho[0], "-c");
         assert_eq!(&codex_ho[2..], &["--", "ship it"]);
 
-        // Grok, Gemini, and Muse receive zero MCP flags.
-        for cli in [ExternalCli::Grok, ExternalCli::Gemini, ExternalCli::Muse] {
+        // Muse: per-launch `-c mcpServers.selt=...` + managed hook overrides when provided.
+        let muse = external_cli_launch_args(
+            ExternalCli::Muse,
+            &ExternalCliLaunchOpts {
+                mcp_bridge_bin: Some(bin),
+                muse_hooks_path: Some("/tmp/selt-hooks.json"),
+                prompt: Some("hi"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(muse[0], "-c");
+        let muse_mcp_raw = muse[1].strip_prefix("mcpServers.selt=").unwrap();
+        let muse_mcp: Value = serde_json::from_str(muse_mcp_raw).unwrap();
+        assert_eq!(muse_mcp["command"], bin);
+        assert_eq!(muse_mcp["args"], json!(["--mcp-bridge"]));
+        assert_eq!(muse_mcp["env"]["SELT_CLI_SOCK"], "${SELT_CLI_SOCK}");
+        assert_eq!(muse_mcp["env"]["SELT_CLI_TOKEN"], "${SELT_CLI_TOKEN}");
+        assert_eq!(muse_mcp["env"]["SELT_TERMINAL_ID"], "${SELT_TERMINAL_ID}");
+        assert_eq!(muse_mcp["env"]["SELT_PROJECT_KEY"], "${SELT_PROJECT_KEY}");
+        assert_eq!(muse[2], "-c");
+        assert_eq!(muse[3], r#"managed_hooks_path="/tmp/selt-hooks.json""#);
+        assert_eq!(muse[4], "-c");
+        assert!(muse[5].starts_with("managed_hooks_env_vars="));
+        assert!(muse[5].contains("SELT_CLI_SOCK"));
+        assert!(muse[5].contains("SELT_EXTERNAL_HOOK_SOCKET"));
+        assert_eq!(&muse[6..], &["--", "hi"]);
+
+        // Grok and Gemini receive zero MCP flags.
+        for cli in [ExternalCli::Grok, ExternalCli::Gemini] {
             let args = external_cli_launch_args(
                 cli,
                 &ExternalCliLaunchOpts {

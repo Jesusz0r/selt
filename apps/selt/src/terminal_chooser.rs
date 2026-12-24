@@ -14,7 +14,8 @@ use selt_runtime::external_cli::activity::{
     hook_facts, hook_facts_to_sidecar_events, parse_hook_payload,
 };
 use selt_runtime::external_cli::config::{
-    HOOK_SCRIPT_NAME, hook_command, prepare_external_cli, resolve_hook_node, write_hook_script,
+    HOOK_SCRIPT_NAME, hook_command, muse_config_dir, muse_managed_hooks_path,
+    muse_mcp_server_defined, prepare_external_cli, resolve_hook_node, write_hook_script,
 };
 use selt_runtime::external_cli::server::{HookMessage, HookServer, hook_socket_path};
 use selt_runtime::external_cli::session::{
@@ -579,28 +580,17 @@ fn spawn_external_cli_tab_with_args(
     env.extend(state.cli_env_vars_for_project(&target_proj_key));
     let (next_id, next_gen) = state.terminals.next_tab_meta();
     let cli_kind = ExternalCli::from_id(cli_id);
-    let mcp_bridge_bin = resolve_mcp_bridge_binary();
-    let effective_opts = ExternalCliLaunchOpts {
-        session_id: session_id.as_deref(),
-        prompt: launch_opts.prompt,
-        model: launch_opts.model,
-        effort: launch_opts.effort,
-        mcp_bridge_bin: mcp_bridge_bin.as_deref(),
-    };
-    let args = cli_kind
-        .map(|cli| external_cli_launch_args(cli, &effective_opts))
-        .unwrap_or_default();
-    let suppress_initial_idle = effective_opts.prompt.is_some_and(|p| !p.trim().is_empty());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut hooks_installed = false;
     if let Some(cli) = cli_kind
         && let Some(srv) = &state.hook_server
     {
         if let Some(node) = resolve_hook_node(Path::new(&program))
-            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && let Some(home_dir) = home.as_deref()
         {
             let script_path = state.workspace.data_dir().join(HOOK_SCRIPT_NAME);
             let cmd = hook_command(&node, &script_path);
-            hooks_installed = prepare_external_cli(cli, &cmd, &home).is_ok();
+            hooks_installed = prepare_external_cli(cli, &cmd, home_dir).is_ok();
         }
         let token = srv.issue(&next_id, next_gen);
         env.push((
@@ -610,6 +600,35 @@ fn spawn_external_cli_tab_with_args(
         env.push(("SELT_EXTERNAL_HOOK_TOKEN".to_string(), token));
         env.push(("SELT_TERMINAL_GENERATION".to_string(), next_gen.to_string()));
     }
+    let mcp_bridge_bin = resolve_mcp_bridge_binary().filter(|_| match cli_kind {
+        // Muse refuses startup if `${VAR}` in `-c mcpServers.selt` is unset or if
+        // `mcpServers.selt` is already declared in settings.json / .mcp.json.
+        Some(ExternalCli::Muse) => {
+            state.cli_server.is_some()
+                && home
+                    .as_deref()
+                    .is_none_or(|h| !muse_mcp_server_defined(&muse_config_dir(h), &cwd, "selt"))
+        }
+        _ => true,
+    });
+    let muse_hooks_path = if cli_kind == Some(ExternalCli::Muse) && hooks_installed {
+        home.as_deref()
+            .map(|h| muse_managed_hooks_path(h).to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let effective_opts = ExternalCliLaunchOpts {
+        session_id: session_id.as_deref(),
+        prompt: launch_opts.prompt,
+        model: launch_opts.model,
+        effort: launch_opts.effort,
+        mcp_bridge_bin: mcp_bridge_bin.as_deref(),
+        muse_hooks_path: muse_hooks_path.as_deref(),
+    };
+    let args = cli_kind
+        .map(|cli| external_cli_launch_args(cli, &effective_opts))
+        .unwrap_or_default();
+    let suppress_initial_idle = effective_opts.prompt.is_some_and(|p| !p.trim().is_empty());
 
     match state
         .terminals

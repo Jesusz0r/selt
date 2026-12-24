@@ -64,6 +64,16 @@ const MUSE_EVENTS: &[&str] = &[
     "Notification",
 ];
 
+/// Environment variables Muse Code must forward into managed hook subprocesses.
+/// Without `managed_hooks_env_vars`, Muse strips all `SELT_*` vars from hooks.
+pub const MUSE_HOOK_ENV_VARS: &[&str] = &[
+    "SELT_CLI_SOCK",
+    "SELT_EXTERNAL_HOOK_SOCKET",
+    "SELT_EXTERNAL_HOOK_TOKEN",
+    "SELT_TERMINAL_ID",
+    "SELT_TERMINAL_GENERATION",
+];
+
 const HOOK_SCRIPT: &str = r#"#!/usr/bin/env node
 import { connect } from "node:net";
 
@@ -100,9 +110,7 @@ function finish(detectedEvent = "") {
         JSON.stringify({
           injectSteps: [{ systemMessage: { systemMessage: SELT_CONTEXT } }],
         }) + "\n";
-    } else if (cli === "codex") {
-      body = JSON.stringify({ additionalContext: SELT_CONTEXT }) + "\n";
-    } else if (cli === "claude" || cli === "muse" || cli === "grok") {
+    } else if (cli === "claude" || cli === "codex" || cli === "muse" || cli === "grok") {
       body =
         JSON.stringify({
           hookSpecificOutput: {
@@ -244,12 +252,7 @@ pub fn hook_config(events: &[&str], command: &str, timeout: u64) -> Value {
     json!({ "hooks": hooks })
 }
 
-pub fn merge_hook_events(
-    existing: Option<&Value>,
-    events: &[&str],
-    command: &str,
-    timeout: u64,
-) -> Value {
+fn strip_selt_hooks(existing: Option<&Value>) -> Map<String, Value> {
     let mut hooks = Map::new();
     if let Some(obj) = existing.and_then(Value::as_object) {
         for (event, groups) in obj {
@@ -267,6 +270,16 @@ pub fn merge_hook_events(
             }
         }
     }
+    hooks
+}
+
+pub fn merge_hook_events(
+    existing: Option<&Value>,
+    events: &[&str],
+    command: &str,
+    timeout: u64,
+) -> Value {
+    let mut hooks = strip_selt_hooks(existing);
     for &event in events {
         let mut arr = hooks
             .get(event)
@@ -364,6 +377,46 @@ pub fn install_grok_hooks(grok_home: &Path, command: &str) -> Result<(), String>
     )
 }
 
+fn has_mcp_server_in_file(path: &Path, name: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    parsed
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.get(name).is_some_and(|v| !v.is_null()))
+}
+
+pub fn muse_config_dir(home: &Path) -> PathBuf {
+    let cfg_root = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    cfg_root.join("muse")
+}
+
+pub fn muse_managed_hooks_path(home: &Path) -> PathBuf {
+    muse_config_dir(home).join("selt-hooks.json")
+}
+
+/// Returns true if `name` is already configured under `mcpServers` in Muse's user
+/// `settings.json` or an enclosing project `.mcp.json`. Muse rejects `-c mcpServers.<name>`
+/// with `"the server name is reserved"` when a lower-precedence source already defines it.
+pub fn muse_mcp_server_defined(config_dir: &Path, cwd: &Path, name: &str) -> bool {
+    if has_mcp_server_in_file(&config_dir.join("settings.json"), name) {
+        return true;
+    }
+    for dir in cwd.ancestors().take(16) {
+        if has_mcp_server_in_file(&dir.join(".mcp.json"), name) {
+            return true;
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    false
+}
+
 pub fn install_muse_hooks(config_dir: &Path, command: &str) -> Result<(), String> {
     let managed = config_dir.join("selt-hooks.json");
     let settings_path = config_dir.join("settings.json");
@@ -378,11 +431,35 @@ pub fn install_muse_hooks(config_dir: &Path, command: &str) -> Result<(), String
         .get("managed_hooks_path")
         .and_then(Value::as_str)
         .is_some_and(|p| p != managed_str);
-    if foreign {
-        let merged = merge_hook_events(settings.get("hooks"), MUSE_EVENTS, command, 5);
-        settings.insert("hooks".into(), merged);
-    } else {
+    // Muse strips SELT_* env vars from `settings.json["hooks"]`; remove any legacy
+    // Selt entries there so hooks run via `managed_hooks_path` + `managed_hooks_env_vars`
+    // (on disk when non-foreign, and via per-launch `-c` flags from Selt).
+    if settings.contains_key("hooks") {
+        let cleaned = strip_selt_hooks(settings.get("hooks"));
+        if cleaned.is_empty() {
+            settings.remove("hooks");
+        } else {
+            settings.insert("hooks".into(), Value::Object(cleaned));
+        }
+    }
+    if !foreign {
         settings.insert("managed_hooks_path".into(), Value::String(managed_str));
+        let mut env_vars: Vec<String> = settings
+            .get("managed_hooks_env_vars")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for &var in MUSE_HOOK_ENV_VARS {
+            if !env_vars.iter().any(|v| v == var) {
+                env_vars.push(var.to_string());
+            }
+        }
+        settings.insert("managed_hooks_env_vars".into(), json!(env_vars));
         if !existed {
             settings.insert("schema_version".into(), json!(1));
         }
@@ -415,10 +492,7 @@ pub fn prepare_external_cli(cli: ExternalCli, command: &str, home: &Path) -> Res
             install_grok_hooks(&dir, &prefixed)
         }
         ExternalCli::Gemini => install_agy_hooks(&home.join(".gemini"), &prefixed),
-        ExternalCli::Muse => {
-            let cfg_root = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
-            install_muse_hooks(&cfg_root.join("muse"), &prefixed)
-        }
+        ExternalCli::Muse => install_muse_hooks(&muse_config_dir(home), &prefixed),
     }
 }
 
@@ -469,11 +543,44 @@ mod tests {
         install_grok_hooks(&home.join(".grok"), &cmd).unwrap();
         assert!(home.join(".grok/hooks/selt.json").is_file());
 
+        // Fresh Muse config sets managed_hooks_path + managed_hooks_env_vars and preserves custom vars.
+        let fresh_muse = home.join("fresh-muse");
+        fs::create_dir_all(&fresh_muse).unwrap();
+        fs::write(
+            fresh_muse.join("settings.json"),
+            r#"{"managed_hooks_env_vars":["CUSTOM_VAR"]}"#,
+        )
+        .unwrap();
+        install_muse_hooks(&fresh_muse, &cmd).unwrap();
+        let fresh_settings: Value =
+            serde_json::from_str(&fs::read_to_string(fresh_muse.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            fresh_settings["managed_hooks_path"],
+            fresh_muse
+                .join("selt-hooks.json")
+                .to_string_lossy()
+                .as_ref()
+        );
+        let env_vars = fresh_settings["managed_hooks_env_vars"].as_array().unwrap();
+        assert!(env_vars.iter().any(|v| v == "CUSTOM_VAR"));
+        for &required in MUSE_HOOK_ENV_VARS {
+            assert!(
+                env_vars.iter().any(|v| v == required),
+                "missing {required} in managed_hooks_env_vars"
+            );
+        }
+
+        // Foreign managed_hooks_path stays untouched while legacy Selt hooks are stripped
+        // from settings.json["hooks"] and user hooks are preserved.
         let muse_dir = home.join(".config/muse");
         fs::create_dir_all(&muse_dir).unwrap();
         fs::write(
             muse_dir.join("settings.json"),
-            r#"{"managed_hooks_path":"/custom/hooks.json"}"#,
+            format!(
+                r#"{{"managed_hooks_path":"/custom/hooks.json","hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"/bin/my-hook"}}]}},{{"hooks":[{{"type":"command","command":"{}"}}]}}]}}}}"#,
+                cmd.replace('\\', "\\\\").replace('"', "\\\"")
+            ),
         )
         .unwrap();
         install_muse_hooks(&muse_dir, &cmd).unwrap();
@@ -481,7 +588,32 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(muse_dir.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(muse_settings["managed_hooks_path"], "/custom/hooks.json");
-        assert!(muse_settings["hooks"]["Notification"].is_array());
+        assert_eq!(muse_settings["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(muse_dir.join("selt-hooks.json").is_file());
+
+        // muse_mcp_server_defined detects user settings.json and project .mcp.json definitions.
+        let proj = home.join("proj");
+        fs::create_dir_all(proj.join("sub")).unwrap();
+        assert!(!muse_mcp_server_defined(
+            &muse_dir,
+            &proj.join("sub"),
+            "selt"
+        ));
+        fs::write(
+            proj.join(".mcp.json"),
+            r#"{"mcpServers":{"selt":{"command":"/bin/true"}}}"#,
+        )
+        .unwrap();
+        assert!(muse_mcp_server_defined(
+            &muse_dir,
+            &proj.join("sub"),
+            "selt"
+        ));
+        assert!(!muse_mcp_server_defined(
+            &muse_dir,
+            &proj.join("sub"),
+            "other"
+        ));
 
         let _ = fs::remove_dir_all(&home);
     }
