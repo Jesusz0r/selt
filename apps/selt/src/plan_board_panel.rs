@@ -320,6 +320,10 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) workers: BTreeMap<String, DispatchedWorker>,
     pub(crate) agent_leases: BTreeMap<String, WriteLeaseId>,
     pub(crate) terminal_tool_outcomes: BTreeMap<String, BTreeMap<String, bool>>,
+    /// Per-handoff-turn touched paths `(rel_path, first_op_was_write)` for external CLI tabs.
+    pub(crate) external_handoff_touched: BTreeMap<String, Vec<(String, bool)>>,
+    /// Per-handoff-turn `(passed, failed)` shell check counts for external CLI tabs.
+    pub(crate) external_handoff_bash_checks: BTreeMap<String, (usize, usize)>,
     pub(crate) recent_session_sends: VecDeque<(String, String, u64, Instant)>,
     pub(crate) external_no_progress_hops: BTreeMap<String, u8>,
     pub(crate) external_inbox_on_disk: BTreeMap<String, usize>,
@@ -397,6 +401,8 @@ impl Default for PlanBoardUiState {
             workers: BTreeMap::new(),
             agent_leases: BTreeMap::new(),
             terminal_tool_outcomes: BTreeMap::new(),
+            external_handoff_touched: BTreeMap::new(),
+            external_handoff_bash_checks: BTreeMap::new(),
             recent_session_sends: VecDeque::new(),
             external_no_progress_hops: BTreeMap::new(),
             external_inbox_on_disk: BTreeMap::new(),

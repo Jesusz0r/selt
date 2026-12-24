@@ -179,12 +179,12 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "sessions_read",
-                "description": "Read a saved Selt agent session transcript in the current project by session_id or live terminal_id (defaults to the most recent messages; pass offset to paginate and include_tool_results=true to inspect tool outputs).",
+                "description": "Read a Selt agent or live external CLI session transcript in the current project by session_id or live terminal_id (with terminal buffer fallback when an external CLI has no transcript file yet; defaults to the most recent messages; pass offset to paginate and include_tool_results=true to inspect tool outputs).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "session_id": { "type": "string", "description": "Target session ID (mutually exclusive with terminal_id)." },
-                        "terminal_id": { "type": "string", "description": "Target live Selt agent terminal ID (mutually exclusive with session_id)." },
+                        "terminal_id": { "type": "string", "description": "Target live Selt agent or external CLI terminal ID (mutually exclusive with session_id)." },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max messages to return (default 20)." },
                         "offset": { "type": "integer", "minimum": 0, "description": "0-based message index (omit for latest messages)." },
                         "include_tool_results": { "type": "boolean", "description": "Include truncated tool outputs (default false)." }
@@ -561,8 +561,9 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
     );
     let project_key = get_env("SELT_PROJECT_KEY");
     let terminal_id = get_env("SELT_TERMINAL_ID");
+    let worldline_candidate = get_env("SELT_WORLDLINE_CANDIDATE").as_deref() == Some("1");
     if is_mutating {
-        if get_env("SELT_WORLDLINE_CANDIDATE").as_deref() == Some("1") {
+        if worldline_candidate {
             return Err(
                 "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal."
                     .to_string(),
@@ -765,6 +766,9 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
             }
             if let Some(inc) = args.get("include_tool_results").and_then(Value::as_bool) {
                 cmd.insert("includeToolResults".into(), json!(inc));
+            }
+            if worldline_candidate {
+                cmd.insert("worldlineCandidate".into(), json!(true));
             }
         }
         "sessions_search" => {

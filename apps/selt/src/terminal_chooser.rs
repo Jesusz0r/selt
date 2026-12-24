@@ -11,7 +11,7 @@ use rune::tok::{TextStyle, radius};
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use selt_runtime::external_cli::ExternalCli;
 use selt_runtime::external_cli::activity::{
-    hook_facts, hook_facts_to_sidecar_events, parse_hook_payload,
+    hook_facts, hook_facts_to_sidecar_events, hook_transcript_path, parse_hook_payload,
 };
 use selt_runtime::external_cli::config::{
     HOOK_SCRIPT_NAME, hook_command, muse_config_dir, muse_managed_hooks_path,
@@ -879,6 +879,9 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         && let TerminalTabKind::ExternalCli { session_id, .. } = &mut tab.kind
         && session_id.as_deref() != Some(sess_id.as_str())
     {
+        if session_id.is_some() {
+            tab.transcript_path = None;
+        }
         *session_id = Some(sess_id.clone());
         let tab_proj_key = tab.project_key.clone();
         if let Some(entry) = state
@@ -891,6 +894,16 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         }
         save_roster_for_project(state, &tab_proj_key);
         changed = true;
+    }
+    if let Some(tp) = hook_transcript_path(&payload)
+        && let Some(tab) = state.terminals.tabs.iter_mut().find(|t| {
+            t.id == msg.terminal_id
+                && t.generation == msg.generation
+                && matches!(t.kind, TerminalTabKind::ExternalCli { .. })
+        })
+        && tab.transcript_path.as_ref() != Some(&tp)
+    {
+        tab.transcript_path = Some(tp);
     }
 
     let mut facts = hook_facts(cli, &payload);

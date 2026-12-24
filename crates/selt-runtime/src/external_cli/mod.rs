@@ -6,6 +6,7 @@ pub mod activity;
 pub mod config;
 pub mod server;
 pub mod session;
+pub mod transcript;
 
 /// External coding agent CLIs supported by Selt's hook server and resume adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -3,12 +3,30 @@
 //! 1:1 port of `v0.1.80:electron/external-cli/activity.ts` and
 //! `muse.ts:museNotificationFacts`. Observational only.
 
+use std::path::{Component, PathBuf};
+
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::sidecar::{SidecarEvent, SidecarEventKind};
 
 use super::ExternalCli;
+
+const FILE_PATH_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "TargetFile",
+    "AbsolutePath",
+    "Path",
+    "target_file",
+    "notebook_path",
+    "new_path",
+    "path",
+    "filename",
+];
+
+const PATCH_CONTENT_KEYS: &[&str] = &["input", "patch", "diff"];
+const MAX_PATCH_PATHS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookFact {
@@ -17,10 +35,21 @@ pub enum HookFact {
     ExternalStop,
     ExternalStopFailure,
     ExternalSessionEnd,
-    ExternalPermission { request_id: String },
-    ExternalPermissionClear { request_id: String },
-    ExternalTool { target: String },
-    ExternalToolEnd { target: String, is_error: bool },
+    ExternalPermission {
+        request_id: String,
+    },
+    ExternalPermissionClear {
+        request_id: String,
+    },
+    ExternalTool {
+        target: String,
+    },
+    ExternalToolEnd {
+        target: String,
+        tool_name: Option<String>,
+        path: Option<String>,
+        is_error: bool,
+    },
     ExternalSubagentStop,
 }
 
@@ -121,20 +150,298 @@ fn event_name(map: &Map<String, Value>) -> Option<&'static str> {
     normalize_event_name(&raw)
 }
 
+fn clean_path_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn push_unique_path(out: &mut Vec<String>, p: String) {
+    if out.len() < MAX_PATCH_PATHS && !out.iter().any(|existing| existing == &p) {
+        out.push(p);
+    }
+}
+
+fn extract_patch_file_paths(patch: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut prev_minus: Option<Option<String>> = None;
+    for line in patch.lines() {
+        let col0 = line.trim_end();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = col0.strip_prefix(prefix)
+                && let Some(p) = clean_path_str(rest)
+            {
+                push_unique_path(&mut out, p);
+            }
+        }
+        if let Some(rest) = col0.strip_prefix("--- ") {
+            let head = rest.split('\t').next().unwrap_or(rest).trim();
+            let candidate = head.strip_prefix("a/").unwrap_or(head).trim();
+            let parsed = if candidate != "/dev/null" {
+                clean_path_str(candidate)
+            } else {
+                None
+            };
+            prev_minus = Some(parsed);
+        } else if let Some(prev) = prev_minus.take()
+            && let Some(rest) = col0.strip_prefix("+++ ")
+        {
+            let head = rest.split('\t').next().unwrap_or(rest).trim();
+            let candidate = head.strip_prefix("b/").unwrap_or(head).trim();
+            if candidate == "/dev/null" {
+                if let Some(deleted) = prev {
+                    push_unique_path(&mut out, deleted);
+                }
+            } else if let Some(p) = clean_path_str(candidate) {
+                push_unique_path(&mut out, p);
+            }
+        } else {
+            prev_minus = None;
+        }
+    }
+    out
+}
+
+fn paths_from_input_value(val: &Value) -> Vec<String> {
+    match val {
+        Value::Object(obj) => {
+            let mut out = Vec::new();
+            for &key in FILE_PATH_KEYS {
+                if let Some(s) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(clean_path_str)
+                {
+                    push_unique_path(&mut out, s);
+                    break;
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+            for &key in PATCH_CONTENT_KEYS {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    let paths = extract_patch_file_paths(s);
+                    if !paths.is_empty() {
+                        return paths;
+                    }
+                }
+            }
+            Vec::new()
+        }
+        Value::String(raw) => {
+            if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(raw) {
+                return paths_from_input_value(&Value::Object(parsed));
+            }
+            extract_patch_file_paths(raw)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn tool_paths(map: &Map<String, Value>) -> Vec<String> {
+    if let Some(arr) = map.get("tool_paths").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str().and_then(clean_path_str) {
+                push_unique_path(&mut out, s);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(p) = map
+        .get("tool_path")
+        .and_then(Value::as_str)
+        .and_then(clean_path_str)
+    {
+        return vec![p];
+    }
+    for key in ["tool_input", "toolInput", "input"] {
+        if let Some(val) = map.get(key) {
+            let paths = paths_from_input_value(val);
+            if !paths.is_empty() {
+                return paths;
+            }
+        }
+    }
+    if let Some(call) = tool_call_record(map) {
+        for key in ["args", "arguments", "input"] {
+            if let Some(val) = call.get(key) {
+                let paths = paths_from_input_value(val);
+                if !paths.is_empty() {
+                    return paths;
+                }
+            }
+        }
+    }
+    for &key in FILE_PATH_KEYS {
+        if let Some(s) = map
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(clean_path_str)
+        {
+            return vec![s];
+        }
+    }
+    Vec::new()
+}
+
+fn validate_transcript_path_str(raw: &str) -> Option<PathBuf> {
+    let cleaned = clean_path_str(raw)?;
+    let path = PathBuf::from(cleaned);
+    if !path.is_absolute() {
+        return None;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if !ext.eq_ignore_ascii_case("jsonl") {
+        return None;
+    }
+    Some(path)
+}
+
+/// Extract a validated absolute `.jsonl` `transcript_path` / `transcriptPath`
+/// reported by an external CLI hook payload (rejecting `..` and non-JSONL paths).
+pub fn hook_transcript_path(payload: &Value) -> Option<PathBuf> {
+    let map = payload.as_object()?;
+    let raw = text_field(map, &["transcript_path", "transcriptPath"]);
+    validate_transcript_path_str(&raw)
+}
+
+fn find_json_string_value_start(raw: &str, name: &str, search_from: &mut usize) -> Option<usize> {
+    let needle = format!("\"{name}\"");
+    let bytes = raw.as_bytes();
+    while let Some(rel) = raw[*search_from..].find(&needle) {
+        let key_start = *search_from + rel;
+        *search_from = key_start + needle.len();
+        if key_start > 0 {
+            let prev = bytes[key_start - 1];
+            if !matches!(prev, b'{' | b',' | b' ' | b'\t' | b'\r' | b'\n') {
+                continue;
+            }
+        }
+        let mut i = key_start + needle.len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b':') {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'"') {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn extract_json_string_field(raw: &str, name: &str, max_bytes: usize) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(str_start) = find_json_string_value_start(raw, name, &mut search_from) {
+        let mut i = str_start + 1;
+        let limit = (str_start + max_bytes + 2).min(bytes.len());
+        let mut escaped = false;
+        while i < limit {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                if let Ok(decoded) = serde_json::from_str::<String>(&raw[str_start..=i])
+                    && !decoded.trim().is_empty()
+                {
+                    return Some(decoded);
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Extract a bounded JSON string prefix even when the closing quote was cut off
+/// by `head`/`tail` truncation (e.g. >32 KiB `apply_patch` payloads). When the
+/// closing quote is not reached, drops the incomplete trailing line so partial
+/// filenames at the cut boundary are never emitted.
+fn extract_json_string_prefix(raw: &str, name: &str, max_bytes: usize) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(str_start) = find_json_string_value_start(raw, name, &mut search_from) {
+        let content_start = str_start + 1;
+        let mut end = (content_start + max_bytes).min(raw.len());
+        while end > content_start && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        let slice = &raw[content_start..end];
+        let mut out = String::with_capacity(slice.len().min(max_bytes));
+        let mut chars = slice.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\n' | '\r' => break,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('/') => out.push('/'),
+                    Some(other) => out.push(other),
+                    None => break,
+                },
+                other => out.push(other),
+            }
+        }
+        if !closed {
+            if let Some(last_nl) = out.rfind('\n') {
+                out.truncate(last_nl);
+            } else {
+                out.clear();
+            }
+        }
+        if !out.trim().is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
 fn extract_str_field(raw: &str, name: &str) -> Option<String> {
-    let pat = format!(r#""{}"\s*:\s*"([^"\\]{{1,200}})""#, regex::escape(name));
-    let re = Regex::new(&pat).ok()?;
-    re.captures(raw)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_string())
+    extract_json_string_field(raw, name, 200)
 }
 
 fn extract_any_field(raw: &str, names: &[&str]) -> Option<String> {
     names.iter().find_map(|n| extract_str_field(raw, n))
 }
 
+fn extract_any_path_field(raw: &str, names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|n| extract_json_string_field(raw, n, 1024).and_then(|s| clean_path_str(&s)))
+}
+
 fn extract_response(raw: &str) -> Option<Value> {
-    let exit_re = Regex::new(r#""exit_code"\s*:\s*(-?\d+)"#).ok()?;
+    let exit_re = Regex::new(r#""(?:exit_code|exitCode)"\s*:\s*(-?\d+)"#).ok()?;
     let err_re = Regex::new(r#""(?:is_error|isError)"\s*:\s*true"#).ok()?;
     let code = exit_re
         .captures(raw)
@@ -203,6 +510,23 @@ fn normalized_from_map(map: &Map<String, Value>) -> Option<Value> {
         if !v.is_empty() {
             out.insert(key.into(), Value::String(v));
         }
+    }
+    let paths = tool_paths(map);
+    if let Some(first) = paths.first() {
+        out.insert("tool_path".into(), Value::String(first.clone()));
+    }
+    if paths.len() > 1 {
+        out.insert(
+            "tool_paths".into(),
+            Value::Array(paths.into_iter().map(Value::String).collect()),
+        );
+    }
+    let transcript = text_field(map, &["transcript_path", "transcriptPath"]);
+    if let Some(tp) = validate_transcript_path_str(&transcript) {
+        out.insert(
+            "transcript_path".into(),
+            Value::String(tp.to_string_lossy().into_owned()),
+        );
     }
     Some(Value::Object(out))
 }
@@ -273,6 +597,36 @@ pub fn parse_hook_payload(
             out.insert(key.into(), Value::String(val));
         }
     }
+    let trunc_paths = if let Some(p) = extract_any_path_field(&both, FILE_PATH_KEYS) {
+        vec![p]
+    } else {
+        PATCH_CONTENT_KEYS
+            .iter()
+            .chain(["tool_input", "toolInput"].iter())
+            .find_map(|k| {
+                let prefix = extract_json_string_prefix(head, k, 4096)?;
+                let paths = extract_patch_file_paths(&prefix);
+                (!paths.is_empty()).then_some(paths)
+            })
+            .unwrap_or_default()
+    };
+    if let Some(first) = trunc_paths.first() {
+        out.insert("tool_path".into(), Value::String(first.clone()));
+    }
+    if trunc_paths.len() > 1 {
+        out.insert(
+            "tool_paths".into(),
+            Value::Array(trunc_paths.into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(tp_raw) = extract_any_path_field(&both, &["transcript_path", "transcriptPath"])
+        && let Some(tp) = validate_transcript_path_str(&tp_raw)
+    {
+        out.insert(
+            "transcript_path".into(),
+            Value::String(tp.to_string_lossy().into_owned()),
+        );
+    }
     Some(Value::Object(out))
 }
 
@@ -309,6 +663,43 @@ fn tool_errored(map: &Map<String, Value>, force: bool) -> bool {
     }
 }
 
+/// Map an external CLI file-mutating tool name to Selt's canonical sidecar tool
+/// name (`edit_file`, `write_file`, `delete_file`, or `rename_file`).
+pub fn canonical_external_mutating_tool_name(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "write" | "write_file" | "write_to_file" | "create_file" => Some("write_file"),
+        "delete_file" | "remove_file" => Some("delete_file"),
+        "rename_file" | "move_file" => Some("rename_file"),
+        "edit"
+        | "multiedit"
+        | "notebookedit"
+        | "edit_file"
+        | "apply_patch"
+        | "patch"
+        | "str_replace"
+        | "str_replace_editor"
+        | "replace_file_content"
+        | "multi_replace_file_content" => Some("edit_file"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when an external CLI tool name represents a shell command tool.
+pub fn is_external_shell_tool_name(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "bash"
+            | "shell"
+            | "shell_command"
+            | "local_shell_call"
+            | "run_command"
+            | "run_shell_command"
+            | "execute_command"
+            | "exec_command"
+            | "terminal"
+    )
+}
+
 /// Returns `true` when an external CLI hook reports a successful file-mutating
 /// tool call (inspecting `tool_name` before `tool_target` replaces it with `tool_use_id`).
 pub fn is_external_file_mutating_tool_success(payload: &Value) -> bool {
@@ -318,25 +709,7 @@ pub fn is_external_file_mutating_tool_success(payload: &Value) -> bool {
     if event_name(map) != Some("PostToolUse") || tool_errored(map, false) {
         return false;
     }
-    matches!(
-        tool_name(map).to_ascii_lowercase().as_str(),
-        "edit"
-            | "multiedit"
-            | "write"
-            | "notebookedit"
-            | "edit_file"
-            | "write_file"
-            | "apply_patch"
-            | "patch"
-            | "str_replace"
-            | "str_replace_editor"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "write_to_file"
-            | "create_file"
-            | "delete_file"
-            | "rename_file"
-    )
+    canonical_external_mutating_tool_name(&tool_name(map)).is_some()
 }
 
 fn tool_end_facts(cli: ExternalCli, map: &Map<String, Value>, force_error: bool) -> Vec<HookFact> {
@@ -348,10 +721,31 @@ fn tool_end_facts(cli: ExternalCli, map: &Map<String, Value>, force_error: bool)
     ];
     let target = tool_target(map);
     if !target.is_empty() {
-        facts.push(HookFact::ExternalToolEnd {
-            target,
-            is_error: tool_errored(map, force_error),
-        });
+        let name = tool_name(map);
+        let opt_name = (!name.is_empty()).then_some(name);
+        let is_error = tool_errored(map, force_error);
+        let is_mutating = opt_name
+            .as_deref()
+            .and_then(canonical_external_mutating_tool_name)
+            .is_some();
+        let paths = tool_paths(map);
+        if !is_error && is_mutating && paths.len() > 1 {
+            for p in paths {
+                facts.push(HookFact::ExternalToolEnd {
+                    target: target.clone(),
+                    tool_name: opt_name.clone(),
+                    path: Some(p),
+                    is_error: false,
+                });
+            }
+        } else {
+            facts.push(HookFact::ExternalToolEnd {
+                target,
+                tool_name: opt_name,
+                path: paths.into_iter().next(),
+                is_error,
+            });
+        }
     }
     facts
 }
@@ -444,11 +838,29 @@ pub fn hook_facts_to_sidecar_events(
                 name: target.clone(),
                 path: None,
             },
-            HookFact::ExternalToolEnd { target, is_error } => SidecarEventKind::ToolEnd {
-                name: target.clone(),
-                ok: !*is_error,
-                path: None,
-            },
+            HookFact::ExternalToolEnd {
+                target,
+                tool_name,
+                path,
+                is_error,
+            } => {
+                let canonical = tool_name
+                    .as_deref()
+                    .and_then(canonical_external_mutating_tool_name)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        tool_name
+                            .as_deref()
+                            .filter(|n| is_external_shell_tool_name(n))
+                            .map(|_| "bash".to_string())
+                    })
+                    .unwrap_or_else(|| target.clone());
+                SidecarEventKind::ToolEnd {
+                    name: canonical,
+                    ok: !*is_error,
+                    path: path.clone(),
+                }
+            }
             HookFact::ExternalPermission { request_id } => {
                 SidecarEventKind::InterventionRequested {
                     request_id: request_id.clone(),
@@ -534,6 +946,8 @@ mod tests {
                 },
                 HookFact::ExternalToolEnd {
                     target: "u9".into(),
+                    tool_name: Some("Bash".into()),
+                    path: None,
                     is_error: true,
                 }
             ]
@@ -691,5 +1105,144 @@ mod tests {
         assert!(
             hook_facts_to_sidecar_events("term-1", 1, &[HookFact::ExternalSessionEnd]).is_empty()
         );
+    }
+
+    #[test]
+    fn extracts_file_paths_and_transcript_paths_across_all_external_clis() {
+        let tmp = std::env::temp_dir();
+        let claude_tp = tmp.join("claude-sess.jsonl");
+        let agy_tp = tmp.join("agy-transcript.jsonl");
+        let trunc_tp = tmp.join("trunc.jsonl");
+
+        // Claude PostToolUse with tool_input.file_path + transcript_path.
+        let claude_raw = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "u1",
+            "tool_input": { "file_path": "/repo/src/app.rs" },
+            "transcript_path": claude_tp.to_string_lossy(),
+        })
+        .to_string();
+        let claude = parse_hook_payload(Some(&claude_raw), None, None).unwrap();
+        assert_eq!(hook_transcript_path(&claude), Some(claude_tp));
+        let claude_events =
+            hook_facts_to_sidecar_events("term-1", 1, &hook_facts(ExternalCli::Claude, &claude));
+        assert!(claude_events.iter().any(|ev| {
+            ev.kind
+                == SidecarEventKind::ToolEnd {
+                    name: "edit_file".into(),
+                    ok: true,
+                    path: Some("/repo/src/app.rs".into()),
+                }
+        }));
+
+        // Codex multi-file apply_patch emits a ToolEnd for every touched file.
+        let codex = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"PostToolUse","tool_name":"apply_patch","tool_input":{"input":"*** Begin Patch\n*** Update File: src/lib.rs\n@@\n*** Add File: src/extra.rs\n"}}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        let codex_events =
+            hook_facts_to_sidecar_events("term-2", 1, &hook_facts(ExternalCli::Codex, &codex));
+        assert!(codex_events.iter().any(|ev| {
+            ev.kind
+                == SidecarEventKind::ToolEnd {
+                    name: "edit_file".into(),
+                    ok: true,
+                    path: Some("src/lib.rs".into()),
+                }
+        }));
+        assert!(codex_events.iter().any(|ev| {
+            ev.kind
+                == SidecarEventKind::ToolEnd {
+                    name: "edit_file".into(),
+                    ok: true,
+                    path: Some("src/extra.rs".into()),
+                }
+        }));
+
+        // Truncated >32 KiB apply_patch (no closing quote in head) still extracts file path.
+        let trunc_patch = parse_hook_payload(
+            None,
+            Some(
+                r#"{"hook_event_name":"PostToolUse","tool_name":"apply_patch","tool_input":{"input":"*** Begin Patch\n*** Update File: src/big_patch.rs\n@@\n+huge-content-without-closing-quote"#,
+            ),
+            Some(r#"tail"}"#),
+        )
+        .unwrap();
+        let trunc_patch_events = hook_facts_to_sidecar_events(
+            "term-2b",
+            1,
+            &hook_facts(ExternalCli::Codex, &trunc_patch),
+        );
+        assert!(trunc_patch_events.iter().any(|ev| {
+            ev.kind
+                == SidecarEventKind::ToolEnd {
+                    name: "edit_file".into(),
+                    ok: true,
+                    path: Some("src/big_patch.rs".into()),
+                }
+        }));
+
+        // Antigravity (`agy`) PostToolUse with toolCall.args.Path and transcriptPath.
+        let agy_raw = json!({
+            "hookEventName": "PostToolUse",
+            "stepIdx": 4,
+            "transcriptPath": agy_tp.to_string_lossy(),
+            "toolCall": { "name": "write_to_file", "args": { "Path": "/repo/src/new.rs" } },
+        })
+        .to_string();
+        let agy = parse_hook_payload(Some(&agy_raw), None, None).unwrap();
+        assert_eq!(hook_transcript_path(&agy), Some(agy_tp));
+        let agy_events =
+            hook_facts_to_sidecar_events("term-3", 1, &hook_facts(ExternalCli::Gemini, &agy));
+        assert!(agy_events.iter().any(|ev| {
+            ev.kind
+                == SidecarEventKind::ToolEnd {
+                    name: "write_file".into(),
+                    ok: true,
+                    path: Some("/repo/src/new.rs".into()),
+                }
+        }));
+
+        // Truncated head+tail payload with empty earlier key still extracts path, transcript_path, and camelCase exitCode.
+        let trunc_tail = format!(
+            r#"tail"}},"transcript_path":{},"exitCode":1}}"#,
+            serde_json::to_string(&trunc_tp.to_string_lossy()).unwrap()
+        );
+        let trunc = parse_hook_payload(
+            None,
+            Some(
+                r#"{"hook_event_name":"PostToolUse","tool_name":"Write","tool_use_id":"u7","tool_input":{"file_path":"","path":"/repo/src/trunc.rs","content":"huge"#,
+            ),
+            Some(&trunc_tail),
+        )
+        .unwrap();
+        assert_eq!(hook_transcript_path(&trunc), Some(trunc_tp));
+        let trunc_events =
+            hook_facts_to_sidecar_events("term-4", 1, &hook_facts(ExternalCli::Muse, &trunc));
+        assert!(trunc_events.iter().any(|ev| {
+            ev.kind
+                == SidecarEventKind::ToolEnd {
+                    name: "write_file".into(),
+                    ok: false,
+                    path: Some("/repo/src/trunc.rs".into()),
+                }
+        }));
+
+        // Rejects traversal (`..`) and non-`.jsonl` transcript paths.
+        let bad_ext = json!({
+            "hook_event_name": "SessionStart",
+            "transcript_path": tmp.join("secrets.txt").to_string_lossy(),
+        });
+        assert!(hook_transcript_path(&bad_ext).is_none());
+        let bad_dotdot = json!({
+            "hook_event_name": "SessionStart",
+            "transcript_path": tmp.join("sub/../escape.jsonl").to_string_lossy(),
+        });
+        assert!(hook_transcript_path(&bad_dotdot).is_none());
     }
 }

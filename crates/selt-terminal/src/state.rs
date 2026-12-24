@@ -212,6 +212,7 @@ pub struct TerminalTab {
     pub last_user_input_at: Option<Instant>,
     pub user_input_dirty: bool,
     pub last_injected_at: Option<Instant>,
+    pub transcript_path: Option<PathBuf>,
 }
 
 impl TerminalTab {
@@ -463,6 +464,7 @@ impl TerminalManager {
             last_user_input_at: None,
             user_input_dirty: false,
             last_injected_at: None,
+            transcript_path: None,
         });
         self.active = Some(self.tabs.len() - 1);
         Ok(id)
@@ -764,6 +766,7 @@ impl TerminalManager {
             last_user_input_at: None,
             user_input_dirty: false,
             last_injected_at: None,
+            transcript_path: None,
         });
         self.active = Some(self.tabs.len() - 1);
         id

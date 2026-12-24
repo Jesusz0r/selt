@@ -579,6 +579,8 @@ impl AppState {
         self.plan_board_ui.external_drain_in_flight.remove(tid);
         self.plan_board_ui.external_pending_submits.remove(tid);
         self.plan_board_ui.terminal_tool_outcomes.remove(tid);
+        self.plan_board_ui.external_handoff_touched.remove(tid);
+        self.plan_board_ui.external_handoff_bash_checks.remove(tid);
         self.plan_board_ui
             .subagent_host
             .kill_owner_runs(tid, "parent terminal closed");

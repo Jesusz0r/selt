@@ -106,6 +106,9 @@ fn prepare_cli_command_with_env(
                     map.entry("sourceTerminalId".to_string())
                         .or_insert_with(|| Value::String(tid));
                 }
+                if worldline_candidate.as_deref() == Some("1") {
+                    map.insert("worldlineCandidate".to_string(), Value::Bool(true));
+                }
             }
         }
         "handoff" => {
@@ -2390,7 +2393,10 @@ mod tests {
         .unwrap();
 
         let agent_tid = state.terminals.seed_demo_tab("Selt Agent", b"");
-        let ext_tid = state.terminals.seed_demo_tab("Antigravity", b"");
+        let ext_tid = state
+            .terminals
+            .seed_demo_tab("Antigravity", b"VT output line from agy\r\n");
+        let shell_tid = state.terminals.seed_demo_tab("Shell", b"");
         if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == agent_tid) {
             tab.project_key = proj.clone();
             tab.kind = TerminalTabKind::Agent {
@@ -2404,8 +2410,11 @@ mod tests {
                 id: "gemini".into(),
                 label: "Gemini".into(),
                 program: "agy".into(),
-                session_id: None,
+                session_id: Some("agy-live-1".into()),
             };
+        }
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == shell_tid) {
+            tab.project_key = proj.clone();
         }
 
         let send = |state: &mut AppState, cmd: Value| {
@@ -2454,8 +2463,8 @@ mod tests {
             read_by_sid.error
         );
 
-        // 3. Reading an external CLI tab without a Selt agent transcript fails cleanly.
-        let read_ext = send(
+        // 3a. Reading an external CLI tab without transcript_path falls back to its VT scrollback.
+        let read_ext_vt = send(
             &mut state,
             json!({
                 "type": "session_read",
@@ -2463,13 +2472,73 @@ mod tests {
                 "projectKey": proj,
             }),
         );
-        assert!(!read_ext.ok);
         assert!(
-            read_ext
+            read_ext_vt.ok,
+            "ext VT read failed: {:?}",
+            read_ext_vt.error
+        );
+        let vt_data = read_ext_vt.data.as_ref().unwrap();
+        assert_eq!(vt_data["source"], "terminal");
+        assert!(
+            vt_data["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("VT output line from agy")
+        );
+
+        // 3b. Once transcript_path is known, session_read reads structured turns (by tid or sid)
+        // and redacts SecretVault values.
+        let ext_transcript = data_dir.join("agy-live-1.jsonl");
+        fs::write(
+            &ext_transcript,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nCheck secret handling\\n</USER_REQUEST>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon\",\"content\":\"Verified key sk-phase3-secret-9999 safely.\"}\n",
+            ),
+        )
+        .unwrap();
+        state
+            .secret_vault
+            .store("api_key", "test", "sk-phase3-secret-9999", 1)
+            .unwrap();
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == ext_tid) {
+            tab.transcript_path = Some(ext_transcript);
+        }
+        let read_ext_sid = send(
+            &mut state,
+            json!({
+                "type": "session_read",
+                "targetSessionId": "agy-live-1",
+                "projectKey": proj,
+            }),
+        );
+        assert!(
+            read_ext_sid.ok,
+            "ext sid read failed: {:?}",
+            read_ext_sid.error
+        );
+        let ext_data = read_ext_sid.data.as_ref().unwrap();
+        assert_eq!(ext_data["source"], "transcript");
+        let ext_text = ext_data["text"].as_str().unwrap_or("");
+        assert!(ext_text.contains("Check secret handling"), "{ext_text}");
+        assert!(!ext_text.contains("sk-phase3-secret-9999"), "{ext_text}");
+
+        // 3c. Reading a plain Shell tab still fails cleanly.
+        let read_shell = send(
+            &mut state,
+            json!({
+                "type": "session_read",
+                "targetTerminalId": shell_tid,
+                "projectKey": proj,
+            }),
+        );
+        assert!(!read_shell.ok);
+        assert!(
+            read_shell
                 .error
                 .as_deref()
                 .unwrap_or("")
-                .contains("no Selt agent session transcript")
+                .contains("no session transcript")
         );
 
         // 4. Search finds the saved session and formats readable text output.
@@ -2524,5 +2593,165 @@ mod tests {
                 "{ty} must reject Worldline candidate"
             );
         }
+    }
+
+    #[test]
+    fn phase3_external_post_tool_use_tracks_claims_and_handoff_completed_summary_and_paths() {
+        use selt_runtime::external_cli::ExternalCli;
+        use selt_runtime::external_cli::server::HookMessage;
+        use selt_shared::session_inbox::{SessionInboxKind, peek_session_inbox};
+        use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+
+        let data_dir = temp_dir("phase3-ext-obs");
+        let events_dir = data_dir.join("events");
+        fs::create_dir_all(&events_dir).unwrap();
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.terminals = selt_terminal::state::TerminalManager::new(Some(events_dir.clone()));
+        let proj = state.active_project_key();
+
+        let parent_tid = state.terminals.seed_demo_tab("Parent", b"");
+        let child_tid = state
+            .terminals
+            .seed_demo_tab("Claude Child", b"Fallback VT line\r\n");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == parent_tid) {
+            tab.project_key = proj.clone();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some("sess-parent".into()),
+                session_file: None,
+            };
+        }
+        let child_gen =
+            if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == child_tid) {
+                tab.project_key = proj.clone();
+                tab.cwd = data_dir.clone();
+                tab.kind = TerminalTabKind::ExternalCli {
+                    id: "claude".into(),
+                    label: "Claude".into(),
+                    program: "claude".into(),
+                    session_id: Some("claude-child-1".into()),
+                };
+                tab.handoff_parent = Some(TerminalHandoffParent {
+                    terminal_id: parent_tid.clone(),
+                    session_id: Some("sess-parent".into()),
+                    notify_on_settle: true,
+                });
+                tab.generation
+            } else {
+                panic!("child tab missing");
+            };
+
+        let transcript = data_dir.join("claude-child-1.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Implemented fix in src/observability.rs\"}]}}\n",
+        )
+        .unwrap();
+
+        let edited_abs = data_dir.join("src/observability.rs");
+        let edit_payload = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "tu-1",
+            "tool_input": { "file_path": edited_abs.to_string_lossy() },
+            "transcript_path": transcript.to_string_lossy(),
+        });
+        let mk_msg = |payload: Value| HookMessage {
+            token: String::new(),
+            terminal_id: child_tid.clone(),
+            generation: child_gen,
+            cli: Some(ExternalCli::Claude),
+            payload: Some(payload.to_string()),
+            head: None,
+            tail: None,
+            delivered_inbox: Vec::new(),
+            undelivered_inbox: Vec::new(),
+            remaining_on_disk: 0,
+            authoritative_on_disk: None,
+            observed_at: None,
+            stop_continued: false,
+        };
+
+        assert!(crate::terminal_chooser::apply_external_hook_message(
+            &mut state,
+            &mk_msg(edit_payload),
+        ));
+        assert!(
+            state
+                .plan_board_ui
+                .project_claims
+                .list_for_project(&proj)
+                .iter()
+                .any(|c| {
+                    c.owner_terminal_id == child_tid
+                        && c.paths.iter().any(|p| p == "src/observability.rs")
+                }),
+            "PostToolUse Edit must auto-claim touched file"
+        );
+
+        let bash_payload = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "tu-2",
+            "tool_response": { "exit_code": 0 },
+        });
+        assert!(crate::terminal_chooser::apply_external_hook_message(
+            &mut state,
+            &mk_msg(bash_payload),
+        ));
+
+        let stop_payload = json!({ "hook_event_name": "Stop" });
+        assert!(crate::terminal_chooser::apply_external_hook_message(
+            &mut state,
+            &mk_msg(stop_payload),
+        ));
+
+        let inbox = peek_session_inbox(&events_dir, &parent_tid);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].kind, SessionInboxKind::HandoffCompleted);
+        assert!(
+            inbox[0]
+                .body
+                .contains("Implemented fix in src/observability.rs"),
+            "{}",
+            inbox[0].body
+        );
+        assert!(
+            inbox[0]
+                .touched_paths
+                .iter()
+                .any(|p| p == "src/observability.rs"),
+            "{:?}",
+            inbox[0].touched_paths
+        );
+        assert!(
+            inbox[0]
+                .body
+                .contains("Shell checks observed in child: 1 passed, 0 failed"),
+            "{}",
+            inbox[0].body
+        );
+
+        // Worldline candidate cannot read another session by targetSessionId even without SELT_TERMINAL_ID.
+        let (wl_tx, wl_rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "session_read",
+                "targetSessionId": "claude-child-1",
+                "projectKey": proj,
+                "worldlineCandidate": true,
+            }),
+            reply_tx: wl_tx,
+        });
+        let wl_resp = wl_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!wl_resp.ok);
+        assert!(
+            wl_resp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Worldline boundary")
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

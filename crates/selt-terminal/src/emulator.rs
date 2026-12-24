@@ -989,6 +989,117 @@ impl TerminalEmulator {
     pub fn search_visible_and_scrollback(&self, query: &str) -> Vec<SearchMatch> {
         self.search_all(query, 200).0
     }
+
+    /// Extract the most recent lines from scrollback and the visible viewport
+    /// as plain UTF-8 text (bounded by `max_lines` and `max_chars`), stitching
+    /// soft-wrapped rows (`Flags::WRAPLINE`) back into unbroken logical lines,
+    /// trimming trailing blank lines, and preserving chronological order.
+    pub fn recent_text(&self, max_lines: usize, max_chars: usize) -> String {
+        if max_lines == 0 || max_chars == 0 {
+            return String::new();
+        }
+        let grid = self.term.grid();
+        let top = -(grid.history_size() as i32);
+        let bottom = grid.screen_lines() as i32;
+        if bottom <= top {
+            return String::new();
+        }
+        let cols = self.cols;
+        let max_phys_rows = max_lines.saturating_mul(8).max(max_lines);
+        let mut rev_rows: Vec<(String, bool)> = Vec::new();
+        let mut logical_lines = 0usize;
+        let mut saw_non_blank = false;
+
+        for line_i in (top..bottom).rev() {
+            let row_cells = &grid[Line(line_i)];
+            let wrapped = cols > 0 && row_cells[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let mut row = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row_cells[Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                row.push(ch);
+                if let Some(extra) = cell.zerowidth() {
+                    for zc in extra {
+                        row.push(*zc);
+                    }
+                }
+            }
+            if !wrapped {
+                let trimmed_len = row.trim_end().len();
+                row.truncate(trimmed_len);
+            }
+            if !saw_non_blank {
+                if row.trim_end().is_empty() && !wrapped {
+                    continue;
+                }
+                saw_non_blank = true;
+            }
+            if !wrapped {
+                logical_lines += 1;
+                if logical_lines > max_lines {
+                    break;
+                }
+            }
+            rev_rows.push((row, wrapped));
+            if rev_rows.len() >= max_phys_rows {
+                break;
+            }
+        }
+
+        rev_rows.reverse();
+        let mut logical: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for (row, wrapped) in rev_rows {
+            current.push_str(&row);
+            if !wrapped {
+                let trimmed_len = current.trim_end().len();
+                current.truncate(trimmed_len);
+                logical.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            let trimmed_len = current.trim_end().len();
+            current.truncate(trimmed_len);
+            logical.push(current);
+        }
+        let first_non_empty = logical
+            .iter()
+            .position(|l| !l.is_empty())
+            .unwrap_or(logical.len());
+        let last_non_empty = logical
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .map(|i| i + 1)
+            .unwrap_or(first_non_empty);
+        if first_non_empty >= last_non_empty {
+            return String::new();
+        }
+        let joined = logical[first_non_empty..last_non_empty].join("\n");
+        let char_count = joined.chars().count();
+        if char_count <= max_chars {
+            return joined;
+        }
+        if max_chars == 1 {
+            return "…".to_string();
+        }
+        let keep = max_chars - 1;
+        let skip = char_count - keep;
+        let start_byte = joined
+            .char_indices()
+            .nth(skip)
+            .map(|(idx, _)| idx)
+            .unwrap_or(joined.len());
+        let mut out = String::with_capacity(joined.len() - start_byte + 3);
+        out.push('…');
+        out.push_str(&joined[start_byte..]);
+        out
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1679,5 +1790,28 @@ mod tests {
         assert_eq!(wide_matches[0].grid_line, 1);
         assert_eq!(wide_matches[0].col, 2);
         assert_eq!(wide_matches[0].len_cols, 2);
+    }
+
+    #[test]
+    fn recent_text_extracts_scrollback_trims_blanks_and_truncates_utf8_tail() {
+        let mut emu = TerminalEmulator::new(40, 4);
+        emu.feed_bytes("line-01\r\nline-02\r\nline-03\r\nline-04\r\nline-05 漢\r\n".as_bytes());
+        let all = emu.recent_text(10, 1024);
+        assert_eq!(all, "line-01\nline-02\nline-03\nline-04\nline-05 漢");
+
+        let last_two = emu.recent_text(2, 1024);
+        assert_eq!(last_two, "line-04\nline-05 漢");
+
+        let tail = emu.recent_text(10, 6);
+        assert!(tail.starts_with('…'));
+        assert!(tail.ends_with("05 漢"));
+        assert_eq!(tail.chars().count(), 6);
+
+        // Soft-wrapped rows (Flags::WRAPLINE) must stitch into one unbroken logical line
+        // so secrets/URLs straddling the viewport width are never split by '\n'.
+        let mut narrow = TerminalEmulator::new(16, 4);
+        narrow.feed_bytes(b"token=sk-secret-wrap-1234567890\r\n");
+        let stitched = narrow.recent_text(10, 1024);
+        assert_eq!(stitched, "token=sk-secret-wrap-1234567890");
     }
 }

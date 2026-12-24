@@ -8,6 +8,12 @@ use std::time::{Duration, Instant};
 
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::cli_server::{CliControlResponse, PendingCliCommand};
+use selt_runtime::external_cli::ExternalCli;
+use selt_runtime::external_cli::transcript::{
+    allowed_transcript_roots_for_cli, format_vt_fallback_session_read,
+    read_external_transcript_session, read_last_assistant_message_from_external_transcript,
+    summarize_vt_fallback,
+};
 use selt_runtime::plan_board::{
     BoardNote, BoardNoteKind, BoardNoteUpsertError, BoardSessionEntry, BoardSessionStatus,
     MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_SESSION_PATHS, MAX_TASK_DEPS, NewPlanTaskSpec, PlanTask,
@@ -466,6 +472,11 @@ impl AppState {
             && let Some(ref stid) = source_tid
         {
             let target = &mut self.terminals.tabs[target_idx];
+            let was_any_armed = target
+                .handoff_parent
+                .as_ref()
+                .is_some_and(|hp| hp.notify_on_settle)
+                || target.settle_waiters.iter().any(|w| w.notify_on_settle);
             let already_waiter = target.settle_waiters.iter().any(|w| w.terminal_id == *stid);
             let was_primary_armed = target
                 .handoff_parent
@@ -480,6 +491,14 @@ impl AppState {
             let disarm_parent = (rearmed_primary && !was_primary_armed).then(|| stid.clone());
             let rollback_waiter =
                 (armed && !rearmed_primary && !already_waiter).then(|| stid.clone());
+            if armed && !was_any_armed {
+                self.plan_board_ui
+                    .external_handoff_touched
+                    .remove(&target_tid);
+                self.plan_board_ui
+                    .external_handoff_bash_checks
+                    .remove(&target_tid);
+            }
             (armed, disarm_parent, rollback_waiter)
         } else {
             (false, None, None)
@@ -1202,7 +1221,14 @@ impl AppState {
 
     pub(crate) fn handle_cli_session_read(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
-        let (_, source_project) = self.resolve_cli_source_project(cmd);
+        let (source_tid, source_project) = self.resolve_cli_source_project(cmd);
+        let source_is_worldline = cmd
+            .get("worldlineCandidate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || source_tid
+                .as_deref()
+                .is_some_and(|stid| self.worldlines.is_candidate_terminal(stid));
         let target_tid = first_non_empty_trimmed(cmd, &["targetTerminalId", "target_terminal_id"]);
         let target_sid = first_non_empty_trimmed(
             cmd,
@@ -1213,46 +1239,6 @@ impl AppState {
                 "session_id",
             ],
         );
-        let session_id = match (target_tid, target_sid) {
-            (Some(_), Some(_)) => {
-                let _ = pending.reply_tx.send(CliControlResponse::err(
-                    "Specify either targetTerminalId or targetSessionId, not both",
-                ));
-                return;
-            }
-            (None, None) => {
-                let _ = pending.reply_tx.send(CliControlResponse::err(
-                    "session_read requires targetSessionId or targetTerminalId",
-                ));
-                return;
-            }
-            (None, Some(sid)) => sid.to_string(),
-            (Some(tid), None) => {
-                let Some(tab) = self
-                    .terminals
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tid && t.project_key == source_project)
-                else {
-                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                        "No live terminal '{tid}' in this project"
-                    )));
-                    return;
-                };
-                match &tab.kind {
-                    TerminalTabKind::Agent {
-                        session_id: Some(sid),
-                        ..
-                    } if !sid.trim().is_empty() => sid.clone(),
-                    _ => {
-                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                            "Terminal '{tid}' has no Selt agent session transcript to read"
-                        )));
-                        return;
-                    }
-                }
-            }
-        };
         let limit = cmd.get("limit").and_then(Value::as_u64).map(|n| n as usize);
         let offset = cmd
             .get("offset")
@@ -1265,31 +1251,262 @@ impl AppState {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        enum ReadTarget {
+            AgentSession {
+                session_id: String,
+            },
+            ExternalCli {
+                cli_kind: Option<ExternalCli>,
+                cli_id: String,
+                cli_label: String,
+                session_label: String,
+                transcript_path: Option<std::path::PathBuf>,
+                vt_snapshot: String,
+            },
+        }
+
+        let target = match (target_tid, target_sid) {
+            (Some(_), Some(_)) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Specify either targetTerminalId or targetSessionId, not both",
+                ));
+                return;
+            }
+            (None, None) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "session_read requires targetSessionId or targetTerminalId",
+                ));
+                return;
+            }
+            (None, Some(sid)) => {
+                if source_is_worldline {
+                    let Some(own_tab) = source_tid
+                        .as_deref()
+                        .and_then(|stid| self.terminals.tabs.iter().find(|t| t.id == stid))
+                    else {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(
+                            "Cannot read sibling sessions across an isolated Worldline boundary",
+                        ));
+                        return;
+                    };
+                    match &own_tab.kind {
+                        TerminalTabKind::Agent {
+                            session_id: Some(own_sid),
+                            ..
+                        } if own_sid == sid => ReadTarget::AgentSession {
+                            session_id: sid.to_string(),
+                        },
+                        TerminalTabKind::ExternalCli {
+                            id,
+                            label,
+                            session_id: Some(own_sid),
+                            ..
+                        } if own_sid == sid => ReadTarget::ExternalCli {
+                            cli_kind: ExternalCli::from_id(id),
+                            cli_id: id.clone(),
+                            cli_label: label.clone(),
+                            session_label: own_sid.clone(),
+                            transcript_path: own_tab.transcript_path.clone(),
+                            vt_snapshot: own_tab.emulator.recent_text(250, 24 * 1024),
+                        },
+                        _ => {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(
+                                "Cannot read sibling sessions across an isolated Worldline boundary",
+                            ));
+                            return;
+                        }
+                    }
+                } else {
+                    let targets_worldline = self.terminals.tabs.iter().any(|t| {
+                        self.worldlines.is_candidate_terminal(&t.id)
+                            && match &t.kind {
+                                TerminalTabKind::Agent {
+                                    session_id: Some(s),
+                                    ..
+                                }
+                                | TerminalTabKind::ExternalCli {
+                                    session_id: Some(s),
+                                    ..
+                                } => s == sid,
+                                _ => false,
+                            }
+                    });
+                    if targets_worldline {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(
+                            "Cannot read sibling sessions across an isolated Worldline boundary",
+                        ));
+                        return;
+                    }
+                    let ext_tab = self.terminals.tabs.iter().find(|t| {
+                        t.project_key == source_project
+                            && !self.worldlines.is_candidate_terminal(&t.id)
+                            && matches!(
+                                &t.kind,
+                                TerminalTabKind::ExternalCli {
+                                    session_id: Some(s),
+                                    ..
+                                } if s == sid
+                            )
+                    });
+                    if let Some(tab) = ext_tab
+                        && let TerminalTabKind::ExternalCli {
+                            id,
+                            label,
+                            session_id,
+                            ..
+                        } = &tab.kind
+                    {
+                        ReadTarget::ExternalCli {
+                            cli_kind: ExternalCli::from_id(id),
+                            cli_id: id.clone(),
+                            cli_label: label.clone(),
+                            session_label: session_id.clone().unwrap_or_else(|| tab.id.clone()),
+                            transcript_path: tab.transcript_path.clone(),
+                            vt_snapshot: tab.emulator.recent_text(250, 24 * 1024),
+                        }
+                    } else {
+                        ReadTarget::AgentSession {
+                            session_id: sid.to_string(),
+                        }
+                    }
+                }
+            }
+            (Some(tid), None) => {
+                let Some(tab) = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tid && t.project_key == source_project)
+                else {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "No live terminal '{tid}' in this project"
+                    )));
+                    return;
+                };
+                let target_is_worldline = self.worldlines.is_candidate_terminal(&tab.id);
+                if (source_is_worldline || target_is_worldline)
+                    && source_tid.as_deref() != Some(tab.id.as_str())
+                {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(
+                        "Cannot read sibling live terminals across an isolated Worldline boundary",
+                    ));
+                    return;
+                }
+                match &tab.kind {
+                    TerminalTabKind::Agent {
+                        session_id: Some(sid),
+                        ..
+                    } if !sid.trim().is_empty() => ReadTarget::AgentSession {
+                        session_id: sid.clone(),
+                    },
+                    TerminalTabKind::ExternalCli {
+                        id,
+                        label,
+                        session_id,
+                        ..
+                    } => ReadTarget::ExternalCli {
+                        cli_kind: ExternalCli::from_id(id),
+                        cli_id: id.clone(),
+                        cli_label: label.clone(),
+                        session_label: session_id.clone().unwrap_or_else(|| tab.id.clone()),
+                        transcript_path: tab.transcript_path.clone(),
+                        vt_snapshot: tab.emulator.recent_text(250, 24 * 1024),
+                    },
+                    _ => {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                            "Terminal '{tid}' has no session transcript to read"
+                        )));
+                        return;
+                    }
+                }
+            }
+        };
+
         let data_dir = self.workspace.data_dir().to_path_buf();
+        let redactor = self.secret_vault.redactor();
         let reply_tx = pending.reply_tx;
         std::thread::spawn(move || {
-            let root =
-                crate::commands::resolve_sessions_root_for_project(&data_dir, &source_project);
-            let resp = match selt_agent::tools::sessions::read_project_session(
-                &root,
-                &session_id,
-                offset,
-                limit,
-                include_tool_results,
-            ) {
-                Ok(out) => CliControlResponse::ok_msg(
-                    "Session transcript",
-                    Some(json!({
-                        "sessionId": out.session_id,
-                        "model": out.model,
-                        "effort": out.effort,
-                        "totalMessages": out.total_messages,
-                        "start": out.start,
-                        "end": out.end,
-                        "text": out.text,
-                    })),
-                ),
-                Err(err) => CliControlResponse::err(err),
+            let resp = match target {
+                ReadTarget::AgentSession { session_id } => {
+                    let root = crate::commands::resolve_sessions_root_for_project(
+                        &data_dir,
+                        &source_project,
+                    );
+                    match selt_agent::tools::sessions::read_project_session(
+                        &root,
+                        &session_id,
+                        offset,
+                        limit,
+                        include_tool_results,
+                    ) {
+                        Ok(out) => CliControlResponse::ok_msg(
+                            "Session transcript",
+                            Some(json!({
+                                "sessionId": out.session_id,
+                                "model": out.model,
+                                "effort": out.effort,
+                                "totalMessages": out.total_messages,
+                                "start": out.start,
+                                "end": out.end,
+                                "text": redactor.redact_str(&out.text),
+                            })),
+                        ),
+                        Err(err) => CliControlResponse::err(err),
+                    }
+                }
+                ReadTarget::ExternalCli {
+                    cli_kind,
+                    cli_id,
+                    cli_label,
+                    session_label,
+                    transcript_path,
+                    vt_snapshot,
+                } => {
+                    #[cfg_attr(not(test), allow(unused_mut))]
+                    let mut allowed_roots = cli_kind
+                        .map(allowed_transcript_roots_for_cli)
+                        .unwrap_or_default();
+                    #[cfg(test)]
+                    allowed_roots.push(data_dir.clone());
+                    let out = transcript_path
+                        .as_deref()
+                        .and_then(|p| {
+                            read_external_transcript_session(
+                                p,
+                                &allowed_roots,
+                                &session_label,
+                                &cli_label,
+                                offset,
+                                limit,
+                                include_tool_results,
+                                |s| redactor.redact_str(s),
+                            )
+                            .ok()
+                        })
+                        .filter(|o| o.total_messages > 0)
+                        .unwrap_or_else(|| {
+                            let redacted_vt = redactor.redact_str(&vt_snapshot);
+                            format_vt_fallback_session_read(
+                                &session_label,
+                                &cli_label,
+                                &redacted_vt,
+                            )
+                        });
+                    CliControlResponse::ok_msg(
+                        "Session transcript",
+                        Some(json!({
+                            "sessionId": out.session_id,
+                            "model": out.model,
+                            "effort": out.effort,
+                            "totalMessages": out.total_messages,
+                            "start": out.start,
+                            "end": out.end,
+                            "text": out.text,
+                            "source": out.source,
+                            "cli": cli_id,
+                        })),
+                    )
+                }
             };
             let _ = reply_tx.send(resp);
         });
@@ -3375,7 +3592,9 @@ impl AppState {
             child_cwd,
             child_sid,
             child_session_file,
-            is_external_cli,
+            child_transcript_path,
+            child_vt_snapshot,
+            child_external_cli,
         ) = {
             let child = &self.terminals.tabs[child_idx];
             match &child.kind {
@@ -3388,15 +3607,23 @@ impl AppState {
                     child.cwd.clone(),
                     session_id.clone(),
                     session_file.clone(),
-                    false,
+                    None,
+                    None,
+                    None,
                 ),
-                TerminalTabKind::ExternalCli { session_id, .. } => (
+                TerminalTabKind::ExternalCli { id, session_id, .. } => (
                     child.project_key.clone(),
                     child.title.clone(),
                     child.cwd.clone(),
                     session_id.clone(),
                     None,
-                    true,
+                    child.transcript_path.clone(),
+                    Some(
+                        child
+                            .emulator
+                            .recent_text(120, HANDOFF_SUMMARY_MAX_CHARS.saturating_mul(2)),
+                    ),
+                    Some(ExternalCli::from_id(id)),
                 ),
                 TerminalTabKind::Shell { .. } => (
                     child.project_key.clone(),
@@ -3404,10 +3631,41 @@ impl AppState {
                     child.cwd.clone(),
                     None,
                     None,
-                    false,
+                    None,
+                    None,
+                    None,
                 ),
             }
         };
+        let is_external_cli = child_external_cli.is_some();
+        let child_project_root = if self.worldlines.is_candidate_terminal(child_tid) {
+            None
+        } else {
+            self.workspace
+                .projects()
+                .iter()
+                .find(|p| p.storage_key == child_proj_key)
+                .map(|p| p.root.clone())
+        };
+        let external_touched_paths: Vec<(String, bool)> = if is_external_cli {
+            self.plan_board_ui
+                .external_handoff_touched
+                .remove(child_tid)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let external_bash_checks = if is_external_cli {
+            self.plan_board_ui
+                .external_handoff_bash_checks
+                .remove(child_tid)
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        #[cfg(test)]
+        let test_data_dir = self.workspace.data_dir().to_path_buf();
+        let redactor = self.secret_vault.redactor();
 
         let live_recipients: Vec<(String, Option<usize>)> = raw_recipients
             .into_iter()
@@ -3443,10 +3701,36 @@ impl AppState {
         let child_tid_for_scan = child_tid_owned.clone();
         let events_dir_for_scan = events_dir.clone();
         let build_payload = move || {
-            let mut body = if is_external_cli {
-                "(external CLI session finished; inspect its tab for output)".to_string()
+            let mut body = if let Some(cli_kind) = child_external_cli {
+                #[cfg_attr(not(test), allow(unused_mut))]
+                let mut allowed_roots = cli_kind
+                    .map(allowed_transcript_roots_for_cli)
+                    .unwrap_or_default();
+                #[cfg(test)]
+                allowed_roots.push(test_data_dir.clone());
+                child_transcript_path
+                    .as_deref()
+                    .and_then(|p| {
+                        read_last_assistant_message_from_external_transcript(
+                            p,
+                            &allowed_roots,
+                            HANDOFF_SUMMARY_MAX_CHARS,
+                            |s| redactor.redact_str(s),
+                        )
+                    })
+                    .or_else(|| {
+                        child_vt_snapshot.as_deref().and_then(|vt| {
+                            let redacted_vt = redactor.redact_str(vt);
+                            summarize_vt_fallback(&redacted_vt, HANDOFF_SUMMARY_MAX_CHARS)
+                                .map(|s| format!("[Terminal output fallback]\n{s}"))
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        "(external CLI session finished; inspect its tab for output)".to_string()
+                    })
             } else if let Some(file) = child_session_file {
                 read_last_assistant_message_from_bundle(&file, HANDOFF_SUMMARY_MAX_CHARS)
+                    .map(|s| redactor.redact_str(&s))
                     .unwrap_or_else(|| "(completed with no recorded assistant summary)".to_string())
             } else {
                 "(completed with no recorded assistant summary)".to_string()
@@ -3456,7 +3740,27 @@ impl AppState {
                 &child_tid_for_scan,
                 Some(child_cwd.as_path()),
             );
-            let touched = bound_inbox_touched_paths(&sidecar_summary.touched_paths);
+            let mut combined_paths = sidecar_summary.touched_paths;
+            let proj_root_dir = child_project_root
+                .as_deref()
+                .filter(|r| !r.as_os_str().is_empty() && r.is_dir());
+            let cwd_dir = (!child_cwd.as_os_str().is_empty() && child_cwd.is_dir())
+                .then_some(child_cwd.as_path());
+            for (p, created_by_write) in external_touched_paths {
+                if created_by_write && (proj_root_dir.is_some() || cwd_dir.is_some()) {
+                    let exists_in_proj = proj_root_dir
+                        .is_some_and(|r| std::fs::symlink_metadata(r.join(&p)).is_ok());
+                    let exists_in_cwd =
+                        cwd_dir.is_some_and(|r| std::fs::symlink_metadata(r.join(&p)).is_ok());
+                    if !exists_in_proj && !exists_in_cwd {
+                        continue;
+                    }
+                }
+                if !combined_paths.iter().any(|existing| existing == &p) {
+                    combined_paths.push(p);
+                }
+            }
+            let touched = bound_inbox_touched_paths(&combined_paths);
             if !touched.is_empty() {
                 body.push_str("\n\n");
                 body.push_str(&format_touched_paths_summary(
@@ -3464,12 +3768,17 @@ impl AppState {
                     &touched,
                 ));
             }
-            if sidecar_summary.bash_checks_passed > 0 || sidecar_summary.bash_checks_failed > 0 {
+            let bash_passed = sidecar_summary
+                .bash_checks_passed
+                .saturating_add(external_bash_checks.0);
+            let bash_failed = sidecar_summary
+                .bash_checks_failed
+                .saturating_add(external_bash_checks.1);
+            if bash_passed > 0 || bash_failed > 0 {
                 body.push_str(&format!(
-                    "\nShell checks observed in child: {} passed, {} failed",
-                    sidecar_summary.bash_checks_passed, sidecar_summary.bash_checks_failed
+                    "\nShell checks observed in child: {bash_passed} passed, {bash_failed} failed"
                 ));
-            } else if !is_external_cli && !touched.is_empty() {
+            } else if !touched.is_empty() {
                 body.push_str("\nShell checks observed in child: none (unverified child edits)");
             }
             (bound_inbox_body(body), touched)

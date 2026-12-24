@@ -303,7 +303,31 @@ impl AppState {
                 }
             }
             SidecarEventKind::ToolEnd { name, ok, path } => {
-                if matches!(
+                let is_external_tab = self
+                    .terminals
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == ev.terminal_id)
+                    .is_some_and(|t| {
+                        matches!(
+                            t.kind,
+                            selt_terminal::state::TerminalTabKind::ExternalCli { .. }
+                        )
+                    });
+                if name == "bash" {
+                    if is_external_tab {
+                        let counts = self
+                            .plan_board_ui
+                            .external_handoff_bash_checks
+                            .entry(ev.terminal_id.clone())
+                            .or_default();
+                        if *ok {
+                            counts.0 = counts.0.saturating_add(1);
+                        } else {
+                            counts.1 = counts.1.saturating_add(1);
+                        }
+                    }
+                } else if matches!(
                     name.as_str(),
                     "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
                 ) {
@@ -313,6 +337,8 @@ impl AppState {
                             .retain(|(src, _, _, _)| src != &ev.terminal_id);
                     }
                     if let Some(raw_p) = path.as_deref() {
+                        let is_worldline_tab =
+                            self.worldlines.is_candidate_terminal(&ev.terminal_id);
                         let (tab_proj, tab_root) = self
                             .terminals
                             .tabs
@@ -320,25 +346,41 @@ impl AppState {
                             .find(|t| t.id == ev.terminal_id)
                             .map(|t| {
                                 let proj = t.project_key.clone();
-                                let root = self
-                                    .workspace
-                                    .projects()
-                                    .iter()
-                                    .find(|p| p.storage_key == proj)
-                                    .map(|p| p.root.clone())
-                                    .or_else(|| {
-                                        (!t.cwd.as_os_str().is_empty()).then(|| t.cwd.clone())
-                                    });
+                                let root = if is_worldline_tab {
+                                    (!t.cwd.as_os_str().is_empty()).then(|| t.cwd.clone())
+                                } else {
+                                    self.workspace
+                                        .projects()
+                                        .iter()
+                                        .find(|p| p.storage_key == proj)
+                                        .map(|p| p.root.clone())
+                                        .or_else(|| {
+                                            (!t.cwd.as_os_str().is_empty()).then(|| t.cwd.clone())
+                                        })
+                                };
                                 (Some(proj), root)
                             })
                             .unwrap_or((None, None));
-                        let rel =
-                            Self::normalize_plan_rel_path_for_root(raw_p, tab_root.as_deref());
+                        let Some(rel) =
+                            Self::normalize_plan_rel_path_for_root(raw_p, tab_root.as_deref())
+                        else {
+                            return;
+                        };
                         self.plan_board_ui
                             .terminal_tool_outcomes
                             .entry(ev.terminal_id.clone())
                             .or_default()
                             .insert(rel.clone(), *ok);
+                        if *ok && is_external_tab {
+                            let touched = self
+                                .plan_board_ui
+                                .external_handoff_touched
+                                .entry(ev.terminal_id.clone())
+                                .or_default();
+                            if touched.len() < 128 && !touched.iter().any(|(p, _)| p == &rel) {
+                                touched.push((rel.clone(), name == "write_file"));
+                            }
+                        }
                         let worker_prefix = format!("{}:", ev.terminal_id);
                         for (wid, worker) in self.plan_board_ui.workers.iter_mut() {
                             if !wid.starts_with(&worker_prefix) {
@@ -1497,20 +1539,65 @@ impl AppState {
         }
     }
 
-    fn normalize_plan_rel_path_for_root(raw: &str, root: Option<&std::path::Path>) -> String {
-        let p = PathBuf::from(raw.trim());
-        if p.is_absolute()
-            && let Some(root) = root
-        {
-            if let Ok(rel) = p.strip_prefix(root) {
-                return rel.to_string_lossy().replace('\\', "/");
-            }
-            if let Ok(canon_root) = std::fs::canonicalize(root)
-                && let Ok(rel) = p.strip_prefix(&canon_root)
+    fn strip_macos_private_alias(path: &std::path::Path) -> &std::path::Path {
+        if let Ok(rest) = path.strip_prefix("/private") {
+            let s = rest.to_string_lossy();
+            if s.starts_with("var/")
+                || s == "var"
+                || s.starts_with("tmp/")
+                || s == "tmp"
+                || s.starts_with("etc/")
+                || s == "etc"
             {
-                return rel.to_string_lossy().replace('\\', "/");
+                return rest;
             }
         }
-        raw.trim().replace('\\', "/")
+        path.strip_prefix("/").unwrap_or(path)
+    }
+
+    /// Pure lexical path normalization (zero blocking FS syscalls on the UI thread).
+    /// Rejects out-of-repo absolute paths, empty paths, NUL bytes, and `..` traversal.
+    fn normalize_plan_rel_path_for_root(
+        raw: &str,
+        root: Option<&std::path::Path>,
+    ) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return None;
+        }
+        let normalized_raw = trimmed.replace('\\', "/");
+        let p = PathBuf::from(&normalized_raw);
+        let rel_path: PathBuf = if p.is_absolute() {
+            let root = root.filter(|r| r.is_absolute())?;
+            let normalized_root = PathBuf::from(root.to_string_lossy().replace('\\', "/"));
+            if let Ok(rel) = p.strip_prefix(&normalized_root) {
+                rel.to_path_buf()
+            } else {
+                let norm_p = Self::strip_macos_private_alias(&p);
+                let norm_r = Self::strip_macos_private_alias(&normalized_root);
+                norm_p.strip_prefix(norm_r).ok()?.to_path_buf()
+            }
+        } else {
+            p
+        };
+        let mut parts: Vec<String> = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => {
+                    let s = seg.to_string_lossy();
+                    if !s.is_empty() {
+                        parts.push(s.into_owned());
+                    }
+                }
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(parts.join("/"))
     }
 }

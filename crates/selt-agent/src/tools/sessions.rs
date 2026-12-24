@@ -405,7 +405,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     "terminal_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Target live terminal ID (e.g. 'term-2') for send/close."
+                        "description": "Target live terminal ID (e.g. 'term-2') for read/send/close (supports both Selt agent and external CLI tabs)."
                     },
                     "force": {
                         "type": "boolean",
@@ -1642,6 +1642,9 @@ fn run_sessions_with_options(
                 non_empty_env("SELT_TERMINAL_ID").as_deref(),
             );
         }
+        "read" => {
+            return run_sessions_read(ctx, input, cli_target);
+        }
         _ => {}
     }
 
@@ -1815,35 +1818,146 @@ fn run_sessions_with_options(
                 Err(err) => ToolExecResult::refused(err),
             }
         }
-        "read" => {
-            let sid = input
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if !is_valid_session_id(sid) {
-                return ToolExecResult::refused("error: invalid or missing session_id");
-            }
-            let include_tool_results = input
-                .get("include_tool_results")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let limit = input
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize);
-            let offset = input
-                .get("offset")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize);
-            match read_project_session(root, sid, offset, limit, include_tool_results) {
-                Ok(out) => ToolExecResult::ok(out.text),
-                Err(err) => ToolExecResult::err(err),
-            }
-        }
         other => ToolExecResult::refused(format!(
             "error: unsupported sessions action '{other}' (expected list, search, read, send, close, board_read, board_post, board_delete, claims_list, claims_acquire, claims_release, plan_add, plan_claim, plan_claim_next, plan_wait, plan_submit_review, or plan_complete)"
         )),
+    }
+}
+
+fn run_sessions_read(
+    ctx: &ToolContext,
+    input: &Value,
+    cli_target: Option<CliDiscoveryTarget>,
+) -> ToolExecResult {
+    let sid = input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tid = input
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let include_tool_results = input
+        .get("include_tool_results")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let offset = input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    match (sid, tid) {
+        (Some(_), Some(_)) => {
+            ToolExecResult::refused("error: specify either session_id or terminal_id, not both")
+        }
+        (None, None) => ToolExecResult::refused("error: invalid or missing session_id"),
+        (None, Some(target_tid)) => {
+            if !is_valid_terminal_id(target_tid) {
+                return ToolExecResult::refused("error: invalid terminal_id");
+            }
+            if ctx.worldline_candidate {
+                return ToolExecResult::refused(
+                    "error: reading sibling live terminals is disabled in worldline candidates",
+                );
+            }
+            let Some(target) = cli_target else {
+                return ToolExecResult::err(
+                    "error: Selt desktop host socket unavailable for live terminal read",
+                );
+            };
+            match send_host_session_read(
+                &target,
+                Some(target_tid),
+                None,
+                offset,
+                limit,
+                include_tool_results,
+            ) {
+                Ok(text) => ToolExecResult::ok(text),
+                Err(err) => ToolExecResult::err(err),
+            }
+        }
+        (Some(sid), None) => {
+            if !is_valid_session_id(sid) {
+                return ToolExecResult::refused("error: invalid or missing session_id");
+            }
+            let local_res = match ctx.sessions_root.as_deref() {
+                Some(root) => read_project_session(root, sid, offset, limit, include_tool_results),
+                None => Err("error: project sessions directory is unavailable".to_string()),
+            };
+            match local_res {
+                Ok(out) => ToolExecResult::ok(out.text),
+                Err(local_err) => {
+                    if !ctx.worldline_candidate
+                        && let Some(target) = cli_target
+                        && let Ok(text) = send_host_session_read(
+                            &target,
+                            None,
+                            Some(sid),
+                            offset,
+                            limit,
+                            include_tool_results,
+                        )
+                    {
+                        return ToolExecResult::ok(text);
+                    }
+                    ToolExecResult::err(local_err)
+                }
+            }
+        }
+    }
+}
+
+fn send_host_session_read(
+    target: &CliDiscoveryTarget,
+    target_tid: Option<&str>,
+    target_sid: Option<&str>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    include_tool_results: bool,
+) -> Result<String, String> {
+    let mut cmd = serde_json::Map::new();
+    cmd.insert("type".into(), json!("session_read"));
+    if let Some(tid) = target_tid {
+        cmd.insert("targetTerminalId".into(), json!(tid));
+    }
+    if let Some(sid) = target_sid {
+        cmd.insert("targetSessionId".into(), json!(sid));
+    }
+    if let Some(src_tid) = non_empty_env("SELT_TERMINAL_ID") {
+        cmd.insert("sourceTerminalId".into(), json!(src_tid));
+    }
+    if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
+        cmd.insert("projectKey".into(), json!(pkey));
+    }
+    if let Some(off) = offset {
+        cmd.insert("offset".into(), json!(off));
+    }
+    if let Some(lim) = limit {
+        cmd.insert("limit".into(), json!(lim));
+    }
+    if include_tool_results {
+        cmd.insert("includeToolResults".into(), json!(true));
+    }
+    match send_cli_request(target, &Value::Object(cmd), PLAN_BOARD_READ_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            let text = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(bound_utf8(text, MAX_OUTPUT_BYTES))
+        }
+        Ok(resp) => Err(resp
+            .error
+            .unwrap_or_else(|| "error: session_read failed".to_string())),
+        Err(err) => Err(format!("error: session_read: {err}")),
     }
 }
 
