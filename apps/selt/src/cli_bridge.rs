@@ -7,16 +7,17 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use selt_computer::{BATCH_CLI_SERVER_TIMEOUT_MS, ComputerObserveMode};
 use selt_runtime::cli_server::{
     CLI_USAGE, CliControlResponse, CliControlServer, PendingCliCommand, discover_cli_control,
     parse_cli_subcommand, send_cli_command,
 };
-use selt_shared::computer_use::ComputerObserveMode;
 use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::web_preview::{
     HandoffDecision, PREVIEW_PASTE_CHORD_ERROR, PreviewAgentRequest, PreviewBatchStep,
     PreviewGetProperty, PreviewLogKind, PreviewMouseButton, PreviewScrollDirection,
     ScreenshotFormat, WebPreviewRect, WebPreviewViewport, is_preview_paste_chord,
+    validate_preview_batch_steps,
 };
 use serde_json::{Value, json};
 
@@ -477,7 +478,7 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     } else if cmd_type == "preview"
         && command.get("action").and_then(Value::as_str) == Some("batch")
     {
-        Duration::from_secs(35)
+        Duration::from_millis(BATCH_CLI_SERVER_TIMEOUT_MS)
     } else {
         Duration::from_secs(25)
     };
@@ -668,6 +669,11 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
             compact: cmd.get("compact").and_then(Value::as_bool).unwrap_or(true),
             urls: cmd.get("urls").and_then(Value::as_bool).unwrap_or(false),
             selector,
+            delta_since_last: cmd
+                .get("deltaSinceLast")
+                .or_else(|| cmd.get("delta_since_last"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             preview_id,
         },
         "click" => {
@@ -680,7 +686,14 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
                 .and_then(Value::as_i64)
                 .and_then(|n| i32::try_from(n).ok());
             let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
-            if !has_sel && (x.is_none() || y.is_none()) {
+            let has_xy = x.is_some() || y.is_some();
+            if has_sel && has_xy {
+                return Err("click accepts either selector or (x, y), not both".to_string());
+            }
+            if x.is_some() != y.is_some() {
+                return Err("click requires both x and y coordinates".to_string());
+            }
+            if !has_sel && !has_xy {
                 return Err("click requires either selector or both x and y".to_string());
             }
             let button = match cmd.get("button").and_then(Value::as_str) {
@@ -745,27 +758,33 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
             }
         }
         "batch" => {
+            fn check_no_vaulted_secrets(steps: &[PreviewBatchStep]) -> Result<(), String> {
+                for step in steps {
+                    match step {
+                        PreviewBatchStep::Fill { text, .. }
+                        | PreviewBatchStep::Type { text, .. }
+                            if text.contains("{{secret:") =>
+                        {
+                            return Err(
+                                "Vaulted {{secret:...}} handles are not allowed inside batch steps"
+                                    .to_string(),
+                            );
+                        }
+                        PreviewBatchStep::IfPresent { then, .. } => {
+                            check_no_vaulted_secrets(then)?;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
             let raw_steps = cmd
                 .get("steps")
                 .ok_or_else(|| "steps is required for batch".to_string())?;
             let steps: Vec<PreviewBatchStep> = serde_json::from_value(raw_steps.clone())
                 .map_err(|e| format!("Invalid batch steps: {e}"))?;
-            for step in &steps {
-                match step {
-                    PreviewBatchStep::Press { key, .. } if is_preview_paste_chord(key) => {
-                        return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
-                    }
-                    PreviewBatchStep::Fill { text, .. } | PreviewBatchStep::Type { text, .. }
-                        if text.contains("{{secret:") =>
-                    {
-                        return Err(
-                            "Vaulted {{secret:...}} handles are not allowed inside batch steps"
-                                .to_string(),
-                        );
-                    }
-                    _ => {}
-                }
-            }
+            validate_preview_batch_steps(&steps)?;
+            check_no_vaulted_secrets(&steps)?;
             let observe = match cmd.get("observe").and_then(Value::as_str) {
                 Some(raw) => ComputerObserveMode::parse(raw)
                     .ok_or_else(|| format!("Invalid observe mode: {raw}"))?,
@@ -879,10 +898,33 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
             selector,
             preview_id,
         },
-        "hover" => PreviewAgentRequest::Hover {
-            selector: selector.ok_or_else(|| "selector is required".to_string())?,
-            preview_id,
-        },
+        "hover" => {
+            let x = cmd
+                .get("x")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            let y = cmd
+                .get("y")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let has_xy = x.is_some() || y.is_some();
+            if has_sel && has_xy {
+                return Err("hover accepts either selector or (x, y), not both".to_string());
+            }
+            if x.is_some() != y.is_some() {
+                return Err("hover requires both x and y coordinates".to_string());
+            }
+            if !has_sel && !has_xy {
+                return Err("hover requires either selector or both x and y".to_string());
+            }
+            PreviewAgentRequest::Hover {
+                selector: has_sel.then_some(selector).flatten(),
+                x,
+                y,
+                preview_id,
+            }
+        }
         "back" => PreviewAgentRequest::Back { preview_id },
         "forward" => PreviewAgentRequest::Forward { preview_id },
         "logs" => PreviewAgentRequest::Logs {

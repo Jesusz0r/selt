@@ -11,6 +11,7 @@ cef = ["dep:cef", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 [dependencies]
 base64 = { workspace = true }
 cef = { version = "158.1.1", default-features = false, features = ["resources"], optional = true }
+selt-computer = { path = "../../crates/selt-computer" }
 selt-shared = { path = "../../crates/selt-shared" }
 serde = { workspace = true }
 serde_json = { workspace = true }

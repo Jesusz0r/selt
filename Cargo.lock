@@ -3604,6 +3604,7 @@ dependencies = [
  "rune",
  "rune-kit-core",
  "selt-agent",
+ "selt-computer",
  "selt-editor",
  "selt-runtime",
  "selt-shared",
@@ -3621,6 +3622,7 @@ dependencies = [
  "ignore",
  "memchr",
  "regex",
+ "selt-computer",
  "selt-shared",
  "serde",
  "serde_json",
@@ -3639,7 +3641,16 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "selt-computer",
  "selt-shared",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "selt-computer"
+version = "0.3.34"
+dependencies = [
  "serde",
  "serde_json",
 ]
@@ -3685,6 +3696,7 @@ dependencies = [
  "png",
  "portable-pty",
  "regex",
+ "selt-computer",
  "selt-core",
  "selt-shared",
  "serde",
@@ -3701,6 +3713,7 @@ name = "selt-shared"
 version = "0.3.34"
 dependencies = [
  "libc",
+ "selt-computer",
  "serde",
  "serde_json",
  "uuid",

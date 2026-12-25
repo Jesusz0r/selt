@@ -12,6 +12,7 @@ name = "selt-agent"
 path = "src/main.rs"
 
 [dependencies]
+selt-computer = { path = "../selt-computer" }
 selt-shared = { path = "../selt-shared" }
 serde = { workspace = true }
 serde_json = { workspace = true }

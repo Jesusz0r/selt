@@ -264,6 +264,7 @@ fn shares_cookies_across_projects_and_captures_logs_and_screenshots() {
         compact: true,
         urls: false,
         selector: None,
+        delta_since_last: false,
         preview_id: Some(preview_a.clone()),
     });
     assert!(snap.ok);
@@ -1189,9 +1190,9 @@ fn wait_timeout_propagation_scales_with_ms_and_timeout_ms() {
             stop_on_dialog: true,
             stop_on_popup: true,
             abort_on_no_effect: false,
-            observe: selt_shared::computer_use::ComputerObserveMode::Delta,
+            observe: selt_computer::ComputerObserveMode::Delta,
         }),
-        Duration::from_millis(23_000)
+        Duration::from_millis(selt_computer::BATCH_DOM_TIMEOUT_MS)
     );
     assert_eq!(
         derive_dom_timeout(&PreviewDomAction::Wait {
@@ -1556,7 +1557,7 @@ fn agent_screenshot_and_dom_work_while_preview_pane_is_hidden() {
 
 #[test]
 fn batch_executes_steps_with_delta_screenshot_and_stops_on_navigation() {
-    use selt_shared::computer_use::ComputerObserveMode;
+    use selt_computer::ComputerObserveMode;
     use selt_shared::web_preview::PreviewBatchStep;
 
     let srv = spawn_test_http_server();
@@ -1577,7 +1578,8 @@ fn batch_executes_steps_with_delta_screenshot_and_stops_on_navigation() {
     // First batch: fill input and return snapshot + screenshot in 1 RPC.
     let res1 = mgr.handle_agent_request(PreviewAgentRequest::Batch {
         steps: vec![PreviewBatchStep::Fill {
-            selector: "#name-input".into(),
+            selector: Some("#name-input".into()),
+            intent: None,
             text: "Ada".into(),
         }],
         stop_on_navigation: true,
@@ -1592,6 +1594,7 @@ fn batch_executes_steps_with_delta_screenshot_and_stops_on_navigation() {
     assert_eq!(d1["completed"], true);
     assert_eq!(d1["completedSteps"], 1);
     assert!(d1["snapshot"].as_str().is_some());
+    assert!(d1.get("refs").is_none(), "batch must omit raw refs array");
     let img_path = std::path::PathBuf::from(d1["imagePath"].as_str().unwrap());
     assert!(img_path.exists());
     let _ = std::fs::remove_file(&img_path);
@@ -1601,13 +1604,16 @@ fn batch_executes_steps_with_delta_screenshot_and_stops_on_navigation() {
         steps: vec![
             PreviewBatchStep::Click {
                 selector: Some("#next-link".into()),
+                intent: None,
                 x: None,
                 y: None,
                 button: None,
                 clicks: None,
+                snap: None,
             },
             PreviewBatchStep::Fill {
-                selector: "#name-input".into(),
+                selector: Some("#name-input".into()),
+                intent: None,
                 text: "ShouldNotRun".into(),
             },
         ],

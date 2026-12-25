@@ -8,7 +8,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::computer_use::ComputerObserveMode;
+use selt_computer::{
+    BATCH_AGENT_TOOL_TIMEOUT_MS, BATCH_CLI_SERVER_TIMEOUT_MS, BATCH_DOM_TIMEOUT_MS,
+    ComputerBatchAbortReason, ComputerObserveMode, DEFAULT_AGENT_TOOL_TIMEOUT_MS,
+    DEFAULT_CLI_SERVER_TIMEOUT_MS, DEFAULT_DOM_TIMEOUT_MS, IntentQuery, MAX_COMPUTER_BATCH_STEPS,
+    ScreenRect, verify_origin_match,
+};
 
 const fn default_true() -> bool {
     true
@@ -179,13 +184,8 @@ pub enum PickKind {
     Region,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebPreviewRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
+/// Canonical rectangle in post-zoom viewport logical DIPs (1:1 with 1x screenshots).
+pub type WebPreviewRect = ScreenRect;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WebPreviewBounds {
@@ -293,6 +293,8 @@ pub enum PreviewBatchStep {
         #[serde(default)]
         selector: Option<String>,
         #[serde(default)]
+        intent: Option<IntentQuery>,
+        #[serde(default)]
         x: Option<i32>,
         #[serde(default)]
         y: Option<i32>,
@@ -300,22 +302,35 @@ pub enum PreviewBatchStep {
         button: Option<PreviewMouseButton>,
         #[serde(default)]
         clicks: Option<u32>,
+        #[serde(default)]
+        snap: Option<bool>,
     },
     Fill {
-        selector: String,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        intent: Option<IntentQuery>,
         text: String,
     },
     Type {
-        selector: String,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        intent: Option<IntentQuery>,
         text: String,
     },
     Press {
         key: String,
         #[serde(default)]
         selector: Option<String>,
+        #[serde(default)]
+        intent: Option<IntentQuery>,
     },
     SelectOption {
-        selector: String,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        intent: Option<IntentQuery>,
         #[serde(default)]
         value: Option<String>,
         #[serde(default)]
@@ -324,6 +339,8 @@ pub enum PreviewBatchStep {
     Hover {
         #[serde(default)]
         selector: Option<String>,
+        #[serde(default)]
+        intent: Option<IntentQuery>,
         #[serde(default)]
         x: Option<i32>,
         #[serde(default)]
@@ -359,6 +376,348 @@ pub enum PreviewBatchStep {
         #[serde(default)]
         url_contains: Option<String>,
     },
+    /// Declarative reactive branch: if `selector` or `intent` exists on the page, execute `then`
+    /// steps (depth 1, max 4 steps); otherwise skip cleanly without aborting the batch.
+    IfPresent {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        intent: Option<IntentQuery>,
+        then: Vec<PreviewBatchStep>,
+    },
+    /// Declarative scroll loop: scrolls `direction` (default `down`) up to `max_scrolls` (1..=12,
+    /// default 8) until `selector`, `intent`, or `text` becomes present in the live DOM.
+    ScrollUntil {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        intent: Option<IntentQuery>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        direction: Option<PreviewScrollDirection>,
+        #[serde(default)]
+        amount: Option<i32>,
+        #[serde(default)]
+        max_scrolls: Option<u8>,
+        #[serde(default)]
+        container: Option<String>,
+    },
+    /// Deterministic assertion inside the sidecar; aborts with `assertion_failed` if violated.
+    Assert {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        intent: Option<IntentQuery>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        url_contains: Option<String>,
+        #[serde(default)]
+        absent: bool,
+    },
+}
+
+const MAX_IF_PRESENT_STEPS: usize = 4;
+const MAX_SCROLL_UNTIL_STEPS: u8 = 12;
+
+fn has_non_empty(s: &Option<String>) -> bool {
+    s.as_deref().is_some_and(|v| !v.trim().is_empty())
+}
+
+fn has_intent(q: &Option<IntentQuery>) -> bool {
+    q.as_ref().is_some_and(|v| !v.is_empty())
+}
+
+fn validate_batch_step(step: &PreviewBatchStep, idx: usize, depth: usize) -> Result<(), String> {
+    match step {
+        PreviewBatchStep::Click {
+            selector,
+            intent,
+            x,
+            y,
+            clicks,
+            ..
+        } => {
+            let has_sel = has_non_empty(selector);
+            let has_int = has_intent(intent);
+            let has_xy = x.is_some() || y.is_some();
+            if x.is_some() != y.is_some() {
+                return Err(format!(
+                    "batch step {idx} (click): provide both x and y coordinates"
+                ));
+            }
+            let modes = usize::from(has_sel) + usize::from(has_int) + usize::from(has_xy);
+            if modes != 1 {
+                return Err(format!(
+                    "batch step {idx} (click): specify exactly one of selector, intent, or (x, y)"
+                ));
+            }
+            if let (Some(px), Some(py)) = (*x, *y)
+                && (px < 0 || py < 0 || px > 16_384 || py > 16_384)
+            {
+                return Err(format!(
+                    "batch step {idx} (click): coordinates ({px}, {py}) out of valid range"
+                ));
+            }
+            if let Some(c) = *clicks
+                && !(1..=3).contains(&c)
+            {
+                return Err(format!(
+                    "batch step {idx} (click): clicks must be between 1 and 3"
+                ));
+            }
+        }
+        PreviewBatchStep::Fill {
+            selector, intent, ..
+        }
+        | PreviewBatchStep::Type {
+            selector, intent, ..
+        } => {
+            let modes = usize::from(has_non_empty(selector)) + usize::from(has_intent(intent));
+            if modes != 1 {
+                return Err(format!(
+                    "batch step {idx} ({}): specify exactly one of selector or intent",
+                    step.action_name()
+                ));
+            }
+        }
+        PreviewBatchStep::Press {
+            key,
+            selector,
+            intent,
+        } => {
+            if key.trim().is_empty() {
+                return Err(format!("batch step {idx} (press): key cannot be empty"));
+            }
+            if is_preview_paste_chord(key) {
+                return Err(format!(
+                    "batch step {idx} (press): {PREVIEW_PASTE_CHORD_ERROR}"
+                ));
+            }
+            if has_non_empty(selector) && has_intent(intent) {
+                return Err(format!(
+                    "batch step {idx} (press): specify at most one of selector or intent"
+                ));
+            }
+        }
+        PreviewBatchStep::SelectOption {
+            selector,
+            intent,
+            value,
+            label,
+        } => {
+            let modes = usize::from(has_non_empty(selector)) + usize::from(has_intent(intent));
+            if modes != 1 {
+                return Err(format!(
+                    "batch step {idx} (select_option): specify exactly one of selector or intent"
+                ));
+            }
+            if value.is_none() && label.is_none() {
+                return Err(format!(
+                    "batch step {idx} (select_option): provide value or label"
+                ));
+            }
+        }
+        PreviewBatchStep::Hover {
+            selector,
+            intent,
+            x,
+            y,
+        } => {
+            let has_sel = has_non_empty(selector);
+            let has_int = has_intent(intent);
+            let has_xy = x.is_some() || y.is_some();
+            if x.is_some() != y.is_some() {
+                return Err(format!(
+                    "batch step {idx} (hover): provide both x and y coordinates"
+                ));
+            }
+            let modes = usize::from(has_sel) + usize::from(has_int) + usize::from(has_xy);
+            if modes != 1 {
+                return Err(format!(
+                    "batch step {idx} (hover): specify exactly one of selector, intent, or (x, y)"
+                ));
+            }
+            if let (Some(px), Some(py)) = (*x, *y)
+                && (px < 0 || py < 0 || px > 16_384 || py > 16_384)
+            {
+                return Err(format!(
+                    "batch step {idx} (hover): coordinates ({px}, {py}) out of valid range"
+                ));
+            }
+        }
+        PreviewBatchStep::Scroll { amount, .. } => {
+            if let Some(a) = *amount
+                && !(1..=10_000).contains(&a)
+            {
+                return Err(format!(
+                    "batch step {idx} (scroll): amount must be between 1 and 10000"
+                ));
+            }
+        }
+        PreviewBatchStep::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            steps,
+        } => {
+            if *from_x < 0
+                || *from_y < 0
+                || *to_x < 0
+                || *to_y < 0
+                || *from_x > 16_384
+                || *from_y > 16_384
+                || *to_x > 16_384
+                || *to_y > 16_384
+            {
+                return Err(format!(
+                    "batch step {idx} (drag): coordinates out of valid range (0..=16384)"
+                ));
+            }
+            if let Some(s) = *steps
+                && !(1..=60).contains(&s)
+            {
+                return Err(format!(
+                    "batch step {idx} (drag): steps must be between 1 and 60"
+                ));
+            }
+        }
+        PreviewBatchStep::Wait {
+            ms,
+            selector,
+            text,
+            timeout_ms,
+            url_contains,
+            ..
+        } => {
+            if ms.is_none()
+                && !has_non_empty(selector)
+                && !has_non_empty(text)
+                && !has_non_empty(url_contains)
+            {
+                return Err(format!(
+                    "batch step {idx} (wait): provide ms, selector, text, or url_contains"
+                ));
+            }
+            if let Some(m) = *ms
+                && m > 10_000
+            {
+                return Err(format!("batch step {idx} (wait): ms cannot exceed 10000"));
+            }
+            if let Some(t) = *timeout_ms
+                && t > 15_000
+            {
+                return Err(format!(
+                    "batch step {idx} (wait): timeout_ms cannot exceed 15000"
+                ));
+            }
+        }
+        PreviewBatchStep::IfPresent {
+            selector,
+            intent,
+            then,
+        } => {
+            if depth > 0 {
+                return Err(format!(
+                    "batch step {idx} (if_present): nested reactive steps are not allowed"
+                ));
+            }
+            let modes = usize::from(has_non_empty(selector)) + usize::from(has_intent(intent));
+            if modes != 1 {
+                return Err(format!(
+                    "batch step {idx} (if_present): specify exactly one of selector or intent"
+                ));
+            }
+            if then.is_empty() || then.len() > MAX_IF_PRESENT_STEPS {
+                return Err(format!(
+                    "batch step {idx} (if_present): then must contain 1..={MAX_IF_PRESENT_STEPS} steps"
+                ));
+            }
+            for (sub_i, sub) in then.iter().enumerate() {
+                validate_batch_step(sub, sub_i, depth + 1)?;
+            }
+        }
+        PreviewBatchStep::ScrollUntil {
+            selector,
+            intent,
+            text,
+            amount,
+            max_scrolls,
+            ..
+        } => {
+            if depth > 0 {
+                return Err(format!(
+                    "batch step {idx} (scroll_until): nested reactive steps are not allowed"
+                ));
+            }
+            if !has_non_empty(selector) && !has_intent(intent) && !has_non_empty(text) {
+                return Err(format!(
+                    "batch step {idx} (scroll_until): provide selector, intent, or text"
+                ));
+            }
+            if has_non_empty(selector) && has_intent(intent) {
+                return Err(format!(
+                    "batch step {idx} (scroll_until): specify at most one of selector or intent"
+                ));
+            }
+            if let Some(m) = *max_scrolls
+                && !(1..=MAX_SCROLL_UNTIL_STEPS).contains(&m)
+            {
+                return Err(format!(
+                    "batch step {idx} (scroll_until): max_scrolls must be 1..={MAX_SCROLL_UNTIL_STEPS}"
+                ));
+            }
+            if let Some(a) = *amount
+                && !(1..=10_000).contains(&a)
+            {
+                return Err(format!(
+                    "batch step {idx} (scroll_until): amount must be between 1 and 10000"
+                ));
+            }
+        }
+        PreviewBatchStep::Assert {
+            selector,
+            intent,
+            text,
+            url_contains,
+            ..
+        } => {
+            if !has_non_empty(selector)
+                && !has_intent(intent)
+                && !has_non_empty(text)
+                && !has_non_empty(url_contains)
+            {
+                return Err(format!(
+                    "batch step {idx} (assert): provide selector, intent, text, or url_contains"
+                ));
+            }
+            if has_non_empty(selector) && has_intent(intent) {
+                return Err(format!(
+                    "batch step {idx} (assert): specify at most one of selector or intent"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonical batch validator shared by `selt-browser-engine`, `selt-runtime`, `apps/selt`, and `selt-agent`.
+pub fn validate_preview_batch_steps(steps: &[PreviewBatchStep]) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err("batch requires at least 1 step".to_string());
+    }
+    if steps.len() > MAX_COMPUTER_BATCH_STEPS {
+        return Err(format!(
+            "batch supports at most {MAX_COMPUTER_BATCH_STEPS} steps (got {})",
+            steps.len()
+        ));
+    }
+    for (idx, step) in steps.iter().enumerate() {
+        validate_batch_step(step, idx, 0)?;
+    }
+    Ok(())
 }
 
 impl PreviewBatchStep {
@@ -373,8 +732,346 @@ impl PreviewBatchStep {
             Self::Scroll { .. } => "scroll",
             Self::Drag { .. } => "drag",
             Self::Wait { .. } => "wait",
+            Self::IfPresent { .. } => "if_present",
+            Self::ScrollUntil { .. } => "scroll_until",
+            Self::Assert { .. } => "assert",
         }
     }
+
+    /// Returns `true` if this step can visibly or semantically mutate page state.
+    pub const fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::Click { .. }
+                | Self::Fill { .. }
+                | Self::Type { .. }
+                | Self::Press { .. }
+                | Self::SelectOption { .. }
+                | Self::Drag { .. }
+                | Self::Scroll { .. }
+                | Self::IfPresent { .. }
+                | Self::ScrollUntil { .. }
+        )
+    }
+
+    /// Returns `true` if the step manages its own settling/waiting and should skip
+    /// the post-step causal settle wait.
+    pub const fn skips_adaptive_settle(&self) -> bool {
+        matches!(self, Self::Assert { .. })
+    }
+
+    /// Returns the `IntentQuery` attached to this step, if any.
+    pub fn intent(&self) -> Option<&IntentQuery> {
+        match self {
+            Self::Click { intent, .. }
+            | Self::Fill { intent, .. }
+            | Self::Type { intent, .. }
+            | Self::Press { intent, .. }
+            | Self::SelectOption { intent, .. }
+            | Self::Hover { intent, .. }
+            | Self::IfPresent { intent, .. }
+            | Self::ScrollUntil { intent, .. }
+            | Self::Assert { intent, .. } => intent.as_ref().filter(|q| !q.is_empty()),
+            Self::Scroll { .. } | Self::Drag { .. } | Self::Wait { .. } => None,
+        }
+    }
+
+    /// Replaces `intent` with a concrete resolved `selector` so standard execution paths run unchanged.
+    pub fn with_resolved_selector(&self, resolved: String) -> Self {
+        match self {
+            Self::Click {
+                button,
+                clicks,
+                snap,
+                ..
+            } => Self::Click {
+                selector: Some(resolved),
+                intent: None,
+                x: None,
+                y: None,
+                button: *button,
+                clicks: *clicks,
+                snap: *snap,
+            },
+            Self::Fill { text, .. } => Self::Fill {
+                selector: Some(resolved),
+                intent: None,
+                text: text.clone(),
+            },
+            Self::Type { text, .. } => Self::Type {
+                selector: Some(resolved),
+                intent: None,
+                text: text.clone(),
+            },
+            Self::Press { key, .. } => Self::Press {
+                key: key.clone(),
+                selector: Some(resolved),
+                intent: None,
+            },
+            Self::SelectOption { value, label, .. } => Self::SelectOption {
+                selector: Some(resolved),
+                intent: None,
+                value: value.clone(),
+                label: label.clone(),
+            },
+            Self::Hover { .. } => Self::Hover {
+                selector: Some(resolved),
+                intent: None,
+                x: None,
+                y: None,
+            },
+            Self::IfPresent { then, .. } => Self::IfPresent {
+                selector: Some(resolved),
+                intent: None,
+                then: then.clone(),
+            },
+            Self::ScrollUntil {
+                text,
+                direction,
+                amount,
+                max_scrolls,
+                container,
+                ..
+            } => Self::ScrollUntil {
+                selector: Some(resolved),
+                intent: None,
+                text: text.clone(),
+                direction: *direction,
+                amount: *amount,
+                max_scrolls: *max_scrolls,
+                container: container.clone(),
+            },
+            Self::Assert {
+                text,
+                url_contains,
+                absent,
+                ..
+            } => Self::Assert {
+                selector: Some(resolved),
+                intent: None,
+                text: text.clone(),
+                url_contains: url_contains.clone(),
+                absent: *absent,
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Converts a concrete (selector or coordinate) batch step into its canonical `PreviewDomAction`.
+    /// Returns `None` for reactive control steps (`IfPresent`, `ScrollUntil`, `Assert`) or unresolved intents.
+    pub fn to_dom_action(&self) -> Option<PreviewDomAction> {
+        match self {
+            Self::Click {
+                selector,
+                x,
+                y,
+                button,
+                clicks,
+                ..
+            } => {
+                let button = button.unwrap_or(PreviewMouseButton::Left);
+                let clicks = clicks.unwrap_or(1).clamp(1, 3);
+                if let Some(sel) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(PreviewDomAction::Click {
+                        selector: sel.to_string(),
+                        button,
+                        clicks,
+                    })
+                } else if let (Some(px), Some(py)) = (*x, *y) {
+                    Some(PreviewDomAction::ClickAt {
+                        x: px,
+                        y: py,
+                        button,
+                        clicks,
+                    })
+                } else {
+                    None
+                }
+            }
+            Self::Fill { selector, text, .. } => selector
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|sel| PreviewDomAction::Fill {
+                    selector: sel.to_string(),
+                    text: text.clone(),
+                }),
+            Self::Type { selector, text, .. } => selector
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|sel| PreviewDomAction::Type {
+                    selector: sel.to_string(),
+                    text: text.clone(),
+                }),
+            Self::Press { key, selector, .. } => Some(PreviewDomAction::Press {
+                key: key.clone(),
+                selector: selector
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            }),
+            Self::SelectOption {
+                selector,
+                value,
+                label,
+                ..
+            } => selector
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|sel| PreviewDomAction::SelectOption {
+                    selector: sel.to_string(),
+                    value: value.clone(),
+                    label: label.clone(),
+                }),
+            Self::Hover { selector, x, y, .. } => {
+                if let Some(sel) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(PreviewDomAction::Hover {
+                        selector: sel.to_string(),
+                    })
+                } else if let (Some(px), Some(py)) = (*x, *y) {
+                    Some(PreviewDomAction::HoverAt { x: px, y: py })
+                } else {
+                    None
+                }
+            }
+            Self::Scroll {
+                direction,
+                amount,
+                selector,
+            } => Some(PreviewDomAction::Scroll {
+                direction: *direction,
+                amount: *amount,
+                selector: selector.clone(),
+            }),
+            Self::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+            } => Some(PreviewDomAction::Drag {
+                from_x: *from_x,
+                from_y: *from_y,
+                to_x: *to_x,
+                to_y: *to_y,
+                steps: *steps,
+            }),
+            Self::Wait {
+                ms,
+                selector,
+                text,
+                timeout_ms,
+                state,
+                url_contains,
+            } => Some(PreviewDomAction::Wait {
+                ms: *ms,
+                selector: selector.clone(),
+                text: text.clone(),
+                timeout_ms: *timeout_ms,
+                state: state.clone(),
+                url_contains: url_contains.clone(),
+            }),
+            Self::IfPresent { .. } | Self::ScrollUntil { .. } | Self::Assert { .. } => None,
+        }
+    }
+}
+
+/// Canonical batch result envelope shared by `cef_scheduler` and `local_engine`.
+/// Deliberately omits the raw `"refs"` array so compact `"snapshot"`/`"delta"`/`"steps"`
+/// never get pushed past the 32 KiB agent output truncation boundary.
+pub struct BatchResultEnvelope<'a> {
+    pub steps: &'a [serde_json::Value],
+    pub total: usize,
+    pub aborted_reason: Option<ComputerBatchAbortReason>,
+    pub abort_detail: Option<&'a serde_json::Value>,
+    pub failed_step: Option<usize>,
+    pub error_message: Option<&'a str>,
+    pub url: &'a str,
+    pub title: &'a str,
+    pub observe: ComputerObserveMode,
+    pub observe_data: Option<&'a serde_json::Value>,
+    pub observe_error: Option<&'a str>,
+    pub changed_bbox: Option<ScreenRect>,
+    pub foveated_crop: Option<ScreenRect>,
+    pub elapsed_ms: u64,
+}
+
+pub fn build_batch_result_json(env: BatchResultEnvelope<'_>) -> serde_json::Value {
+    let completed_steps = env
+        .steps
+        .iter()
+        .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "completed".to_string(),
+        serde_json::json!(env.aborted_reason.is_none()),
+    );
+    out.insert(
+        "completedSteps".to_string(),
+        serde_json::json!(completed_steps),
+    );
+    out.insert("totalSteps".to_string(), serde_json::json!(env.total));
+    out.insert(
+        "aborted".to_string(),
+        serde_json::json!(env.aborted_reason.is_some()),
+    );
+    if let Some(reason) = env.aborted_reason {
+        out.insert("abortReason".to_string(), serde_json::json!(reason));
+    }
+    if let Some(detail) = env.abort_detail {
+        out.insert("abortDetail".to_string(), detail.clone());
+    }
+    if let Some(step) = env.failed_step {
+        out.insert("failedStep".to_string(), serde_json::json!(step));
+    }
+    if let Some(err) = env.error_message {
+        out.insert("error".to_string(), serde_json::json!(err));
+    }
+    out.insert(
+        "steps".to_string(),
+        serde_json::Value::Array(env.steps.to_vec()),
+    );
+    out.insert("url".to_string(), serde_json::json!(env.url));
+    out.insert("title".to_string(), serde_json::json!(env.title));
+    out.insert("observe".to_string(), serde_json::json!(env.observe));
+    out.insert("elapsedMs".to_string(), serde_json::json!(env.elapsed_ms));
+    if let Some(bbox) = env.changed_bbox {
+        out.insert("changedBbox".to_string(), serde_json::json!(bbox));
+    }
+    if let Some(crop) = env.foveated_crop {
+        out.insert("foveatedCrop".to_string(), serde_json::json!(crop));
+    }
+    if let Some(obs_err) = env.observe_error {
+        out.insert("observeError".to_string(), serde_json::json!(obs_err));
+    }
+    if let Some(obs) = env.observe_data {
+        if let Some(delta) = obs.get("delta") {
+            out.insert("delta".to_string(), delta.clone());
+        }
+        if let Some(snapshot) = obs.get("snapshot") {
+            out.insert("snapshot".to_string(), snapshot.clone());
+        }
+        if let Some(delta_mode) = obs.get("deltaMode") {
+            out.insert("deltaMode".to_string(), delta_mode.clone());
+        }
+        if let Some(truncated) = obs.get("truncated") {
+            out.insert("truncated".to_string(), truncated.clone());
+        }
+        if let Some(total_refs) = obs.get("total") {
+            out.insert("totalRefs".to_string(), total_refs.clone());
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Canonical preview origin guard delegating to `selt_computer::verify_origin_match`.
+pub fn verify_preview_origin(live_url: &str, expected_origin: Option<&str>) -> Result<(), String> {
+    let live_origin = preview_url_origin(live_url);
+    verify_origin_match(live_origin.as_deref(), expected_origin)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,6 +1173,20 @@ pub enum PreviewDomAction {
         #[serde(default)]
         observe: ComputerObserveMode,
     },
+}
+
+impl PreviewDomAction {
+    /// Canonical sidecar/manager IPC timeout (ms) with monotonic headroom above sidecar budgets.
+    pub fn ipc_timeout_ms(&self) -> u64 {
+        match self {
+            Self::Batch { .. } => BATCH_DOM_TIMEOUT_MS,
+            Self::Wait { ms, timeout_ms, .. } => {
+                let wait = ms.unwrap_or(0).max(timeout_ms.unwrap_or(0)).min(15_000);
+                DEFAULT_DOM_TIMEOUT_MS.max(wait.saturating_add(4_000))
+            }
+            _ => DEFAULT_DOM_TIMEOUT_MS,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +1475,8 @@ pub enum PreviewAgentRequest {
         #[serde(default)]
         urls: bool,
         selector: Option<String>,
+        #[serde(default)]
+        delta_since_last: bool,
         preview_id: Option<String>,
     },
     Click {
@@ -849,7 +1562,12 @@ pub enum PreviewAgentRequest {
         preview_id: Option<String>,
     },
     Hover {
-        selector: String,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
         preview_id: Option<String>,
     },
     Back {
@@ -869,6 +1587,32 @@ pub enum PreviewAgentRequest {
         reason: String,
         preview_id: Option<String>,
     },
+}
+
+impl PreviewAgentRequest {
+    /// Canonical timeout (ms) for CLI control server and `cli_bridge` RPC hops.
+    pub fn cli_timeout_ms(&self) -> u64 {
+        match self {
+            Self::Batch { .. } => BATCH_CLI_SERVER_TIMEOUT_MS,
+            Self::Wait { ms, timeout_ms, .. } => {
+                let wait = ms.unwrap_or(0).max(timeout_ms.unwrap_or(0)).min(15_000);
+                DEFAULT_CLI_SERVER_TIMEOUT_MS.max(wait.saturating_add(6_000))
+            }
+            _ => DEFAULT_CLI_SERVER_TIMEOUT_MS,
+        }
+    }
+
+    /// Canonical timeout (ms) for agent tool / MCP bridge callers.
+    pub fn agent_timeout_ms(&self) -> u64 {
+        match self {
+            Self::Batch { .. } => BATCH_AGENT_TOOL_TIMEOUT_MS,
+            Self::Wait { ms, timeout_ms, .. } => {
+                let wait = ms.unwrap_or(0).max(timeout_ms.unwrap_or(0)).min(15_000);
+                DEFAULT_AGENT_TOOL_TIMEOUT_MS.max(wait.saturating_add(8_000))
+            }
+            _ => DEFAULT_AGENT_TOOL_TIMEOUT_MS,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1974,5 +2718,120 @@ mod tests {
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["action"], "select_option");
+    }
+
+    #[test]
+    fn batch_validation_reactive_steps_envelope_and_timeout_hierarchy() {
+        let valid = vec![
+            PreviewBatchStep::IfPresent {
+                selector: Some("#cookie-banner".into()),
+                intent: None,
+                then: vec![PreviewBatchStep::Click {
+                    selector: Some("#accept-cookies".into()),
+                    intent: None,
+                    x: None,
+                    y: None,
+                    button: None,
+                    clicks: None,
+                    snap: None,
+                }],
+            },
+            PreviewBatchStep::ScrollUntil {
+                selector: None,
+                intent: Some(IntentQuery {
+                    role: Some("button".into()),
+                    name: Some("Confirm Billing".into()),
+                    ..Default::default()
+                }),
+                text: None,
+                direction: Some(PreviewScrollDirection::Down),
+                amount: Some(700),
+                max_scrolls: Some(8),
+                container: None,
+            },
+            PreviewBatchStep::Assert {
+                selector: Some("#status".into()),
+                intent: None,
+                text: Some("OK".into()),
+                url_contains: None,
+                absent: false,
+            },
+        ];
+        assert!(validate_preview_batch_steps(&valid).is_ok());
+
+        // Nested reactive step must be rejected.
+        let nested = vec![PreviewBatchStep::IfPresent {
+            selector: Some("#a".into()),
+            intent: None,
+            then: vec![PreviewBatchStep::IfPresent {
+                selector: Some("#b".into()),
+                intent: None,
+                then: vec![],
+            }],
+        }];
+        assert!(validate_preview_batch_steps(&nested).is_err());
+
+        // Ambiguous Click specifying both selector and coordinates must be rejected.
+        let both_modes = vec![PreviewBatchStep::Click {
+            selector: Some("#btn".into()),
+            intent: None,
+            x: Some(10),
+            y: Some(20),
+            button: None,
+            clicks: None,
+            snap: None,
+        }];
+        assert!(validate_preview_batch_steps(&both_modes).is_err());
+
+        // Batch result JSON must omit raw `refs` so 32 KiB truncation never drops `snapshot`/`steps`.
+        let obs = serde_json::json!({
+            "refs": [{"ref": "@e1", "text": "huge"}],
+            "snapshot": "@e1 button \"OK\"",
+            "delta": "+ @e1 button \"OK\"",
+            "deltaMode": "delta",
+            "truncated": false,
+            "total": 1
+        });
+        let env = build_batch_result_json(BatchResultEnvelope {
+            steps: &[],
+            total: 1,
+            aborted_reason: None,
+            abort_detail: None,
+            failed_step: None,
+            error_message: None,
+            url: "http://localhost:3000/app",
+            title: "App",
+            observe: ComputerObserveMode::Foveated,
+            observe_data: Some(&obs),
+            observe_error: None,
+            changed_bbox: Some(ScreenRect::new(10, 20, 200, 100)),
+            foveated_crop: Some(ScreenRect::new(0, 0, 258, 168)),
+            elapsed_ms: 42,
+        });
+        assert!(env.get("refs").is_none());
+        assert_eq!(env["snapshot"], "@e1 button \"OK\"");
+        assert_eq!(env["foveatedCrop"]["width"], 258);
+
+        // Monotonic timeout hierarchy for Batch.
+        let batch_dom = PreviewDomAction::Batch {
+            steps: vec![],
+            stop_on_navigation: true,
+            stop_on_dialog: true,
+            stop_on_popup: true,
+            abort_on_no_effect: false,
+            observe: ComputerObserveMode::Delta,
+        };
+        let batch_req = PreviewAgentRequest::Batch {
+            steps: vec![],
+            stop_on_navigation: true,
+            stop_on_dialog: true,
+            stop_on_popup: true,
+            abort_on_no_effect: false,
+            observe: ComputerObserveMode::Delta,
+            preview_id: None,
+        };
+        assert!(selt_computer::DEFAULT_BATCH_BUDGET_MS < batch_dom.ipc_timeout_ms());
+        assert!(batch_dom.ipc_timeout_ms() < batch_req.cli_timeout_ms());
+        assert!(batch_req.cli_timeout_ms() < batch_req.agent_timeout_ms());
     }
 }

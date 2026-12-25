@@ -8,6 +8,7 @@ license.workspace = true
 rune = { workspace = true }
 rune-kit-core = { workspace = true }
 selt-agent = { path = "../../crates/selt-agent" }
+selt-computer = { path = "../../crates/selt-computer" }
 selt-editor = { path = "../../crates/selt-editor" }
 selt-runtime = { path = "../../crates/selt-runtime" }
 selt-shared = { path = "../../crates/selt-shared" }

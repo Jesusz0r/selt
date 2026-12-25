@@ -2,7 +2,7 @@
 
 #![cfg(feature = "cef")]
 
-use selt_shared::computer_use::COMPUTER_DELTA_MAX_BYTES;
+use selt_computer::{COMPUTER_DELTA_MAX_BYTES, PREVIEW_ORIGIN_MISMATCH_PREFIX};
 use selt_shared::web_preview::{
     PREVIEW_GET_MAX_BYTES, PREVIEW_PASTE_CHORD_ERROR, PREVIEW_SNAPSHOT_MAX_BYTES,
     PREVIEW_SNAPSHOT_MAX_REFS, PreviewDomAction, PreviewGetProperty, PreviewScrollDirection,
@@ -44,6 +44,7 @@ function getOrInitRefState() {
     elToRef: new _WeakMap(),
     nextId: 1,
     prevSemantics: null,
+    prevMode: null,
   };
   _store.entry = fresh;
   return fresh;
@@ -198,6 +199,26 @@ function elementLabel(el) {
   if (direct) return direct;
   const img = el.querySelector ? el.querySelector('img[alt]') : null;
   if (img) return normText(img.getAttribute('alt') || '', 200);
+  return '';
+}
+function ancestorLabel(el) {
+  let cur = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+  for (let d = 0; d < 6 && cur && cur.nodeType === 1; d++) {
+    const tag = (cur.tagName || '').toLowerCase();
+    const role = (cur.getAttribute('role') || '').toLowerCase();
+    if (role === 'dialog' || role === 'alertdialog' || tag === 'dialog' || tag === 'tr' || role === 'row' || tag === 'section' || tag === 'article' || tag === 'form' || tag === 'fieldset') {
+      const aria = cur.getAttribute('aria-label');
+      if (aria) return normText(aria, 80);
+      const h = cur.querySelector ? cur.querySelector('h1,h2,h3,h4,legend,th,td') : null;
+      if (h) {
+        const ht = normText(h.innerText || h.textContent || '', 80);
+        if (ht) return ht;
+      }
+      const txt = normText(cur.innerText || cur.textContent || '', 80);
+      if (txt) return txt;
+    }
+    cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+  }
   return '';
 }
 function collectRoots(root, out, xorigin) {
@@ -515,8 +536,10 @@ pub(crate) fn build_dom_action_js(
         let normalized = preview_url_origin(origin)
             .ok_or_else(|| format!("Invalid expected_origin: {origin}"))?;
         let orig_json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+        let prefix_json =
+            serde_json::to_string(PREVIEW_ORIGIN_MISMATCH_PREFIX).map_err(|e| e.to_string())?;
         format!(
-            "if (location.origin !== {orig_json}) return {{ ok: false, error: 'Origin mismatch: expected ' + {orig_json} + ', got ' + location.origin }};\n"
+            "if (location.origin !== {orig_json}) return {{ ok: false, error: {prefix_json} + 'expected ' + {orig_json} + ', got ' + location.origin }};\n"
         )
     } else {
         String::new()
@@ -550,6 +573,8 @@ const maxBytes = {PREVIEW_SNAPSHOT_MAX_BYTES};
 const maxDeltaBytes = {COMPUTER_DELTA_MAX_BYTES};
 const refState = getOrInitRefState();
 const prevSemantics = refState.prevSemantics;
+const prevMode = refState.prevMode;
+const snapMode = interactiveOnly + ':' + compact + ':' + includeUrls;
 const map = new _Map();
 const curSemantics = new _Map();
 const lines = [];
@@ -605,7 +630,7 @@ for (const el of nodes) {{
   const sig = role + '\0' + label + '\0' + states.join(',') + '\0' + redactedElementValue(el);
   curSemantics.set(refId, {{ sig, line }});
   lines.push(line);
-  refs.push({{ ref: refId, label, tag, role, text: label, rect: deepRectObj(el) }});
+  refs.push({{ ref: refId, label, name: label, tag, role, text: label, selector: cssSelectorFor(el), rect: deepRectObj(el), interactive: inter, disabled: isDisabled(el), ancestorText: ancestorLabel(el) }});
 }}
 for (const src of xorigin) {{
   const line = `[iframe (cross-origin) src="${{normText(src, 120)}}"]`;
@@ -616,12 +641,15 @@ for (const src of xorigin) {{
     truncated = true;
   }}
 }}
-refState.map = map;
-if (!rootSel) {{
+if (rootSel) {{
+  for (const [k, v] of map.entries()) refState.map.set(k, v);
+}} else {{
+  refState.map = map;
   refState.prevSemantics = curSemantics;
+  refState.prevMode = snapMode;
 }}
 
-if (wantDelta && prevSemantics instanceof _Map && prevSemantics.size > 0 && !rootSel) {{
+if (wantDelta && prevSemantics instanceof _Map && prevSemantics.size > 0 && prevMode === snapMode && !rootSel) {{
   const added = [];
   const removed = [];
   const changed = [];
@@ -1169,6 +1197,122 @@ pub(crate) fn bgra_to_rgba_rects(
     }
 }
 
+/// Builds an ephemeral semantic probe script for batch `ResolvingStep` (`IntentQuery`,
+/// `MagneticSnap`, `IfPresent`, `ScrollUntil`, `Assert`).
+///
+/// Key invariants:
+/// - NEVER overwrites `refState.prevSemantics` or `refState.prevMode` so post-batch
+///   `observe: "delta"` / `"foveated"` keeps the true pre-batch baseline.
+/// - Merges newly assigned `@eN` refs into `refState.map` so resolved refs execute cleanly.
+/// - Includes `<canvas>` bounds so `magnetic_snap` never hijacks canvas clicks.
+/// - Evaluates optional `probe_selector` directly via `resolveElementWithError` + `isVisible`
+///   so arbitrary CSS selectors (`.cookie-banner`, `[data-testid=...]`, non-interactive nodes) match.
+pub(crate) fn build_semantic_probe_js(
+    interactive_only: bool,
+    probe_selector: Option<&str>,
+    probe_text: Option<&str>,
+    expected_origin: Option<&str>,
+) -> Result<String, String> {
+    let origin_guard = if let Some(origin) = expected_origin {
+        let normalized = preview_url_origin(origin)
+            .ok_or_else(|| format!("Invalid expected_origin: {origin}"))?;
+        let orig_json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+        let prefix_json =
+            serde_json::to_string(PREVIEW_ORIGIN_MISMATCH_PREFIX).map_err(|e| e.to_string())?;
+        format!(
+            "if (location.origin !== {orig_json}) return {{ ok: false, error: {prefix_json} + 'expected ' + {orig_json} + ', got ' + location.origin }};\n"
+        )
+    } else {
+        String::new()
+    };
+    let probe_sel_json = serde_json::to_string(&probe_selector).map_err(|e| e.to_string())?;
+    let probe_text_json = serde_json::to_string(&probe_text).map_err(|e| e.to_string())?;
+    let body = format!(
+        r#"
+const root = document.body || document.documentElement;
+if (!root) return {{ ok: true, data: {{ refs: [], selectorMatched: false, textMatched: false }} }};
+const probeSel = {probe_sel_json};
+const probeText = {probe_text_json};
+let selectorMatched = false;
+if (probeSel) {{
+  const r = resolveElementWithError(probeSel);
+  selectorMatched = Boolean(r.el && isVisible(r.el));
+}}
+const roots = [];
+collectRoots(root, roots, null);
+let textMatched = false;
+if (probeText) {{
+  const needle = String(probeText).toLowerCase();
+  if ((document.title || '').toLowerCase().includes(needle)) {{
+    textMatched = true;
+  }} else {{
+    for (const r of roots) {{
+      let txt = '';
+      if (r.nodeType === 11) {{
+        for (const ch of r.childNodes || []) {{
+          if (ch.nodeType === 1) txt += ' ' + redactedText(ch);
+          else if (ch.nodeType === 3) txt += ' ' + (ch.nodeValue || '');
+        }}
+      }} else {{
+        txt = redactedText(r.body || r);
+      }}
+      if (normText(txt, 200000).toLowerCase().includes(needle)) {{
+        textMatched = true;
+        break;
+      }}
+    }}
+  }}
+}}
+const interactiveOnly = {interactive_only};
+const maxRefs = {PREVIEW_SNAPSHOT_MAX_REFS};
+const refState = getOrInitRefState();
+const refs = [];
+const candidateSel = interactiveOnly
+  ? 'canvas, a[href], button, input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="tab"], [role="menuitem"], [role="option"], [role="slider"], [role="spinbutton"], [role="treeitem"], [tabindex]:not([tabindex="-1"])'
+  : 'canvas, h1, h2, h3, h4, h5, h6, p, a, button, input:not([type="hidden"]), select, textarea, label, li, summary, img[alt], [contenteditable="true"], [contenteditable=""], [role], [tabindex]';
+for (const r of roots) {{
+  let found = [];
+  try {{ found = r.querySelectorAll(candidateSel); }} catch (_) {{}}
+  for (const el of found) {{
+    if (refs.length >= maxRefs) break;
+    if (el.id === '__selt_inspect_overlay__' || el.id === '__selt_inspect_label__') continue;
+    if (!isVisible(el)) continue;
+    const tag = (el.tagName || '').toLowerCase();
+    const isCanvas = tag === 'canvas';
+    const inter = isInteractive(el);
+    if (interactiveOnly && !inter && !isCanvas) continue;
+    const label = elementLabel(el);
+    if (!inter && !isCanvas && !label) continue;
+    let refId = refState.elToRef.get(el);
+    if (!refId) {{
+      refId = '@e' + (refState.nextId++);
+      refState.elToRef.set(el, refId);
+    }}
+    refState.map.set(refId, el);
+    refs.push({{
+      ref: refId,
+      label,
+      name: label,
+      tag,
+      role: defaultRole(el),
+      text: label,
+      selector: cssSelectorFor(el),
+      rect: deepRectObj(el),
+      interactive: inter,
+      disabled: isDisabled(el),
+      ancestorText: ancestorLabel(el)
+    }});
+  }}
+  if (refs.length >= maxRefs) break;
+}}
+return {{ ok: true, data: {{ refs, selectorMatched, textMatched }} }};
+"#
+    );
+    Ok(format!(
+        "(function(__SELT_REF_STORE__){{ return JSON.stringify((function(){{\n{origin_guard}{JS_HELPERS}\ntry {{\n{body}\n}} catch (err) {{\n  return {{ ok: false, error: String(err && err.message ? err.message : err) }};\n}}\n}})()); }})"
+    ))
+}
+
 /// Truncates `Get` response payload on UTF-8 boundaries when oversized.
 pub(crate) fn clamp_get_value_json(data: &mut serde_json::Value) {
     let Some(val) = data.get("value").and_then(serde_json::Value::as_str) else {
@@ -1229,5 +1373,23 @@ mod tests {
         assert!(!js.contains("Symbol.for"));
         assert!(js.contains("sk_(?:live|test)_"));
         assert!(js.contains("cur.parentNode || cur.host || null"));
+    }
+
+    #[test]
+    fn semantic_probe_js_matches_renderer_bridge_and_preserves_delta_baseline() {
+        let js = build_semantic_probe_js(
+            false,
+            Some(".cookie-banner"),
+            Some("Accept"),
+            Some("http://localhost:3000/app"),
+        )
+        .unwrap();
+        assert!(js.starts_with("(function(__SELT_REF_STORE__){ return JSON.stringify("));
+        assert!(js.contains("location.origin !== \"http://localhost:3000\""));
+        assert!(js.contains("cssSelectorFor(el)"));
+        assert!(js.contains("selectorMatched"));
+        assert!(js.contains("textMatched"));
+        assert!(!js.contains("refState.prevSemantics ="));
+        assert!(!js.contains("refState.prevMode ="));
     }
 }

@@ -748,6 +748,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 })?;
         }
         self.history = replayed.messages;
+        self.image_b64_cache.clear();
         self.own_usage = replayed.own_usage;
         self.subagent_usage = replayed.subagent_usage;
         self.handoff_usage = replayed.handoff_usage;

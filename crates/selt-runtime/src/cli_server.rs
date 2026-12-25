@@ -656,7 +656,7 @@ fn handle_cli_client(
     } else if command.get("type").and_then(Value::as_str) == Some("preview")
         && command.get("action").and_then(Value::as_str) == Some("batch")
     {
-        Duration::from_secs(35)
+        Duration::from_millis(selt_computer::BATCH_CLI_SERVER_TIMEOUT_MS)
     } else {
         DEFAULT_CLI_TIMEOUT
     };
@@ -736,7 +736,7 @@ const CLAIMS_USAGE: &str = "Usage:\n  selt claims list [--json]\n  selt claims a
 const INBOX_USAGE: &str = "Usage:\n  selt inbox [--peek] [--json]";
 const HANDOFF_USAGE: &str = "Usage:\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--provider <id>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions spawn [same flags] (--stdin | <prompt...>)";
 const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions read (<session-id> | --session <id> | --terminal <id>) [--limit <n>] [--offset <n>] [--include-tool-results] [--json]\n  selt sessions search <query...> [--limit <n>] [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions spawn [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
-const PREVIEW_USAGE: &str = "Usage:\n  selt preview [open] <url> [--new-tab] [--clear-errors] [--preview-id <id>]\n  selt preview [status|reload|back|forward|close] [--preview-id <id>] [--all] [--clear-errors] [--expected-origin <origin>]\n  selt preview screenshot [--format png|jpeg] [--full-scale] [--selector <sel> | --rect <x,y,w,h>] [--preview-id <id>]\n  selt preview snapshot [--interactive] [--compact] [--urls] [--selector <sel>] [--preview-id <id>]\n  selt preview click (<selector> | --x <px> --y <px>) [--button left|middle|right] [--clicks 1..3] [--preview-id <id>]\n  selt preview hover <selector> [--preview-id <id>]\n  selt preview drag --from-x <px> --from-y <px> --to-x <px> --to-y <px> [--steps 2..30] [--preview-id <id>]\n  selt preview batch (--steps-json '[...]' | --stdin) [--observe delta|snapshot|screenshot|snapshot_and_screenshot|none] [--abort-on-no-effect] [--preview-id <id>]\n  selt preview (fill|type) <selector> <text> [--preview-id <id>]\n  selt preview press <key> [selector] [--preview-id <id>]\n  selt preview select_option <selector> (--value <v> | --label <l>) [--preview-id <id>]\n  selt preview get <text|html|value|title|url> [selector] [--preview-id <id>]\n  selt preview wait (<ms>|<selector>|--text <t>|--url-contains <u>) [--state visible|hidden|detached] [--timeout-ms <ms>]\n  selt preview scroll <up|down|left|right|top|bottom> [px] [--selector <sel>]\n  selt preview viewport <desktop|tablet|mobile> [--preview-id <id>]\n  selt preview logs [all|console|network|errors] [--clear] [--preview-id <id>]\n  selt preview handoff <reason> [--preview-id <id>]";
+const PREVIEW_USAGE: &str = "Usage:\n  selt preview [open] <url> [--new-tab] [--clear-errors] [--preview-id <id>]\n  selt preview [status|reload|back|forward|close] [--preview-id <id>] [--all] [--clear-errors] [--expected-origin <origin>]\n  selt preview screenshot [--format png|jpeg] [--full-scale] [--selector <sel> | --rect <x,y,w,h>] [--preview-id <id>]\n  selt preview snapshot [--interactive] [--compact] [--urls] [--delta] [--selector <sel>] [--preview-id <id>]\n  selt preview click (<selector> | --x <px> --y <px>) [--button left|middle|right] [--clicks 1..3] [--preview-id <id>]\n  selt preview hover (<selector> | --x <px> --y <px>) [--preview-id <id>]\n  selt preview drag --from-x <px> --from-y <px> --to-x <px> --to-y <px> [--steps 2..30] [--preview-id <id>]\n  selt preview batch (--steps-json '[...]' | --stdin) [--observe delta|snapshot|screenshot|foveated|snapshot_and_screenshot|none] [--abort-on-no-effect] [--preview-id <id>]\n  selt preview (fill|type) <selector> <text> [--preview-id <id>]\n  selt preview press <key> [selector] [--preview-id <id>]\n  selt preview select_option <selector> (--value <v> | --label <l>) [--preview-id <id>]\n  selt preview get <text|html|value|title|url> [selector] [--preview-id <id>]\n  selt preview wait (<ms>|<selector>|--text <t>|--url-contains <u>) [--state visible|hidden|detached] [--timeout-ms <ms>]\n  selt preview scroll <up|down|left|right|top|bottom> [px] [--selector <sel>]\n  selt preview viewport <desktop|tablet|mobile> [--preview-id <id>]\n  selt preview logs [all|console|network|errors] [--clear] [--preview-id <id>]\n  selt preview handoff <reason> [--preview-id <id>]";
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
@@ -2409,6 +2409,14 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
                         cmd.insert("urls".into(), json!(true));
                         i += 1;
                     }
+                    "--delta" => {
+                        cmd.insert("deltaSinceLast".into(), json!(true));
+                        i += 1;
+                    }
+                    "--json" => {
+                        cmd.insert("json".into(), json!(true));
+                        i += 1;
+                    }
                     other if other.starts_with('-') && other.parse::<i32>().is_err() => {
                         return Some(Err(format!("Unknown preview flag: {other}")));
                     }
@@ -2449,9 +2457,12 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
                     }
                 }
                 "hover" => {
-                    if !cmd.contains_key("selector") {
+                    let has_xy = cmd.contains_key("x") && cmd.contains_key("y");
+                    if !cmd.contains_key("selector") && !has_xy {
                         let Some(sel) = pos.first() else {
-                            return Some(Err("Usage: selt preview hover <selector>".into()));
+                            return Some(Err(
+                                "Usage: selt preview hover <selector> | --x <px> --y <px>".into(),
+                            ));
                         };
                         cmd.insert("selector".into(), json!(sel));
                     }

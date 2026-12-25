@@ -14,10 +14,9 @@ use crate::tools::handoff::{
     HANDOFF_TOOL_NAME, handoff_tool_definition, parse_handoff_request, verify_provider_credentials,
 };
 use crate::tools::preview::{
-    CliResponseEnvelope, PREVIEW_TOOL_NAME, bound_preview_output, discover_cli_target,
-    extract_sidecar_crash_error, frame_preview_output, parse_preview_request_with_env,
-    preview_cmd_uses_secret_handle, preview_input_schema, preview_request_timeout,
-    read_and_unlink_screenshot, send_cli_request,
+    CliResponseEnvelope, PREVIEW_TOOL_NAME, consume_preview_response, discover_cli_target,
+    frame_preview_output, parse_preview_request_with_env, preview_cmd_uses_secret_handle,
+    preview_input_schema, preview_request_timeout, send_cli_request,
 };
 use crate::tools::sessions::{MAX_OUTPUT_BYTES, bound_board_read_json, bound_utf8};
 
@@ -912,47 +911,13 @@ where
 
     let timeout = preview_request_timeout(&action, &cmd);
     match dispatch(&cmd, timeout) {
-        Ok(resp) if resp.ok => {
-            // Read and unconditionally unlink any temporary screenshot file (from `screenshot`
-            // or `batch` with `observe=screenshot|snapshot_and_screenshot`) BEFORE crash checks
-            // so a temporary PNG/JPEG can never leak on disk.
-            let has_image_path = resp
-                .data
-                .as_ref()
-                .and_then(|d| d.get("imagePath"))
-                .and_then(Value::as_str)
-                .is_some();
-            let shot = if has_image_path {
-                match read_and_unlink_screenshot(&resp, None) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        return mcp_tool_err(frame_preview_output(&bound_preview_output(&err)));
-                    }
-                }
-            } else {
-                None
-            };
-            if action != "status"
-                && let Some(crash_err) = extract_sidecar_crash_error(&resp)
-            {
-                return mcp_tool_err(frame_preview_output(&crash_err));
-            }
-            let raw_text = resp
-                .message
-                .or_else(|| {
-                    resp.data.map(|mut d| {
-                        if let Some(map) = d.as_object_mut() {
-                            map.remove("imagePath");
-                        }
-                        serde_json::to_string(&d).unwrap_or_default()
-                    })
-                })
-                .unwrap_or_else(|| "ok".to_string());
+        Ok(resp) => {
+            let consumed = consume_preview_response(&action, resp, None);
             let mut content = vec![json!({
                 "type": "text",
-                "text": frame_preview_output(&bound_preview_output(&raw_text)),
+                "text": frame_preview_output(&consumed.text),
             })];
-            if let Some(encoded) = shot {
+            if let Some(encoded) = consumed.screenshot {
                 content.push(json!({
                     "type": "image",
                     "data": encoded.data_base64,
@@ -961,16 +926,8 @@ where
             }
             json!({
                 "content": content,
-                "isError": false,
+                "isError": consumed.is_error,
             })
-        }
-        Ok(resp) => {
-            crate::tools::preview::unlink_response_screenshot(&resp);
-            let err = resp
-                .error
-                .or(resp.message)
-                .unwrap_or_else(|| format!("preview failed (exit {})", resp.exit_code));
-            mcp_tool_err(frame_preview_output(&bound_preview_output(&err)))
         }
         Err(err) => mcp_tool_err(err),
     }

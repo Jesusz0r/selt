@@ -289,6 +289,7 @@ fn should_track_in_flight(rt: ResourceType, url: &str) -> bool {
         && rt != ResourceType::FAVICON
         && rt != ResourceType::CSP_REPORT
         && rt != ResourceType::PREFETCH
+        && rt != ResourceType::MEDIA
 }
 
 fn apply_verdict(
@@ -317,9 +318,20 @@ fn apply_verdict(
                         c.url.clone(),
                     )
                 });
+                let overflow_track = net_track.clone();
+                if let Some(track) = &net_track
+                    && let Ok(mut guard) = track.tracker.lock()
+                {
+                    guard.record_start(&track.preview_id, &track.url, Instant::now());
+                }
                 if resolve_async(host.clone(), cb.clone(), deny_ctx, net_track) {
                     ReturnValue::CONTINUE_ASYNC
                 } else {
+                    if let Some(track) = overflow_track
+                        && let Ok(mut guard) = track.tracker.lock()
+                    {
+                        guard.record_finish(&track.preview_id, &track.url);
+                    }
                     if let Some((shared, preview_id, browser_gen, url)) = overflow_ctx
                         && let Ok(s) = shared.lock()
                         && s.sessions

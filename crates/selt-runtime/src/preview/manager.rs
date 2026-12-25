@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use selt_shared::computer_use::MAX_COMPUTER_BATCH_STEPS;
 use selt_shared::durable_write::atomic_write_no_sync;
 use selt_shared::frame_shm::{
     MappedFrameReader, SHM_URI_PREFIX, cleanup_frame_slot, copy_rgba_rects,
@@ -25,7 +24,7 @@ use selt_shared::web_preview::{
     WebPreviewPickedElement, WebPreviewRect, WebPreviewState, WebPreviewViewport,
     format_preview_error_line, format_preview_errors_draft, format_preview_selection_draft,
     is_preview_paste_chord, normalize_preview_url, sanitize_preview_text,
-    sanitize_preview_url_for_prompt,
+    sanitize_preview_url_for_prompt, validate_preview_batch_steps,
 };
 
 use crate::preview::codec::{
@@ -2460,7 +2459,12 @@ impl WebPreviewManager {
                     mgr.merge_batch_errors(&id, pre_error_seq, &mut batch_data);
                     let is_cross_origin = batch_data.get("abortReason").and_then(|v| v.as_str())
                         == Some("cross_origin_navigation");
-                    if observe.wants_screenshot() && !is_cross_origin {
+                    let foveated_rect = foveated_crop_from_batch_data(&batch_data);
+                    let wants_ambiguous_crop =
+                        batch_data.get("abortReason").and_then(|v| v.as_str())
+                            == Some("ambiguous_target")
+                            && foveated_rect.is_some();
+                    if (observe.wants_screenshot() || wants_ambiguous_crop) && !is_cross_origin {
                         if mgr
                             .check_session_expected_origin(&id, norm_origin.as_deref())
                             .is_err()
@@ -2475,14 +2479,22 @@ impl WebPreviewManager {
                         } else {
                             let (resolved_fmt, keep_full) =
                                 resolve_agent_screenshot_options(None, false);
-                            if let Ok(out) = mgr.screenshot_with_scale(
+                            match mgr.screenshot_with_scale(
                                 &id,
-                                None,
+                                foveated_rect,
                                 resolved_fmt,
                                 keep_full,
                                 norm_origin.as_deref(),
                             ) {
-                                merge_screenshot_into_batch_data(&mut batch_data, &out);
+                                Ok(out) => merge_screenshot_into_batch_data(&mut batch_data, &out),
+                                Err(err) => {
+                                    if let Some(obj) = batch_data.as_object_mut() {
+                                        obj.insert(
+                                            "screenshotError".into(),
+                                            serde_json::json!(err),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -2948,7 +2960,13 @@ impl WebPreviewManager {
                         let is_cross_origin =
                             batch_data.get("abortReason").and_then(|v| v.as_str())
                                 == Some("cross_origin_navigation");
-                        if observe.wants_screenshot() && !is_cross_origin {
+                        let foveated_rect = foveated_crop_from_batch_data(&batch_data);
+                        let wants_ambiguous_crop =
+                            batch_data.get("abortReason").and_then(|v| v.as_str())
+                                == Some("ambiguous_target")
+                                && foveated_rect.is_some();
+                        if (observe.wants_screenshot() || wants_ambiguous_crop) && !is_cross_origin
+                        {
                             if self
                                 .check_session_expected_origin(
                                     &rpc.preview_id,
@@ -2971,7 +2989,7 @@ impl WebPreviewManager {
                             }
                             match self.spawn_screenshot_encode(
                                 &rpc.preview_id,
-                                None,
+                                foveated_rect,
                                 None,
                                 false,
                                 expected_origin.as_deref(),
@@ -2993,7 +3011,13 @@ impl WebPreviewManager {
                                     });
                                     continue;
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    if let Some(obj) = batch_data.as_object_mut() {
+                                        obj.insert(
+                                            "screenshotError".into(),
+                                            serde_json::json!(err),
+                                        );
+                                    }
                                     self.completed_rpcs.push((
                                         rpc.id,
                                         PreviewAgentResponse::ok(rpc.preview_id, batch_data),
@@ -3035,12 +3059,31 @@ impl WebPreviewManager {
                         self.completed_rpcs
                             .push((rpc.id, PreviewAgentResponse::ok(rpc.preview_id, batch_data)));
                     }
-                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    Ok(Err(err)) => {
+                        if let Some(obj) = batch_data.as_object_mut() {
+                            obj.insert("screenshotError".into(), serde_json::json!(err));
+                        }
+                        self.completed_rpcs
+                            .push((rpc.id, PreviewAgentResponse::ok(rpc.preview_id, batch_data)));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if let Some(obj) = batch_data.as_object_mut() {
+                            obj.insert(
+                                "screenshotError".into(),
+                                serde_json::json!("Screenshot encoder worker disconnected"),
+                            );
+                        }
                         self.completed_rpcs
                             .push((rpc.id, PreviewAgentResponse::ok(rpc.preview_id, batch_data)));
                     }
                     Err(mpsc::TryRecvError::Empty) => {
                         if timed_out {
+                            if let Some(obj) = batch_data.as_object_mut() {
+                                obj.insert(
+                                    "screenshotError".into(),
+                                    serde_json::json!("Timed out encoding batch screenshot"),
+                                );
+                            }
                             self.completed_rpcs.push((
                                 rpc.id,
                                 PreviewAgentResponse::ok(rpc.preview_id, batch_data),
@@ -4161,8 +4204,12 @@ impl WebPreviewManager {
                     .entry(preview_id.clone())
                     .or_insert(0) += 1;
                 if scale_millis > 0 {
-                    self.applied_scale_millis
+                    let prev_scale = self
+                        .applied_scale_millis
                         .insert(preview_id.clone(), scale_millis);
+                    if prev_scale != Some(scale_millis) {
+                        self.screenshot_cache.remove(&preview_id);
+                    }
                 }
                 if width > 0 && height > 0 {
                     let prev_logical = self
@@ -4976,6 +5023,32 @@ fn tab_owned_by(sess: &PreviewSession, terminal_id: Option<&str>) -> bool {
     }
 }
 
+fn foveated_crop_from_batch_data(data: &serde_json::Value) -> Option<WebPreviewRect> {
+    data.get("foveatedCrop")
+        .and_then(|v| serde_json::from_value::<WebPreviewRect>(v.clone()).ok())
+        .filter(|r| !r.is_empty())
+}
+
+fn reject_vaulted_secrets_in_batch(steps: &[PreviewBatchStep]) -> Result<(), String> {
+    for step in steps {
+        match step {
+            PreviewBatchStep::Fill { text, .. } | PreviewBatchStep::Type { text, .. }
+                if text.contains("{{secret:") =>
+            {
+                return Err(
+                    "Vaulted {{secret:...}} handles are not allowed inside batch steps; use standalone fill or type"
+                        .to_string(),
+                );
+            }
+            PreviewBatchStep::IfPresent { then, .. } => {
+                reject_vaulted_secrets_in_batch(then)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn validate_agent_request_security(req: &PreviewAgentRequest) -> Result<(), String> {
     match req {
         PreviewAgentRequest::Press { key, .. } => {
@@ -4984,31 +5057,8 @@ fn validate_agent_request_security(req: &PreviewAgentRequest) -> Result<(), Stri
             }
         }
         PreviewAgentRequest::Batch { steps, .. } => {
-            if steps.is_empty() {
-                return Err("batch requires at least one step".to_string());
-            }
-            if steps.len() > MAX_COMPUTER_BATCH_STEPS {
-                return Err(format!(
-                    "batch supports at most {MAX_COMPUTER_BATCH_STEPS} steps (got {})",
-                    steps.len()
-                ));
-            }
-            for step in steps {
-                match step {
-                    PreviewBatchStep::Press { key, .. } if is_preview_paste_chord(key) => {
-                        return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
-                    }
-                    PreviewBatchStep::Fill { text, .. } | PreviewBatchStep::Type { text, .. }
-                        if text.contains("{{secret:") =>
-                    {
-                        return Err(
-                            "Vaulted {{secret:...}} handles are not allowed inside batch steps; use standalone fill or type"
-                                .to_string(),
-                        );
-                    }
-                    _ => {}
-                }
-            }
+            validate_preview_batch_steps(steps)?;
+            reject_vaulted_secrets_in_batch(steps)?;
         }
         _ => {}
     }
@@ -5048,6 +5098,7 @@ fn into_dom_action(req: PreviewAgentRequest) -> Result<(Option<String>, PreviewD
             compact,
             urls,
             selector,
+            delta_since_last,
             preview_id,
         } => (
             preview_id,
@@ -5056,7 +5107,7 @@ fn into_dom_action(req: PreviewAgentRequest) -> Result<(Option<String>, PreviewD
                 compact,
                 urls,
                 selector,
-                delta_since_last: false,
+                delta_since_last,
             },
         ),
         PreviewAgentRequest::Click {
@@ -5069,6 +5120,17 @@ fn into_dom_action(req: PreviewAgentRequest) -> Result<(Option<String>, PreviewD
         } => {
             let btn = button.unwrap_or(PreviewMouseButton::Left);
             let count = clicks.unwrap_or(1).clamp(1, 3);
+            let has_sel = selector
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_xy = x.is_some() || y.is_some();
+            if has_sel && has_xy {
+                return Err("click accepts either selector or (x, y), not both".to_string());
+            }
+            if x.is_some() != y.is_some() {
+                return Err("click requires both x and y coordinates".to_string());
+            }
             if let Some(sel) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 (
                     preview_id,
@@ -5176,8 +5238,34 @@ fn into_dom_action(req: PreviewAgentRequest) -> Result<(Option<String>, PreviewD
         ),
         PreviewAgentRequest::Hover {
             selector,
+            x,
+            y,
             preview_id,
-        } => (preview_id, PreviewDomAction::Hover { selector }),
+        } => {
+            let has_sel = selector
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_xy = x.is_some() || y.is_some();
+            if has_sel && has_xy {
+                return Err("hover accepts either selector or (x, y), not both".to_string());
+            }
+            if x.is_some() != y.is_some() {
+                return Err("hover requires both x and y coordinates".to_string());
+            }
+            if let Some(sel) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                (
+                    preview_id,
+                    PreviewDomAction::Hover {
+                        selector: sel.to_string(),
+                    },
+                )
+            } else if let (Some(cx), Some(cy)) = (x, y) {
+                (preview_id, PreviewDomAction::HoverAt { x: cx, y: cy })
+            } else {
+                return Err("hover requires either selector or both x and y".to_string());
+            }
+        }
         other => unreachable!("non-DOM request passed to into_dom_action: {other:?}"),
     })
 }

@@ -2,7 +2,6 @@
 //! for Selt. Pure Rust with zero UI framework dependencies.
 
 pub mod commands;
-pub mod computer_use;
 pub mod crash_log;
 pub mod durable_write;
 pub mod frame_shm;

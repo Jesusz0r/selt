@@ -14,6 +14,7 @@ notify = { workspace = true }
 png = { workspace = true }
 portable-pty = { workspace = true }
 regex = { workspace = true }
+selt-computer = { path = "../selt-computer" }
 selt-core = { path = "../selt-core" }
 selt-shared = { path = "../selt-shared" }
 serde = { workspace = true }

@@ -347,49 +347,70 @@ fn count_tool_result_images(block: &Value) -> u64 {
         .count() as u64
 }
 
-/// Prompt-cache-safe hysteresis image reclamation: once more than `IMAGE_PRUNE_HIGH_COUNT`
-/// unstubbed `tool_result` blocks carry nested images, drop images from the oldest ones down
-/// to `IMAGE_PRUNE_LOW_COUNT` newest image-bearing blocks, preserving all accompanying text.
+/// Prompt-cache-safe hysteresis image reclamation: once total images across unstubbed
+/// `tool_result` and top-level user `"image"` blocks exceed `IMAGE_PRUNE_HIGH_COUNT`, drop
+/// images from the oldest blocks down to `IMAGE_PRUNE_LOW_COUNT`, preserving accompanying text.
 /// Skips any `(sseq, block_index)` present in `exclude_targets` (e.g. already targeted by `Stub`).
 pub fn plan_image_reclamation(
     messages: &[ReplayMessage],
     exclude_targets: &BTreeSet<(u64, usize)>,
 ) -> Vec<PrunePick> {
+    plan_image_reclamation_to_limit(
+        messages,
+        exclude_targets,
+        IMAGE_PRUNE_HIGH_COUNT,
+        IMAGE_PRUNE_LOW_COUNT,
+    )
+}
+
+/// Drops images from the oldest image-bearing blocks (`tool_result` or top-level `"image"`)
+/// whenever total unstubbed images exceed `high_count`, stopping once remaining images
+/// reach `<= low_count`.
+pub fn plan_image_reclamation_to_limit(
+    messages: &[ReplayMessage],
+    exclude_targets: &BTreeSet<(u64, usize)>,
+    high_count: usize,
+    low_count: usize,
+) -> Vec<PrunePick> {
     let mut image_blocks: Vec<(u64, usize, &Value, u64)> = Vec::new();
+    let mut total_images = 0usize;
     for msg in messages {
         let ReplayContent::Blocks(blocks) = &msg.content else {
             continue;
         };
         for (block_idx, block) in blocks.iter().enumerate() {
-            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            if block
-                .get("stubbed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                continue;
-            }
             if exclude_targets.contains(&(msg.sseq, block_idx)) {
                 continue;
             }
-            let img_count = count_tool_result_images(block);
+            let btype = block.get("type").and_then(Value::as_str);
+            let img_count = match btype {
+                Some("image") => 1u64,
+                Some("tool_result")
+                    if !block
+                        .get("stubbed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false) =>
+                {
+                    count_tool_result_images(block)
+                }
+                _ => 0,
+            };
             if img_count > 0 {
+                total_images = total_images.saturating_add(img_count as usize);
                 image_blocks.push((msg.sseq, block_idx, block, img_count));
             }
         }
     }
-    if image_blocks.len() <= IMAGE_PRUNE_HIGH_COUNT {
+    if total_images <= high_count {
         return Vec::new();
     }
-    let prune_count = image_blocks
-        .len()
-        .saturating_sub(IMAGE_PRUNE_LOW_COUNT)
-        .min(MAX_RECEIPT_TARGETS);
     let tool_meta = tool_metadata_by_call_id(messages);
-    let mut picks = Vec::with_capacity(prune_count);
-    for (sseq, block_idx, block, img_count) in image_blocks.into_iter().take(prune_count) {
+    let mut picks = Vec::new();
+    let mut remaining_images = total_images;
+    for (sseq, block_idx, block, img_count) in image_blocks {
+        if remaining_images <= low_count || picks.len() >= MAX_RECEIPT_TARGETS {
+            break;
+        }
         let Some((bytes, chars, sha256)) = session_block_metrics(block) else {
             continue;
         };
@@ -418,6 +439,7 @@ pub fn plan_image_reclamation(
             },
             reclaimed_tokens: img_count.saturating_mul(IMAGE_TOKEN_ESTIMATE),
         });
+        remaining_images = remaining_images.saturating_sub(img_count as usize);
     }
     picks
 }

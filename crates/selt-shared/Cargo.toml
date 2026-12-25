@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 libc = { workspace = true }
+selt-computer = { path = "../selt-computer" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

@@ -584,6 +584,26 @@ impl AppState {
                 self.sync_attention_and_notifications();
                 return;
             }
+            let hard_err = resp
+                .data
+                .as_ref()
+                .is_some_and(selt_computer::batch_result_is_hard_error);
+            if hard_err {
+                let err_msg = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("error").and_then(Value::as_str))
+                    .unwrap_or("Batch aborted with error")
+                    .to_string();
+                let _ = reply_tx.send(CliControlResponse {
+                    ok: false,
+                    exit_code: 1,
+                    message: None,
+                    error: Some(err_msg),
+                    data: resp.data,
+                });
+                return;
+            }
             let msg = resp
                 .data
                 .as_ref()

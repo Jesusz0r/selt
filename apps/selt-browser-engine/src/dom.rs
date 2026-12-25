@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use selt_shared::computer_use::COMPUTER_DELTA_MAX_BYTES;
+use selt_computer::{COMPUTER_DELTA_MAX_BYTES, SemanticNode};
 use selt_shared::web_preview::{
     PREVIEW_GET_MAX_BYTES, PREVIEW_PASTE_CHORD_ERROR, PREVIEW_SNAPSHOT_MAX_BYTES,
     PREVIEW_SNAPSHOT_MAX_REFS, PickKind, PreviewDomAction, PreviewGetProperty,
@@ -126,6 +126,7 @@ pub(crate) struct DomDocument {
     pub(crate) elem_refs: HashMap<usize, String>,
     pub(crate) next_ref_id: usize,
     pub(crate) prev_semantics: Option<HashMap<String, (String, String)>>,
+    pub(crate) prev_mode: Option<(bool, bool, bool)>,
 }
 
 impl DomDocument {
@@ -139,6 +140,7 @@ impl DomDocument {
             elem_refs: HashMap::new(),
             next_ref_id: 1,
             prev_semantics: None,
+            prev_mode: None,
         }
     }
 
@@ -302,9 +304,67 @@ impl DomDocument {
             elem_refs: HashMap::new(),
             next_ref_id: 1,
             prev_semantics: None,
+            prev_mode: None,
         };
         doc.relayout(viewport_width);
         doc
+    }
+
+    pub(crate) fn semantic_nodes(&mut self) -> Vec<SemanticNode> {
+        let mut nodes = Vec::new();
+        for (idx, el) in self.elements.iter().enumerate() {
+            if el.hidden {
+                continue;
+            }
+            let ref_id = self
+                .elem_refs
+                .entry(idx)
+                .or_insert_with(|| {
+                    let id = format!("@e{}", self.next_ref_id);
+                    self.next_ref_id += 1;
+                    id
+                })
+                .clone();
+            if !self.refs.iter().any(|(r, _)| r == &ref_id) {
+                self.refs.push((ref_id.clone(), idx));
+            }
+            let role = if el.role.is_empty() {
+                el.tag.clone()
+            } else {
+                el.role.clone()
+            };
+            let label = el.display_label();
+            nodes.push(SemanticNode {
+                ref_id: ref_id.clone(),
+                role,
+                tag: el.tag.clone(),
+                name: label,
+                text: el.text.clone(),
+                selector: el.selector(idx),
+                rect: el.rect,
+                interactive: el.is_interactive(),
+                disabled: el.disabled,
+                ancestor_text: String::new(),
+            });
+        }
+        nodes
+    }
+
+    pub(crate) fn has_match(&self, selector: Option<&str>, text: Option<&str>) -> bool {
+        if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .resolve_selector(sel)
+                .is_some_and(|idx| !self.elements[idx].hidden);
+        }
+        if let Some(needle) = text.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = needle.to_ascii_lowercase();
+            return self.elements.iter().any(|el| {
+                !el.hidden
+                    && (el.text.to_ascii_lowercase().contains(&lower)
+                        || el.display_label().to_ascii_lowercase().contains(&lower))
+            });
+        }
+        false
     }
 
     pub(crate) fn relayout(&mut self, viewport_width: u32) {
@@ -780,7 +840,9 @@ impl DomDocument {
             return DomActionOutcome::err("Target selector not found".to_string());
         }
 
-        self.refs.clear();
+        if root_idx.is_none() {
+            self.refs.clear();
+        }
         let mut lines = Vec::new();
         let mut ref_items = Vec::new();
         let mut cur_semantics: HashMap<String, (String, String)> = HashMap::new();
@@ -843,7 +905,11 @@ impl DomDocument {
             };
             let sig = format!("{role}\0{label}\0{}\0{redacted_val}", el.disabled);
             cur_semantics.insert(ref_id.clone(), (sig, line.clone()));
-            self.refs.push((ref_id.clone(), idx));
+            if let Some(existing) = self.refs.iter_mut().find(|(r, _)| r == &ref_id) {
+                existing.1 = idx;
+            } else {
+                self.refs.push((ref_id.clone(), idx));
+            }
             lines.push(line);
             ref_items.push(PreviewSnapshotRef {
                 ref_id,
@@ -859,13 +925,17 @@ impl DomDocument {
             });
         }
 
+        let cur_mode = (interactive, compact, urls);
+        let prev_mode = self.prev_mode;
         let prev = if root_idx.is_none() {
+            self.prev_mode = Some(cur_mode);
             self.prev_semantics.replace(cur_semantics.clone())
         } else {
             None
         };
         if delta_since_last
             && root_idx.is_none()
+            && prev_mode == Some(cur_mode)
             && let Some(prev_map) = prev
             && !prev_map.is_empty()
         {

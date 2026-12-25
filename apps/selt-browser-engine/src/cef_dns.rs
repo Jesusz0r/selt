@@ -259,14 +259,14 @@ wrap_task! {
             };
             match &self.verdict {
                 Ok(()) => {
-                    if let Some(track) = &self.net_track
-                        && let Ok(mut guard) = track.tracker.lock()
-                    {
-                        guard.record_start(&track.preview_id, &track.url, Instant::now());
-                    }
                     cb.cont();
                 }
                 Err(err) => {
+                    if let Some(track) = &self.net_track
+                        && let Ok(mut guard) = track.tracker.lock()
+                    {
+                        guard.record_finish(&track.preview_id, &track.url);
+                    }
                     if let Some(ctx) = &self.deny_ctx
                         && let Ok(shared) = ctx.shared.lock()
                         && shared

@@ -2,7 +2,7 @@
 
 #![cfg(feature = "cef")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -17,7 +17,9 @@ use cef::{
     Browser, ImplBrowser, ImplFrame, ImplListValue, ImplProcessMessage, ProcessId, Registration,
     RequestContext, RequestContextSettings,
 };
-use selt_shared::computer_use::{ComputerBatchAbortReason, ComputerObserveMode};
+use selt_computer::{
+    CausalSettleMachine, ComputerBatchAbortReason, ComputerObserveMode, ScreenRect, TileGrid,
+};
 use selt_shared::frame_shm::{MappedFrameWriter, copy_rgba_rects};
 use selt_shared::web_preview::{
     BrowserEngineEvent, PreviewBatchStep, PreviewCursor, PreviewErrorSource, PreviewMouseButton,
@@ -219,6 +221,7 @@ pub(crate) enum PendingNativeAction {
 pub(crate) struct PendingDrag {
     pub(crate) request_id: String,
     pub(crate) preview_id: String,
+    pub(crate) expected_origin: Option<String>,
     pub(crate) from_x: i32,
     pub(crate) from_y: i32,
     pub(crate) to_x: i32,
@@ -228,37 +231,44 @@ pub(crate) struct PendingDrag {
     pub(crate) next_tick: Instant,
 }
 
+#[derive(Clone)]
+pub(crate) struct ActiveBatchStep {
+    pub(crate) step_index: usize,
+    pub(crate) step_action: &'static str,
+    pub(crate) step_started_at: Instant,
+    pub(crate) pre_url: String,
+    pub(crate) pre_url_seq: u64,
+    pub(crate) pre_signal_paint_seq: u64,
+    pub(crate) pre_net_seq: u64,
+    pub(crate) pre_dialog_seq: u64,
+    pub(crate) pre_popup_seq: u64,
+    pub(crate) is_mutating: bool,
+    pub(crate) skip_settle: bool,
+    pub(crate) expects_nav: bool,
+    pub(crate) is_wait_step: bool,
+}
+
 pub(crate) enum BatchPhase {
+    WaitingInitialLoad {
+        deadline: Instant,
+    },
     ReadyNextStep,
-    WaitingStepDom {
+    ResolvingStep {
         inner_req_id: String,
         step_index: usize,
-        step_action: &'static str,
-        step_started_at: Instant,
-        pre_url: String,
-        pre_url_seq: u64,
-        pre_paint_seq: u64,
-        pre_net_seq: u64,
-        pre_dialog_seq: u64,
-        pre_popup_seq: u64,
-        is_mutating: bool,
-        skip_settle: bool,
+        step: PreviewBatchStep,
+        deadline: Instant,
+        scroll_remaining: u8,
+    },
+    WaitingStepDom {
+        inner_req_id: String,
+        active: ActiveBatchStep,
     },
     SettlingStep {
-        step_index: usize,
-        step_action: &'static str,
+        active: ActiveBatchStep,
         step_data: serde_json::Value,
-        step_started_at: Instant,
-        settle_started_at: Instant,
-        settle_max_deadline: Instant,
-        quiet_ms: u64,
-        pre_url: String,
-        pre_url_seq: u64,
-        pre_paint_seq: u64,
-        pre_net_seq: u64,
-        pre_dialog_seq: u64,
-        pre_popup_seq: u64,
-        is_mutating: bool,
+        settle: CausalSettleMachine,
+        settle_origin_ms: Instant,
     },
     ObservingDom {
         inner_req_id: String,
@@ -271,11 +281,14 @@ pub(crate) struct PendingBatch {
     pub(crate) preview_id: String,
     pub(crate) expected_origin: Option<String>,
     pub(crate) steps: Vec<PreviewBatchStep>,
+    pub(crate) reactive_queue: VecDeque<(usize, PreviewBatchStep)>,
+    pub(crate) scroll_until_resume: Option<(usize, PreviewBatchStep, u8)>,
     pub(crate) stop_on_navigation: bool,
     pub(crate) stop_on_dialog: bool,
     pub(crate) stop_on_popup: bool,
     pub(crate) abort_on_no_effect: bool,
     pub(crate) observe: ComputerObserveMode,
+    pub(crate) started_at: Instant,
     pub(crate) deadline: Instant,
     pub(crate) next_index: usize,
     pub(crate) phase: BatchPhase,
@@ -284,6 +297,7 @@ pub(crate) struct PendingBatch {
     pub(crate) abort_detail: Option<serde_json::Value>,
     pub(crate) failed_step: Option<usize>,
     pub(crate) error_message: Option<String>,
+    pub(crate) observe_error: Option<String>,
 }
 
 pub(crate) struct PendingDomEntry {
@@ -363,8 +377,9 @@ pub(crate) struct CefSessionState {
     pub(crate) composite_rgba: Vec<u8>,
     pub(crate) frame_dirty: bool,
     pub(crate) full_frame_dirty: bool,
+    pub(crate) created_at: Instant,
+    pub(crate) tile_grid: TileGrid,
     pub(crate) paint_seq: u64,
-    pub(crate) last_paint_at: Instant,
     pub(crate) url_change_seq: u64,
     pub(crate) dialog_seq: u64,
     pub(crate) last_dialog: Option<(String, String)>,
@@ -494,10 +509,9 @@ impl CefSessionState {
             composite_rgba: Vec::new(),
             frame_dirty: false,
             full_frame_dirty: true,
+            created_at: Instant::now(),
+            tile_grid: TileGrid::new(),
             paint_seq: 0,
-            last_paint_at: Instant::now()
-                .checked_sub(Duration::from_secs(5))
-                .unwrap_or_else(Instant::now),
             url_change_seq: 0,
             dialog_seq: 0,
             last_dialog: None,
@@ -583,8 +597,33 @@ impl CefSessionState {
         self.frame_dirty = true;
         self.painted_for_nav = true;
         self.paint_seq = self.paint_seq.saturating_add(1);
-        self.last_paint_at = Instant::now();
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        self.tile_grid.update_rgba(
+            w,
+            h,
+            &self.latest_rgba,
+            if do_partial { clamped_rects } else { &[] },
+            now_ms,
+        );
         same_size
+    }
+
+    /// Converts the accumulated non-noise changed tile bounding box from framebuffer pixels
+    /// into unified post-zoom logical viewport DIPs (1:1 with `effective_dimensions()`).
+    pub(crate) fn signal_changed_bbox_logical(&self) -> Option<ScreenRect> {
+        let raw = self.tile_grid.accumulated_signal_bbox()?;
+        let (lw, lh) = self.effective_dimensions();
+        if lw == 0 || lh == 0 || self.frame_w == 0 || self.frame_h == 0 {
+            return None;
+        }
+        let sx = (self.frame_w as f64 / lw as f64).max(1.0);
+        let sy = (self.frame_h as f64 / lh as f64).max(1.0);
+        let x0 = ((f64::from(raw.x) / sx).floor() as i32).clamp(0, lw as i32);
+        let y0 = ((f64::from(raw.y) / sy).floor() as i32).clamp(0, lh as i32);
+        let x1 = ((f64::from(raw.right()) / sx).ceil() as i32).clamp(x0, lw as i32);
+        let y1 = ((f64::from(raw.bottom()) / sy).ceil() as i32).clamp(y0, lh as i32);
+        let rect = ScreenRect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
+        (!rect.is_empty()).then_some(rect)
     }
 
     pub(crate) fn is_browser_history_nav_active(&self, now: Instant) -> bool {
@@ -689,12 +728,10 @@ impl CefSessionState {
         if old_rect.is_some() {
             self.mark_popup_dirty(old_rect, None);
             self.paint_seq = self.paint_seq.saturating_add(1);
-            self.last_paint_at = Instant::now();
             true
         } else {
             if was_visible {
                 self.paint_seq = self.paint_seq.saturating_add(1);
-                self.last_paint_at = Instant::now();
             }
             was_visible
         }
@@ -726,7 +763,6 @@ impl CefSessionState {
         self.mark_popup_dirty(old_rect, new_rect);
         self.last_composited_popup_rect = new_rect;
         self.paint_seq = self.paint_seq.saturating_add(1);
-        self.last_paint_at = Instant::now();
         true
     }
     pub(crate) fn effective_url(&self) -> Option<String> {
@@ -752,6 +788,7 @@ impl CefSessionState {
         self.composite_rgba = Vec::new();
         self.frame_dirty = false;
         self.full_frame_dirty = true;
+        self.tile_grid.clear();
         self.paint_seq = 0;
         self.url_change_seq = 0;
         self.dialog_seq = 0;
@@ -829,6 +866,37 @@ impl SharedState {
         let now = Instant::now();
         self.last_paint_at = now;
         self.last_activity_at = now;
+    }
+
+    pub(crate) fn record_dialog(
+        &mut self,
+        preview_id: &str,
+        browser_gen: u64,
+        kind: &str,
+        msg: String,
+    ) {
+        if let Some(sess) = self.sessions.get_mut(preview_id)
+            && sess.browser_gen == browser_gen
+        {
+            sess.dialog_seq = sess.dialog_seq.saturating_add(1);
+            sess.last_dialog = Some((kind.to_string(), msg));
+            self.note_activity();
+        }
+    }
+
+    pub(crate) fn record_popup_opened(
+        &mut self,
+        parent_id: &str,
+        browser_gen: u64,
+        child_id: String,
+        url: String,
+    ) {
+        if let Some(parent) = self.sessions.get_mut(parent_id)
+            && parent.browser_gen == browser_gen
+        {
+            parent.popup_opened_seq = parent.popup_opened_seq.saturating_add(1);
+            parent.last_popup = Some((child_id, url));
+        }
     }
 
     pub(crate) fn emit(&self, ev: BrowserEngineEvent) {
@@ -924,11 +992,14 @@ impl SharedState {
         for b in old_batches {
             if b.preview_id == preview_id {
                 match &b.phase {
-                    BatchPhase::WaitingStepDom { inner_req_id, .. }
+                    BatchPhase::ResolvingStep { inner_req_id, .. }
+                    | BatchPhase::WaitingStepDom { inner_req_id, .. }
                     | BatchPhase::ObservingDom { inner_req_id, .. } => {
                         self.batch_inner_results.remove(inner_req_id);
                     }
-                    BatchPhase::ReadyNextStep | BatchPhase::SettlingStep { .. } => {}
+                    BatchPhase::WaitingInitialLoad { .. }
+                    | BatchPhase::ReadyNextStep
+                    | BatchPhase::SettlingStep { .. } => {}
                 }
                 self.emit(BrowserEngineEvent::DomActionResult {
                     request_id: b.request_id,

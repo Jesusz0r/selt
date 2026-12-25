@@ -25,13 +25,15 @@ use cef::{
     WrapCompletionCallback, WrapCookieVisitor, WrapDevToolsMessageObserver,
     wrap_completion_callback, wrap_cookie_visitor, wrap_dev_tools_message_observer,
 };
-use selt_shared::computer_use::{DEFAULT_BATCH_BUDGET_MS, MAX_COMPUTER_BATCH_STEPS};
+use selt_computer::{DEFAULT_BATCH_BUDGET_MS, DEFAULT_SETTLE_NAVIGATION_MAX_MS};
 use selt_shared::web_preview::{
     BrowserEngineCommand, BrowserEngineEvent, MAX_OPEN_PREVIEWS, PreviewBatchStep,
     PreviewDomAction, PreviewEditAction, PreviewErrorSource, PreviewMouseButton,
     PreviewPointerPhase, WebPreviewViewport, cookie_domain_matches_host, host_matches_site,
     is_preview_paste_chord, normalize_preview_url, preview_url_origin,
+    validate_preview_batch_steps, verify_preview_origin,
 };
+use std::collections::VecDeque;
 
 use crate::cef_app::create_cef_app;
 use crate::cef_dom::{
@@ -192,18 +194,10 @@ pub(crate) fn dispatch_native_click_ex(
     }
 }
 
-pub(crate) fn dispatch_drag_step(
-    browser: &Browser,
-    phase: PreviewPointerPhase,
-    logical_x: i32,
-    logical_y: i32,
-) {
+pub(crate) fn dispatch_drag_step(browser: &Browser, phase: PreviewPointerPhase, vx: i32, vy: i32) {
     let Some(host) = browser.host() else {
         return;
     };
-    let zf = zoom_factor(browser);
-    let vx = (logical_x as f64 * zf).round() as i32;
-    let vy = (logical_y as f64 * zf).round() as i32;
     match phase {
         PreviewPointerPhase::Down => {
             host.set_focus(1);
@@ -260,14 +254,7 @@ pub(crate) fn verify_live_origin(
         .map(|f| cef::CefString::from(&f.url()).to_string())
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| sess_url.to_string());
-    let actual = preview_url_origin(&live_url);
-    if actual.as_deref() != Some(expected.as_str()) {
-        return Err(format!(
-            "Origin mismatch: expected {expected}, got {}",
-            actual.as_deref().unwrap_or("none")
-        ));
-    }
-    Ok(())
+    verify_preview_origin(&live_url, Some(&expected))
 }
 
 pub(crate) fn dispatch_native_hover(browser: &Browser, x: i32, y: i32) {
@@ -1232,7 +1219,9 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
                         let has_other_shared_sessions = s.sessions.iter().any(|(id, other)| {
                             id != &preview_id && !other.private && !other.closed
                         });
-                        let target = s.sessions.get(&preview_id)?;
+                        let target = s.sessions.get_mut(&preview_id)?;
+                        target.paint_seq = 0;
+                        target.tile_grid.clear();
                         let ctx = target.context.clone();
                         let target_browser = target.browser.clone();
                         let target_url = target.effective_url();
@@ -1597,46 +1586,26 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
     }
 }
 
-fn validate_batch_steps(steps: &[PreviewBatchStep]) -> Result<(), String> {
-    if steps.is_empty() {
-        return Err("batch requires at least one step".to_string());
-    }
-    if steps.len() > MAX_COMPUTER_BATCH_STEPS {
-        return Err(format!(
-            "batch supports at most {MAX_COMPUTER_BATCH_STEPS} steps (got {})",
-            steps.len()
-        ));
-    }
+fn validate_cef_batch_keys(steps: &[PreviewBatchStep]) -> Result<(), String> {
     for (idx, step) in steps.iter().enumerate() {
         match step {
-            PreviewBatchStep::Press { key, .. } => {
-                if is_preview_paste_chord(key) {
-                    return Err(selt_shared::web_preview::PREVIEW_PASTE_CHORD_ERROR.to_string());
-                }
-                if parse_key_spec(key).is_none() {
-                    return Err(format!("Step {idx}: unsupported or disallowed key: {key}"));
-                }
+            PreviewBatchStep::Press { key, .. } if parse_key_spec(key).is_none() => {
+                return Err(format!("Step {idx}: unsupported or disallowed key: {key}"));
             }
-            PreviewBatchStep::Click { selector, x, y, .. } => {
-                let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
-                let has_xy = x.is_some() && y.is_some();
-                if !has_sel && !has_xy {
-                    return Err(format!(
-                        "Step {idx}: click requires either selector or both x and y"
-                    ));
-                }
-            }
-            PreviewBatchStep::Hover { selector, x, y } => {
-                let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
-                let has_xy = x.is_some() && y.is_some();
-                if !has_sel && !has_xy {
-                    return Err(format!(
-                        "Step {idx}: hover requires either selector or both x and y"
-                    ));
-                }
+            PreviewBatchStep::IfPresent { then, .. } => {
+                validate_cef_batch_keys(then)?;
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn check_viewport_point(x: i32, y: i32, vw: u32, vh: u32, label: &str) -> Result<(), String> {
+    if x < 0 || y < 0 || x >= vw as i32 || y >= vh as i32 {
+        return Err(format!(
+            "{label} ({x}, {y}) is outside viewport bounds ({vw}x{vh})"
+        ));
     }
     Ok(())
 }
@@ -1654,6 +1623,8 @@ pub(crate) fn dispatch_dom_action(
         PreviewDomAction::Press { .. } => "press",
         PreviewDomAction::Type { .. } => "type",
         PreviewDomAction::Get { .. } => "get",
+        PreviewDomAction::Rect { .. } => "rect",
+        PreviewDomAction::Snapshot { .. } => "snapshot",
         PreviewDomAction::Wait { .. } => "wait",
         PreviewDomAction::Drag { .. } => "drag",
         PreviewDomAction::Batch { .. } => "batch",
@@ -1686,11 +1657,33 @@ pub(crate) fn dispatch_dom_action(
         return;
     };
 
-    let sess_url = shared
+    let (sess_url, logical_w, logical_h, was_inspect) = shared
         .lock()
         .ok()
-        .and_then(|s| s.sessions.get(&preview_id).map(|sess| sess.url.clone()))
-        .unwrap_or_default();
+        .and_then(|mut s| {
+            let sess = s.sessions.get_mut(&preview_id)?;
+            let (lw, lh) = sess.effective_dimensions();
+            let clear_inspect = sess.inspect
+                && matches!(
+                    action,
+                    PreviewDomAction::Click { .. }
+                        | PreviewDomAction::ClickAt { .. }
+                        | PreviewDomAction::Drag { .. }
+                        | PreviewDomAction::Batch { .. }
+                );
+            if clear_inspect {
+                sess.inspect = false;
+            }
+            Some((sess.url.clone(), lw, lh, clear_inspect))
+        })
+        .unwrap_or_else(|| (String::new(), 1280, 800, false));
+    if was_inspect && let Some(frame) = browser.main_frame() {
+        frame.execute_java_script(
+            Some(&cef::CefString::from(CLEAR_INSPECT_OVERLAY_JS)),
+            None,
+            1,
+        );
+    }
 
     match &action {
         PreviewDomAction::ClickAt {
@@ -1699,18 +1692,17 @@ pub(crate) fn dispatch_dom_action(
             button,
             clicks,
         } => {
-            if let Err(err) = verify_live_origin(&browser, &sess_url, expected_origin.as_deref()) {
+            if let Err(err) = check_viewport_point(*x, *y, logical_w, logical_h, "click_at")
+                .and_then(|()| verify_live_origin(&browser, &sess_url, expected_origin.as_deref()))
+            {
                 shared
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .complete_dom_action(request_id, preview_id, false, None, Some(err));
                 return;
             }
-            let zf = zoom_factor(&browser);
-            let vx = (*x as f64 * zf).round() as i32;
-            let vy = (*y as f64 * zf).round() as i32;
             let click_count = (*clicks).clamp(1, 3);
-            dispatch_native_click_ex(&browser, vx, vy, *button, click_count);
+            dispatch_native_click_ex(&browser, *x, *y, *button, click_count);
             let data = serde_json::json!({
                 "clickedAt": { "x": x, "y": y },
                 "button": button,
@@ -1745,17 +1737,16 @@ pub(crate) fn dispatch_dom_action(
             return;
         }
         PreviewDomAction::HoverAt { x, y } => {
-            if let Err(err) = verify_live_origin(&browser, &sess_url, expected_origin.as_deref()) {
+            if let Err(err) = check_viewport_point(*x, *y, logical_w, logical_h, "hover_at")
+                .and_then(|()| verify_live_origin(&browser, &sess_url, expected_origin.as_deref()))
+            {
                 shared
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .complete_dom_action(request_id, preview_id, false, None, Some(err));
                 return;
             }
-            let zf = zoom_factor(&browser);
-            let vx = (*x as f64 * zf).round() as i32;
-            let vy = (*y as f64 * zf).round() as i32;
-            dispatch_native_hover(&browser, vx, vy);
+            dispatch_native_hover(&browser, *x, *y);
             let data = serde_json::json!({
                 "hoveredAt": { "x": x, "y": y },
                 "native": true,
@@ -1793,7 +1784,15 @@ pub(crate) fn dispatch_dom_action(
             to_y,
             steps,
         } => {
-            if let Err(err) = verify_live_origin(&browser, &sess_url, expected_origin.as_deref()) {
+            if let Err(err) =
+                check_viewport_point(*from_x, *from_y, logical_w, logical_h, "drag from")
+                    .and_then(|()| {
+                        check_viewport_point(*to_x, *to_y, logical_w, logical_h, "drag to")
+                    })
+                    .and_then(|()| {
+                        verify_live_origin(&browser, &sess_url, expected_origin.as_deref())
+                    })
+            {
                 shared
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1801,10 +1800,34 @@ pub(crate) fn dispatch_dom_action(
                 return;
             }
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let is_batch_inner = request_id.starts_with(BATCH_INNER_PREFIX);
+            let busy = guard
+                .pending_drags
+                .iter()
+                .any(|d| d.preview_id == preview_id)
+                || (!is_batch_inner
+                    && guard
+                        .pending_batches
+                        .iter()
+                        .any(|b| b.preview_id == preview_id));
+            if busy {
+                guard.complete_dom_action(
+                    request_id,
+                    preview_id,
+                    false,
+                    None,
+                    Some(
+                        "Another drag or batch is already running on this preview session"
+                            .to_string(),
+                    ),
+                );
+                return;
+            }
             guard.note_input();
             guard.pending_drags.push(PendingDrag {
                 request_id,
                 preview_id,
+                expected_origin,
                 from_x: *from_x,
                 from_y: *from_y,
                 to_x: *to_x,
@@ -1823,7 +1846,8 @@ pub(crate) fn dispatch_dom_action(
             abort_on_no_effect,
             observe,
         } => {
-            if let Err(err) = validate_batch_steps(steps)
+            if let Err(err) = validate_preview_batch_steps(steps)
+                .and_then(|()| validate_cef_batch_keys(steps))
                 .and_then(|()| verify_live_origin(&browser, &sess_url, expected_origin.as_deref()))
             {
                 shared
@@ -1837,35 +1861,64 @@ pub(crate) fn dispatch_dom_action(
                 .pending_batches
                 .iter()
                 .any(|b| b.preview_id == preview_id)
+                || guard
+                    .pending_drags
+                    .iter()
+                    .any(|d| d.preview_id == preview_id)
             {
                 guard.complete_dom_action(
                     request_id,
                     preview_id,
                     false,
                     None,
-                    Some("Another batch is already running on this preview session".to_string()),
+                    Some(
+                        "Another batch or drag is already running on this preview session"
+                            .to_string(),
+                    ),
                 );
                 return;
             }
+            let now = Instant::now();
+            let batch_deadline = now + Duration::from_millis(DEFAULT_BATCH_BUDGET_MS);
+            let is_loading = guard
+                .sessions
+                .get_mut(&preview_id)
+                .map(|sess| {
+                    sess.tile_grid.reset_accumulated_bbox();
+                    sess.loading
+                })
+                .unwrap_or(false);
+            let initial_phase = if is_loading {
+                BatchPhase::WaitingInitialLoad {
+                    deadline: (now + Duration::from_millis(DEFAULT_SETTLE_NAVIGATION_MAX_MS))
+                        .min(batch_deadline),
+                }
+            } else {
+                BatchPhase::ReadyNextStep
+            };
             guard.note_input();
             guard.pending_batches.push(PendingBatch {
                 request_id,
                 preview_id,
                 expected_origin,
                 steps: steps.clone(),
+                reactive_queue: VecDeque::new(),
+                scroll_until_resume: None,
                 stop_on_navigation: *stop_on_navigation,
                 stop_on_dialog: *stop_on_dialog,
                 stop_on_popup: *stop_on_popup,
                 abort_on_no_effect: *abort_on_no_effect,
                 observe: *observe,
-                deadline: Instant::now() + Duration::from_millis(DEFAULT_BATCH_BUDGET_MS),
+                started_at: now,
+                deadline: batch_deadline,
                 next_index: 0,
-                phase: BatchPhase::ReadyNextStep,
+                phase: initial_phase,
                 step_results: Vec::with_capacity(steps.len()),
                 aborted_reason: None,
                 abort_detail: None,
                 failed_step: None,
                 error_message: None,
+                observe_error: None,
             });
             return;
         }

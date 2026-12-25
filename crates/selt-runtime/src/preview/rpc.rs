@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use selt_shared::computer_use::{ComputerObserveMode, DEFAULT_BATCH_BUDGET_MS};
+use selt_computer::{BATCH_DOM_TIMEOUT_MS, ComputerObserveMode};
 use selt_shared::web_preview::{PreviewDomAction, ScreenshotFormat, WebPreviewRect};
 
 use crate::preview::manager::{AsyncPreviewRpcId, ScreenshotEncodeOutcome};
@@ -42,9 +42,7 @@ pub(crate) fn derive_dom_timeout(action: &PreviewDomAction) -> Duration {
             }
             DEFAULT_SIDECAR_WAIT
         }
-        PreviewDomAction::Batch { .. } => {
-            Duration::from_millis(DEFAULT_BATCH_BUDGET_MS + WAIT_TIMEOUT_MARGIN_MS)
-        }
+        PreviewDomAction::Batch { .. } => Duration::from_millis(BATCH_DOM_TIMEOUT_MS),
         _ => DEFAULT_SIDECAR_WAIT,
     }
 }

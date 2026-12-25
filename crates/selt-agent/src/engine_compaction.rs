@@ -14,7 +14,7 @@ use crate::compaction::{
 use crate::projection::{ImageBase64Cache, RequestOverlays};
 use crate::reclaim::{
     MAX_RECEIPT_TARGETS, PruneCooldown, ReclaimPlanOptions, build_reclaim_receipt,
-    plan_image_reclamation, plan_reclamation,
+    plan_image_reclamation, plan_image_reclamation_to_limit, plan_reclamation,
 };
 use crate::session::{
     MessageRole, PruneAction, ReclaimOriginal, ReclaimRecovery, ReclaimTarget, ReplayContent,
@@ -214,9 +214,34 @@ pub fn pre_request_compact_with_summarizer(
     Ok(revised)
 }
 
-/// Sanctioned mid-turn overflow recovery (P3): stub largest tail tool_result or truncate
-/// with reduced `overflow_protect_turns`. Returns `true` if history shrunk for a single retry.
+/// Sanctioned mid-turn overflow recovery (P3): aggressively drop older images first,
+/// then stub largest tail tool_result or truncate with reduced `overflow_protect_turns`.
+/// Returns `true` if history shrunk for a single retry.
 pub fn recover_from_context_overflow(ctx: &mut CompactionCtx<'_>) -> Result<bool, String> {
+    let img_picks = plan_image_reclamation_to_limit(ctx.history, &BTreeSet::new(), 1, 1);
+    if !img_picks.is_empty() {
+        let sseq = alloc(ctx.next_seq);
+        let rev_id = format!("rev-overflow-img-{sseq}");
+        let receipt = build_reclaim_receipt(rev_id, &img_picks);
+        let revision = SessionRevisionKind::Prune {
+            revision_id: receipt.revision_id,
+            targets: receipt.targets,
+        };
+        ctx.bundle.append_record(&StoredSessionRecord::Revision {
+            storage_seq: sseq,
+            revision: revision.clone(),
+        })?;
+        apply_revision_and_retain(
+            ctx.history,
+            ctx.overlays,
+            sseq,
+            &revision,
+            ctx.session_id,
+            ctx.cwd,
+        )?;
+        return Ok(true);
+    }
+
     let protect = overflow_protect_turns(ctx.history);
     let picks = plan_reclamation(
         ctx.history,

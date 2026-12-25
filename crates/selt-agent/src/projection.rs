@@ -41,6 +41,12 @@ pub struct ImageBase64Cache {
 }
 
 impl ImageBase64Cache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.use_seq = 0;
+    }
+
     pub fn get_or_encode(&mut self, bundle_dir: &Path, rel_path: &str) -> Option<String> {
         let name = rel_path.strip_prefix("images/")?;
         if name.is_empty()

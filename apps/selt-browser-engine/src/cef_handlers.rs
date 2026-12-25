@@ -181,12 +181,12 @@ pub(crate) fn open_popup_tab_session(
         {
             s.popup_seq += 1;
             let child_id = format!("{parent_preview_id}-tab-{}", s.popup_seq);
-            if let Some(parent) = s.sessions.get_mut(parent_preview_id)
-                && parent.browser_gen == parent_browser_gen
-            {
-                parent.popup_opened_seq = parent.popup_opened_seq.saturating_add(1);
-                parent.last_popup = Some((child_id.clone(), url.to_string()));
-            }
+            s.record_popup_opened(
+                parent_preview_id,
+                parent_browser_gen,
+                child_id.clone(),
+                url.to_string(),
+            );
             if p_private {
                 s.private_contexts.insert(child_id.clone(), ctx.clone());
             }
@@ -974,12 +974,12 @@ wrap_life_span_handler! {
                     }
                     s.popup_seq += 1;
                     let child_id = format!("{}-popup-{}", self.preview_id, s.popup_seq);
-                    if let Some(parent) = s.sessions.get_mut(self.preview_id.as_ref())
-                        && parent.browser_gen == self.browser_gen
-                    {
-                        parent.popup_opened_seq = parent.popup_opened_seq.saturating_add(1);
-                        parent.last_popup = Some((child_id.clone(), valid_url.clone()));
-                    }
+                    s.record_popup_opened(
+                        self.preview_id.as_ref(),
+                        self.browser_gen,
+                        child_id.clone(),
+                        valid_url.clone(),
+                    );
                     let mut sess = CefSessionState::new(project_id.clone(), WebPreviewViewport::Desktop, private);
                     sess.nav_seq = 1;
                     sess.opener_is_external = parent_is_external;
@@ -1225,13 +1225,8 @@ wrap_jsdialog_handler! {
                 &message_text.map(ToString::to_string).unwrap_or_default(),
                 200,
             );
-            if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
-                && sess.browser_gen == self.browser_gen
-            {
-                sess.dialog_seq = sess.dialog_seq.saturating_add(1);
-                sess.last_dialog = Some(("js_dialog".to_string(), msg));
-                shared.note_activity();
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.record_dialog(self.preview_id.as_ref(), self.browser_gen, "js_dialog", msg);
             }
             if let Some(suppress) = suppress_message {
                 *suppress = 1;
@@ -1251,13 +1246,13 @@ wrap_jsdialog_handler! {
                 &message_text.map(ToString::to_string).unwrap_or_default(),
                 200,
             );
-            if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
-                && sess.browser_gen == self.browser_gen
-            {
-                sess.dialog_seq = sess.dialog_seq.saturating_add(1);
-                sess.last_dialog = Some(("beforeunload".to_string(), msg));
-                shared.note_activity();
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.record_dialog(
+                    self.preview_id.as_ref(),
+                    self.browser_gen,
+                    "beforeunload",
+                    msg,
+                );
             }
             if let Some(cb) = callback {
                 cef::ImplJsdialogCallback::cont(cb, 1, None);
@@ -1291,13 +1286,13 @@ wrap_dialog_handler! {
                 &title.map(ToString::to_string).unwrap_or_default(),
                 200,
             );
-            if let Ok(mut shared) = self.shared.lock()
-                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
-                && sess.browser_gen == self.browser_gen
-            {
-                sess.dialog_seq = sess.dialog_seq.saturating_add(1);
-                sess.last_dialog = Some(("file_dialog".to_string(), msg));
-                shared.note_activity();
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.record_dialog(
+                    self.preview_id.as_ref(),
+                    self.browser_gen,
+                    "file_dialog",
+                    msg,
+                );
             }
             if let Some(cb) = callback {
                 cef::ImplFileDialogCallback::cancel(cb);
@@ -1458,10 +1453,11 @@ wrap_client! {
             let raw_payload = cef::CefString::from(&args.string(2)).to_string();
 
             if name == PICK_RESULT_MSG_NAME {
+                let zf = browser.as_deref().map(zoom_factor).unwrap_or(1.0);
                 if eval_ok
                     && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_payload)
                     && parsed["ok"].as_bool().unwrap_or(false)
-                    && let Ok(element) =
+                    && let Ok(mut element) =
                         serde_json::from_value::<WebPreviewPickedElement>(parsed["element"].clone())
                     && let Ok(mut shared) = self.shared.lock()
                     && shared
@@ -1469,6 +1465,14 @@ wrap_client! {
                         .get(self.preview_id.as_ref())
                         .is_some_and(|s| s.browser_gen == self.browser_gen)
                 {
+                    if (zf - 1.0).abs() > 0.001 {
+                        element.rect.x = (f64::from(element.rect.x) * zf).round() as i32;
+                        element.rect.y = (f64::from(element.rect.y) * zf).round() as i32;
+                        element.rect.width =
+                            (f64::from(element.rect.width) * zf).round().max(0.0) as u32;
+                        element.rect.height =
+                            (f64::from(element.rect.height) * zf).round().max(0.0) as u32;
+                    }
                     shared.note_activity();
                     shared.emit(BrowserEngineEvent::Picked {
                         preview_id: self.preview_id.to_string(),
@@ -1531,6 +1535,7 @@ wrap_client! {
             {
                 clamp_get_value_json(d);
             }
+            let zf = browser.as_deref().map(zoom_factor).unwrap_or(1.0);
             let native_to_run = if ok { entry.native_action.take() } else { None };
             let mut dispatched_native = false;
             if let (Some(native), Some(b)) = (native_to_run, browser) {
@@ -1540,7 +1545,6 @@ wrap_client! {
                             && d["native"].as_bool().unwrap_or(false)
                             && let (Some(x), Some(y)) = (d["x"].as_i64(), d["y"].as_i64())
                         {
-                            let zf = zoom_factor(b);
                             let vx = (x as f64 * zf).round() as i32;
                             let vy = (y as f64 * zf).round() as i32;
                             dispatch_native_click_ex(b, vx, vy, button, clicks);
@@ -1552,7 +1556,6 @@ wrap_client! {
                             && d["native"].as_bool().unwrap_or(false)
                             && let (Some(x), Some(y)) = (d["x"].as_i64(), d["y"].as_i64())
                         {
-                            let zf = zoom_factor(b);
                             let vx = (x as f64 * zf).round() as i32;
                             let vy = (y as f64 * zf).round() as i32;
                             dispatch_native_hover(b, vx, vy);
@@ -1572,6 +1575,50 @@ wrap_client! {
                             dispatched_native = true;
                         }
                     }
+                }
+            }
+            // Convert DOM CSS rects/points returned to callers into unified post-zoom viewport DIPs.
+            if ok
+                && (zf - 1.0).abs() > 0.001
+                && let Some(d) = data.as_mut()
+            {
+                let scale_rect = |rect: &mut serde_json::Value| {
+                    for key in ["x", "y", "width", "height"] {
+                        if let Some(v) = rect.get(key).and_then(|v| v.as_f64()) {
+                            rect[key] = serde_json::json!((v * zf).round() as i64);
+                        }
+                    }
+                };
+                match entry.action_kind {
+                    "rect" | "hover" => {
+                        if let Some(rect) = d.get_mut("rect") {
+                            scale_rect(rect);
+                        }
+                        if entry.action_kind == "hover" {
+                            for key in ["x", "y"] {
+                                if let Some(v) = d.get(key).and_then(|v| v.as_f64()) {
+                                    d[key] = serde_json::json!((v * zf).round() as i64);
+                                }
+                            }
+                        }
+                    }
+                    "click" => {
+                        for key in ["x", "y"] {
+                            if let Some(v) = d.get(key).and_then(|v| v.as_f64()) {
+                                d[key] = serde_json::json!((v * zf).round() as i64);
+                            }
+                        }
+                    }
+                    "snapshot" | "probe" => {
+                        if let Some(refs) = d.get_mut("refs").and_then(|r| r.as_array_mut()) {
+                            for item in refs {
+                                if let Some(rect) = item.get_mut("rect") {
+                                    scale_rect(rect);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Ok(mut shared) = self.shared.lock() {

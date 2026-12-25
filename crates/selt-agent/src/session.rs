@@ -1310,35 +1310,55 @@ fn apply_prune_targets(
                     .push(target.block_index);
             }
             PruneAction::DropImages => {
-                if block_type != "tool_result" {
-                    return Err("drop_images target must be tool_result".to_string());
-                }
-                let mut obj = existing_obj;
-                let Some(items) = obj.get_mut("content").and_then(Value::as_array_mut) else {
-                    return Err("drop_images target must have content array".to_string());
-                };
-                for item in items.iter_mut() {
-                    if item.get("type").and_then(Value::as_str) == Some("image") {
-                        let media_type = item
-                            .get("source")
-                            .and_then(|s| s.get("media_type"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("image/png")
-                            .to_string();
-                        let img_bytes = image_block_byte_len(item);
-                        *item = json!({
-                            "type": "text",
-                            "text": format!(
-                                "[screenshot pruned ({media_type}, {img_bytes} B) — storageSeq {}]",
-                                target.sseq
-                            ),
-                        });
+                if block_type == "image" {
+                    let media_type = existing_obj
+                        .get("source")
+                        .and_then(|s| s.get("media_type"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("image/png")
+                        .to_string();
+                    let img_bytes = image_block_byte_len(&Value::Object(existing_obj));
+                    updated[target.block_index] = json!({
+                        "type": "text",
+                        "text": format!(
+                            "[image pruned ({media_type}, {img_bytes} B) — storageSeq {}]",
+                            target.sseq
+                        ),
+                    });
+                } else {
+                    if block_type != "tool_result" {
+                        return Err(
+                            "drop_images target must be tool_result or image block".to_string()
+                        );
                     }
+                    let mut obj = existing_obj;
+                    let Some(items) = obj.get_mut("content").and_then(Value::as_array_mut) else {
+                        return Err("drop_images target must have content array".to_string());
+                    };
+                    for item in items.iter_mut() {
+                        if item.get("type").and_then(Value::as_str) == Some("image") {
+                            let media_type = item
+                                .get("source")
+                                .and_then(|s| s.get("media_type"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("image/png")
+                                .to_string();
+                            let img_bytes = image_block_byte_len(item);
+                            *item = json!({
+                                "type": "text",
+                                "text": format!(
+                                    "[screenshot pruned ({media_type}, {img_bytes} B) — storageSeq {}]",
+                                    target.sseq
+                                ),
+                            });
+                        }
+                    }
+                    // Deliberately do NOT set `stubbed: true` so the remaining text stays intact
+                    // and remains eligible for a future `PruneAction::Stub` if context pressure grows.
+                    updated[target.block_index] = Value::Object(obj);
                 }
-                // Deliberately do NOT set `stubbed: true` so the remaining text stays intact
-                // and remains eligible for a future `PruneAction::Stub` if context pressure grows.
-                updated[target.block_index] = Value::Object(obj);
             }
         }
         staged.insert(msg_idx, updated);

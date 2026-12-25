@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/selt-computer",
     "crates/selt-core",
     "crates/selt-shared",
     "crates/selt-runtime",
