@@ -25,11 +25,12 @@ use cef::{
     WrapCompletionCallback, WrapCookieVisitor, WrapDevToolsMessageObserver,
     wrap_completion_callback, wrap_cookie_visitor, wrap_dev_tools_message_observer,
 };
+use selt_shared::computer_use::{DEFAULT_BATCH_BUDGET_MS, MAX_COMPUTER_BATCH_STEPS};
 use selt_shared::web_preview::{
-    BrowserEngineCommand, BrowserEngineEvent, MAX_OPEN_PREVIEWS, PreviewDomAction,
-    PreviewEditAction, PreviewErrorSource, PreviewMouseButton, PreviewPointerPhase,
-    WebPreviewViewport, cookie_domain_matches_host, host_matches_site, is_preview_paste_chord,
-    normalize_preview_url, preview_url_origin,
+    BrowserEngineCommand, BrowserEngineEvent, MAX_OPEN_PREVIEWS, PreviewBatchStep,
+    PreviewDomAction, PreviewEditAction, PreviewErrorSource, PreviewMouseButton,
+    PreviewPointerPhase, WebPreviewViewport, cookie_domain_matches_host, host_matches_site,
+    is_preview_paste_chord, normalize_preview_url, preview_url_origin,
 };
 
 use crate::cef_app::create_cef_app;
@@ -47,8 +48,10 @@ use crate::cef_scheduler::{
     HISTORY_FALLBACK_SETTLE_DELAY, PUMP_IDLE_INTERVAL, next_pump_wait, tick_pending_work,
 };
 use crate::cef_state::{
-    CefSessionState, DOM_ACTION_TIMEOUT, EventEmitter, MAX_FRAMEBUFFER_DIM, PendingClearSession,
-    PendingDomEntry, PendingHistoryFallback, PendingNativeAction, PendingWait, SHUTTING_DOWN,
+    BATCH_INNER_PREFIX, BatchPhase, CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX, CefSessionState,
+    DOM_ACTION_TIMEOUT, EventEmitter, InFlightNetTracker, MAX_FRAMEBUFFER_DIM,
+    NATIVE_ACTION_SETTLE_GRACE, PendingBatch, PendingClearSession, PendingClick, PendingDomEntry,
+    PendingDrag, PendingHistoryFallback, PendingNativeAction, PendingWait, SHUTTING_DOWN,
     SharedState, browser_for, build_private_request_context, create_private_temp_dir,
     ensure_private_dir, get_or_create_context, send_frame_message,
 };
@@ -163,20 +166,108 @@ pub(crate) fn zoom_factor(browser: &Browser) -> f64 {
     1.2_f64.powf(level)
 }
 
-pub(crate) fn dispatch_native_click(browser: &Browser, x: i32, y: i32) {
+pub(crate) fn dispatch_native_click_ex(
+    browser: &Browser,
+    x: i32,
+    y: i32,
+    button: PreviewMouseButton,
+    clicks: u32,
+) {
     if let Some(host) = browser.host() {
         host.set_focus(1);
+        let (cef_btn, btn_flag) = mouse_button_mapping(button);
+        let total_clicks = clicks.clamp(1, 3);
         let move_ev = MouseEvent { x, y, modifiers: 0 };
-        let down_ev = MouseEvent {
-            x,
-            y,
-            modifiers: EVENTFLAG_LEFT_MOUSE_BUTTON,
-        };
-        let up_ev = MouseEvent { x, y, modifiers: 0 };
         host.send_mouse_move_event(Some(&move_ev), 0);
-        host.send_mouse_click_event(Some(&down_ev), MouseButtonType::LEFT, 0, 1);
-        host.send_mouse_click_event(Some(&up_ev), MouseButtonType::LEFT, 1, 1);
+        for count in 1..=total_clicks {
+            let down_ev = MouseEvent {
+                x,
+                y,
+                modifiers: btn_flag,
+            };
+            let up_ev = MouseEvent { x, y, modifiers: 0 };
+            host.send_mouse_click_event(Some(&down_ev), cef_btn, 0, count as i32);
+            host.send_mouse_click_event(Some(&up_ev), cef_btn, 1, count as i32);
+        }
     }
+}
+
+pub(crate) fn dispatch_drag_step(
+    browser: &Browser,
+    phase: PreviewPointerPhase,
+    logical_x: i32,
+    logical_y: i32,
+) {
+    let Some(host) = browser.host() else {
+        return;
+    };
+    let zf = zoom_factor(browser);
+    let vx = (logical_x as f64 * zf).round() as i32;
+    let vy = (logical_y as f64 * zf).round() as i32;
+    match phase {
+        PreviewPointerPhase::Down => {
+            host.set_focus(1);
+            let move_ev = MouseEvent {
+                x: vx,
+                y: vy,
+                modifiers: 0,
+            };
+            let down_ev = MouseEvent {
+                x: vx,
+                y: vy,
+                modifiers: EVENTFLAG_LEFT_MOUSE_BUTTON,
+            };
+            host.send_mouse_move_event(Some(&move_ev), 0);
+            host.send_mouse_click_event(Some(&down_ev), MouseButtonType::LEFT, 0, 1);
+        }
+        PreviewPointerPhase::Move => {
+            let move_ev = MouseEvent {
+                x: vx,
+                y: vy,
+                modifiers: EVENTFLAG_LEFT_MOUSE_BUTTON,
+            };
+            host.send_mouse_move_event(Some(&move_ev), 0);
+        }
+        PreviewPointerPhase::Up => {
+            let move_ev = MouseEvent {
+                x: vx,
+                y: vy,
+                modifiers: EVENTFLAG_LEFT_MOUSE_BUTTON,
+            };
+            let up_ev = MouseEvent {
+                x: vx,
+                y: vy,
+                modifiers: 0,
+            };
+            host.send_mouse_move_event(Some(&move_ev), 0);
+            host.send_mouse_click_event(Some(&up_ev), MouseButtonType::LEFT, 1, 1);
+        }
+    }
+}
+
+pub(crate) fn verify_live_origin(
+    browser: &Browser,
+    sess_url: &str,
+    expected_origin: Option<&str>,
+) -> Result<(), String> {
+    let Some(expected_raw) = expected_origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let expected = preview_url_origin(expected_raw)
+        .ok_or_else(|| format!("Invalid expected_origin: {expected_raw}"))?;
+    let live_url = browser
+        .main_frame()
+        .map(|f| cef::CefString::from(&f.url()).to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| sess_url.to_string());
+    let actual = preview_url_origin(&live_url);
+    if actual.as_deref() != Some(expected.as_str()) {
+        return Err(format!(
+            "Origin mismatch: expected {expected}, got {}",
+            actual.as_deref().unwrap_or("none")
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn dispatch_native_hover(browser: &Browser, x: i32, y: i32) {
@@ -1069,7 +1160,7 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
             action,
             expected_origin,
         } => {
-            handle_dom_action(shared, request_id, preview_id, action, expected_origin);
+            dispatch_dom_action(shared, request_id, preview_id, action, expected_origin);
             false
         }
         BrowserEngineCommand::ClearSession {
@@ -1506,7 +1597,51 @@ fn handle_command(shared: &Arc<Mutex<SharedState>>, cmd: BrowserEngineCommand) -
     }
 }
 
-fn handle_dom_action(
+fn validate_batch_steps(steps: &[PreviewBatchStep]) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err("batch requires at least one step".to_string());
+    }
+    if steps.len() > MAX_COMPUTER_BATCH_STEPS {
+        return Err(format!(
+            "batch supports at most {MAX_COMPUTER_BATCH_STEPS} steps (got {})",
+            steps.len()
+        ));
+    }
+    for (idx, step) in steps.iter().enumerate() {
+        match step {
+            PreviewBatchStep::Press { key, .. } => {
+                if is_preview_paste_chord(key) {
+                    return Err(selt_shared::web_preview::PREVIEW_PASTE_CHORD_ERROR.to_string());
+                }
+                if parse_key_spec(key).is_none() {
+                    return Err(format!("Step {idx}: unsupported or disallowed key: {key}"));
+                }
+            }
+            PreviewBatchStep::Click { selector, x, y, .. } => {
+                let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_xy = x.is_some() && y.is_some();
+                if !has_sel && !has_xy {
+                    return Err(format!(
+                        "Step {idx}: click requires either selector or both x and y"
+                    ));
+                }
+            }
+            PreviewBatchStep::Hover { selector, x, y } => {
+                let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_xy = x.is_some() && y.is_some();
+                if !has_sel && !has_xy {
+                    return Err(format!(
+                        "Step {idx}: hover requires either selector or both x and y"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn dispatch_dom_action(
     shared: &Arc<Mutex<SharedState>>,
     request_id: String,
     preview_id: String,
@@ -1514,12 +1649,14 @@ fn handle_dom_action(
     expected_origin: Option<String>,
 ) {
     let action_kind = match &action {
-        PreviewDomAction::Click { .. } => "click",
-        PreviewDomAction::Hover { .. } => "hover",
+        PreviewDomAction::Click { .. } | PreviewDomAction::ClickAt { .. } => "click",
+        PreviewDomAction::Hover { .. } | PreviewDomAction::HoverAt { .. } => "hover",
         PreviewDomAction::Press { .. } => "press",
         PreviewDomAction::Type { .. } => "type",
         PreviewDomAction::Get { .. } => "get",
         PreviewDomAction::Wait { .. } => "wait",
+        PreviewDomAction::Drag { .. } => "drag",
+        PreviewDomAction::Batch { .. } => "batch",
         _ => "other",
     };
 
@@ -1531,34 +1668,209 @@ fn handle_dom_action(
         } else {
             format!("Unsupported or disallowed key: {key}")
         };
-        shared.lock().unwrap_or_else(|e| e.into_inner()).emit(
-            BrowserEngineEvent::DomActionResult {
-                request_id,
-                preview_id,
-                ok: false,
-                data: None,
-                error: Some(err),
-            },
-        );
+        shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .complete_dom_action(request_id, preview_id, false, None, Some(err));
         return;
     }
 
     let Some(browser) = browser_for(shared, &preview_id) else {
-        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let err = if guard.sessions.contains_key(&preview_id) {
             "Preview session is still initializing; retry after page loads"
         } else {
             "Preview session not found"
         };
-        guard.emit(BrowserEngineEvent::DomActionResult {
-            request_id,
-            preview_id,
-            ok: false,
-            data: None,
-            error: Some(err.to_string()),
-        });
+        guard.complete_dom_action(request_id, preview_id, false, None, Some(err.to_string()));
         return;
     };
+
+    let sess_url = shared
+        .lock()
+        .ok()
+        .and_then(|s| s.sessions.get(&preview_id).map(|sess| sess.url.clone()))
+        .unwrap_or_default();
+
+    match &action {
+        PreviewDomAction::ClickAt {
+            x,
+            y,
+            button,
+            clicks,
+        } => {
+            if let Err(err) = verify_live_origin(&browser, &sess_url, expected_origin.as_deref()) {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .complete_dom_action(request_id, preview_id, false, None, Some(err));
+                return;
+            }
+            let zf = zoom_factor(&browser);
+            let vx = (*x as f64 * zf).round() as i32;
+            let vy = (*y as f64 * zf).round() as i32;
+            let click_count = (*clicks).clamp(1, 3);
+            dispatch_native_click_ex(&browser, vx, vy, *button, click_count);
+            let data = serde_json::json!({
+                "clickedAt": { "x": x, "y": y },
+                "button": button,
+                "clicks": click_count,
+                "native": true,
+            });
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.note_input();
+            if request_id.starts_with(BATCH_INNER_PREFIX) {
+                guard.complete_dom_action(request_id, preview_id, true, Some(data), None);
+            } else {
+                let loading = guard.sessions.get(&preview_id).is_some_and(|s| s.loading);
+                let now = Instant::now();
+                guard.pending_dom.insert(
+                    request_id,
+                    PendingDomEntry {
+                        preview_id,
+                        action_kind: "click",
+                        ok: true,
+                        data: Some(data),
+                        error: None,
+                        deferred_click: Some(PendingClick {
+                            saw_loading: loading,
+                            settled_deadline: now + CLICK_SETTLE_GRACE,
+                            max_deadline: now + CLICK_SETTLE_MAX,
+                        }),
+                        native_action: None,
+                        deadline: now + CLICK_SETTLE_MAX,
+                    },
+                );
+            }
+            return;
+        }
+        PreviewDomAction::HoverAt { x, y } => {
+            if let Err(err) = verify_live_origin(&browser, &sess_url, expected_origin.as_deref()) {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .complete_dom_action(request_id, preview_id, false, None, Some(err));
+                return;
+            }
+            let zf = zoom_factor(&browser);
+            let vx = (*x as f64 * zf).round() as i32;
+            let vy = (*y as f64 * zf).round() as i32;
+            dispatch_native_hover(&browser, vx, vy);
+            let data = serde_json::json!({
+                "hoveredAt": { "x": x, "y": y },
+                "native": true,
+            });
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.note_input();
+            if request_id.starts_with(BATCH_INNER_PREFIX) {
+                guard.complete_dom_action(request_id, preview_id, true, Some(data), None);
+            } else {
+                let now = Instant::now();
+                guard.pending_dom.insert(
+                    request_id,
+                    PendingDomEntry {
+                        preview_id,
+                        action_kind: "hover",
+                        ok: true,
+                        data: Some(data),
+                        error: None,
+                        deferred_click: Some(PendingClick {
+                            saw_loading: false,
+                            settled_deadline: now + NATIVE_ACTION_SETTLE_GRACE,
+                            max_deadline: now + NATIVE_ACTION_SETTLE_GRACE,
+                        }),
+                        native_action: None,
+                        deadline: now + NATIVE_ACTION_SETTLE_GRACE,
+                    },
+                );
+            }
+            return;
+        }
+        PreviewDomAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            steps,
+        } => {
+            if let Err(err) = verify_live_origin(&browser, &sess_url, expected_origin.as_deref()) {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .complete_dom_action(request_id, preview_id, false, None, Some(err));
+                return;
+            }
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.note_input();
+            guard.pending_drags.push(PendingDrag {
+                request_id,
+                preview_id,
+                from_x: *from_x,
+                from_y: *from_y,
+                to_x: *to_x,
+                to_y: *to_y,
+                total_steps: steps.unwrap_or(10).clamp(2, 30),
+                current_step: 0,
+                next_tick: Instant::now(),
+            });
+            return;
+        }
+        PreviewDomAction::Batch {
+            steps,
+            stop_on_navigation,
+            stop_on_dialog,
+            stop_on_popup,
+            abort_on_no_effect,
+            observe,
+        } => {
+            if let Err(err) = validate_batch_steps(steps)
+                .and_then(|()| verify_live_origin(&browser, &sess_url, expected_origin.as_deref()))
+            {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .complete_dom_action(request_id, preview_id, false, None, Some(err));
+                return;
+            }
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .pending_batches
+                .iter()
+                .any(|b| b.preview_id == preview_id)
+            {
+                guard.complete_dom_action(
+                    request_id,
+                    preview_id,
+                    false,
+                    None,
+                    Some("Another batch is already running on this preview session".to_string()),
+                );
+                return;
+            }
+            guard.note_input();
+            guard.pending_batches.push(PendingBatch {
+                request_id,
+                preview_id,
+                expected_origin,
+                steps: steps.clone(),
+                stop_on_navigation: *stop_on_navigation,
+                stop_on_dialog: *stop_on_dialog,
+                stop_on_popup: *stop_on_popup,
+                abort_on_no_effect: *abort_on_no_effect,
+                observe: *observe,
+                deadline: Instant::now() + Duration::from_millis(DEFAULT_BATCH_BUDGET_MS),
+                next_index: 0,
+                phase: BatchPhase::ReadyNextStep,
+                step_results: Vec::with_capacity(steps.len()),
+                aborted_reason: None,
+                abort_detail: None,
+                failed_step: None,
+                error_message: None,
+            });
+            return;
+        }
+        _ => {}
+    }
 
     if let PreviewDomAction::Wait {
         ms,
@@ -1590,29 +1902,25 @@ fn handle_dom_action(
                     });
                 return;
             }
-            shared.lock().unwrap_or_else(|e| e.into_inner()).emit(
-                BrowserEngineEvent::DomActionResult {
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .complete_dom_action(
                     request_id,
                     preview_id,
-                    ok: true,
-                    data: Some(serde_json::json!({ "waited": true })),
-                    error: None,
-                },
-            );
+                    true,
+                    Some(serde_json::json!({ "waited": true })),
+                    None,
+                );
             return;
         }
         let js = match build_dom_action_js(&action, expected_origin.as_deref()) {
             Ok(j) => j,
             Err(err) => {
-                shared.lock().unwrap_or_else(|e| e.into_inner()).emit(
-                    BrowserEngineEvent::DomActionResult {
-                        request_id,
-                        preview_id,
-                        ok: false,
-                        data: None,
-                        error: Some(err),
-                    },
-                );
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .complete_dom_action(request_id, preview_id, false, None, Some(err));
                 return;
             }
         };
@@ -1639,7 +1947,10 @@ fn handle_dom_action(
     }
 
     let native_action = match &action {
-        PreviewDomAction::Click { .. } => Some(PendingNativeAction::Click),
+        PreviewDomAction::Click { button, clicks, .. } => Some(PendingNativeAction::Click {
+            button: *button,
+            clicks: *clicks,
+        }),
         PreviewDomAction::Hover { .. } => Some(PendingNativeAction::Hover),
         PreviewDomAction::Press { key, .. } => {
             Some(PendingNativeAction::Press { key: key.clone() })
@@ -1653,15 +1964,10 @@ fn handle_dom_action(
     let js = match build_dom_action_js(&action, expected_origin.as_deref()) {
         Ok(j) => j,
         Err(err) => {
-            shared.lock().unwrap_or_else(|e| e.into_inner()).emit(
-                BrowserEngineEvent::DomActionResult {
-                    request_id,
-                    preview_id,
-                    ok: false,
-                    data: None,
-                    error: Some(err),
-                },
-            );
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .complete_dom_action(request_id, preview_id, false, None, Some(err));
             return;
         }
     };
@@ -1685,13 +1991,13 @@ fn handle_dom_action(
     if !send_frame_message(&browser, DOM_MSG_NAME, &request_id, &js) {
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending_dom.remove(&request_id);
-        guard.emit(BrowserEngineEvent::DomActionResult {
+        guard.complete_dom_action(
             request_id,
             preview_id,
-            ok: false,
-            data: None,
-            error: Some("Page frame is not ready".to_string()),
-        });
+            false,
+            None,
+            Some("Page frame is not ready".to_string()),
+        );
     }
 }
 
@@ -1785,6 +2091,11 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
         private_contexts: HashMap::new(),
         pending_dom: HashMap::new(),
         pending_waits: Vec::new(),
+        pending_drags: Vec::new(),
+        pending_batches: Vec::new(),
+        batch_inner_seq: 0,
+        batch_inner_results: HashMap::new(),
+        net_tracker: Arc::new(Mutex::new(InFlightNetTracker::default())),
         wait_probe_seq: 0,
         wait_probe_results: HashMap::new(),
         pending_clears: Vec::new(),

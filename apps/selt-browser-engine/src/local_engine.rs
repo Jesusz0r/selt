@@ -7,10 +7,14 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use selt_shared::computer_use::{
+    ComputerBatchAbortReason, ComputerObserveMode, MAX_COMPUTER_BATCH_STEPS,
+};
 use selt_shared::web_preview::{
-    BrowserEngineCommand, BrowserEngineEvent, MAX_OPEN_PREVIEWS, PreviewDomAction,
-    PreviewErrorSource, WebPreviewRect, WebPreviewViewport, format_preview_console_log_line,
-    format_preview_error_line, format_preview_network_log_line, normalize_preview_url,
+    BrowserEngineCommand, BrowserEngineEvent, MAX_OPEN_PREVIEWS, PREVIEW_PASTE_CHORD_ERROR,
+    PreviewBatchStep, PreviewDomAction, PreviewErrorSource, PreviewMouseButton, WebPreviewRect,
+    WebPreviewViewport, format_preview_console_log_line, format_preview_error_line,
+    format_preview_network_log_line, is_preview_paste_chord, normalize_preview_url,
     preview_url_origin,
 };
 
@@ -38,6 +42,7 @@ struct PageState {
     history_index: Option<usize>,
     url: String,
     nav_seq: u64,
+    paint_seq: u64,
     doc: DomDocument,
 }
 
@@ -91,6 +96,7 @@ impl PageState {
             width,
             height,
             rgba_b64: STANDARD.encode(rgba),
+            paint_seq: self.paint_seq,
         }
     }
 }
@@ -145,6 +151,7 @@ impl BrowserBackend for LocalHttpBackend {
                         history_index: None,
                         url: "about:blank".to_string(),
                         nav_seq: 0,
+                        paint_seq: 1,
                         doc: DomDocument::empty("Web Preview"),
                     },
                 );
@@ -622,6 +629,7 @@ impl LocalHttpBackend {
                 page.url = resp.final_url.clone();
                 page.scroll_y = 0;
                 page.highlighted = None;
+                page.paint_seq = page.paint_seq.saturating_add(1);
                 if push_history {
                     push_url(page, resp.final_url.clone());
                 }
@@ -707,6 +715,25 @@ impl LocalHttpBackend {
         action: PreviewDomAction,
         expected_origin: Option<&str>,
     ) -> Vec<BrowserEngineEvent> {
+        if let PreviewDomAction::Batch {
+            steps,
+            stop_on_navigation,
+            abort_on_no_effect,
+            observe,
+            ..
+        } = action
+        {
+            return self.run_batch_action(
+                request_id,
+                preview_id,
+                steps,
+                stop_on_navigation,
+                abort_on_no_effect,
+                observe,
+                expected_origin,
+            );
+        }
+
         let outcome = {
             let Some(page) = self.pages.get_mut(&preview_id) else {
                 return vec![BrowserEngineEvent::DomActionResult {
@@ -763,6 +790,9 @@ impl LocalHttpBackend {
         if let Some(nav_url) = outcome.navigate_to {
             events.extend(self.navigate_into(&preview_id, &nav_url, true));
         } else if outcome.dirty_frame {
+            if let Some(page) = self.pages.get_mut(&preview_id) {
+                page.paint_seq = page.paint_seq.saturating_add(1);
+            }
             events.push(self.pages[&preview_id].render_frame_event(&preview_id));
         }
         events.push(BrowserEngineEvent::DomActionResult {
@@ -771,6 +801,378 @@ impl LocalHttpBackend {
             ok: outcome.ok,
             data: outcome.data,
             error: outcome.error,
+        });
+        events
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch_action(
+        &mut self,
+        request_id: String,
+        preview_id: String,
+        steps: Vec<PreviewBatchStep>,
+        stop_on_navigation: bool,
+        abort_on_no_effect: bool,
+        observe: ComputerObserveMode,
+        expected_origin: Option<&str>,
+    ) -> Vec<BrowserEngineEvent> {
+        if steps.is_empty() {
+            return vec![BrowserEngineEvent::DomActionResult {
+                request_id,
+                preview_id,
+                ok: false,
+                data: None,
+                error: Some("batch requires at least one step".to_string()),
+            }];
+        }
+        if steps.len() > MAX_COMPUTER_BATCH_STEPS {
+            return vec![BrowserEngineEvent::DomActionResult {
+                request_id,
+                preview_id,
+                ok: false,
+                data: None,
+                error: Some(format!(
+                    "batch supports at most {MAX_COMPUTER_BATCH_STEPS} steps (got {})",
+                    steps.len()
+                )),
+            }];
+        }
+        for step in &steps {
+            if let PreviewBatchStep::Press { key, .. } = step
+                && is_preview_paste_chord(key)
+            {
+                return vec![BrowserEngineEvent::DomActionResult {
+                    request_id,
+                    preview_id,
+                    ok: false,
+                    data: None,
+                    error: Some(PREVIEW_PASTE_CHORD_ERROR.to_string()),
+                }];
+            }
+        }
+        if !self.pages.contains_key(&preview_id) {
+            return vec![BrowserEngineEvent::DomActionResult {
+                request_id,
+                preview_id,
+                ok: false,
+                data: None,
+                error: Some("Preview session not found".to_string()),
+            }];
+        }
+        let check_origin = |url: &str| -> Result<(), String> {
+            let Some(expected_raw) = expected_origin.map(str::trim).filter(|s| !s.is_empty())
+            else {
+                return Ok(());
+            };
+            let expected = preview_url_origin(expected_raw);
+            let actual = preview_url_origin(url);
+            if actual.is_none() || expected.is_none() || actual != expected {
+                Err(format!(
+                    "Origin mismatch: expected {}, got {}",
+                    expected.as_deref().unwrap_or(expected_raw),
+                    actual.as_deref().unwrap_or("none")
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(err) = check_origin(&self.pages[&preview_id].url) {
+            return vec![BrowserEngineEvent::DomActionResult {
+                request_id,
+                preview_id,
+                ok: false,
+                data: None,
+                error: Some(err),
+            }];
+        }
+
+        let mut events = Vec::new();
+        let mut step_results = Vec::with_capacity(steps.len());
+        let mut aborted_reason: Option<ComputerBatchAbortReason> = None;
+        let mut abort_detail: Option<serde_json::Value> = None;
+        let mut failed_step: Option<usize> = None;
+        let mut error_message: Option<String> = None;
+        let total_steps = steps.len();
+
+        for (idx, step) in steps.into_iter().enumerate() {
+            let pre_url = self.pages[&preview_id].url.clone();
+            if let Err(err) = check_origin(&pre_url) {
+                aborted_reason = Some(ComputerBatchAbortReason::CrossOriginNavigation);
+                error_message = Some(err);
+                break;
+            }
+            let action_name = step.action_name();
+            let dom_action = match step {
+                PreviewBatchStep::Click {
+                    selector,
+                    x,
+                    y,
+                    button,
+                    clicks,
+                } => {
+                    let btn = button.unwrap_or(PreviewMouseButton::Left);
+                    let cnt = clicks.unwrap_or(1).clamp(1, 3);
+                    if let Some(sel) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        PreviewDomAction::Click {
+                            selector: sel.to_string(),
+                            button: btn,
+                            clicks: cnt,
+                        }
+                    } else if let (Some(cx), Some(cy)) = (x, y) {
+                        PreviewDomAction::ClickAt {
+                            x: cx,
+                            y: cy,
+                            button: btn,
+                            clicks: cnt,
+                        }
+                    } else {
+                        failed_step = Some(idx);
+                        error_message =
+                            Some(format!("Step {idx}: click requires selector or x and y"));
+                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        break;
+                    }
+                }
+                PreviewBatchStep::Fill { selector, text } => {
+                    PreviewDomAction::Fill { selector, text }
+                }
+                PreviewBatchStep::Type { selector, text } => {
+                    PreviewDomAction::Type { selector, text }
+                }
+                PreviewBatchStep::Press { key, selector } => {
+                    PreviewDomAction::Press { key, selector }
+                }
+                PreviewBatchStep::SelectOption {
+                    selector,
+                    value,
+                    label,
+                } => PreviewDomAction::SelectOption {
+                    selector,
+                    value,
+                    label,
+                },
+                PreviewBatchStep::Hover { selector, x, y } => {
+                    if let Some(sel) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        PreviewDomAction::Hover {
+                            selector: sel.to_string(),
+                        }
+                    } else if let (Some(cx), Some(cy)) = (x, y) {
+                        PreviewDomAction::HoverAt { x: cx, y: cy }
+                    } else {
+                        failed_step = Some(idx);
+                        error_message =
+                            Some(format!("Step {idx}: hover requires selector or x and y"));
+                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        break;
+                    }
+                }
+                PreviewBatchStep::Scroll {
+                    direction,
+                    amount,
+                    selector,
+                } => PreviewDomAction::Scroll {
+                    direction,
+                    amount,
+                    selector,
+                },
+                PreviewBatchStep::Drag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    steps,
+                } => PreviewDomAction::Drag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    steps,
+                },
+                PreviewBatchStep::Wait {
+                    ms,
+                    selector,
+                    text,
+                    timeout_ms,
+                    state,
+                    url_contains,
+                } => PreviewDomAction::Wait {
+                    ms,
+                    selector,
+                    text,
+                    timeout_ms,
+                    state,
+                    url_contains,
+                },
+            };
+
+            let outcome = {
+                let page = self.pages.get_mut(&preview_id).expect("checked");
+                let cur = page.url.clone();
+                page.doc.run_action(&cur, &mut page.scroll_y, dom_action)
+            };
+            let current_url = self.pages[&preview_id].url.clone();
+            for log in outcome.emitted_logs {
+                let line = format_preview_console_log_line(&log.level, &log.message);
+                events.push(BrowserEngineEvent::ConsoleLog {
+                    preview_id: preview_id.clone(),
+                    level: log.level,
+                    line,
+                });
+                if log.is_error {
+                    events.push(BrowserEngineEvent::Error {
+                        preview_id: preview_id.clone(),
+                        line: format_preview_error_line(
+                            PreviewErrorSource::Console,
+                            &log.message,
+                            Some(&current_url),
+                            None,
+                        ),
+                    });
+                }
+            }
+            if !outcome.ok {
+                let err = outcome.error.unwrap_or_else(|| "Step failed".to_string());
+                step_results.push(serde_json::json!({
+                    "index": idx,
+                    "action": action_name,
+                    "ok": false,
+                    "error": err,
+                }));
+                failed_step = Some(idx);
+                error_message = Some(err);
+                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                break;
+            }
+            let navigated = if let Some(nav_url) = outcome.navigate_to {
+                events.extend(self.navigate_into(&preview_id, &nav_url, true));
+                self.pages[&preview_id].url != pre_url
+            } else {
+                if outcome.dirty_frame
+                    && let Some(page) = self.pages.get_mut(&preview_id)
+                {
+                    page.paint_seq = page.paint_seq.saturating_add(1);
+                }
+                false
+            };
+            let no_effect =
+                !navigated && !outcome.dirty_frame && !matches!(action_name, "wait" | "hover");
+            let mut entry = serde_json::json!({
+                "index": idx,
+                "action": action_name,
+                "ok": true,
+                "data": outcome.data.unwrap_or_else(|| serde_json::json!({})),
+            });
+            if no_effect {
+                entry["noEffect"] = serde_json::json!(true);
+            }
+            step_results.push(entry);
+
+            let has_more = idx + 1 < total_steps;
+            let post_url = self.pages[&preview_id].url.clone();
+            if check_origin(&post_url).is_err() {
+                aborted_reason = Some(ComputerBatchAbortReason::CrossOriginNavigation);
+                abort_detail = Some(serde_json::json!({ "url": post_url }));
+                break;
+            }
+            if stop_on_navigation && navigated && has_more {
+                aborted_reason = Some(ComputerBatchAbortReason::Navigation);
+                abort_detail = Some(serde_json::json!({ "from": pre_url, "to": post_url }));
+                break;
+            }
+            if abort_on_no_effect && no_effect && has_more {
+                aborted_reason = Some(ComputerBatchAbortReason::NoEffect);
+                abort_detail = Some(serde_json::json!({ "stepIndex": idx }));
+                break;
+            }
+        }
+
+        // Publish final settled frame before DomActionResult.
+        events.push(self.pages[&preview_id].render_frame_event(&preview_id));
+
+        let semantic_obs = if observe.wants_semantic()
+            && aborted_reason != Some(ComputerBatchAbortReason::CrossOriginNavigation)
+            && check_origin(&self.pages[&preview_id].url).is_ok()
+        {
+            let page = self.pages.get_mut(&preview_id).expect("checked");
+            let cur = page.url.clone();
+            let snap_out = page.doc.run_action(
+                &cur,
+                &mut page.scroll_y,
+                PreviewDomAction::Snapshot {
+                    interactive: true,
+                    compact: true,
+                    urls: false,
+                    selector: None,
+                    delta_since_last: observe == ComputerObserveMode::Delta,
+                },
+            );
+            snap_out.ok.then_some(snap_out.data).flatten()
+        } else {
+            None
+        };
+
+        let page = &self.pages[&preview_id];
+        let (lw, lh) = page.effective_dimensions();
+        let completed = aborted_reason.is_none() && step_results.len() == total_steps;
+        let mut payload = serde_json::json!({
+            "completed": completed,
+            "completedSteps": step_results.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count(),
+            "totalSteps": total_steps,
+            "steps": step_results,
+            "aborted": aborted_reason.is_some(),
+            "url": page.url,
+            "title": page.doc.title,
+            "paintSeq": page.paint_seq,
+            "logicalWidth": lw,
+            "logicalHeight": lh,
+        });
+        if let Some(reason) = aborted_reason {
+            payload["abortReason"] = serde_json::json!(reason);
+        }
+        if let Some(detail) = abort_detail {
+            payload["abortDetail"] = detail;
+        }
+        if let Some(step_idx) = failed_step {
+            payload["failedStep"] = serde_json::json!(step_idx);
+        }
+        if let Some(err) = error_message {
+            payload["error"] = serde_json::json!(err);
+        }
+        if let Some(obs) = semantic_obs {
+            if let Some(mode) = obs.get("mode") {
+                payload["observeMode"] = mode.clone();
+            }
+            if let Some(delta) = obs.get("delta") {
+                payload["delta"] = delta.clone();
+                if let Some(n) = obs.get("addedCount") {
+                    payload["addedCount"] = n.clone();
+                }
+                if let Some(n) = obs.get("removedCount") {
+                    payload["removedCount"] = n.clone();
+                }
+                if let Some(n) = obs.get("changedCount") {
+                    payload["changedCount"] = n.clone();
+                }
+            }
+            if let Some(snap) = obs.get("snapshot") {
+                payload["snapshot"] = snap.clone();
+            }
+            if let Some(refs) = obs.get("refs") {
+                payload["refs"] = refs.clone();
+            }
+            if let Some(fallback) = obs.get("deltaFallback") {
+                payload["deltaFallback"] = fallback.clone();
+            }
+        }
+
+        events.push(BrowserEngineEvent::DomActionResult {
+            request_id,
+            preview_id,
+            ok: true,
+            data: Some(payload),
+            error: None,
         });
         events
     }
@@ -1203,6 +1605,7 @@ mod tests {
                 compact: true,
                 urls: false,
                 selector: None,
+                delta_since_last: false,
             },
             expected_origin: None,
         });

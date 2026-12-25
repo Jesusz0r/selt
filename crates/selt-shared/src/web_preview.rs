@@ -8,6 +8,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::computer_use::ComputerObserveMode;
+
+const fn default_true() -> bool {
+    true
+}
+
 pub const MAX_OPEN_PREVIEWS: usize = 8;
 pub const MAX_PREVIEW_ERRORS: usize = 10;
 pub const MAX_PREVIEW_CONSOLE_LOGS: usize = 50;
@@ -282,6 +288,97 @@ pub struct PreviewSnapshotRef {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
+pub enum PreviewBatchStep {
+    Click {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        button: Option<PreviewMouseButton>,
+        #[serde(default)]
+        clicks: Option<u32>,
+    },
+    Fill {
+        selector: String,
+        text: String,
+    },
+    Type {
+        selector: String,
+        text: String,
+    },
+    Press {
+        key: String,
+        #[serde(default)]
+        selector: Option<String>,
+    },
+    SelectOption {
+        selector: String,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    Hover {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
+    Scroll {
+        #[serde(default)]
+        direction: Option<PreviewScrollDirection>,
+        #[serde(default)]
+        amount: Option<i32>,
+        #[serde(default)]
+        selector: Option<String>,
+    },
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        #[serde(default)]
+        steps: Option<u8>,
+    },
+    Wait {
+        #[serde(default)]
+        ms: Option<u64>,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        url_contains: Option<String>,
+    },
+}
+
+impl PreviewBatchStep {
+    pub const fn action_name(&self) -> &'static str {
+        match self {
+            Self::Click { .. } => "click",
+            Self::Fill { .. } => "fill",
+            Self::Type { .. } => "type",
+            Self::Press { .. } => "press",
+            Self::SelectOption { .. } => "select_option",
+            Self::Hover { .. } => "hover",
+            Self::Scroll { .. } => "scroll",
+            Self::Drag { .. } => "drag",
+            Self::Wait { .. } => "wait",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum PreviewDomAction {
     Snapshot {
         #[serde(default)]
@@ -291,9 +388,23 @@ pub enum PreviewDomAction {
         #[serde(default)]
         urls: bool,
         selector: Option<String>,
+        #[serde(default)]
+        delta_since_last: bool,
     },
     Click {
         selector: String,
+        #[serde(default)]
+        button: PreviewMouseButton,
+        #[serde(default)]
+        clicks: u32,
+    },
+    ClickAt {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: PreviewMouseButton,
+        #[serde(default)]
+        clicks: u32,
     },
     Fill {
         selector: String,
@@ -337,8 +448,33 @@ pub enum PreviewDomAction {
     Hover {
         selector: String,
     },
+    HoverAt {
+        x: i32,
+        y: i32,
+    },
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        #[serde(default)]
+        steps: Option<u8>,
+    },
     Rect {
         selector: String,
+    },
+    Batch {
+        steps: Vec<PreviewBatchStep>,
+        #[serde(default = "default_true")]
+        stop_on_navigation: bool,
+        #[serde(default = "default_true")]
+        stop_on_dialog: bool,
+        #[serde(default = "default_true")]
+        stop_on_popup: bool,
+        #[serde(default)]
+        abort_on_no_effect: bool,
+        #[serde(default)]
+        observe: ComputerObserveMode,
     },
 }
 
@@ -509,6 +645,8 @@ pub enum BrowserEngineEvent {
         width: u32,
         height: u32,
         rgba_b64: String,
+        #[serde(default)]
+        paint_seq: u64,
     },
     /// Raw RGBA frame stored in an ephemeral double-buffered mmap/temp file (zero Base64/JSON overhead).
     /// When `dirty_rects` is non-empty, only those `[x, y, w, h]` texel rects changed since the previous frame.
@@ -519,6 +657,8 @@ pub enum BrowserEngineEvent {
         path: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dirty_rects: Vec<[u32; 4]>,
+        #[serde(default)]
+        paint_seq: u64,
     },
     ConsoleLog {
         preview_id: String,
@@ -627,7 +767,39 @@ pub enum PreviewAgentRequest {
         preview_id: Option<String>,
     },
     Click {
-        selector: String,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        button: Option<PreviewMouseButton>,
+        #[serde(default)]
+        clicks: Option<u32>,
+        preview_id: Option<String>,
+    },
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        #[serde(default)]
+        steps: Option<u8>,
+        preview_id: Option<String>,
+    },
+    Batch {
+        steps: Vec<PreviewBatchStep>,
+        #[serde(default = "default_true")]
+        stop_on_navigation: bool,
+        #[serde(default = "default_true")]
+        stop_on_dialog: bool,
+        #[serde(default = "default_true")]
+        stop_on_popup: bool,
+        #[serde(default)]
+        abort_on_no_effect: bool,
+        #[serde(default)]
+        observe: ComputerObserveMode,
         preview_id: Option<String>,
     },
     Fill {

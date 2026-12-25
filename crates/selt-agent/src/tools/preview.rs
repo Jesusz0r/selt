@@ -10,10 +10,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use selt_shared::computer_use::{ComputerObserveMode, MAX_COMPUTER_BATCH_STEPS};
 use selt_shared::permissions::{AgentPermissionMode, normalize_preview_origin_rule};
 use selt_shared::web_preview::{
-    MAX_OPEN_PREVIEWS, PREVIEW_PASTE_CHORD_ERROR, is_preview_paste_chord, normalize_preview_url,
-    sanitize_preview_multiline_text,
+    MAX_OPEN_PREVIEWS, PREVIEW_PASTE_CHORD_ERROR, PreviewBatchStep, is_preview_paste_chord,
+    normalize_preview_url, sanitize_preview_multiline_text,
 };
 use serde_json::{Map, Value, json};
 
@@ -46,6 +47,8 @@ const ACTIONS: &[&str] = &[
     "close",
     "snapshot",
     "click",
+    "drag",
+    "batch",
     "fill",
     "type",
     "press",
@@ -66,6 +69,7 @@ const SCROLL_DIRECTIONS: &[&str] = &["up", "down", "left", "right", "top", "bott
 const LOG_KINDS: &[&str] = &["all", "console", "network", "errors"];
 const WAIT_STATES: &[&str] = &["visible", "hidden", "detached"];
 const SCREENSHOT_FORMATS: &[&str] = &["jpeg", "png"];
+const MOUSE_BUTTONS: &[&str] = &["left", "middle", "right"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliDiscoveryTarget {
@@ -107,12 +111,44 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
         "screenshot" => Some(&[
             "action",
             "selector",
+            "rect",
             "format",
             "full_scale",
             "preview_id",
             "expected_origin",
         ]),
-        "hover" | "click" => Some(&["action", "selector", "preview_id", "expected_origin"]),
+        "hover" => Some(&["action", "selector", "preview_id", "expected_origin"]),
+        "click" => Some(&[
+            "action",
+            "selector",
+            "x",
+            "y",
+            "button",
+            "clicks",
+            "preview_id",
+            "expected_origin",
+        ]),
+        "drag" => Some(&[
+            "action",
+            "from_x",
+            "from_y",
+            "to_x",
+            "to_y",
+            "drag_steps",
+            "preview_id",
+            "expected_origin",
+        ]),
+        "batch" => Some(&[
+            "action",
+            "steps",
+            "stop_on_navigation",
+            "stop_on_dialog",
+            "stop_on_popup",
+            "abort_on_no_effect",
+            "observe",
+            "preview_id",
+            "expected_origin",
+        ]),
         "viewport" => Some(&["action", "viewport", "preview_id", "expected_origin"]),
         "close" => Some(&["action", "preview_id", "all"]),
         "back" | "forward" => Some(&["action", "preview_id", "expected_origin"]),
@@ -307,6 +343,8 @@ pub(crate) fn preview_input_schema() -> Value {
                     "close",
                     "snapshot",
                     "click",
+                    "drag",
+                    "batch",
                     "fill",
                     "type",
                     "press",
@@ -435,6 +473,98 @@ pub(crate) fn preview_input_schema() -> Value {
             "all": {
                 "type": "boolean",
                 "description": "Close all non-handoff project tabs (default false)."
+            },
+            "x": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096,
+                "description": "Logical CSS viewport X coordinate (click)."
+            },
+            "y": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096,
+                "description": "Logical CSS viewport Y coordinate (click)."
+            },
+            "button": {
+                "type": "string",
+                "enum": ["left", "middle", "right"],
+                "description": "Mouse button (click, default left)."
+            },
+            "clicks": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3,
+                "description": "Click count 1-3 (click, default 1)."
+            },
+            "from_x": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096,
+                "description": "Drag start X in logical CSS viewport px."
+            },
+            "from_y": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096,
+                "description": "Drag start Y in logical CSS viewport px."
+            },
+            "to_x": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096,
+                "description": "Drag end X in logical CSS viewport px."
+            },
+            "to_y": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096,
+                "description": "Drag end Y in logical CSS viewport px."
+            },
+            "rect": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["x", "y", "width", "height"],
+                "description": "Logical CSS viewport crop rectangle for screenshot (defaults full_scale=true).",
+                "properties": {
+                    "x": { "type": "integer", "minimum": 0, "maximum": 4096 },
+                    "y": { "type": "integer", "minimum": 0, "maximum": 4096 },
+                    "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 4096 }
+                }
+            },
+            "steps": {
+                "type": "array",
+                "maxItems": 12,
+                "items": { "type": "object" },
+                "description": "Batch step objects (1-12): {action: click|fill|type|press|select_option|hover|scroll|drag|wait, ...}."
+            },
+            "drag_steps": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 30,
+                "description": "Interpolation steps for drag (2-30, default 10)."
+            },
+            "observe": {
+                "type": "string",
+                "enum": ["delta", "snapshot", "screenshot", "snapshot_and_screenshot", "none"],
+                "description": "Post-batch observation mode (default delta)."
+            },
+            "stop_on_navigation": {
+                "type": "boolean",
+                "description": "Abort remaining batch steps on URL change (default true)."
+            },
+            "stop_on_dialog": {
+                "type": "boolean",
+                "description": "Abort remaining batch steps on JS/file dialog (default true)."
+            },
+            "stop_on_popup": {
+                "type": "boolean",
+                "description": "Abort remaining batch steps when a popup opens (default true)."
+            },
+            "abort_on_no_effect": {
+                "type": "boolean",
+                "description": "Abort batch if a mutating step has no observable effect (default false)."
             }
         }
     })
@@ -518,11 +648,36 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
             cmd.insert("viewport".into(), json!(vp));
         }
         "screenshot" => {
-            insert_opt_str(
-                &mut cmd,
-                "selector",
-                optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
-            );
+            let selector = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let has_rect = if let Some(rect_val) = obj.get("rect").filter(|v| !v.is_null()) {
+                if selector.is_some() {
+                    return Err("screenshot cannot specify both selector and rect".to_string());
+                }
+                let rect_obj = rect_val
+                    .as_object()
+                    .ok_or_else(|| "rect must be an object with x, y, width, height".to_string())?;
+                for (rk, rv) in rect_obj {
+                    if !rv.is_null() && !matches!(rk.as_str(), "x" | "y" | "width" | "height") {
+                        return Err(format!("rect.{rk} is not supported"));
+                    }
+                }
+                let rx = optional_int(rect_obj, "x", 0, 4096)?
+                    .ok_or_else(|| "rect.x is required".to_string())?;
+                let ry = optional_int(rect_obj, "y", 0, 4096)?
+                    .ok_or_else(|| "rect.y is required".to_string())?;
+                let rw = optional_int(rect_obj, "width", 1, 4096)?
+                    .ok_or_else(|| "rect.width is required".to_string())?;
+                let rh = optional_int(rect_obj, "height", 1, 4096)?
+                    .ok_or_else(|| "rect.height is required".to_string())?;
+                cmd.insert(
+                    "rect".into(),
+                    json!({ "x": rx, "y": ry, "width": rw, "height": rh }),
+                );
+                true
+            } else {
+                false
+            };
+            insert_opt_str(&mut cmd, "selector", selector);
             let format = match obj.get("format") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(
@@ -538,6 +693,8 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
             }
             if let Some(full_scale) = optional_bool(obj, "full_scale")? {
                 cmd.insert("fullScale".into(), json!(full_scale));
+            } else if has_rect {
+                cmd.insert("fullScale".into(), json!(true));
             }
         }
         "close" => {
@@ -562,9 +719,337 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
                 optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
             );
         }
-        "click" | "hover" => {
+        "hover" => {
             let sel = required_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
             cmd.insert("selector".into(), json!(sel));
+        }
+        "click" => {
+            let sel = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let x = optional_int(obj, "x", 0, 4096)?;
+            let y = optional_int(obj, "y", 0, 4096)?;
+            if sel.is_none() && (x.is_none() || y.is_none()) {
+                return Err("click requires either selector or both x and y".to_string());
+            }
+            if x.is_some() != y.is_some() {
+                return Err("click requires both x and y when clicking by coordinates".to_string());
+            }
+            insert_opt_str(&mut cmd, "selector", sel);
+            if let (Some(cx), Some(cy)) = (x, y) {
+                cmd.insert("x".into(), json!(cx));
+                cmd.insert("y".into(), json!(cy));
+            }
+            if let Some(btn_val) = obj.get("button").filter(|v| !v.is_null()) {
+                let btn = btn_val
+                    .as_str()
+                    .filter(|b| MOUSE_BUTTONS.contains(b))
+                    .ok_or_else(|| {
+                        format!("button must be one of: {}", MOUSE_BUTTONS.join(", "))
+                    })?;
+                cmd.insert("button".into(), json!(btn));
+            }
+            if let Some(clicks) = optional_int(obj, "clicks", 1, 3)? {
+                cmd.insert("clicks".into(), json!(clicks));
+            }
+        }
+        "drag" => {
+            let from_x = optional_int(obj, "from_x", 0, 4096)?
+                .ok_or_else(|| "from_x is required for action=drag".to_string())?;
+            let from_y = optional_int(obj, "from_y", 0, 4096)?
+                .ok_or_else(|| "from_y is required for action=drag".to_string())?;
+            let to_x = optional_int(obj, "to_x", 0, 4096)?
+                .ok_or_else(|| "to_x is required for action=drag".to_string())?;
+            let to_y = optional_int(obj, "to_y", 0, 4096)?
+                .ok_or_else(|| "to_y is required for action=drag".to_string())?;
+            cmd.insert("fromX".into(), json!(from_x));
+            cmd.insert("fromY".into(), json!(from_y));
+            cmd.insert("toX".into(), json!(to_x));
+            cmd.insert("toY".into(), json!(to_y));
+            if let Some(steps) = optional_int(obj, "drag_steps", 2, 30)? {
+                cmd.insert("steps".into(), json!(steps));
+            }
+        }
+        "batch" => {
+            let raw_steps = obj
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "steps must be a non-empty array for action=batch".to_string())?;
+            if raw_steps.is_empty() {
+                return Err("batch requires at least one step".to_string());
+            }
+            if raw_steps.len() > MAX_COMPUTER_BATCH_STEPS {
+                return Err(format!(
+                    "batch supports at most {MAX_COMPUTER_BATCH_STEPS} steps (got {})",
+                    raw_steps.len()
+                ));
+            }
+            let parsed_steps: Vec<PreviewBatchStep> =
+                serde_json::from_value(Value::Array(raw_steps.clone()))
+                    .map_err(|e| format!("Invalid batch steps: {e}"))?;
+            let check_str =
+                |idx: usize, field: &str, val: &str, max: usize| -> Result<(), String> {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return Err(format!("Step {idx}: {field} must be a non-empty string"));
+                    }
+                    if trimmed.chars().count() > max {
+                        return Err(format!("Step {idx}: {field} must be <= {max} chars"));
+                    }
+                    if has_control_char(trimmed) {
+                        return Err(format!(
+                            "Step {idx}: {field} cannot contain control characters"
+                        ));
+                    }
+                    Ok(())
+                };
+            let check_coord = |idx: usize, field: &str, v: i32| -> Result<(), String> {
+                if !(0..=4096).contains(&v) {
+                    return Err(format!(
+                        "Step {idx}: {field} must be an integer from 0 to 4096"
+                    ));
+                }
+                Ok(())
+            };
+            for (idx, step) in parsed_steps.iter().enumerate() {
+                match step {
+                    PreviewBatchStep::Press { key, selector } => {
+                        check_str(idx, "key", key, MAX_KEY_CHARS)?;
+                        if is_preview_paste_chord(key) {
+                            return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
+                        }
+                        if let Some(sel) = selector {
+                            check_str(idx, "selector", sel, MAX_SELECTOR_CHARS)?;
+                        }
+                    }
+                    PreviewBatchStep::Fill { selector, text } => {
+                        check_str(idx, "selector", selector, MAX_SELECTOR_CHARS)?;
+                        if text.contains("{{secret:") {
+                            return Err(
+                                "Vaulted {{secret:...}} handles are not allowed inside batch steps; use standalone fill or type"
+                                    .to_string(),
+                            );
+                        }
+                        if text.chars().count() > MAX_TEXT_CHARS {
+                            return Err(format!(
+                                "Step {idx}: text must be <= {MAX_TEXT_CHARS} chars"
+                            ));
+                        }
+                        if has_disallowed_text_control_char(text) {
+                            return Err(format!(
+                                "Step {idx}: text cannot contain control characters"
+                            ));
+                        }
+                    }
+                    PreviewBatchStep::Type { selector, text } => {
+                        check_str(idx, "selector", selector, MAX_SELECTOR_CHARS)?;
+                        if text.is_empty() {
+                            return Err(format!("Step {idx}: text must be a non-empty string"));
+                        }
+                        if text.contains("{{secret:") {
+                            return Err(
+                                "Vaulted {{secret:...}} handles are not allowed inside batch steps; use standalone fill or type"
+                                    .to_string(),
+                            );
+                        }
+                        if text.chars().count() > MAX_TEXT_CHARS {
+                            return Err(format!(
+                                "Step {idx}: text must be <= {MAX_TEXT_CHARS} chars"
+                            ));
+                        }
+                        if has_disallowed_text_control_char(text) {
+                            return Err(format!(
+                                "Step {idx}: text cannot contain control characters"
+                            ));
+                        }
+                    }
+                    PreviewBatchStep::Click {
+                        selector,
+                        x,
+                        y,
+                        clicks,
+                        ..
+                    } => {
+                        if let Some(sel) = selector {
+                            check_str(idx, "selector", sel, MAX_SELECTOR_CHARS)?;
+                        }
+                        if x.is_some() != y.is_some() {
+                            return Err(format!(
+                                "Step {idx}: click requires both x and y when clicking by coordinates"
+                            ));
+                        }
+                        if let (Some(cx), Some(cy)) = (x, y) {
+                            check_coord(idx, "x", *cx)?;
+                            check_coord(idx, "y", *cy)?;
+                        }
+                        if selector.is_none() && (x.is_none() || y.is_none()) {
+                            return Err(format!(
+                                "Step {idx}: click requires either selector or both x and y"
+                            ));
+                        }
+                        if let Some(c) = clicks
+                            && !(1..=3).contains(c)
+                        {
+                            return Err(format!("Step {idx}: clicks must be from 1 to 3"));
+                        }
+                    }
+                    PreviewBatchStep::Hover { selector, x, y } => {
+                        if let Some(sel) = selector {
+                            check_str(idx, "selector", sel, MAX_SELECTOR_CHARS)?;
+                        }
+                        if x.is_some() != y.is_some() {
+                            return Err(format!(
+                                "Step {idx}: hover requires both x and y when hovering by coordinates"
+                            ));
+                        }
+                        if let (Some(cx), Some(cy)) = (x, y) {
+                            check_coord(idx, "x", *cx)?;
+                            check_coord(idx, "y", *cy)?;
+                        }
+                        if selector.is_none() && (x.is_none() || y.is_none()) {
+                            return Err(format!(
+                                "Step {idx}: hover requires either selector or both x and y"
+                            ));
+                        }
+                    }
+                    PreviewBatchStep::Drag {
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                        steps,
+                    } => {
+                        check_coord(idx, "from_x", *from_x)?;
+                        check_coord(idx, "from_y", *from_y)?;
+                        check_coord(idx, "to_x", *to_x)?;
+                        check_coord(idx, "to_y", *to_y)?;
+                        if let Some(n) = steps
+                            && !(2..=30).contains(n)
+                        {
+                            return Err(format!("Step {idx}: drag steps must be from 2 to 30"));
+                        }
+                    }
+                    PreviewBatchStep::SelectOption {
+                        selector,
+                        value,
+                        label,
+                    } => {
+                        check_str(idx, "selector", selector, MAX_SELECTOR_CHARS)?;
+                        if value.is_none() && label.is_none() {
+                            return Err(format!(
+                                "Step {idx}: select_option requires value or label"
+                            ));
+                        }
+                        if let Some(v) = value
+                            && (v.chars().count() > MAX_TEXT_CHARS
+                                || has_disallowed_text_control_char(v))
+                        {
+                            return Err(format!("Step {idx}: invalid select_option value"));
+                        }
+                        if let Some(l) = label {
+                            check_str(idx, "label", l, MAX_TEXT_CHARS)?;
+                        }
+                    }
+                    PreviewBatchStep::Scroll {
+                        direction,
+                        amount,
+                        selector,
+                    } => {
+                        if direction.is_none() && selector.is_none() {
+                            return Err(format!(
+                                "Step {idx}: scroll requires direction or selector"
+                            ));
+                        }
+                        if let Some(sel) = selector {
+                            check_str(idx, "selector", sel, MAX_SELECTOR_CHARS)?;
+                        }
+                        if let Some(amt) = amount
+                            && !(1..=MAX_SCROLL_AMOUNT as i32).contains(amt)
+                        {
+                            return Err(format!(
+                                "Step {idx}: scroll amount must be from 1 to {MAX_SCROLL_AMOUNT}"
+                            ));
+                        }
+                    }
+                    PreviewBatchStep::Wait {
+                        ms,
+                        selector,
+                        text,
+                        timeout_ms,
+                        state,
+                        url_contains,
+                    } => {
+                        if ms.is_none()
+                            && selector.is_none()
+                            && text.is_none()
+                            && url_contains.is_none()
+                        {
+                            return Err(format!(
+                                "Step {idx}: wait requires ms, selector, text, or url_contains"
+                            ));
+                        }
+                        if let Some(m) = ms
+                            && !(1..=MAX_WAIT_MS).contains(m)
+                        {
+                            return Err(format!(
+                                "Step {idx}: wait ms must be from 1 to {MAX_WAIT_MS}"
+                            ));
+                        }
+                        if let Some(t) = timeout_ms
+                            && !(1..=MAX_WAIT_MS).contains(t)
+                        {
+                            return Err(format!(
+                                "Step {idx}: wait timeout_ms must be from 1 to {MAX_WAIT_MS}"
+                            ));
+                        }
+                        if let Some(sel) = selector {
+                            check_str(idx, "selector", sel, MAX_SELECTOR_CHARS)?;
+                        }
+                        if let Some(txt) = text {
+                            check_str(idx, "text", txt, MAX_TEXT_CHARS)?;
+                        }
+                        if let Some(u) = url_contains {
+                            check_str(idx, "url_contains", u, MAX_SELECTOR_CHARS)?;
+                        }
+                        if let Some(st) = state {
+                            if selector.is_none() {
+                                return Err(format!("Step {idx}: wait state requires selector"));
+                            }
+                            if !WAIT_STATES.contains(&st.as_str()) {
+                                return Err(format!(
+                                    "Step {idx}: wait state must be one of: {}",
+                                    WAIT_STATES.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let normalized_steps =
+                serde_json::to_value(&parsed_steps).map_err(|e| e.to_string())?;
+            cmd.insert("steps".into(), normalized_steps);
+            if let Some(obs_val) = obj.get("observe").filter(|v| !v.is_null()) {
+                let raw_obs = obs_val
+                    .as_str()
+                    .ok_or_else(|| "observe must be a string".to_string())?;
+                if ComputerObserveMode::parse(raw_obs).is_none() {
+                    return Err(format!(
+                        "observe must be one of: {}",
+                        ComputerObserveMode::ALL.join(", ")
+                    ));
+                }
+                cmd.insert("observe".into(), json!(raw_obs));
+            }
+            if let Some(v) = optional_bool(obj, "stop_on_navigation")? {
+                cmd.insert("stopOnNavigation".into(), json!(v));
+            }
+            if let Some(v) = optional_bool(obj, "stop_on_dialog")? {
+                cmd.insert("stopOnDialog".into(), json!(v));
+            }
+            if let Some(v) = optional_bool(obj, "stop_on_popup")? {
+                cmd.insert("stopOnPopup".into(), json!(v));
+            }
+            if let Some(v) = optional_bool(obj, "abort_on_no_effect")? {
+                cmd.insert("abortOnNoEffect".into(), json!(v));
+            }
         }
         "fill" | "type" => {
             let sel = required_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
@@ -1018,6 +1503,7 @@ pub(crate) fn preview_cmd_uses_secret_handle(action: &str, cmd: &Value) -> bool 
 pub(crate) fn preview_request_timeout(action: &str, cmd: &Value) -> Duration {
     match action {
         "handoff" => Duration::from_secs(305),
+        "batch" => Duration::from_secs(35),
         "wait" => {
             let ms = cmd.get("ms").and_then(Value::as_u64).unwrap_or(0);
             let timeout_ms = cmd.get("timeoutMs").and_then(Value::as_u64).unwrap_or(0);
@@ -1096,7 +1582,21 @@ pub(crate) fn read_and_unlink_screenshot(
     }
 }
 
+/// Unlink any temporary `imagePath` attached to a response without reading it
+/// (e.g. on error envelopes so temp screenshots never leak on disk).
+pub(crate) fn unlink_response_screenshot(resp: &CliResponseEnvelope) {
+    if let Some(path) = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("imagePath"))
+        .and_then(Value::as_str)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn format_preview_error_response(resp: CliResponseEnvelope) -> ToolExecResult {
+    unlink_response_screenshot(&resp);
     let msg = resp
         .error
         .or(resp.message)
@@ -1105,12 +1605,18 @@ fn format_preview_error_response(resp: CliResponseEnvelope) -> ToolExecResult {
 }
 
 fn format_preview_ok_response(
-    action: &str,
+    _action: &str,
     resp: CliResponseEnvelope,
     cancel: &AtomicBool,
 ) -> ToolExecResult {
     let mut images = Vec::new();
-    if action == "screenshot" {
+    let has_image_path = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("imagePath"))
+        .and_then(Value::as_str)
+        .is_some();
+    if has_image_path {
         match read_and_unlink_screenshot(&resp, Some(cancel)) {
             Ok(Some(shot)) => {
                 images.push(json!({
@@ -1131,8 +1637,12 @@ fn format_preview_ok_response(
     let raw_text = resp
         .message
         .or_else(|| {
-            resp.data
-                .map(|d| serde_json::to_string(&d).unwrap_or_default())
+            resp.data.map(|mut d| {
+                if let Some(map) = d.as_object_mut() {
+                    map.remove("imagePath");
+                }
+                serde_json::to_string(&d).unwrap_or_default()
+            })
         })
         .unwrap_or_else(|| "ok".to_string());
     let mut result = ToolExecResult::ok(bound_preview_output(&raw_text));
@@ -2221,5 +2731,82 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_preview_supports_batch_click_xy_drag_rect_and_blocks_batch_secrets() {
+        let env = |_: &str| None;
+
+        // Coordinate click with button & double-click.
+        let click_xy = parse_preview_request_with_env(
+            &json!({"action": "click", "x": 120, "y": 240, "button": "right", "clicks": 2}),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(click_xy["x"], 120);
+        assert_eq!(click_xy["y"], 240);
+        assert_eq!(click_xy["button"], "right");
+        assert_eq!(click_xy["clicks"], 2);
+
+        // Drag with drag_steps.
+        let drag = parse_preview_request_with_env(
+            &json!({"action": "drag", "from_x": 10, "from_y": 20, "to_x": 300, "to_y": 400, "drag_steps": 8}),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(drag["fromX"], 10);
+        assert_eq!(drag["toY"], 400);
+        assert_eq!(drag["steps"], 8);
+
+        // Screenshot rect defaults fullScale=true.
+        let shot = parse_preview_request_with_env(
+            &json!({"action": "screenshot", "rect": {"x": 10, "y": 20, "width": 100, "height": 50}}),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(shot["fullScale"], true);
+        assert_eq!(shot["rect"]["width"], 100);
+
+        // Batch accepts valid steps and rejects vaulted secrets / paste chords.
+        let batch = parse_preview_request_with_env(
+            &json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "fill", "selector": "#email", "text": "a@b.com"},
+                    {"action": "click", "x": 50, "y": 60}
+                ],
+                "observe": "snapshot_and_screenshot"
+            }),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(batch["observe"], "snapshot_and_screenshot");
+        assert_eq!(batch["steps"].as_array().unwrap().len(), 2);
+
+        assert!(
+            parse_preview_request_with_env(
+                &json!({
+                    "action": "batch",
+                    "steps": [{"action": "fill", "selector": "#pw", "text": "{{secret:sec_abc}}"}]
+                }),
+                &env
+            )
+            .is_err()
+        );
+        assert!(
+            parse_preview_request_with_env(
+                &json!({
+                    "action": "batch",
+                    "steps": [{"action": "press", "key": "Meta+v"}]
+                }),
+                &env
+            )
+            .is_err()
+        );
+        assert!(!is_host_assembled_preview_action("batch"));
+        assert_eq!(
+            preview_request_timeout("batch", &batch),
+            Duration::from_secs(35)
+        );
     }
 }

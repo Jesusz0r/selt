@@ -1,8 +1,9 @@
-//! Canonical `mmap(MAP_SHARED)` double-buffered frame transport for Web Preview.
+//! Canonical `mmap(MAP_SHARED)` double-buffered RGBA frame transport shared across
+//! Selt's out-of-process Computer Use engines (`selt-browser-engine` and future
+//! `selt-desktop-engine`).
 //!
 //! Avoids per-frame `open`/`write`/`read`/`close` syscalls and multi-megabyte
-//! disk churn when streaming HiDPI RGBA frames between `selt-browser-engine`
-//! and `selt-runtime`.
+//! disk churn when streaming HiDPI RGBA frames to `selt-runtime`.
 
 use std::io;
 use std::path::{Path, PathBuf};

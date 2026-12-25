@@ -52,10 +52,11 @@ pub struct ReplayMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PruneAction {
     Stub,
     Drop,
+    DropImages,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1222,6 +1223,24 @@ fn record_seq(record: &StoredSessionRecord) -> u64 {
     }
 }
 
+fn image_block_byte_len(item: &Value) -> usize {
+    if let Some(bytes) = item
+        .get("source")
+        .and_then(|s| s.get("bytes"))
+        .and_then(Value::as_u64)
+    {
+        return bytes as usize;
+    }
+    if let Some(data) = item
+        .get("source")
+        .and_then(|s| s.get("data"))
+        .and_then(Value::as_str)
+    {
+        return (data.len() * 3) / 4;
+    }
+    0
+}
+
 fn apply_prune_targets(
     messages: &mut [ReplayMessage],
     targets: &[ReclaimTarget],
@@ -1289,6 +1308,37 @@ fn apply_prune_targets(
                     .entry(msg_idx)
                     .or_default()
                     .push(target.block_index);
+            }
+            PruneAction::DropImages => {
+                if block_type != "tool_result" {
+                    return Err("drop_images target must be tool_result".to_string());
+                }
+                let mut obj = existing_obj;
+                let Some(items) = obj.get_mut("content").and_then(Value::as_array_mut) else {
+                    return Err("drop_images target must have content array".to_string());
+                };
+                for item in items.iter_mut() {
+                    if item.get("type").and_then(Value::as_str) == Some("image") {
+                        let media_type = item
+                            .get("source")
+                            .and_then(|s| s.get("media_type"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("image/png")
+                            .to_string();
+                        let img_bytes = image_block_byte_len(item);
+                        *item = json!({
+                            "type": "text",
+                            "text": format!(
+                                "[screenshot pruned ({media_type}, {img_bytes} B) — storageSeq {}]",
+                                target.sseq
+                            ),
+                        });
+                    }
+                }
+                // Deliberately do NOT set `stubbed: true` so the remaining text stays intact
+                // and remains eligible for a future `PruneAction::Stub` if context pressure grows.
+                updated[target.block_index] = Value::Object(obj);
             }
         }
         staged.insert(msg_idx, updated);
@@ -1614,6 +1664,117 @@ mod tests {
         assert_eq!(combined.input_tokens, 6_500);
         assert_eq!(combined.output_tokens, 650);
         assert_eq!(combined.cost_nano_usd, Some(65_000_000));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_images_prune_replays_and_allows_subsequent_stub() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-drop-images-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = SessionBundle::new(dir.clone());
+
+        let tool_block = json!({
+            "type": "tool_result",
+            "tool_use_id": "call_1",
+            "content": [
+                { "type": "text", "text": "snapshot ok" },
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "file",
+                        "media_type": "image/jpeg",
+                        "path": "images/shot.jpg",
+                        "bytes": 4096
+                    }
+                }
+            ]
+        });
+        let (bytes, chars, sha256) = session_block_metrics(&tool_block).unwrap();
+        bundle
+            .append_record(&StoredSessionRecord::Message {
+                storage_seq: 1,
+                message: ReplayMessage {
+                    role: MessageRole::User,
+                    content: ReplayContent::Blocks(vec![tool_block]),
+                    sseq: 1,
+                    tokens: None,
+                },
+            })
+            .unwrap();
+
+        let drop_rev = SessionRevisionKind::Prune {
+            revision_id: "rev-img-2".to_string(),
+            targets: vec![ReclaimTarget {
+                sseq: 1,
+                block_index: 0,
+                action: PruneAction::DropImages,
+                original: ReclaimOriginal {
+                    bytes,
+                    chars,
+                    sha256,
+                },
+                recovery: ReclaimRecovery {
+                    tool: "preview".to_string(),
+                    repro: None,
+                },
+            }],
+        };
+        bundle
+            .append_record(&StoredSessionRecord::Revision {
+                storage_seq: 2,
+                revision: drop_rev,
+            })
+            .unwrap();
+
+        let replayed = bundle.replay(None).unwrap();
+        let ReplayContent::Blocks(blocks) = &replayed.messages[0].content else {
+            panic!("expected blocks");
+        };
+        let b0 = &blocks[0];
+        assert!(b0.get("stubbed").is_none());
+        let items = b0["content"].as_array().unwrap();
+        assert_eq!(items[0]["text"], "snapshot ok");
+        assert_eq!(items[1]["type"], "text");
+        assert_eq!(
+            items[1]["text"],
+            "[screenshot pruned (image/jpeg, 4096 B) — storageSeq 1]"
+        );
+
+        // Subsequent Stub revision on the same block succeeds cleanly.
+        let (b2, c2, h2) = session_block_metrics(b0).unwrap();
+        let stub_rev = SessionRevisionKind::Prune {
+            revision_id: "rev-stub-3".to_string(),
+            targets: vec![ReclaimTarget {
+                sseq: 1,
+                block_index: 0,
+                action: PruneAction::Stub,
+                original: ReclaimOriginal {
+                    bytes: b2,
+                    chars: c2,
+                    sha256: h2,
+                },
+                recovery: ReclaimRecovery {
+                    tool: "preview".to_string(),
+                    repro: None,
+                },
+            }],
+        };
+        bundle
+            .append_record(&StoredSessionRecord::Revision {
+                storage_seq: 3,
+                revision: stub_rev,
+            })
+            .unwrap();
+        let replayed2 = bundle.replay(None).unwrap();
+        let ReplayContent::Blocks(blocks2) = &replayed2.messages[0].content else {
+            panic!("expected blocks");
+        };
+        assert_eq!(blocks2[0]["stubbed"], Value::Bool(true));
 
         let _ = fs::remove_dir_all(&dir);
     }

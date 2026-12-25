@@ -11,8 +11,11 @@ use crate::compaction::{
     overflow_protect_turns, plan_emergency_overflow_stub, plan_last_resort_truncation,
     plan_summarization_span, serialize_for_summary, should_compact_for_cache_cost_ext,
 };
-use crate::projection::RequestOverlays;
-use crate::reclaim::{PruneCooldown, ReclaimPlanOptions, build_reclaim_receipt, plan_reclamation};
+use crate::projection::{ImageBase64Cache, RequestOverlays};
+use crate::reclaim::{
+    MAX_RECEIPT_TARGETS, PruneCooldown, ReclaimPlanOptions, build_reclaim_receipt,
+    plan_image_reclamation, plan_reclamation,
+};
 use crate::session::{
     MessageRole, PruneAction, ReclaimOriginal, ReclaimRecovery, ReclaimTarget, ReplayContent,
     ReplayMessage, SessionBundle, SessionRevisionKind, StoredSessionRecord,
@@ -83,9 +86,10 @@ pub fn pre_request_compact_with_summarizer(
     let est = estimated_fill(ctx.history, ctx.system_tokens, ctx.tool_schema_tokens);
     let fill = compaction_pressure(est, ctx.last_billed, 0);
 
-    // Stage 1: Reclaim bulky tool results / thinking blocks behind PROTECT_TURNS.
-    if !ctx.cooldown.holds(ctx.turn, fill, ctx.usable_window) {
-        let picks = plan_reclamation(
+    // Stage 1: Reclaim bulky tool results / thinking blocks behind PROTECT_TURNS,
+    // combined in one atomic revision with hysteresis image pruning (`DropImages`).
+    let text_picks = if !ctx.cooldown.holds(ctx.turn, fill, ctx.usable_window) {
+        plan_reclamation(
             ctx.history,
             &ReclaimPlanOptions {
                 system_tokens: ctx.system_tokens,
@@ -94,30 +98,43 @@ pub fn pre_request_compact_with_summarizer(
                 protect_turns: PROTECT_TURNS,
                 billed_tokens: ctx.last_billed,
             },
-        );
-        if !picks.is_empty() {
-            let sseq = alloc(ctx.next_seq);
-            let rev_id = format!("rev-{sseq}");
-            let receipt = build_reclaim_receipt(rev_id, &picks);
-            let revision = SessionRevisionKind::Prune {
-                revision_id: receipt.revision_id,
-                targets: receipt.targets,
-            };
-            ctx.bundle.append_record(&StoredSessionRecord::Revision {
-                storage_seq: sseq,
-                revision: revision.clone(),
-            })?;
-            apply_revision_and_retain(
-                ctx.history,
-                ctx.overlays,
-                sseq,
-                &revision,
-                ctx.session_id,
-                ctx.cwd,
-            )?;
+        )
+    } else {
+        Vec::new()
+    };
+    let exclude_targets: BTreeSet<(u64, usize)> = text_picks
+        .iter()
+        .map(|p| (p.target.sseq, p.target.block_index))
+        .collect();
+    let image_picks = plan_image_reclamation(ctx.history, &exclude_targets);
+    let had_text_picks = !text_picks.is_empty();
+    let mut combined_picks = text_picks;
+    combined_picks.extend(image_picks);
+    combined_picks.truncate(MAX_RECEIPT_TARGETS);
+    if !combined_picks.is_empty() {
+        let sseq = alloc(ctx.next_seq);
+        let rev_id = format!("rev-{sseq}");
+        let receipt = build_reclaim_receipt(rev_id, &combined_picks);
+        let revision = SessionRevisionKind::Prune {
+            revision_id: receipt.revision_id,
+            targets: receipt.targets,
+        };
+        ctx.bundle.append_record(&StoredSessionRecord::Revision {
+            storage_seq: sseq,
+            revision: revision.clone(),
+        })?;
+        apply_revision_and_retain(
+            ctx.history,
+            ctx.overlays,
+            sseq,
+            &revision,
+            ctx.session_id,
+            ctx.cwd,
+        )?;
+        if had_text_picks {
             ctx.cooldown.record_prune(ctx.turn);
-            revised = true;
         }
+        revised = true;
     }
 
     // Stage 2: High-water or cache-cost-driven summarization handoff.
@@ -538,6 +555,7 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
     stream_ctx: &StreamTurnCtx<'_, T>,
     compact_ctx: &mut CompactionCtx<'_>,
     followed_revision: &mut bool,
+    mut image_b64_cache: Option<&mut ImageBase64Cache>,
     mut streaming_exec: Option<&mut crate::engine_runtime::StreamingReadExecutor>,
     on_event: &mut dyn FnMut(crate::engine::EngineEvent),
 ) -> Result<crate::protocol::wire::ModelResponse, String> {
@@ -547,9 +565,10 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
             compact_ctx.history,
             compact_ctx.overlays.entries(),
         );
-        crate::projection::expand_image_refs(
+        crate::projection::expand_image_refs_cached(
             &mut projected.messages,
             compact_ctx.bundle.bundle_dir(),
+            image_b64_cache.as_deref_mut(),
         );
         if let Some(kind) = stream_ctx.retry_recovery {
             // Request-only: never store engine guidance as a user instruction.

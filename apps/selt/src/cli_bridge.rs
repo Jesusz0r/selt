@@ -11,10 +11,12 @@ use selt_runtime::cli_server::{
     CLI_USAGE, CliControlResponse, CliControlServer, PendingCliCommand, discover_cli_control,
     parse_cli_subcommand, send_cli_command,
 };
+use selt_shared::computer_use::ComputerObserveMode;
 use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::web_preview::{
-    HandoffDecision, PreviewAgentRequest, PreviewGetProperty, PreviewLogKind,
-    PreviewScrollDirection, ScreenshotFormat, WebPreviewViewport,
+    HandoffDecision, PREVIEW_PASTE_CHORD_ERROR, PreviewAgentRequest, PreviewBatchStep,
+    PreviewGetProperty, PreviewLogKind, PreviewMouseButton, PreviewScrollDirection,
+    ScreenshotFormat, WebPreviewRect, WebPreviewViewport, is_preview_paste_chord,
 };
 use serde_json::{Value, json};
 
@@ -472,6 +474,10 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         Duration::from_millis(ms.max(timeout_ms).min(60_000) + 11_000).max(Duration::from_secs(30))
+    } else if cmd_type == "preview"
+        && command.get("action").and_then(Value::as_str) == Some("batch")
+    {
+        Duration::from_secs(35)
     } else {
         Duration::from_secs(25)
     };
@@ -533,6 +539,55 @@ fn parse_log_kind(raw: Option<&str>) -> PreviewLogKind {
     }
 }
 
+fn parse_mouse_button(raw: Option<&str>) -> Option<PreviewMouseButton> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(PreviewMouseButton::Left),
+        "middle" => Some(PreviewMouseButton::Middle),
+        "right" => Some(PreviewMouseButton::Right),
+        _ => None,
+    }
+}
+
+fn parse_rect_value(val: Option<&Value>) -> Result<Option<WebPreviewRect>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "rect must be an object with x, y, width, height".to_string())?;
+    let x = obj
+        .get("x")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| "rect.x must be an integer".to_string())?;
+    let y = obj
+        .get("y")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| "rect.y must be an integer".to_string())?;
+    let width = obj
+        .get("width")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&w| w > 0)
+        .ok_or_else(|| "rect.width must be a positive integer".to_string())?;
+    let height = obj
+        .get("height")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&h| h > 0)
+        .ok_or_else(|| "rect.height must be a positive integer".to_string())?;
+    Ok(Some(WebPreviewRect {
+        x,
+        y,
+        width,
+        height,
+    }))
+}
+
 fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgentRequest, String> {
     let action = cmd
         .get("action")
@@ -577,21 +632,25 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
             preview_id,
             clear_errors,
         },
-        "screenshot" => PreviewAgentRequest::Screenshot {
-            selector,
-            rect: None,
-            format: match cmd.get("format").and_then(Value::as_str) {
-                Some("jpeg" | "jpg") => Some(ScreenshotFormat::Jpeg),
-                Some("png") => Some(ScreenshotFormat::Png),
-                _ => None,
-            },
-            preview_id,
-            full_scale: cmd
+        "screenshot" => {
+            let rect = parse_rect_value(cmd.get("rect"))?;
+            let full_scale = cmd
                 .get("full_scale")
                 .or_else(|| cmd.get("fullScale"))
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
-        },
+                .unwrap_or(rect.is_some());
+            PreviewAgentRequest::Screenshot {
+                selector,
+                rect,
+                format: match cmd.get("format").and_then(Value::as_str) {
+                    Some("jpeg" | "jpg") => Some(ScreenshotFormat::Jpeg),
+                    Some("png") => Some(ScreenshotFormat::Png),
+                    _ => None,
+                },
+                preview_id,
+                full_scale,
+            }
+        }
         "viewport" => PreviewAgentRequest::Viewport {
             viewport: parse_viewport(cmd.get("viewport").and_then(Value::as_str))
                 .ok_or_else(|| "invalid viewport".to_string())?,
@@ -611,10 +670,133 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
             selector,
             preview_id,
         },
-        "click" => PreviewAgentRequest::Click {
-            selector: selector.ok_or_else(|| "selector is required".to_string())?,
-            preview_id,
-        },
+        "click" => {
+            let x = cmd
+                .get("x")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            let y = cmd
+                .get("y")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if !has_sel && (x.is_none() || y.is_none()) {
+                return Err("click requires either selector or both x and y".to_string());
+            }
+            let button = match cmd.get("button").and_then(Value::as_str) {
+                Some(raw) => Some(
+                    parse_mouse_button(Some(raw))
+                        .ok_or_else(|| format!("invalid mouse button: {raw}"))?,
+                ),
+                None => None,
+            };
+            let clicks = cmd
+                .get("clicks")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .map(|c| c.clamp(1, 3));
+            PreviewAgentRequest::Click {
+                selector: has_sel.then_some(selector).flatten(),
+                x,
+                y,
+                button,
+                clicks,
+                preview_id,
+            }
+        }
+        "drag" => {
+            let from_x = cmd
+                .get("fromX")
+                .or_else(|| cmd.get("from_x"))
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| "from_x is required for drag".to_string())?;
+            let from_y = cmd
+                .get("fromY")
+                .or_else(|| cmd.get("from_y"))
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| "from_y is required for drag".to_string())?;
+            let to_x = cmd
+                .get("toX")
+                .or_else(|| cmd.get("to_x"))
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| "to_x is required for drag".to_string())?;
+            let to_y = cmd
+                .get("toY")
+                .or_else(|| cmd.get("to_y"))
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| "to_y is required for drag".to_string())?;
+            let steps = cmd
+                .get("steps")
+                .or_else(|| cmd.get("drag_steps"))
+                .or_else(|| cmd.get("dragSteps"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok());
+            PreviewAgentRequest::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+                preview_id,
+            }
+        }
+        "batch" => {
+            let raw_steps = cmd
+                .get("steps")
+                .ok_or_else(|| "steps is required for batch".to_string())?;
+            let steps: Vec<PreviewBatchStep> = serde_json::from_value(raw_steps.clone())
+                .map_err(|e| format!("Invalid batch steps: {e}"))?;
+            for step in &steps {
+                match step {
+                    PreviewBatchStep::Press { key, .. } if is_preview_paste_chord(key) => {
+                        return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
+                    }
+                    PreviewBatchStep::Fill { text, .. } | PreviewBatchStep::Type { text, .. }
+                        if text.contains("{{secret:") =>
+                    {
+                        return Err(
+                            "Vaulted {{secret:...}} handles are not allowed inside batch steps"
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let observe = match cmd.get("observe").and_then(Value::as_str) {
+                Some(raw) => ComputerObserveMode::parse(raw)
+                    .ok_or_else(|| format!("Invalid observe mode: {raw}"))?,
+                None => ComputerObserveMode::default(),
+            };
+            PreviewAgentRequest::Batch {
+                steps,
+                stop_on_navigation: cmd
+                    .get("stopOnNavigation")
+                    .or_else(|| cmd.get("stop_on_navigation"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                stop_on_dialog: cmd
+                    .get("stopOnDialog")
+                    .or_else(|| cmd.get("stop_on_dialog"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                stop_on_popup: cmd
+                    .get("stopOnPopup")
+                    .or_else(|| cmd.get("stop_on_popup"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                abort_on_no_effect: cmd
+                    .get("abortOnNoEffect")
+                    .or_else(|| cmd.get("abort_on_no_effect"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                observe,
+                preview_id,
+            }
+        }
         "fill" => PreviewAgentRequest::Fill {
             selector: selector.ok_or_else(|| "selector is required".to_string())?,
             text: cmd
@@ -633,15 +815,21 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
                 .to_string(),
             preview_id,
         },
-        "press" => PreviewAgentRequest::Press {
-            key: cmd
+        "press" => {
+            let key = cmd
                 .get("key")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "key is required".to_string())?
-                .to_string(),
-            selector,
-            preview_id,
-        },
+                .to_string();
+            if is_preview_paste_chord(&key) {
+                return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
+            }
+            PreviewAgentRequest::Press {
+                key,
+                selector,
+                preview_id,
+            }
+        }
         "wait" => PreviewAgentRequest::Wait {
             ms: cmd.get("ms").and_then(Value::as_u64),
             selector,

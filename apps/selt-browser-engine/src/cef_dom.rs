@@ -2,6 +2,7 @@
 
 #![cfg(feature = "cef")]
 
+use selt_shared::computer_use::COMPUTER_DELTA_MAX_BYTES;
 use selt_shared::web_preview::{
     PREVIEW_GET_MAX_BYTES, PREVIEW_PASTE_CHORD_ERROR, PREVIEW_SNAPSHOT_MAX_BYTES,
     PREVIEW_SNAPSHOT_MAX_REFS, PreviewDomAction, PreviewGetProperty, PreviewScrollDirection,
@@ -32,8 +33,32 @@ function getRefEntry() {
     return null;
   }
 }
-function setRefMap(map) {
-  _store.entry = { url: location.href, map };
+function getOrInitRefState() {
+  const cur = getRefEntry();
+  if (cur && cur.url === location.href && cur.map instanceof _Map && cur.elToRef instanceof _WeakMap) {
+    return cur;
+  }
+  const fresh = {
+    url: location.href,
+    map: new _Map(),
+    elToRef: new _WeakMap(),
+    nextId: 1,
+    prevSemantics: null,
+  };
+  _store.entry = fresh;
+  return fresh;
+}
+function redactedElementValue(el) {
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea') {
+    if (isSecretInput(el)) return el.value ? '[redacted]' : '';
+    return normText(el.value || '', 120);
+  }
+  if (tag === 'select') {
+    const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+    return opt ? normText(opt.value || opt.textContent || '', 120) : '';
+  }
+  return '';
 }
 function normText(s, maxLen) {
   const cleaned = String(s || '').replace(/\s+/g, ' ').trim();
@@ -503,6 +528,7 @@ pub(crate) fn build_dom_action_js(
             compact,
             urls,
             selector,
+            delta_since_last,
         } => {
             let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
             format!(
@@ -514,13 +540,18 @@ if (rootSel) {{
   if (!res.el) return {{ ok: false, error: res.error }};
   root = res.el;
 }}
-if (!root) return {{ ok: true, data: {{ snapshot: '', refs: [], truncated: false, total: 0 }} }};
+if (!root) return {{ ok: true, data: {{ mode: 'snapshot', snapshot: '', refs: [], truncated: false, total: 0 }} }};
 const interactiveOnly = {interactive};
 const compact = {compact};
 const includeUrls = {urls};
+const wantDelta = {delta_since_last};
 const maxRefs = {PREVIEW_SNAPSHOT_MAX_REFS};
 const maxBytes = {PREVIEW_SNAPSHOT_MAX_BYTES};
+const maxDeltaBytes = {COMPUTER_DELTA_MAX_BYTES};
+const refState = getOrInitRefState();
+const prevSemantics = refState.prevSemantics;
 const map = new _Map();
+const curSemantics = new _Map();
 const lines = [];
 const refs = [];
 const xorigin = [];
@@ -556,7 +587,11 @@ for (const el of nodes) {{
   }}
   total++;
   if (refs.length >= maxRefs) {{ truncated = true; continue; }}
-  const refId = '@e' + (refs.length + 1);
+  let refId = refState.elToRef.get(el);
+  if (!refId) {{
+    refId = '@e' + (refState.nextId++);
+    refState.elToRef.set(el, refId);
+  }}
   const role = defaultRole(el);
   const tag = (el.tagName || '').toLowerCase();
   const states = ariaStates(el);
@@ -567,6 +602,8 @@ for (const el of nodes) {{
   if (usedBytes + lineBytes > maxBytes) {{ truncated = true; continue; }}
   usedBytes += lineBytes;
   map.set(refId, el);
+  const sig = role + '\0' + label + '\0' + states.join(',') + '\0' + redactedElementValue(el);
+  curSemantics.set(refId, {{ sig, line }});
   lines.push(line);
   refs.push({{ ref: refId, label, tag, role, text: label, rect: deepRectObj(el) }});
 }}
@@ -579,13 +616,76 @@ for (const src of xorigin) {{
     truncated = true;
   }}
 }}
-setRefMap(map);
-return {{ ok: true, data: {{ snapshot: lines.join('\n'), refs, truncated, total }} }};
+refState.map = map;
+if (!rootSel) {{
+  refState.prevSemantics = curSemantics;
+}}
+
+if (wantDelta && prevSemantics instanceof _Map && prevSemantics.size > 0 && !rootSel) {{
+  const added = [];
+  const removed = [];
+  const changed = [];
+  for (const [id, cur] of curSemantics.entries()) {{
+    const prev = prevSemantics.get(id);
+    if (!prev) added.push('+ ' + cur.line);
+    else if (prev.sig !== cur.sig) changed.push('~ ' + cur.line);
+  }}
+  for (const id of prevSemantics.keys()) {{
+    if (!curSemantics.has(id)) removed.push('- [' + id + ']');
+  }}
+  const denom = Math.max(prevSemantics.size, curSemantics.size, 1);
+  const churn = (added.length + removed.length + changed.length) / denom;
+  if (churn <= 0.40) {{
+    const deltaLines = [];
+    let deltaBytes = 0;
+    let deltaTruncated = false;
+    for (const dl of added.concat(changed, removed)) {{
+      const b = byteLen(dl) + 1;
+      if (deltaBytes + b > maxDeltaBytes) {{ deltaTruncated = true; break; }}
+      deltaBytes += b;
+      deltaLines.push(dl);
+    }}
+    return {{
+      ok: true,
+      data: {{
+        mode: 'delta',
+        delta: deltaLines.length > 0 ? deltaLines.join('\n') : '(no semantic changes)',
+        addedCount: added.length,
+        removedCount: removed.length,
+        changedCount: changed.length,
+        total,
+        truncated: truncated || deltaTruncated
+      }}
+    }};
+  }}
+  return {{
+    ok: true,
+    data: {{
+      mode: 'snapshot',
+      deltaFallback: 'high_churn',
+      snapshot: lines.join('\n'),
+      refs,
+      truncated,
+      total
+    }}
+  }};
+}}
+return {{ ok: true, data: {{ mode: 'snapshot', snapshot: lines.join('\n'), refs, truncated, total }} }};
 "#
             )
         }
-        PreviewDomAction::Click { selector } => {
+        PreviewDomAction::Click {
+            selector,
+            button,
+            clicks,
+        } => {
             let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+            let btn_str = match button {
+                selt_shared::web_preview::PreviewMouseButton::Left => "left",
+                selt_shared::web_preview::PreviewMouseButton::Middle => "middle",
+                selt_shared::web_preview::PreviewMouseButton::Right => "right",
+            };
+            let click_count = (*clicks).clamp(1, 3);
             format!(
                 r#"
 const sel = {sel_json};
@@ -600,13 +700,19 @@ const cy = Math.round(r.y + r.height / 2);
 const inView = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight;
 const hit = inView ? deepElementFromPoint(cx, cy) : null;
 if (inView && isHitTarget(el, hit)) {{
-  return {{ ok: true, data: {{ clicked: sel, tag: (el.tagName || '').toLowerCase(), native: true, x: cx, y: cy }} }};
+  return {{ ok: true, data: {{ clicked: sel, tag: (el.tagName || '').toLowerCase(), native: true, x: cx, y: cy, button: '{btn_str}', clicks: {click_count} }} }};
 }}
 if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
 el.click();
 return {{ ok: true, data: {{ clicked: sel, tag: (el.tagName || '').toLowerCase(), native: false, fallback: true }} }};
 "#
             )
+        }
+        PreviewDomAction::ClickAt { .. }
+        | PreviewDomAction::HoverAt { .. }
+        | PreviewDomAction::Drag { .. }
+        | PreviewDomAction::Batch { .. } => {
+            return Err("Browser-process action does not compile to a renderer DOM script".into());
         }
         PreviewDomAction::Fill { selector, text } => {
             let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
@@ -1109,6 +1215,7 @@ mod tests {
                 compact: false,
                 urls: false,
                 selector: None,
+                delta_since_last: true,
             },
             Some("http://localhost:3000/some/path?x=1"),
         )
@@ -1117,6 +1224,8 @@ mod tests {
         assert!(js.contains("byteLen(line)"));
         assert!(js.contains("location.origin !== \"http://localhost:3000\""));
         assert!(js.contains("__SELT_REF_STORE__"));
+        assert!(js.contains("refState.elToRef"));
+        assert!(js.contains("mode: 'delta'"));
         assert!(!js.contains("Symbol.for"));
         assert!(js.contains("sk_(?:live|test)_"));
         assert!(js.contains("cur.parentNode || cur.host || null"));

@@ -457,7 +457,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: preview::PREVIEW_TOOL_NAME,
             wire_definition: json!({
                 "name": preview::PREVIEW_TOOL_NAME,
-                "description": "Control Selt's isolated Web Preview pane. action='open' reuses an open project tab by default (pass new_tab=true only to keep existing tabs). open/status/close return openTabs; [meter] shows open_previews. Close unneeded tabs before finishing (action='close' with preview_id or all=true for non-handoff tabs), leaving a tab open only when useful to the user. For page secrets, use the secret tool (capture_preview/capture_clipboard) instead of get/screenshot, and pass '{{secret:sec_...}}' to fill/type.",
+                "description": "Control Selt's isolated Web Preview pane. Prefer action='batch' to run 2-12 steps (click, fill, type, press, select_option, hover, scroll, drag, wait) with adaptive settle and post-batch observe='delta'|'snapshot'|'screenshot' in one call. click supports @ref/selector or logical CSS (x,y); screenshot supports rect zoom-in. action='open' reuses an open project tab by default (pass new_tab=true only to keep existing tabs). open/status/close return openTabs; [meter] shows open_previews. Close unneeded tabs before finishing (action='close' with preview_id or all=true for non-handoff tabs), leaving a tab open only when useful to the user. For page secrets, use the secret tool (capture_preview/capture_clipboard) instead of get/screenshot, and pass '{{secret:sec_...}}' to standalone fill/type (never inside batch).",
                 "input_schema": preview::preview_input_schema(),
             }),
             schema: ToolSchema {

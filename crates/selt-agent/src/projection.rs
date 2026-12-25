@@ -4,8 +4,9 @@
 //! durable message so historical prompt prefixes remain byte-identical across turns.
 //! View-only fields (`chars`, `tool`, `repro`, `stubbed`) are stripped cleanly.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
@@ -17,6 +18,100 @@ use crate::session::{
 };
 
 pub const DEFAULT_OVERLAY_BYTES: usize = 64 * 1024;
+const IMAGE_B64_CACHE_MAX_ENTRIES: usize = 16;
+const IMAGE_B64_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const IMAGE_B64_CACHE_SKIP_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CachedImageB64 {
+    b64: String,
+    file_len: u64,
+    mtime: Option<SystemTime>,
+    last_used: u64,
+}
+
+/// Session-scoped bounded LRU cache for bundle-local base64 image expansions.
+/// Avoids re-reading and re-encoding identical screenshot files on every turn while
+/// validating non-symlink `symlink_metadata` + `(len, mtime)` before every hit.
+#[derive(Debug, Default)]
+pub struct ImageBase64Cache {
+    entries: HashMap<PathBuf, CachedImageB64>,
+    total_bytes: usize,
+    use_seq: u64,
+}
+
+impl ImageBase64Cache {
+    pub fn get_or_encode(&mut self, bundle_dir: &Path, rel_path: &str) -> Option<String> {
+        let name = rel_path.strip_prefix("images/")?;
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return None;
+        }
+        let abs_path = bundle_dir.join("images").join(name);
+        let Ok(lmeta) = std::fs::symlink_metadata(&abs_path) else {
+            if let Some(old) = self.entries.remove(&abs_path) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.b64.len());
+            }
+            return None;
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            if let Some(old) = self.entries.remove(&abs_path) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.b64.len());
+            }
+            return None;
+        }
+        let file_len = lmeta.len();
+        let mtime = lmeta.modified().ok();
+        if mtime.is_some()
+            && let Some(entry) = self.entries.get_mut(&abs_path)
+            && entry.file_len == file_len
+            && entry.mtime == mtime
+        {
+            self.use_seq = self.use_seq.saturating_add(1);
+            entry.last_used = self.use_seq;
+            return Some(entry.b64.clone());
+        }
+        let raw = read_bundle_image_bytes(bundle_dir, rel_path)?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        if raw.len() <= IMAGE_B64_CACHE_SKIP_FILE_BYTES && b64.len() <= IMAGE_B64_CACHE_MAX_BYTES {
+            if let Some(old) = self.entries.remove(&abs_path) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.b64.len());
+            }
+            while self.entries.len() >= IMAGE_B64_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(b64.len()) > IMAGE_B64_CACHE_MAX_BYTES
+            {
+                let Some(lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(evicted) = self.entries.remove(&lru_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.b64.len());
+                }
+            }
+            self.use_seq = self.use_seq.saturating_add(1);
+            self.total_bytes = self.total_bytes.saturating_add(b64.len());
+            self.entries.insert(
+                abs_path,
+                CachedImageB64 {
+                    b64: b64.clone(),
+                    file_len,
+                    mtime,
+                    last_used: self.use_seq,
+                },
+            );
+        }
+        Some(b64)
+    }
+}
 const VIEW_KEYS: [&str; 4] = ["chars", "tool", "repro", "stubbed"];
 const OVERLAY_OPENING: &str = "<working-set>\n";
 const OVERLAY_OMITTED: &str = "<!-- host context omitted -->";
@@ -291,6 +386,15 @@ pub fn validate_tool_sequences(messages: Vec<WireMessage>) -> Vec<WireMessage> {
 /// blocks on the wire, covering both top-level `image` blocks and images nested inside
 /// `tool_result.content` arrays. Missing or unreadable files downgrade to text placeholders.
 pub fn expand_image_refs(messages: &mut [WireMessage], bundle_dir: &Path) {
+    expand_image_refs_cached(messages, bundle_dir, None);
+}
+
+/// Same as `expand_image_refs`, reusing a session-scoped `ImageBase64Cache` when supplied.
+pub fn expand_image_refs_cached(
+    messages: &mut [WireMessage],
+    bundle_dir: &Path,
+    mut cache: Option<&mut ImageBase64Cache>,
+) {
     for msg in messages.iter_mut() {
         let Value::Array(blocks) = &mut msg.content else {
             continue;
@@ -302,13 +406,13 @@ pub fn expand_image_refs(messages: &mut [WireMessage], bundle_dir: &Path) {
                 .unwrap_or("")
                 .to_string();
             if ty == "image" {
-                expand_single_image_block(block, bundle_dir);
+                expand_single_image_block(block, bundle_dir, cache.as_deref_mut());
             } else if ty == "tool_result"
                 && let Some(items) = block.get_mut("content").and_then(Value::as_array_mut)
             {
                 for item in items.iter_mut() {
                     if item.get("type").and_then(Value::as_str) == Some("image") {
-                        expand_single_image_block(item, bundle_dir);
+                        expand_single_image_block(item, bundle_dir, cache.as_deref_mut());
                     }
                 }
             }
@@ -316,7 +420,11 @@ pub fn expand_image_refs(messages: &mut [WireMessage], bundle_dir: &Path) {
     }
 }
 
-fn expand_single_image_block(block: &mut Value, bundle_dir: &Path) {
+fn expand_single_image_block(
+    block: &mut Value,
+    bundle_dir: &Path,
+    cache: Option<&mut ImageBase64Cache>,
+) {
     let Some(source) = block.get("source").and_then(Value::as_object) else {
         return;
     };
@@ -334,8 +442,12 @@ fn expand_single_image_block(block: &mut Value, bundle_dir: &Path) {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if let Some(raw) = read_bundle_image_bytes(bundle_dir, &rel_path) {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let encoded = match cache {
+        Some(c) => c.get_or_encode(bundle_dir, &rel_path),
+        None => read_bundle_image_bytes(bundle_dir, &rel_path)
+            .map(|raw| base64::engine::general_purpose::STANDARD.encode(&raw)),
+    };
+    if let Some(b64) = encoded {
         if let Some(obj) = block.as_object_mut() {
             obj.insert(
                 "source".to_string(),
@@ -391,5 +503,51 @@ pub fn project_request_messages(
     ProjectedRequest {
         messages: validate_tool_sequences(wire),
         persisted_messages: persisted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_base64_cache_hits_evicts_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-img-b64-cache-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let img_dir = dir.join("images");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let p1 = img_dir.join("a.png");
+        std::fs::write(&p1, b"\x89PNG\r\n\x1a\n1234").unwrap();
+
+        let mut cache = ImageBase64Cache::default();
+        let first = cache.get_or_encode(&dir, "images/a.png").unwrap();
+        let second = cache.get_or_encode(&dir, "images/a.png").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.get_or_encode(&dir, "../etc/passwd").is_none());
+
+        #[cfg(unix)]
+        {
+            let link = img_dir.join("link.png");
+            std::os::unix::fs::symlink(&p1, &link).unwrap();
+            assert!(cache.get_or_encode(&dir, "images/link.png").is_none());
+        }
+
+        // Fill past max entries to confirm LRU bound.
+        for i in 0..(IMAGE_B64_CACHE_MAX_ENTRIES + 4) {
+            let name = format!("f{i}.png");
+            std::fs::write(img_dir.join(&name), format!("img-{i}")).unwrap();
+            assert!(
+                cache
+                    .get_or_encode(&dir, &format!("images/{name}"))
+                    .is_some()
+            );
+        }
+        assert!(cache.entries.len() <= IMAGE_B64_CACHE_MAX_ENTRIES);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

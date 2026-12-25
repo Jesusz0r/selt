@@ -10,19 +10,22 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use selt_shared::computer_use::MAX_COMPUTER_BATCH_STEPS;
 use selt_shared::durable_write::atomic_write_no_sync;
-use selt_shared::preview_shm::{
+use selt_shared::frame_shm::{
     MappedFrameReader, SHM_URI_PREFIX, cleanup_frame_slot, copy_rgba_rects,
 };
 use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 use selt_shared::web_preview::{
     BrowserEngineCommand, BrowserEngineEvent, HandoffDecision, MAX_OPEN_PREVIEWS,
-    MAX_PREVIEW_CONSOLE_LOGS, MAX_PREVIEW_ERRORS, MAX_PREVIEW_NETWORK_LOGS, PickKind,
-    PreviewAgentRequest, PreviewAgentResponse, PreviewCursor, PreviewDomAction, PreviewErrorSource,
-    PreviewLogKind, PreviewMouseButton, PreviewPointerPhase, ScreenshotFormat, WebPreviewHandoff,
+    MAX_PREVIEW_CONSOLE_LOGS, MAX_PREVIEW_ERRORS, MAX_PREVIEW_NETWORK_LOGS,
+    PREVIEW_PASTE_CHORD_ERROR, PickKind, PreviewAgentRequest, PreviewAgentResponse,
+    PreviewBatchStep, PreviewCursor, PreviewDomAction, PreviewErrorSource, PreviewLogKind,
+    PreviewMouseButton, PreviewPointerPhase, ScreenshotFormat, WebPreviewHandoff,
     WebPreviewPickedElement, WebPreviewRect, WebPreviewState, WebPreviewViewport,
     format_preview_error_line, format_preview_errors_draft, format_preview_selection_draft,
-    normalize_preview_url, sanitize_preview_text, sanitize_preview_url_for_prompt,
+    is_preview_paste_chord, normalize_preview_url, sanitize_preview_text,
+    sanitize_preview_url_for_prompt,
 };
 
 use crate::preview::codec::{
@@ -83,6 +86,8 @@ pub struct PreviewSession {
     pub picked: Option<WebPreviewPickedElement>,
     pub frame: Option<PreviewFrame>,
     pub frame_generation: u64,
+    pub paint_seq: u64,
+    error_total_seq: u64,
     awaiting_nav_frame: bool,
     nav_seq: u64,
 }
@@ -95,10 +100,37 @@ pub struct ScreenshotOutput {
     pub viewport: WebPreviewViewport,
     pub width: u32,
     pub height: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
     pub bytes: usize,
     pub format: ScreenshotFormat,
     pub image_path: PathBuf,
     pub errors: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenshotCacheKey {
+    paint_seq: u64,
+    logical_w: u32,
+    logical_h: u32,
+    rect: Option<WebPreviewRect>,
+    format: ScreenshotFormat,
+    full_scale: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedScreenshot {
+    key: ScreenshotCacheKey,
+    width: u32,
+    height: u32,
+    logical_width: u32,
+    logical_height: u32,
+    encoded: Vec<u8>,
+}
+
+pub(crate) struct ScreenshotEncodeOutcome {
+    pub(crate) output: ScreenshotOutput,
+    pub(crate) cache_fill: Option<(String, CachedScreenshot)>,
 }
 
 pub struct WebPreviewManager {
@@ -135,6 +167,7 @@ pub struct WebPreviewManager {
     sync_agent_awake_id: Option<String>,
     tab_visibility: HashMap<String, (bool, bool)>,
     zoom_levels: HashMap<String, i32>,
+    screenshot_cache: HashMap<String, CachedScreenshot>,
 }
 
 impl Default for WebPreviewManager {
@@ -194,6 +227,7 @@ impl WebPreviewManager {
             sync_agent_awake_id: None,
             tab_visibility: HashMap::new(),
             zoom_levels: HashMap::new(),
+            screenshot_cache: HashMap::new(),
         }
     }
 
@@ -726,6 +760,8 @@ impl WebPreviewManager {
             picked: None,
             frame: None,
             frame_generation: 0,
+            paint_seq: 0,
+            error_total_seq: 0,
             awaiting_nav_frame: true,
             nav_seq: 1,
         });
@@ -1072,8 +1108,12 @@ impl WebPreviewManager {
             cur_seq
         };
         self.clear_logs(preview_id, PreviewLogKind::All);
+        self.screenshot_cache.remove(preview_id);
         if let Some(session) = self.session_mut(preview_id) {
             session.picked = None;
+            if is_private {
+                session.paint_seq = 0;
+            }
         }
         let has_process = self.process.is_some();
         if has_process {
@@ -1122,8 +1162,10 @@ impl WebPreviewManager {
                 nav_seq: next_seq,
             })?;
         }
+        self.screenshot_cache.remove(preview_id);
         if let Some(session) = self.session_mut(preview_id) {
             session.state.private = private;
+            session.paint_seq = 0;
             if has_process {
                 session.nav_seq = next_seq;
             }
@@ -1206,6 +1248,7 @@ impl WebPreviewManager {
             self.sync_agent_awake_id = None;
         }
         self.zoom_levels.remove(&removed_id);
+        self.screenshot_cache.remove(&removed_id);
         self.fail_pending_rpcs_for_preview(&removed_id, "Preview session was closed");
         if let Some(paths) = self.mapped_paths_by_session.remove(&removed_id) {
             for path in paths {
@@ -1309,6 +1352,7 @@ impl WebPreviewManager {
         }
         self.pending_dom.clear();
         self.pending_dom_order.clear();
+        self.screenshot_cache.clear();
         self.tab_visibility.clear();
         self.sync_agent_awake_id = None;
         self.viewport_applied_seq.clear();
@@ -1372,6 +1416,7 @@ impl WebPreviewManager {
             for s in &mut self.sessions {
                 s.state.loading = false;
                 s.awaiting_nav_frame = false;
+                s.paint_seq = 0;
                 s.state.loading_progress = None;
                 s.state.last_load_error = Some(msg.clone());
             }
@@ -1467,6 +1512,20 @@ impl WebPreviewManager {
         } else {
             self.logical_viewport_size(preview_id)
         };
+        let cache_key = (session.paint_seq > 0).then_some(ScreenshotCacheKey {
+            paint_seq: session.paint_seq,
+            logical_w: lw,
+            logical_h: lh,
+            rect: rect_override,
+            format,
+            full_scale,
+        });
+        let cached = cache_key.and_then(|key| {
+            self.screenshot_cache
+                .get(preview_id)
+                .filter(|c| c.key == key)
+                .cloned()
+        });
         Ok(ScreenshotJob {
             preview_id: preview_id.to_string(),
             url: session.state.url.clone(),
@@ -1480,7 +1539,19 @@ impl WebPreviewManager {
             format,
             full_scale,
             temp_dir: self.temp_dir.clone(),
+            cache_key,
+            cached,
         })
+    }
+
+    fn record_screenshot_cache(&mut self, cache_fill: Option<(String, CachedScreenshot)>) {
+        if let Some((pid, entry)) = cache_fill
+            && self
+                .session_by_id(&pid)
+                .is_some_and(|s| s.paint_seq > 0 && s.paint_seq == entry.key.paint_seq)
+        {
+            self.screenshot_cache.insert(pid, entry);
+        }
     }
 
     fn register_temp_image(&mut self, path: PathBuf) {
@@ -1502,9 +1573,10 @@ impl WebPreviewManager {
     ) -> Result<ScreenshotOutput, String> {
         self.check_session_expected_origin(preview_id, expected_origin)?;
         let job = self.prepare_screenshot_job(preview_id, rect_override, format, full_scale)?;
-        let out = execute_screenshot_job(job)?;
-        self.register_temp_image(out.image_path.clone());
-        Ok(out)
+        let outcome = execute_screenshot_job(job)?;
+        self.record_screenshot_cache(outcome.cache_fill);
+        self.register_temp_image(outcome.output.image_path.clone());
+        Ok(outcome.output)
     }
 
     pub fn poll(&mut self) -> bool {
@@ -1608,6 +1680,26 @@ impl WebPreviewManager {
         self.run_dom_action_with_origin(preview_id, action, None)
     }
 
+    fn wake_tab_for_agent_action(&mut self, preview_id: &str) {
+        if self.process.is_none() || self.sidecar_crashed {
+            return;
+        }
+        let ui_visible = self.pane_visible
+            && self
+                .active_session()
+                .is_some_and(|s| s.state.preview_id == preview_id);
+        let muted = !ui_visible;
+        if self.tab_visibility.get(preview_id) != Some(&(true, muted)) {
+            self.tab_visibility
+                .insert(preview_id.to_string(), (true, muted));
+            let _ = self.send_cmd(&BrowserEngineCommand::SetTabVisibility {
+                preview_id: preview_id.to_string(),
+                visible: true,
+                muted,
+            });
+        }
+    }
+
     fn dispatch_dom_action(
         &mut self,
         preview_id: &str,
@@ -1625,6 +1717,8 @@ impl WebPreviewManager {
                     .to_string(),
             );
         }
+        // Wake hidden tabs BEFORE sending DomAction so Chromium RAF/paint cadence is active.
+        self.wake_tab_for_agent_action(preview_id);
         let timeout = derive_dom_timeout(&action);
         let req_id = format!("req-{}", NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed));
         self.send_cmd(&BrowserEngineCommand::DomAction {
@@ -2078,6 +2172,48 @@ impl WebPreviewManager {
         resp
     }
 
+    fn merge_batch_errors(
+        &self,
+        preview_id: &str,
+        pre_error_seq: u64,
+        data: &mut serde_json::Value,
+    ) {
+        let Some(sess) = self.session_by_id(preview_id) else {
+            return;
+        };
+        let delta_count = sess
+            .error_total_seq
+            .saturating_sub(pre_error_seq)
+            .min(sess.errors.len() as u64) as usize;
+        if delta_count == 0 {
+            return;
+        }
+        let new_slice = &sess.errors[sess.errors.len() - delta_count..];
+        let mut console_errs = Vec::new();
+        let mut network_errs = Vec::new();
+        let mut other_errs = Vec::new();
+        for line in new_slice {
+            if line.starts_with("[console]") {
+                console_errs.push(line.clone());
+            } else if line.starts_with("[network]") {
+                network_errs.push(line.clone());
+            } else {
+                other_errs.push(line.clone());
+            }
+        }
+        if let Some(obj) = data.as_object_mut() {
+            if !console_errs.is_empty() {
+                obj.insert("newConsoleErrors".into(), serde_json::json!(console_errs));
+            }
+            if !network_errs.is_empty() {
+                obj.insert("newNetworkErrors".into(), serde_json::json!(network_errs));
+            }
+            if !other_errs.is_empty() {
+                obj.insert("newLoadErrors".into(), serde_json::json!(other_errs));
+            }
+        }
+    }
+
     fn handle_agent_request_inner(
         &mut self,
         req: PreviewAgentRequest,
@@ -2085,6 +2221,9 @@ impl WebPreviewManager {
         expected_origin: Option<&str>,
         terminal_id: Option<&str>,
     ) -> PreviewAgentResponse {
+        if let Err(err) = validate_agent_request_security(&req) {
+            return PreviewAgentResponse::err(err);
+        }
         let tid = terminal_id.map(str::trim).filter(|s| !s.is_empty());
         let norm_origin = expected_origin
             .map(str::trim)
@@ -2283,8 +2422,78 @@ impl WebPreviewManager {
                     Err(err) => PreviewAgentResponse::err(err),
                 }
             }
+            PreviewAgentRequest::Batch {
+                steps,
+                stop_on_navigation,
+                stop_on_dialog,
+                stop_on_popup,
+                abort_on_no_effect,
+                observe,
+                preview_id,
+            } => {
+                let id = match self.resolve_id_for_project_and_terminal(
+                    preview_id.as_deref(),
+                    project_scope,
+                    tid,
+                ) {
+                    Ok(id) => id,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
+                let pre_error_seq = self
+                    .session_by_id(&id)
+                    .map(|s| s.error_total_seq)
+                    .unwrap_or(0);
+                let action = PreviewDomAction::Batch {
+                    steps,
+                    stop_on_navigation,
+                    stop_on_dialog,
+                    stop_on_popup,
+                    abort_on_no_effect,
+                    observe,
+                };
+                self.with_sync_agent_awake(&id.clone(), |mgr| {
+                    let mut batch_data =
+                        match mgr.run_dom_action_with_origin(&id, action, norm_origin.as_deref()) {
+                            Ok(d) => d,
+                            Err(err) => return PreviewAgentResponse::err(err),
+                        };
+                    mgr.merge_batch_errors(&id, pre_error_seq, &mut batch_data);
+                    let is_cross_origin = batch_data.get("abortReason").and_then(|v| v.as_str())
+                        == Some("cross_origin_navigation");
+                    if observe.wants_screenshot() && !is_cross_origin {
+                        if mgr
+                            .check_session_expected_origin(&id, norm_origin.as_deref())
+                            .is_err()
+                        {
+                            if let Some(obj) = batch_data.as_object_mut() {
+                                obj.insert("aborted".into(), serde_json::json!(true));
+                                obj.insert(
+                                    "abortReason".into(),
+                                    serde_json::json!("cross_origin_navigation"),
+                                );
+                            }
+                        } else {
+                            let (resolved_fmt, keep_full) =
+                                resolve_agent_screenshot_options(None, false);
+                            if let Ok(out) = mgr.screenshot_with_scale(
+                                &id,
+                                None,
+                                resolved_fmt,
+                                keep_full,
+                                norm_origin.as_deref(),
+                            ) {
+                                merge_screenshot_into_batch_data(&mut batch_data, &out);
+                            }
+                        }
+                    }
+                    PreviewAgentResponse::ok(id, batch_data)
+                })
+            }
             other => {
-                let (preview_id, action) = into_dom_action(other);
+                let (preview_id, action) = match into_dom_action(other) {
+                    Ok(pair) => pair,
+                    Err(err) => return PreviewAgentResponse::err(err),
+                };
                 self.agent_dom_action(
                     preview_id.as_deref(),
                     project_scope,
@@ -2324,7 +2533,7 @@ impl WebPreviewManager {
         format: Option<ScreenshotFormat>,
         full_scale: bool,
         expected_origin: Option<&str>,
-    ) -> Result<mpsc::Receiver<Result<ScreenshotOutput, String>>, String> {
+    ) -> Result<mpsc::Receiver<Result<ScreenshotEncodeOutcome, String>>, String> {
         self.check_session_expected_origin(preview_id, expected_origin)?;
         let (resolved_fmt, keep_full) = resolve_agent_screenshot_options(format, full_scale);
         let job = self.prepare_screenshot_job(preview_id, rect, resolved_fmt, keep_full)?;
@@ -2334,8 +2543,8 @@ impl WebPreviewManager {
             .name("selt-preview-encode".to_string())
             .spawn(move || {
                 let res = execute_screenshot_job(job);
-                if let Err(mpsc::SendError(Ok(out))) = tx.send(res) {
-                    let _ = std::fs::remove_file(out.image_path);
+                if let Err(mpsc::SendError(Ok(outcome))) = tx.send(res) {
+                    let _ = std::fs::remove_file(outcome.output.image_path);
                 }
                 if let Some(wake) = waker {
                     wake();
@@ -2352,6 +2561,9 @@ impl WebPreviewManager {
         expected_origin: Option<&str>,
         terminal_id: Option<&str>,
     ) -> Result<AsyncPreviewRpcId, PreviewAgentResponse> {
+        if let Err(err) = validate_agent_request_security(&req) {
+            return Err(PreviewAgentResponse::err(err));
+        }
         let tid = terminal_id.map(str::trim).filter(|s| !s.is_empty());
         let norm_origin = expected_origin
             .map(str::trim)
@@ -2571,8 +2783,48 @@ impl WebPreviewManager {
                     },
                 ))
             }
+            PreviewAgentRequest::Batch {
+                steps,
+                stop_on_navigation,
+                stop_on_dialog,
+                stop_on_popup,
+                abort_on_no_effect,
+                observe,
+                preview_id,
+            } => {
+                let id = self
+                    .resolve_id_for_project_and_terminal(preview_id.as_deref(), project_scope, tid)
+                    .map_err(PreviewAgentResponse::err)?;
+                let pre_error_seq = self
+                    .session_by_id(&id)
+                    .map(|s| s.error_total_seq)
+                    .unwrap_or(0);
+                let action = PreviewDomAction::Batch {
+                    steps,
+                    stop_on_navigation,
+                    stop_on_dialog,
+                    stop_on_popup,
+                    abort_on_no_effect,
+                    observe,
+                };
+                let (request_id, timeout) = self
+                    .dispatch_dom_action(&id, action, norm_origin.clone())
+                    .map_err(PreviewAgentResponse::err)?;
+                Ok(self.enqueue_pending_rpc(
+                    id,
+                    tid,
+                    timeout,
+                    PendingRpcKind::BatchWaitDom {
+                        request_id,
+                        observe,
+                        expected_origin: norm_origin,
+                        pre_error_seq,
+                    },
+                ))
+            }
             other => {
-                let (preview_id, action) = into_dom_action(other);
+                let (preview_id, action) =
+                    into_dom_action(other).map_err(PreviewAgentResponse::err)?;
                 let id = self
                     .resolve_id_for_project_and_terminal(preview_id.as_deref(), project_scope, tid)
                     .map_err(PreviewAgentResponse::err)?;
@@ -2674,6 +2926,137 @@ impl WebPreviewManager {
                         still_pending.push(rpc);
                     }
                 }
+                PendingRpcKind::BatchWaitDom {
+                    request_id,
+                    observe,
+                    expected_origin,
+                    pre_error_seq,
+                } => {
+                    if let Some((_, ok, data, error)) = self.pending_dom.remove(&request_id) {
+                        self.pending_dom_order.retain(|id| id != &request_id);
+                        if !ok {
+                            self.completed_rpcs.push((
+                                rpc.id,
+                                PreviewAgentResponse::err(
+                                    error.unwrap_or_else(|| "Batch action failed".to_string()),
+                                ),
+                            ));
+                            continue;
+                        }
+                        let mut batch_data = data.unwrap_or_else(|| serde_json::json!({}));
+                        self.merge_batch_errors(&rpc.preview_id, pre_error_seq, &mut batch_data);
+                        let is_cross_origin =
+                            batch_data.get("abortReason").and_then(|v| v.as_str())
+                                == Some("cross_origin_navigation");
+                        if observe.wants_screenshot() && !is_cross_origin {
+                            if self
+                                .check_session_expected_origin(
+                                    &rpc.preview_id,
+                                    expected_origin.as_deref(),
+                                )
+                                .is_err()
+                            {
+                                if let Some(obj) = batch_data.as_object_mut() {
+                                    obj.insert("aborted".into(), serde_json::json!(true));
+                                    obj.insert(
+                                        "abortReason".into(),
+                                        serde_json::json!("cross_origin_navigation"),
+                                    );
+                                }
+                                self.completed_rpcs.push((
+                                    rpc.id,
+                                    PreviewAgentResponse::ok(rpc.preview_id, batch_data),
+                                ));
+                                continue;
+                            }
+                            match self.spawn_screenshot_encode(
+                                &rpc.preview_id,
+                                None,
+                                None,
+                                false,
+                                expected_origin.as_deref(),
+                            ) {
+                                Ok(rx) => {
+                                    let next_deadline = now + DEFAULT_SIDECAR_WAIT;
+                                    earliest = Some(
+                                        earliest.map_or(next_deadline, |e| e.min(next_deadline)),
+                                    );
+                                    still_pending.push(PendingAgentRpc {
+                                        id: rpc.id,
+                                        preview_id: rpc.preview_id,
+                                        terminal_id: rpc.terminal_id,
+                                        deadline: next_deadline,
+                                        kind: PendingRpcKind::BatchEncodingScreenshot {
+                                            batch_data,
+                                            rx,
+                                        },
+                                    });
+                                    continue;
+                                }
+                                Err(_) => {
+                                    self.completed_rpcs.push((
+                                        rpc.id,
+                                        PreviewAgentResponse::ok(rpc.preview_id, batch_data),
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        self.completed_rpcs
+                            .push((rpc.id, PreviewAgentResponse::ok(rpc.preview_id, batch_data)));
+                    } else if timed_out {
+                        self.completed_rpcs.push((
+                            rpc.id,
+                            PreviewAgentResponse::err("Timed out waiting for preview batch action"),
+                        ));
+                    } else {
+                        earliest = Some(earliest.map_or(rpc.deadline, |e| e.min(rpc.deadline)));
+                        still_pending.push(PendingAgentRpc {
+                            id: rpc.id,
+                            preview_id: rpc.preview_id,
+                            terminal_id: rpc.terminal_id,
+                            deadline: rpc.deadline,
+                            kind: PendingRpcKind::BatchWaitDom {
+                                request_id,
+                                observe,
+                                expected_origin,
+                                pre_error_seq,
+                            },
+                        });
+                    }
+                }
+                PendingRpcKind::BatchEncodingScreenshot { mut batch_data, rx } => match rx
+                    .try_recv()
+                {
+                    Ok(Ok(outcome)) => {
+                        self.record_screenshot_cache(outcome.cache_fill);
+                        self.register_temp_image(outcome.output.image_path.clone());
+                        merge_screenshot_into_batch_data(&mut batch_data, &outcome.output);
+                        self.completed_rpcs
+                            .push((rpc.id, PreviewAgentResponse::ok(rpc.preview_id, batch_data)));
+                    }
+                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        self.completed_rpcs
+                            .push((rpc.id, PreviewAgentResponse::ok(rpc.preview_id, batch_data)));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if timed_out {
+                            self.completed_rpcs.push((
+                                rpc.id,
+                                PreviewAgentResponse::ok(rpc.preview_id, batch_data),
+                            ));
+                        } else {
+                            earliest = Some(earliest.map_or(rpc.deadline, |e| e.min(rpc.deadline)));
+                            still_pending.push(PendingAgentRpc {
+                                id: rpc.id,
+                                preview_id: rpc.preview_id,
+                                terminal_id: rpc.terminal_id,
+                                deadline: rpc.deadline,
+                                kind: PendingRpcKind::BatchEncodingScreenshot { batch_data, rx },
+                            });
+                        }
+                    }
+                },
                 PendingRpcKind::ScreenshotWaitSettled {
                     selector,
                     rect,
@@ -2829,9 +3212,11 @@ impl WebPreviewManager {
                     }
                 }
                 PendingRpcKind::ScreenshotEncoding { rx } => match rx.try_recv() {
-                    Ok(Ok(out)) => {
-                        self.register_temp_image(out.image_path.clone());
-                        self.completed_rpcs.push((rpc.id, screenshot_response(out)));
+                    Ok(Ok(outcome)) => {
+                        self.record_screenshot_cache(outcome.cache_fill);
+                        self.register_temp_image(outcome.output.image_path.clone());
+                        self.completed_rpcs
+                            .push((rpc.id, screenshot_response(outcome.output)));
                     }
                     Ok(Err(err)) => {
                         self.completed_rpcs
@@ -2989,6 +3374,8 @@ impl WebPreviewManager {
                 dirty_rects: Vec::new(),
             }),
             frame_generation: 1,
+            paint_seq: 1,
+            error_total_seq: 1,
             awaiting_nav_frame: false,
             nav_seq: 0,
         };
@@ -3485,6 +3872,7 @@ impl WebPreviewManager {
                 width,
                 height,
                 rgba_b64,
+                paint_seq,
             } => {
                 let Some(expected) = checked_rgba_len(width, height) else {
                     return;
@@ -3497,9 +3885,14 @@ impl WebPreviewManager {
                         return;
                     }
                     let (lw, lh) = self.compute_frame_logical_size(&preview_id, width, height);
+                    let mut invalidate_cache = paint_seq == 0;
                     if let Some(s) = self.session_mut(&preview_id) {
                         let next_gen = s.frame_generation + 1;
                         s.frame_generation = next_gen;
+                        if paint_seq != s.paint_seq {
+                            invalidate_cache = true;
+                        }
+                        s.paint_seq = paint_seq;
                         if !s.state.loading {
                             s.awaiting_nav_frame = false;
                         }
@@ -3513,6 +3906,9 @@ impl WebPreviewManager {
                             dirty_rects: vec![[0, 0, width, height]],
                         });
                     }
+                    if invalidate_cache {
+                        self.screenshot_cache.remove(&preview_id);
+                    }
                 }
             }
             BrowserEngineEvent::FrameFile {
@@ -3521,6 +3917,7 @@ impl WebPreviewManager {
                 height,
                 path,
                 dirty_rects,
+                paint_seq,
             } => {
                 let Some(expected) = checked_rgba_len(width, height) else {
                     return;
@@ -3544,6 +3941,7 @@ impl WebPreviewManager {
                     .get_mut(&path)
                     .and_then(|r| r.slice(expected).ok());
                 if let Some(mapped) = mapped_ok {
+                    let mut invalidate_cache = paint_seq == 0;
                     if let Some(s) = self
                         .sessions
                         .iter_mut()
@@ -3551,6 +3949,10 @@ impl WebPreviewManager {
                     {
                         let next_gen = s.frame_generation + 1;
                         s.frame_generation = next_gen;
+                        if paint_seq != s.paint_seq {
+                            invalidate_cache = true;
+                        }
+                        s.paint_seq = paint_seq;
                         if !s.state.loading {
                             s.awaiting_nav_frame = false;
                         }
@@ -3591,6 +3993,9 @@ impl WebPreviewManager {
                             });
                         }
                     }
+                    if invalidate_cache {
+                        self.screenshot_cache.remove(&preview_id);
+                    }
                     // Mutate LRU slot tracking only after opening/mapping succeeds so an
                     // unopenable frame cannot evict a live reader. Never call
                     // `cleanup_frame_slot` on eviction while the writer may still own the slot.
@@ -3617,22 +4022,31 @@ impl WebPreviewManager {
                     }
                     if !path.starts_with(SHM_URI_PREFIX)
                         && let Ok(rgba) = read_frame_file_nofollow(Path::new(&path), expected)
-                        && let Some(s) = self.session_mut(&preview_id)
                     {
-                        let next_gen = s.frame_generation + 1;
-                        s.frame_generation = next_gen;
-                        if !s.state.loading {
-                            s.awaiting_nav_frame = false;
+                        let mut invalidate_cache = paint_seq == 0;
+                        if let Some(s) = self.session_mut(&preview_id) {
+                            let next_gen = s.frame_generation + 1;
+                            s.frame_generation = next_gen;
+                            if paint_seq != s.paint_seq {
+                                invalidate_cache = true;
+                            }
+                            s.paint_seq = paint_seq;
+                            if !s.state.loading {
+                                s.awaiting_nav_frame = false;
+                            }
+                            s.frame = Some(PreviewFrame {
+                                width,
+                                height,
+                                logical_width: lw,
+                                logical_height: lh,
+                                rgba,
+                                generation: next_gen,
+                                dirty_rects: vec![[0, 0, width, height]],
+                            });
                         }
-                        s.frame = Some(PreviewFrame {
-                            width,
-                            height,
-                            logical_width: lw,
-                            logical_height: lh,
-                            rgba,
-                            generation: next_gen,
-                            dirty_rects: vec![[0, 0, width, height]],
-                        });
+                        if invalidate_cache {
+                            self.screenshot_cache.remove(&preview_id);
+                        }
                     }
                 }
             }
@@ -3653,6 +4067,7 @@ impl WebPreviewManager {
             BrowserEngineEvent::Error { preview_id, line } => {
                 if let Some(s) = self.session_mut(&preview_id) {
                     push_bounded(&mut s.errors, line, MAX_PREVIEW_ERRORS);
+                    s.error_total_seq = s.error_total_seq.saturating_add(1);
                     s.state.error_count = s.errors.len();
                 }
             }
@@ -3703,6 +4118,7 @@ impl WebPreviewManager {
                         .retain(|_, (pid, _, _, _)| pid != &preview_id);
                     self.pending_dom_order
                         .retain(|req_id| self.pending_dom.contains_key(req_id));
+                    self.screenshot_cache.remove(&preview_id);
                 }
             }
             BrowserEngineEvent::Fault {
@@ -3715,6 +4131,7 @@ impl WebPreviewManager {
                     let line =
                         format_preview_error_line(PreviewErrorSource::Load, &message, None, None);
                     push_bounded(&mut s.errors, line, MAX_PREVIEW_ERRORS);
+                    s.error_total_seq = s.error_total_seq.saturating_add(1);
                     s.state.error_count = s.errors.len();
                     s.state.loading = false;
                     s.awaiting_nav_frame = false;
@@ -3748,8 +4165,12 @@ impl WebPreviewManager {
                         .insert(preview_id.clone(), scale_millis);
                 }
                 if width > 0 && height > 0 {
-                    self.applied_logical_sizes
+                    let prev_logical = self
+                        .applied_logical_sizes
                         .insert(preview_id.clone(), (width, height));
+                    if prev_logical != Some((width, height)) {
+                        self.screenshot_cache.remove(&preview_id);
+                    }
                     let scale = self.session_scale(&preview_id);
                     let expected_pw = (width as f32 * scale).round() as u32;
                     let expected_ph = (height as f32 * scale).round() as u32;
@@ -3775,6 +4196,7 @@ impl WebPreviewManager {
                     let line =
                         format_preview_error_line(PreviewErrorSource::Load, &msg, None, None);
                     push_bounded(&mut s.errors, line, MAX_PREVIEW_ERRORS);
+                    s.error_total_seq = s.error_total_seq.saturating_add(1);
                     s.state.error_count = s.errors.len();
                     s.state.loading = false;
                     s.awaiting_nav_frame = false;
@@ -3836,6 +4258,8 @@ impl WebPreviewManager {
                     picked: None,
                     frame: None,
                     frame_generation: 0,
+                    paint_seq: 0,
+                    error_total_seq: 0,
                     awaiting_nav_frame: is_loading,
                     nav_seq: 1,
                 });
@@ -4271,6 +4695,8 @@ struct ScreenshotJob {
     format: ScreenshotFormat,
     full_scale: bool,
     temp_dir: PathBuf,
+    cache_key: Option<ScreenshotCacheKey>,
+    cached: Option<CachedScreenshot>,
 }
 
 fn resolve_agent_screenshot_options(
@@ -4285,7 +4711,37 @@ fn resolve_agent_screenshot_options(
     (resolved, full_scale)
 }
 
-fn execute_screenshot_job(job: ScreenshotJob) -> Result<ScreenshotOutput, String> {
+fn execute_screenshot_job(job: ScreenshotJob) -> Result<ScreenshotEncodeOutcome, String> {
+    let ext = match job.format {
+        ScreenshotFormat::Png => "png",
+        ScreenshotFormat::Jpeg => "jpg",
+    };
+    if let Some(hit) = job.cached {
+        ensure_private_dir(&job.temp_dir)?;
+        let path = job
+            .temp_dir
+            .join(format!("preview-{}.{ext}", uuid::Uuid::new_v4()));
+        atomic_write_no_sync(&path, &hit.encoded)
+            .map_err(|e| format!("Failed to write cached preview screenshot: {e}"))?;
+        return Ok(ScreenshotEncodeOutcome {
+            output: ScreenshotOutput {
+                preview_id: job.preview_id,
+                url: job.url,
+                title: job.title,
+                viewport: job.viewport,
+                width: hit.width,
+                height: hit.height,
+                logical_width: hit.logical_width,
+                logical_height: hit.logical_height,
+                bytes: hit.encoded.len(),
+                format: job.format,
+                image_path: path,
+                errors: job.errors,
+            },
+            cache_fill: None,
+        });
+    }
+
     let (lw, lh) = (job.logical_w, job.logical_h);
     let is_hidpi = lw > 0 && lh > 0 && (job.frame.width > lw || job.frame.height > lh);
     let (raw_w, raw_h, raw_rgba, target_1x) = if let Some(rect) = job.rect_override {
@@ -4330,28 +4786,65 @@ fn execute_screenshot_job(job: ScreenshotJob) -> Result<ScreenshotOutput, String
     };
 
     ensure_private_dir(&job.temp_dir)?;
-    let ext = match job.format {
-        ScreenshotFormat::Png => "png",
-        ScreenshotFormat::Jpeg => "jpg",
-    };
     let path = job
         .temp_dir
         .join(format!("preview-{}.{ext}", uuid::Uuid::new_v4()));
     atomic_write_no_sync(&path, &encoded)
         .map_err(|e| format!("Failed to write preview screenshot: {e}"))?;
 
-    Ok(ScreenshotOutput {
-        preview_id: job.preview_id,
-        url: job.url,
-        title: job.title,
-        viewport: job.viewport,
-        width: out_w,
-        height: out_h,
-        bytes: encoded.len(),
-        format: job.format,
-        image_path: path,
-        errors: job.errors,
+    let bytes = encoded.len();
+    let cache_fill = job.cache_key.map(|key| {
+        (
+            job.preview_id.clone(),
+            CachedScreenshot {
+                key,
+                width: out_w,
+                height: out_h,
+                logical_width: lw,
+                logical_height: lh,
+                encoded,
+            },
+        )
+    });
+
+    Ok(ScreenshotEncodeOutcome {
+        output: ScreenshotOutput {
+            preview_id: job.preview_id,
+            url: job.url,
+            title: job.title,
+            viewport: job.viewport,
+            width: out_w,
+            height: out_h,
+            logical_width: lw,
+            logical_height: lh,
+            bytes,
+            format: job.format,
+            image_path: path,
+            errors: job.errors,
+        },
+        cache_fill,
     })
+}
+
+fn merge_screenshot_into_batch_data(data: &mut serde_json::Value, out: &ScreenshotOutput) {
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("width".into(), serde_json::json!(out.width));
+        obj.insert("height".into(), serde_json::json!(out.height));
+        obj.insert("logicalWidth".into(), serde_json::json!(out.logical_width));
+        obj.insert(
+            "logicalHeight".into(),
+            serde_json::json!(out.logical_height),
+        );
+        obj.insert("bytes".into(), serde_json::json!(out.bytes));
+        obj.insert(
+            "mediaType".into(),
+            serde_json::json!(match out.format {
+                ScreenshotFormat::Png => "image/png",
+                ScreenshotFormat::Jpeg => "image/jpeg",
+            }),
+        );
+        obj.insert("imagePath".into(), serde_json::json!(out.image_path));
+    }
 }
 
 fn screenshot_response(out: ScreenshotOutput) -> PreviewAgentResponse {
@@ -4363,6 +4856,8 @@ fn screenshot_response(out: ScreenshotOutput) -> PreviewAgentResponse {
             "viewport": out.viewport,
             "width": out.width,
             "height": out.height,
+            "logicalWidth": out.logical_width,
+            "logicalHeight": out.logical_height,
             "bytes": out.bytes,
             "mediaType": match out.format {
                 ScreenshotFormat::Png => "image/png",
@@ -4481,6 +4976,45 @@ fn tab_owned_by(sess: &PreviewSession, terminal_id: Option<&str>) -> bool {
     }
 }
 
+fn validate_agent_request_security(req: &PreviewAgentRequest) -> Result<(), String> {
+    match req {
+        PreviewAgentRequest::Press { key, .. } => {
+            if is_preview_paste_chord(key) {
+                return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
+            }
+        }
+        PreviewAgentRequest::Batch { steps, .. } => {
+            if steps.is_empty() {
+                return Err("batch requires at least one step".to_string());
+            }
+            if steps.len() > MAX_COMPUTER_BATCH_STEPS {
+                return Err(format!(
+                    "batch supports at most {MAX_COMPUTER_BATCH_STEPS} steps (got {})",
+                    steps.len()
+                ));
+            }
+            for step in steps {
+                match step {
+                    PreviewBatchStep::Press { key, .. } if is_preview_paste_chord(key) => {
+                        return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
+                    }
+                    PreviewBatchStep::Fill { text, .. } | PreviewBatchStep::Type { text, .. }
+                        if text.contains("{{secret:") =>
+                    {
+                        return Err(
+                            "Vaulted {{secret:...}} handles are not allowed inside batch steps; use standalone fill or type"
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn request_preview_id(req: &PreviewAgentRequest) -> Option<&str> {
     match req {
         PreviewAgentRequest::Reload { preview_id, .. }
@@ -4489,6 +5023,8 @@ fn request_preview_id(req: &PreviewAgentRequest) -> Option<&str> {
         | PreviewAgentRequest::Viewport { preview_id, .. }
         | PreviewAgentRequest::Snapshot { preview_id, .. }
         | PreviewAgentRequest::Click { preview_id, .. }
+        | PreviewAgentRequest::Drag { preview_id, .. }
+        | PreviewAgentRequest::Batch { preview_id, .. }
         | PreviewAgentRequest::Fill { preview_id, .. }
         | PreviewAgentRequest::Type { preview_id, .. }
         | PreviewAgentRequest::Press { preview_id, .. }
@@ -4505,8 +5041,8 @@ fn request_preview_id(req: &PreviewAgentRequest) -> Option<&str> {
     }
 }
 
-fn into_dom_action(req: PreviewAgentRequest) -> (Option<String>, PreviewDomAction) {
-    match req {
+fn into_dom_action(req: PreviewAgentRequest) -> Result<(Option<String>, PreviewDomAction), String> {
+    Ok(match req {
         PreviewAgentRequest::Snapshot {
             interactive,
             compact,
@@ -4520,12 +5056,59 @@ fn into_dom_action(req: PreviewAgentRequest) -> (Option<String>, PreviewDomActio
                 compact,
                 urls,
                 selector,
+                delta_since_last: false,
             },
         ),
         PreviewAgentRequest::Click {
             selector,
+            x,
+            y,
+            button,
+            clicks,
             preview_id,
-        } => (preview_id, PreviewDomAction::Click { selector }),
+        } => {
+            let btn = button.unwrap_or(PreviewMouseButton::Left);
+            let count = clicks.unwrap_or(1).clamp(1, 3);
+            if let Some(sel) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                (
+                    preview_id,
+                    PreviewDomAction::Click {
+                        selector: sel.to_string(),
+                        button: btn,
+                        clicks: count,
+                    },
+                )
+            } else if let (Some(cx), Some(cy)) = (x, y) {
+                (
+                    preview_id,
+                    PreviewDomAction::ClickAt {
+                        x: cx,
+                        y: cy,
+                        button: btn,
+                        clicks: count,
+                    },
+                )
+            } else {
+                return Err("click requires either selector or both x and y".to_string());
+            }
+        }
+        PreviewAgentRequest::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            steps,
+            preview_id,
+        } => (
+            preview_id,
+            PreviewDomAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+            },
+        ),
         PreviewAgentRequest::Fill {
             selector,
             text,
@@ -4596,7 +5179,7 @@ fn into_dom_action(req: PreviewAgentRequest) -> (Option<String>, PreviewDomActio
             preview_id,
         } => (preview_id, PreviewDomAction::Hover { selector }),
         other => unreachable!("non-DOM request passed to into_dom_action: {other:?}"),
-    }
+    })
 }
 
 fn push_bounded(buf: &mut Vec<String>, line: String, cap: usize) {
@@ -4640,6 +5223,8 @@ mod unit_tests {
             picked: None,
             frame: None,
             frame_generation: 0,
+            paint_seq: 0,
+            error_total_seq: 0,
             awaiting_nav_frame: false,
             nav_seq: 0,
         }
@@ -4682,6 +5267,7 @@ mod unit_tests {
                 height: 4,
                 path: slot0_str.clone(),
                 dirty_rects: Vec::new(),
+                paint_seq: 0,
             });
             assert_eq!(mgr.latest_frame("preview-1").unwrap().rgba[0], 0xAA);
 
@@ -4691,6 +5277,7 @@ mod unit_tests {
                 height: 4,
                 path: slot1_str.clone(),
                 dirty_rects: Vec::new(),
+                paint_seq: 0,
             });
             assert_eq!(mgr.latest_frame("preview-1").unwrap().rgba[0], 0xBB);
             assert!(mgr.mapped_readers.contains_key(&slot0_str));
@@ -4709,6 +5296,7 @@ mod unit_tests {
             height: 4,
             path: slot2_str.clone(),
             dirty_rects: Vec::new(),
+            paint_seq: 0,
         });
         assert!(!mgr.mapped_readers.contains_key(&slot0_str));
         assert!(mgr.mapped_readers.contains_key(&slot1_str));
@@ -4933,6 +5521,7 @@ mod unit_tests {
                 height: 4,
                 path: p.to_string_lossy().into_owned(),
                 dirty_rects: Vec::new(),
+                paint_seq: 0,
             });
         }
         assert!(
@@ -4946,6 +5535,7 @@ mod unit_tests {
             height: 4,
             path: dir.join("missing.rgba").to_string_lossy().into_owned(),
             dirty_rects: Vec::new(),
+            paint_seq: 0,
         });
         assert!(mgr.mapped_readers.contains_key(&*s1.to_string_lossy()));
         assert!(mgr.mapped_readers.contains_key(&*s2.to_string_lossy()));
@@ -5100,6 +5690,7 @@ mod unit_tests {
             width: 5000,
             height: 1,
             rgba_b64: small_b64.clone(),
+            paint_seq: 0,
         });
         assert!(mgr.latest_frame("preview-parent").is_none());
         mgr.apply_event(BrowserEngineEvent::Frame {
@@ -5107,6 +5698,7 @@ mod unit_tests {
             width: 2,
             height: 2,
             rgba_b64: small_b64,
+            paint_seq: 0,
         });
         assert!(mgr.latest_frame("preview-parent").is_none());
 
@@ -5124,6 +5716,7 @@ mod unit_tests {
             width: 200,
             height: 100,
             rgba_b64: STANDARD.encode(&rgba),
+            paint_seq: 0,
         });
         let f = mgr.latest_frame("preview-parent").unwrap();
         assert_eq!((f.logical_width, f.logical_height), (100, 50));

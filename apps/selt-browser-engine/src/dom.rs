@@ -1,5 +1,8 @@
 //! Lightweight HTML document parser, deterministic layout, and Level 2 DOM action runner.
 
+use std::collections::HashMap;
+
+use selt_shared::computer_use::COMPUTER_DELTA_MAX_BYTES;
 use selt_shared::web_preview::{
     PREVIEW_GET_MAX_BYTES, PREVIEW_PASTE_CHORD_ERROR, PREVIEW_SNAPSHOT_MAX_BYTES,
     PREVIEW_SNAPSHOT_MAX_REFS, PickKind, PreviewDomAction, PreviewGetProperty,
@@ -120,6 +123,9 @@ pub(crate) struct DomDocument {
     pub(crate) elements: Vec<DomElement>,
     pub(crate) script_logs: Vec<ParsedScriptLog>,
     pub(crate) refs: Vec<(String, usize)>,
+    pub(crate) elem_refs: HashMap<usize, String>,
+    pub(crate) next_ref_id: usize,
+    pub(crate) prev_semantics: Option<HashMap<String, (String, String)>>,
 }
 
 impl DomDocument {
@@ -130,6 +136,9 @@ impl DomDocument {
             elements: Vec::new(),
             script_logs: Vec::new(),
             refs: Vec::new(),
+            elem_refs: HashMap::new(),
+            next_ref_id: 1,
+            prev_semantics: None,
         }
     }
 
@@ -290,6 +299,9 @@ impl DomDocument {
             elements,
             script_logs,
             refs: Vec::new(),
+            elem_refs: HashMap::new(),
+            next_ref_id: 1,
+            prev_semantics: None,
         };
         doc.relayout(viewport_width);
         doc
@@ -403,8 +415,19 @@ impl DomDocument {
                 compact,
                 urls,
                 selector,
-            } => self.snapshot(interactive, compact, urls, selector.as_deref()),
-            PreviewDomAction::Click { selector } => {
+                delta_since_last,
+            } => self.snapshot(
+                interactive,
+                compact,
+                urls,
+                selector.as_deref(),
+                delta_since_last,
+            ),
+            PreviewDomAction::Click {
+                selector,
+                button,
+                clicks,
+            } => {
                 let Some(idx) = self.resolve_selector(&selector) else {
                     return DomActionOutcome::err(format!("Element not found: {selector}"));
                 };
@@ -426,12 +449,78 @@ impl DomDocument {
                     data: Some(serde_json::json!({
                         "clicked": selector,
                         "tag": tag,
+                        "button": button,
+                        "clicks": clicks.clamp(1, 3),
                     })),
                     error: None,
                     navigate_to: nav_target,
                     emitted_logs: logs,
                     dirty_frame: true,
                 }
+            }
+            PreviewDomAction::ClickAt {
+                x,
+                y,
+                button,
+                clicks,
+            } => {
+                let doc_y = y + *scroll_y;
+                let hit_idx = self.elements.iter().enumerate().rev().find_map(|(i, el)| {
+                    if el.hidden || el.disabled {
+                        return None;
+                    }
+                    let r = el.rect;
+                    (x >= r.x
+                        && doc_y >= r.y
+                        && x < r.x + r.width as i32
+                        && doc_y < r.y + r.height as i32)
+                        .then_some(i)
+                });
+                let mut logs = Vec::new();
+                let mut nav_target = None;
+                if let Some(idx) = hit_idx {
+                    if let Some(code) = self.elements[idx].onclick.clone() {
+                        logs.extend(extract_script_logs(&format!("<script>{code}</script>")));
+                    }
+                    if let Some(href) = self.elements[idx].href.clone() {
+                        nav_target = Some(resolve_href(current_url, &href));
+                    }
+                }
+                DomActionOutcome {
+                    ok: true,
+                    data: Some(serde_json::json!({
+                        "clickedAt": { "x": x, "y": y },
+                        "button": button,
+                        "clicks": clicks.clamp(1, 3),
+                    })),
+                    error: None,
+                    navigate_to: nav_target,
+                    emitted_logs: logs,
+                    dirty_frame: true,
+                }
+            }
+            PreviewDomAction::HoverAt { x, y } => DomActionOutcome::ok(
+                serde_json::json!({ "hoveredAt": { "x": x, "y": y } }),
+                false,
+            ),
+            PreviewDomAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+            } => DomActionOutcome::ok(
+                serde_json::json!({
+                    "dragged": {
+                        "from": { "x": from_x, "y": from_y },
+                        "to": { "x": to_x, "y": to_y },
+                        "steps": steps.unwrap_or(10).clamp(2, 30),
+                    }
+                }),
+                true,
+            ),
+            PreviewDomAction::Batch { .. } => {
+                DomActionOutcome::err("Batch must be executed by LocalHttpBackend".to_string())
             }
             PreviewDomAction::Fill { selector, text } => {
                 let Some(idx) = self.resolve_selector(&selector) else {
@@ -684,6 +773,7 @@ impl DomDocument {
         compact: bool,
         urls: bool,
         selector: Option<&str>,
+        delta_since_last: bool,
     ) -> DomActionOutcome {
         let root_idx = selector.and_then(|s| self.resolve_selector(s));
         if selector.is_some() && root_idx.is_none() {
@@ -693,6 +783,7 @@ impl DomDocument {
         self.refs.clear();
         let mut lines = Vec::new();
         let mut ref_items = Vec::new();
+        let mut cur_semantics: HashMap<String, (String, String)> = HashMap::new();
         let mut used_bytes = 0usize;
 
         for (idx, el) in self.elements.iter().enumerate() {
@@ -713,7 +804,15 @@ impl DomDocument {
             if ref_items.len() >= PREVIEW_SNAPSHOT_MAX_REFS {
                 break;
             }
-            let ref_id = format!("@e{}", ref_items.len() + 1);
+            let ref_id = self
+                .elem_refs
+                .entry(idx)
+                .or_insert_with(|| {
+                    let id = format!("@e{}", self.next_ref_id);
+                    self.next_ref_id += 1;
+                    id
+                })
+                .clone();
             let label = el.display_label();
             let href_suffix = if urls {
                 el.href
@@ -733,6 +832,17 @@ impl DomDocument {
                 break;
             }
             used_bytes += line.len() + 1;
+            let redacted_val = if el.is_secret() {
+                if el.value.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                }
+            } else {
+                el.value.as_str()
+            };
+            let sig = format!("{role}\0{label}\0{}\0{redacted_val}", el.disabled);
+            cur_semantics.insert(ref_id.clone(), (sig, line.clone()));
             self.refs.push((ref_id.clone(), idx));
             lines.push(line);
             ref_items.push(PreviewSnapshotRef {
@@ -749,8 +859,74 @@ impl DomDocument {
             });
         }
 
+        let prev = if root_idx.is_none() {
+            self.prev_semantics.replace(cur_semantics.clone())
+        } else {
+            None
+        };
+        if delta_since_last
+            && root_idx.is_none()
+            && let Some(prev_map) = prev
+            && !prev_map.is_empty()
+        {
+            let mut added = Vec::new();
+            let mut changed = Vec::new();
+            let mut removed = Vec::new();
+            for (id, (sig, line)) in &cur_semantics {
+                match prev_map.get(id) {
+                    None => added.push(format!("+ {line}")),
+                    Some((psig, _)) if psig != sig => changed.push(format!("~ {line}")),
+                    _ => {}
+                }
+            }
+            for id in prev_map.keys() {
+                if !cur_semantics.contains_key(id) {
+                    removed.push(format!("- [{id}]"));
+                }
+            }
+            let denom = prev_map.len().max(cur_semantics.len()).max(1);
+            let total_changes = added.len() + changed.len() + removed.len();
+            if total_changes * 100 <= denom * 40 {
+                let mut delta_lines = Vec::new();
+                let mut delta_bytes = 0usize;
+                for dl in added.iter().chain(changed.iter()).chain(removed.iter()) {
+                    if delta_bytes + dl.len() + 1 > COMPUTER_DELTA_MAX_BYTES {
+                        break;
+                    }
+                    delta_bytes += dl.len() + 1;
+                    delta_lines.push(dl.as_str());
+                }
+                let delta_text = if delta_lines.is_empty() {
+                    "(no semantic changes)".to_string()
+                } else {
+                    delta_lines.join("\n")
+                };
+                return DomActionOutcome::ok(
+                    serde_json::json!({
+                        "mode": "delta",
+                        "delta": delta_text,
+                        "addedCount": added.len(),
+                        "removedCount": removed.len(),
+                        "changedCount": changed.len(),
+                        "total": cur_semantics.len(),
+                    }),
+                    false,
+                );
+            }
+            return DomActionOutcome::ok(
+                serde_json::json!({
+                    "mode": "snapshot",
+                    "deltaFallback": "high_churn",
+                    "snapshot": lines.join("\n"),
+                    "refs": ref_items,
+                }),
+                false,
+            );
+        }
+
         DomActionOutcome::ok(
             serde_json::json!({
+                "mode": "snapshot",
                 "snapshot": lines.join("\n"),
                 "refs": ref_items,
             }),

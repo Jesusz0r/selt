@@ -5,9 +5,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use selt_shared::computer_use::{ComputerObserveMode, DEFAULT_BATCH_BUDGET_MS};
 use selt_shared::web_preview::{PreviewDomAction, ScreenshotFormat, WebPreviewRect};
 
-use crate::preview::manager::{AsyncPreviewRpcId, ScreenshotOutput};
+use crate::preview::manager::{AsyncPreviewRpcId, ScreenshotEncodeOutcome};
 use crate::terminal::WakeCallback;
 
 pub(crate) const DEFAULT_SIDECAR_WAIT: Duration = Duration::from_secs(12);
@@ -20,27 +21,32 @@ const MAX_WAIT_TIMEOUT_MS: u64 = 65_000;
 /// For `Wait`, honors `max(ms, timeout_ms) + 3s` (capped at 65s) when specified,
 /// or defaults conditional waits (`selector`/`text`/`state`/`url_contains`) to `20s + 3s`.
 pub(crate) fn derive_dom_timeout(action: &PreviewDomAction) -> Duration {
-    if let PreviewDomAction::Wait {
-        ms,
-        timeout_ms,
-        selector,
-        text,
-        state,
-        url_contains,
-    } = action
-    {
-        let base = ms.unwrap_or(0).max(timeout_ms.unwrap_or(0));
-        if base > 0 {
-            let total = base
-                .saturating_add(WAIT_TIMEOUT_MARGIN_MS)
-                .min(MAX_WAIT_TIMEOUT_MS);
-            return Duration::from_millis(total);
+    match action {
+        PreviewDomAction::Wait {
+            ms,
+            timeout_ms,
+            selector,
+            text,
+            state,
+            url_contains,
+        } => {
+            let base = ms.unwrap_or(0).max(timeout_ms.unwrap_or(0));
+            if base > 0 {
+                let total = base
+                    .saturating_add(WAIT_TIMEOUT_MARGIN_MS)
+                    .min(MAX_WAIT_TIMEOUT_MS);
+                return Duration::from_millis(total);
+            }
+            if selector.is_some() || text.is_some() || state.is_some() || url_contains.is_some() {
+                return Duration::from_millis(DEFAULT_CONDITIONAL_WAIT_MS + WAIT_TIMEOUT_MARGIN_MS);
+            }
+            DEFAULT_SIDECAR_WAIT
         }
-        if selector.is_some() || text.is_some() || state.is_some() || url_contains.is_some() {
-            return Duration::from_millis(DEFAULT_CONDITIONAL_WAIT_MS + WAIT_TIMEOUT_MARGIN_MS);
+        PreviewDomAction::Batch { .. } => {
+            Duration::from_millis(DEFAULT_BATCH_BUDGET_MS + WAIT_TIMEOUT_MARGIN_MS)
         }
+        _ => DEFAULT_SIDECAR_WAIT,
     }
-    DEFAULT_SIDECAR_WAIT
 }
 
 pub(crate) enum PendingRpcKind {
@@ -54,6 +60,16 @@ pub(crate) enum PendingRpcKind {
     },
     WaitDom {
         request_id: String,
+    },
+    BatchWaitDom {
+        request_id: String,
+        observe: ComputerObserveMode,
+        expected_origin: Option<String>,
+        pre_error_seq: u64,
+    },
+    BatchEncodingScreenshot {
+        batch_data: serde_json::Value,
+        rx: mpsc::Receiver<Result<ScreenshotEncodeOutcome, String>>,
     },
     ScreenshotWaitSettled {
         selector: Option<String>,
@@ -70,7 +86,7 @@ pub(crate) enum PendingRpcKind {
         expected_origin: Option<String>,
     },
     ScreenshotEncoding {
-        rx: mpsc::Receiver<Result<ScreenshotOutput, String>>,
+        rx: mpsc::Receiver<Result<ScreenshotEncodeOutcome, String>>,
     },
 }
 
@@ -84,7 +100,11 @@ pub(crate) struct PendingAgentRpc {
 
 impl PendingAgentRpc {
     pub(crate) fn is_encoding(&self) -> bool {
-        matches!(self.kind, PendingRpcKind::ScreenshotEncoding { .. })
+        matches!(
+            self.kind,
+            PendingRpcKind::ScreenshotEncoding { .. }
+                | PendingRpcKind::BatchEncodingScreenshot { .. }
+        )
     }
 }
 

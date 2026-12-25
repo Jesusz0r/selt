@@ -24,8 +24,10 @@ use selt_shared::web_preview::{
 
 #[cfg(test)]
 use crate::cef_dns::check_dns_rebinding_guard;
-use crate::cef_dns::{DnsDenyContext, check_dns_cached_or_literal, prefetch_dns, resolve_async};
-use crate::cef_state::SharedState;
+use crate::cef_dns::{
+    DnsDenyContext, NetTrackStart, check_dns_cached_or_literal, prefetch_dns, resolve_async,
+};
+use crate::cef_state::{InFlightNetTracker, SharedState};
 
 const TT_SOURCE_MASK: u32 = cef_transition_type_t::TT_SOURCE_MASK as u32;
 const TT_LINK: u32 = cef_transition_type_t::TT_LINK as u32;
@@ -272,13 +274,38 @@ fn termination_status_label(status: TerminationStatus) -> &'static str {
     }
 }
 
+fn should_track_in_flight(rt: ResourceType, url: &str) -> bool {
+    if url.is_empty()
+        || url == "about:blank"
+        || url == "about:srcdoc"
+        || url.starts_with("data:")
+        || url.starts_with("blob:")
+        || url.starts_with("ws:")
+        || url.starts_with("wss:")
+    {
+        return false;
+    }
+    rt != ResourceType::PING
+        && rt != ResourceType::FAVICON
+        && rt != ResourceType::CSP_REPORT
+        && rt != ResourceType::PREFETCH
+}
+
 fn apply_verdict(
     verdict: UrlPolicyVerdict,
     callback: Option<&mut Callback>,
     deny_ctx: Option<DnsDenyContext>,
+    net_track: Option<NetTrackStart>,
 ) -> ReturnValue {
     match verdict {
-        UrlPolicyVerdict::Allow => ReturnValue::CONTINUE,
+        UrlPolicyVerdict::Allow => {
+            if let Some(track) = net_track
+                && let Ok(mut guard) = track.tracker.lock()
+            {
+                guard.record_start(&track.preview_id, &track.url, Instant::now());
+            }
+            ReturnValue::CONTINUE
+        }
         UrlPolicyVerdict::Deny(_) => ReturnValue::CANCEL,
         UrlPolicyVerdict::NeedsAsyncDns(host) => {
             if let Some(cb) = callback {
@@ -290,7 +317,7 @@ fn apply_verdict(
                         c.url.clone(),
                     )
                 });
-                if resolve_async(host.clone(), cb.clone(), deny_ctx) {
+                if resolve_async(host.clone(), cb.clone(), deny_ctx, net_track) {
                     ReturnValue::CONTINUE_ASYNC
                 } else {
                     if let Some((shared, preview_id, browser_gen, url)) = overflow_ctx
@@ -322,6 +349,7 @@ wrap_resource_request_handler! {
         main_is_localhost: Arc<AtomicBool>,
         initiator_is_localhost: Option<bool>,
         shared: Arc<Mutex<SharedState>>,
+        net_tracker: Arc<Mutex<InFlightNetTracker>>,
     }
 
     impl ResourceRequestHandler {
@@ -336,8 +364,14 @@ wrap_resource_request_handler! {
                 return ReturnValue::CANCEL;
             };
             let url = cef::CefString::from(&req.url()).to_string();
+            let rt = req.resource_type();
+            let net_track = should_track_in_flight(rt, &url).then(|| NetTrackStart {
+                tracker: Arc::clone(&self.net_tracker),
+                preview_id: Arc::clone(&self.preview_id),
+                url: url.clone(),
+            });
             let is_main_frame_req = matches!(
-                req.resource_type(),
+                rt,
                 ResourceType::MAIN_FRAME | ResourceType::NAVIGATION_PRELOAD_MAIN_FRAME
             );
             let main_local = self.main_is_localhost.load(Ordering::Acquire);
@@ -361,7 +395,7 @@ wrap_resource_request_handler! {
                 let init_local = self.initiator_is_localhost.unwrap_or(main_local);
                 (check_subresource_policy(&url, init_local), None)
             };
-            apply_verdict(verdict, callback, deny_ctx)
+            apply_verdict(verdict, callback, deny_ctx, net_track)
         }
 
         fn on_resource_redirect(
@@ -407,6 +441,16 @@ wrap_resource_request_handler! {
                 let init_local = self.initiator_is_localhost.unwrap_or(main_local);
                 check_subresource_policy(&target, init_local)
             };
+            let old_url = request
+                .as_ref()
+                .map(|r| cef::CefString::from(&r.url()).to_string());
+            if let Some(prev) = old_url
+                && let Ok(mut guard) = self.net_tracker.lock()
+            {
+                // Always close out the pre-redirect URL: allowed/async hops re-enter
+                // `on_before_resource_load` with the target URL, and denied redirects cancel.
+                guard.record_finish(&self.preview_id, &prev);
+            }
             match verdict {
                 UrlPolicyVerdict::Allow => {}
                 UrlPolicyVerdict::NeedsAsyncDns(host) => {
@@ -463,6 +507,9 @@ wrap_resource_request_handler! {
                 || url.starts_with("blob:")
             {
                 return;
+            }
+            if let Ok(mut guard) = self.net_tracker.lock() {
+                guard.record_finish(&self.preview_id, &url);
             }
             let method = cef::CefString::from(&req.method()).to_string();
             let rt = req.resource_type();
@@ -550,7 +597,7 @@ wrap_resource_request_handler! {
             };
             let url = cef::CefString::from(&req.url()).to_string();
             let verdict = check_subresource_policy(&url, self.initiator_is_localhost);
-            apply_verdict(verdict, callback, None)
+            apply_verdict(verdict, callback, None, None)
         }
 
         fn on_resource_redirect(
@@ -619,6 +666,7 @@ wrap_request_handler! {
         browser_gen: u64,
         main_is_localhost: Arc<AtomicBool>,
         shared: Arc<Mutex<SharedState>>,
+        net_tracker: Arc<Mutex<InFlightNetTracker>>,
     }
 
     impl RequestHandler {
@@ -732,6 +780,7 @@ wrap_request_handler! {
                 Arc::clone(&self.main_is_localhost),
                 initiator_is_localhost,
                 Arc::clone(&self.shared),
+                Arc::clone(&self.net_tracker),
             ))
         }
 
@@ -802,8 +851,15 @@ pub(crate) fn create_request_handler(
     browser_gen: u64,
     main_is_localhost: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedState>>,
+    net_tracker: Arc<Mutex<InFlightNetTracker>>,
 ) -> RequestHandler {
-    SeltRequestHandler::new(preview_id, browser_gen, main_is_localhost, shared)
+    SeltRequestHandler::new(
+        preview_id,
+        browser_gen,
+        main_is_localhost,
+        shared,
+        net_tracker,
+    )
 }
 
 #[cfg(test)]

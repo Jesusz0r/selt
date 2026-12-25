@@ -763,7 +763,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             .unwrap_or_else(|| fallback_context_window(self.config.provider, &self.config.model))
             .max(1_000);
         let mut reclaimed = 0usize;
-        let picks = plan_reclamation(
+        let mut picks = plan_reclamation(
             &self.history,
             &ReclaimPlanOptions {
                 usable_window,
@@ -771,6 +771,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 ..ReclaimPlanOptions::default()
             },
         );
+        let exclude_targets: BTreeSet<(u64, usize)> = picks
+            .iter()
+            .map(|p| (p.target.sseq, p.target.block_index))
+            .collect();
+        picks.extend(crate::reclaim::plan_image_reclamation(
+            &self.history,
+            &exclude_targets,
+        ));
+        picks.truncate(crate::reclaim::MAX_RECEIPT_TARGETS);
         if !picks.is_empty() {
             reclaimed = picks.len();
             let sseq = self.alloc_seq();

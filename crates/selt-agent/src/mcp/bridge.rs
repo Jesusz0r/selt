@@ -260,7 +260,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": PREVIEW_TOOL_NAME,
-                "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Close unneeded tabs when done.",
+                "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, drag, batch, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). Prefer action='batch' for multi-step UI flows with adaptive settle and observe='delta'|'screenshot'. action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Close unneeded tabs when done.",
                 "inputSchema": preview_input_schema(),
                 "annotations": {
                     "readOnlyHint": false,
@@ -913,9 +913,16 @@ where
     let timeout = preview_request_timeout(&action, &cmd);
     match dispatch(&cmd, timeout) {
         Ok(resp) if resp.ok => {
-            // Read and unconditionally unlink any screenshot temp file BEFORE crash/error checks
+            // Read and unconditionally unlink any temporary screenshot file (from `screenshot`
+            // or `batch` with `observe=screenshot|snapshot_and_screenshot`) BEFORE crash checks
             // so a temporary PNG/JPEG can never leak on disk.
-            let shot = if action == "screenshot" {
+            let has_image_path = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("imagePath"))
+                .and_then(Value::as_str)
+                .is_some();
+            let shot = if has_image_path {
                 match read_and_unlink_screenshot(&resp, None) {
                     Ok(s) => s,
                     Err(err) => {
@@ -934,9 +941,7 @@ where
                 .message
                 .or_else(|| {
                     resp.data.map(|mut d| {
-                        if shot.is_some()
-                            && let Some(map) = d.as_object_mut()
-                        {
+                        if let Some(map) = d.as_object_mut() {
                             map.remove("imagePath");
                         }
                         serde_json::to_string(&d).unwrap_or_default()
@@ -960,6 +965,7 @@ where
             })
         }
         Ok(resp) => {
+            crate::tools::preview::unlink_response_screenshot(&resp);
             let err = resp
                 .error
                 .or(resp.message)

@@ -17,10 +17,11 @@ use cef::{
     Browser, ImplBrowser, ImplFrame, ImplListValue, ImplProcessMessage, ProcessId, Registration,
     RequestContext, RequestContextSettings,
 };
-use selt_shared::preview_shm::{MappedFrameWriter, copy_rgba_rects};
+use selt_shared::computer_use::{ComputerBatchAbortReason, ComputerObserveMode};
+use selt_shared::frame_shm::{MappedFrameWriter, copy_rgba_rects};
 use selt_shared::web_preview::{
-    BrowserEngineEvent, PreviewCursor, PreviewErrorSource, WebPreviewViewport,
-    format_preview_error_line, normalize_preview_url,
+    BrowserEngineEvent, PreviewBatchStep, PreviewCursor, PreviewErrorSource, PreviewMouseButton,
+    WebPreviewViewport, format_preview_error_line, normalize_preview_url,
 };
 
 pub(crate) const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(12);
@@ -28,10 +29,78 @@ pub(crate) const CLICK_SETTLE_GRACE: Duration = Duration::from_millis(80);
 pub(crate) const NATIVE_ACTION_SETTLE_GRACE: Duration = Duration::from_millis(40);
 pub(crate) const CLICK_SETTLE_MAX: Duration = Duration::from_secs(5);
 pub(crate) const DOM_ACTION_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const DRAG_STEP_INTERVAL: Duration = Duration::from_millis(16);
+pub(crate) const BATCH_INNER_PREFIX: &str = "__batch_inner__:";
 pub(crate) const MAX_FRAMEBUFFER_DIM: u32 = 4096;
 pub(crate) const MAX_TRACKED_DIRTY_RECTS: usize = 16;
+const MAX_IN_FLIGHT_PER_SESSION: usize = 256;
 const PARTIAL_PAINT_AREA_PCT: u64 = 50;
 const PARTIAL_EVENT_AREA_PCT: u64 = 40;
+
+#[derive(Default)]
+struct SessionNetState {
+    in_flight: Vec<(String, Instant)>,
+    request_seq: u64,
+}
+
+/// Lock-isolated tracker for in-flight HTTP/XHR/subresource requests per preview session.
+/// Kept in its own `Arc<Mutex<...>>` so `TID_IO` resource callbacks never contend on `SharedState`.
+#[derive(Default)]
+pub(crate) struct InFlightNetTracker {
+    sessions: HashMap<String, SessionNetState>,
+}
+
+impl InFlightNetTracker {
+    pub(crate) fn record_start(&mut self, preview_id: &str, url: &str, now: Instant) {
+        let entry = self.sessions.entry(preview_id.to_string()).or_default();
+        entry.request_seq = entry.request_seq.saturating_add(1);
+        if entry.in_flight.len() >= MAX_IN_FLIGHT_PER_SESSION {
+            entry.in_flight.remove(0);
+        }
+        entry.in_flight.push((url.to_string(), now));
+    }
+
+    pub(crate) fn record_finish(&mut self, preview_id: &str, url: &str) {
+        if let Some(entry) = self.sessions.get_mut(preview_id)
+            && let Some(pos) = entry.in_flight.iter().position(|(u, _)| u == url)
+        {
+            entry.in_flight.remove(pos);
+        }
+    }
+
+    /// Prunes entries older than `max_age` and returns how many in-flight requests
+    /// were initiated at or after `since`.
+    pub(crate) fn in_flight_since(
+        &mut self,
+        preview_id: &str,
+        since: Instant,
+        now: Instant,
+        max_age: Duration,
+    ) -> usize {
+        let Some(entry) = self.sessions.get_mut(preview_id) else {
+            return 0;
+        };
+        entry
+            .in_flight
+            .retain(|(_, started)| now.saturating_duration_since(*started) < max_age);
+        entry
+            .in_flight
+            .iter()
+            .filter(|(_, started)| *started >= since)
+            .count()
+    }
+
+    pub(crate) fn session_seq(&self, preview_id: &str) -> u64 {
+        self.sessions
+            .get(preview_id)
+            .map(|e| e.request_seq)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn clear_session(&mut self, preview_id: &str) {
+        self.sessions.remove(preview_id);
+    }
+}
 
 pub(crate) static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -134,10 +203,87 @@ pub(crate) struct PendingClick {
 }
 
 pub(crate) enum PendingNativeAction {
-    Click,
+    Click {
+        button: PreviewMouseButton,
+        clicks: u32,
+    },
     Hover,
-    Press { key: String },
-    Type { text: String },
+    Press {
+        key: String,
+    },
+    Type {
+        text: String,
+    },
+}
+
+pub(crate) struct PendingDrag {
+    pub(crate) request_id: String,
+    pub(crate) preview_id: String,
+    pub(crate) from_x: i32,
+    pub(crate) from_y: i32,
+    pub(crate) to_x: i32,
+    pub(crate) to_y: i32,
+    pub(crate) total_steps: u8,
+    pub(crate) current_step: u8,
+    pub(crate) next_tick: Instant,
+}
+
+pub(crate) enum BatchPhase {
+    ReadyNextStep,
+    WaitingStepDom {
+        inner_req_id: String,
+        step_index: usize,
+        step_action: &'static str,
+        step_started_at: Instant,
+        pre_url: String,
+        pre_url_seq: u64,
+        pre_paint_seq: u64,
+        pre_net_seq: u64,
+        pre_dialog_seq: u64,
+        pre_popup_seq: u64,
+        is_mutating: bool,
+        skip_settle: bool,
+    },
+    SettlingStep {
+        step_index: usize,
+        step_action: &'static str,
+        step_data: serde_json::Value,
+        step_started_at: Instant,
+        settle_started_at: Instant,
+        settle_max_deadline: Instant,
+        quiet_ms: u64,
+        pre_url: String,
+        pre_url_seq: u64,
+        pre_paint_seq: u64,
+        pre_net_seq: u64,
+        pre_dialog_seq: u64,
+        pre_popup_seq: u64,
+        is_mutating: bool,
+    },
+    ObservingDom {
+        inner_req_id: String,
+        deadline: Instant,
+    },
+}
+
+pub(crate) struct PendingBatch {
+    pub(crate) request_id: String,
+    pub(crate) preview_id: String,
+    pub(crate) expected_origin: Option<String>,
+    pub(crate) steps: Vec<PreviewBatchStep>,
+    pub(crate) stop_on_navigation: bool,
+    pub(crate) stop_on_dialog: bool,
+    pub(crate) stop_on_popup: bool,
+    pub(crate) abort_on_no_effect: bool,
+    pub(crate) observe: ComputerObserveMode,
+    pub(crate) deadline: Instant,
+    pub(crate) next_index: usize,
+    pub(crate) phase: BatchPhase,
+    pub(crate) step_results: Vec<serde_json::Value>,
+    pub(crate) aborted_reason: Option<ComputerBatchAbortReason>,
+    pub(crate) abort_detail: Option<serde_json::Value>,
+    pub(crate) failed_step: Option<usize>,
+    pub(crate) error_message: Option<String>,
 }
 
 pub(crate) struct PendingDomEntry {
@@ -217,6 +363,13 @@ pub(crate) struct CefSessionState {
     pub(crate) composite_rgba: Vec<u8>,
     pub(crate) frame_dirty: bool,
     pub(crate) full_frame_dirty: bool,
+    pub(crate) paint_seq: u64,
+    pub(crate) last_paint_at: Instant,
+    pub(crate) url_change_seq: u64,
+    pub(crate) dialog_seq: u64,
+    pub(crate) last_dialog: Option<(String, String)>,
+    pub(crate) popup_opened_seq: u64,
+    pub(crate) last_popup: Option<(String, String)>,
     pub(crate) pending_dirty_rects: Vec<[u32; 4]>,
     pub(crate) frame_slot: usize,
     pub(crate) mapped_slots: [Option<MappedFrameWriter>; 2],
@@ -341,6 +494,15 @@ impl CefSessionState {
             composite_rgba: Vec::new(),
             frame_dirty: false,
             full_frame_dirty: true,
+            paint_seq: 0,
+            last_paint_at: Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now),
+            url_change_seq: 0,
+            dialog_seq: 0,
+            last_dialog: None,
+            popup_opened_seq: 0,
+            last_popup: None,
             pending_dirty_rects: Vec::new(),
             frame_slot: 0,
             mapped_slots: [None, None],
@@ -420,6 +582,8 @@ impl CefSessionState {
         }
         self.frame_dirty = true;
         self.painted_for_nav = true;
+        self.paint_seq = self.paint_seq.saturating_add(1);
+        self.last_paint_at = Instant::now();
         same_size
     }
 
@@ -524,8 +688,14 @@ impl CefSessionState {
         self.composite_rgba = Vec::new();
         if old_rect.is_some() {
             self.mark_popup_dirty(old_rect, None);
+            self.paint_seq = self.paint_seq.saturating_add(1);
+            self.last_paint_at = Instant::now();
             true
         } else {
+            if was_visible {
+                self.paint_seq = self.paint_seq.saturating_add(1);
+                self.last_paint_at = Instant::now();
+            }
             was_visible
         }
     }
@@ -555,6 +725,8 @@ impl CefSessionState {
         let new_rect = self.compute_popup_pixel_rect().map(|(_, _, r)| r);
         self.mark_popup_dirty(old_rect, new_rect);
         self.last_composited_popup_rect = new_rect;
+        self.paint_seq = self.paint_seq.saturating_add(1);
+        self.last_paint_at = Instant::now();
         true
     }
     pub(crate) fn effective_url(&self) -> Option<String> {
@@ -580,6 +752,12 @@ impl CefSessionState {
         self.composite_rgba = Vec::new();
         self.frame_dirty = false;
         self.full_frame_dirty = true;
+        self.paint_seq = 0;
+        self.url_change_seq = 0;
+        self.dialog_seq = 0;
+        self.last_dialog = None;
+        self.popup_opened_seq = 0;
+        self.last_popup = None;
         self.painted_for_nav = false;
         self.pending_dirty_rects.clear();
         self.slot_full_dirty = [true, true];
@@ -615,6 +793,12 @@ pub(crate) struct SharedState {
     pub(crate) private_contexts: HashMap<String, RequestContext>,
     pub(crate) pending_dom: HashMap<String, PendingDomEntry>,
     pub(crate) pending_waits: Vec<PendingWait>,
+    pub(crate) pending_drags: Vec<PendingDrag>,
+    pub(crate) pending_batches: Vec<PendingBatch>,
+    pub(crate) batch_inner_seq: u64,
+    pub(crate) batch_inner_results:
+        HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
+    pub(crate) net_tracker: Arc<Mutex<InFlightNetTracker>>,
     pub(crate) wait_probe_seq: u64,
     pub(crate) wait_probe_results:
         HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
@@ -651,12 +835,37 @@ impl SharedState {
         let _ = self.emitter.send(Some(ev));
     }
 
+    pub(crate) fn complete_dom_action(
+        &mut self,
+        request_id: String,
+        preview_id: String,
+        ok: bool,
+        data: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        if request_id.starts_with(BATCH_INNER_PREFIX) {
+            self.batch_inner_results
+                .insert(request_id, (ok, data, error));
+        } else {
+            self.emit(BrowserEngineEvent::DomActionResult {
+                request_id,
+                preview_id,
+                ok,
+                data,
+                error,
+            });
+        }
+    }
+
     #[must_use]
     pub(crate) fn purge_session_pending(
         &mut self,
         preview_id: &str,
         reason: &str,
     ) -> Vec<PendingClearSession> {
+        if let Ok(mut tracker) = self.net_tracker.lock() {
+            tracker.clear_session(preview_id);
+        }
         let dom_ids: Vec<String> = self
             .pending_dom
             .iter()
@@ -664,7 +873,9 @@ impl SharedState {
             .map(|(k, _)| k.clone())
             .collect();
         for req_id in dom_ids {
-            if let Some(entry) = self.pending_dom.remove(&req_id) {
+            if let Some(entry) = self.pending_dom.remove(&req_id)
+                && !req_id.starts_with(BATCH_INNER_PREFIX)
+            {
                 self.emit(BrowserEngineEvent::DomActionResult {
                     request_id: req_id,
                     preview_id: entry.preview_id,
@@ -680,15 +891,54 @@ impl SharedState {
                 if let Some(pid) = w.probe_id {
                     self.wait_probe_results.remove(&pid);
                 }
+                if !w.request_id.starts_with(BATCH_INNER_PREFIX) {
+                    self.emit(BrowserEngineEvent::DomActionResult {
+                        request_id: w.request_id,
+                        preview_id: w.preview_id,
+                        ok: false,
+                        data: None,
+                        error: Some(reason.to_string()),
+                    });
+                }
+            } else {
+                self.pending_waits.push(w);
+            }
+        }
+        let old_drags = std::mem::take(&mut self.pending_drags);
+        for d in old_drags {
+            if d.preview_id == preview_id {
+                if !d.request_id.starts_with(BATCH_INNER_PREFIX) {
+                    self.emit(BrowserEngineEvent::DomActionResult {
+                        request_id: d.request_id,
+                        preview_id: d.preview_id,
+                        ok: false,
+                        data: None,
+                        error: Some(reason.to_string()),
+                    });
+                }
+            } else {
+                self.pending_drags.push(d);
+            }
+        }
+        let old_batches = std::mem::take(&mut self.pending_batches);
+        for b in old_batches {
+            if b.preview_id == preview_id {
+                match &b.phase {
+                    BatchPhase::WaitingStepDom { inner_req_id, .. }
+                    | BatchPhase::ObservingDom { inner_req_id, .. } => {
+                        self.batch_inner_results.remove(inner_req_id);
+                    }
+                    BatchPhase::ReadyNextStep | BatchPhase::SettlingStep { .. } => {}
+                }
                 self.emit(BrowserEngineEvent::DomActionResult {
-                    request_id: w.request_id,
-                    preview_id: w.preview_id,
+                    request_id: b.request_id,
+                    preview_id: b.preview_id,
                     ok: false,
                     data: None,
                     error: Some(reason.to_string()),
                 });
             } else {
-                self.pending_waits.push(w);
+                self.pending_batches.push(b);
             }
         }
         let mut drained_clears = Vec::new();
@@ -871,6 +1121,7 @@ impl SharedState {
             None
         };
 
+        let paint_seq = sess.paint_seq;
         let frame_ev = if let Some(path) = write_ok {
             BrowserEngineEvent::FrameFile {
                 preview_id: preview_id.to_string(),
@@ -878,6 +1129,7 @@ impl SharedState {
                 height: h,
                 path,
                 dirty_rects,
+                paint_seq,
             }
         } else {
             let encoded = if let Some((dst_x0, dst_y0, prect)) = popup_geom {
@@ -903,6 +1155,7 @@ impl SharedState {
                 width: w,
                 height: h,
                 rgba_b64: encoded,
+                paint_seq,
             }
         };
         self.emit(frame_ev);
@@ -932,19 +1185,21 @@ impl SharedState {
                         sess.frame_w,
                         sess.frame_h,
                         writer.path().to_string_lossy().into_owned(),
+                        sess.paint_seq,
                     )
                 })
             } else {
                 None
             }
         });
-        if let Some((width, height, path)) = reuse {
+        if let Some((width, height, path, paint_seq)) = reuse {
             self.emit(BrowserEngineEvent::FrameFile {
                 preview_id: preview_id.to_string(),
                 width,
                 height,
                 path,
                 dirty_rects: Vec::new(),
+                paint_seq,
             });
             return true;
         }
@@ -1056,7 +1311,7 @@ pub(crate) fn send_frame_message(
 
 #[cfg(test)]
 mod tests {
-    use selt_shared::preview_shm::MappedFrameReader;
+    use selt_shared::frame_shm::MappedFrameReader;
 
     use super::*;
 
@@ -1074,6 +1329,11 @@ mod tests {
             private_contexts: HashMap::new(),
             pending_dom: HashMap::new(),
             pending_waits: Vec::new(),
+            pending_drags: Vec::new(),
+            pending_batches: Vec::new(),
+            batch_inner_seq: 0,
+            batch_inner_results: HashMap::new(),
+            net_tracker: Arc::new(Mutex::new(InFlightNetTracker::default())),
             wait_probe_seq: 0,
             wait_probe_results: HashMap::new(),
             pending_clears: Vec::new(),
@@ -1223,15 +1483,21 @@ mod tests {
             .to_vec();
         assert_eq!(slot0_after_frame3, slot0_after_frame2);
 
-        // Republish when clean reuses active slot 1 with zero copies and no slot flip.
+        // Republish when clean reuses active slot 1 with zero copies, no slot flip, and unchanged paint_seq.
+        let seq_before_republish = shared.sessions[pid].paint_seq;
+        assert_eq!(seq_before_republish, 3);
         assert!(shared.republish_current_frame(pid));
         let ev4 = rx.try_recv().unwrap().unwrap();
         match ev4 {
             BrowserEngineEvent::FrameFile {
-                path, dirty_rects, ..
+                path,
+                dirty_rects,
+                paint_seq,
+                ..
             } => {
                 assert_eq!(path, path3);
                 assert!(dirty_rects.is_empty());
+                assert_eq!(paint_seq, seq_before_republish);
             }
             other => panic!("expected FrameFile, got {other:?}"),
         }

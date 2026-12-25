@@ -3,7 +3,7 @@
 //! Clears bulky tool results and thinking blocks behind `PROTECT_TURNS` using
 //! 80% -> 60% hysteresis before ever resorting to summarization.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -19,6 +19,10 @@ use crate::session::{
 pub const PRUNE_MIN_CHARS: usize = 2_048;
 pub const MAX_RECEIPT_TARGETS: usize = 256;
 pub const PRUNE_COOLDOWN_TURNS: usize = 2;
+/// Hysteresis high-water count of image-bearing `tool_result` blocks before pruning older screenshots.
+pub const IMAGE_PRUNE_HIGH_COUNT: usize = 6;
+/// Number of newest image-bearing `tool_result` blocks kept intact after an image prune pass.
+pub const IMAGE_PRUNE_LOW_COUNT: usize = 2;
 
 /// Cooldown tracker preventing back-to-back cache-busting prunes unless headroom is critical.
 #[derive(Debug, Clone, Default)]
@@ -341,6 +345,81 @@ fn count_tool_result_images(block: &Value) -> u64 {
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("image"))
         .count() as u64
+}
+
+/// Prompt-cache-safe hysteresis image reclamation: once more than `IMAGE_PRUNE_HIGH_COUNT`
+/// unstubbed `tool_result` blocks carry nested images, drop images from the oldest ones down
+/// to `IMAGE_PRUNE_LOW_COUNT` newest image-bearing blocks, preserving all accompanying text.
+/// Skips any `(sseq, block_index)` present in `exclude_targets` (e.g. already targeted by `Stub`).
+pub fn plan_image_reclamation(
+    messages: &[ReplayMessage],
+    exclude_targets: &BTreeSet<(u64, usize)>,
+) -> Vec<PrunePick> {
+    let mut image_blocks: Vec<(u64, usize, &Value, u64)> = Vec::new();
+    for msg in messages {
+        let ReplayContent::Blocks(blocks) = &msg.content else {
+            continue;
+        };
+        for (block_idx, block) in blocks.iter().enumerate() {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            if block
+                .get("stubbed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if exclude_targets.contains(&(msg.sseq, block_idx)) {
+                continue;
+            }
+            let img_count = count_tool_result_images(block);
+            if img_count > 0 {
+                image_blocks.push((msg.sseq, block_idx, block, img_count));
+            }
+        }
+    }
+    if image_blocks.len() <= IMAGE_PRUNE_HIGH_COUNT {
+        return Vec::new();
+    }
+    let prune_count = image_blocks
+        .len()
+        .saturating_sub(IMAGE_PRUNE_LOW_COUNT)
+        .min(MAX_RECEIPT_TARGETS);
+    let tool_meta = tool_metadata_by_call_id(messages);
+    let mut picks = Vec::with_capacity(prune_count);
+    for (sseq, block_idx, block, img_count) in image_blocks.into_iter().take(prune_count) {
+        let Some((bytes, chars, sha256)) = session_block_metrics(block) else {
+            continue;
+        };
+        let call_id = block
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (tool_name, repro) = tool_meta
+            .get(call_id)
+            .cloned()
+            .unwrap_or_else(|| ("preview".to_string(), None));
+        picks.push(PrunePick {
+            target: ReclaimTarget {
+                sseq,
+                block_index: block_idx,
+                action: PruneAction::DropImages,
+                original: ReclaimOriginal {
+                    bytes,
+                    chars,
+                    sha256,
+                },
+                recovery: ReclaimRecovery {
+                    tool: tool_name,
+                    repro,
+                },
+            },
+            reclaimed_tokens: img_count.saturating_mul(IMAGE_TOKEN_ESTIMATE),
+        });
+    }
+    picks
 }
 
 /// Package `PrunePick` targets into a durable receipt ready for `StoredSessionRecord::Revision`.

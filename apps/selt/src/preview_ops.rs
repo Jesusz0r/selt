@@ -587,6 +587,7 @@ impl AppState {
             let msg = resp
                 .data
                 .as_ref()
+                .filter(|d| d.get("steps").is_none())
                 .and_then(|d| d.get("snapshot").and_then(Value::as_str))
                 .map(ToString::to_string);
             let _ = reply_tx.send(CliControlResponse {

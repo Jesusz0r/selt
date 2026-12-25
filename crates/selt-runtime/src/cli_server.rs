@@ -653,6 +653,10 @@ fn handle_cli_client(
             .unwrap_or(0);
         let derived = Duration::from_millis(ms.max(timeout_ms).min(60_000) + 6_000);
         derived.max(DEFAULT_CLI_TIMEOUT)
+    } else if command.get("type").and_then(Value::as_str) == Some("preview")
+        && command.get("action").and_then(Value::as_str) == Some("batch")
+    {
+        Duration::from_secs(35)
     } else {
         DEFAULT_CLI_TIMEOUT
     };
@@ -732,7 +736,7 @@ const CLAIMS_USAGE: &str = "Usage:\n  selt claims list [--json]\n  selt claims a
 const INBOX_USAGE: &str = "Usage:\n  selt inbox [--peek] [--json]";
 const HANDOFF_USAGE: &str = "Usage:\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--provider <id>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions spawn [same flags] (--stdin | <prompt...>)";
 const SESSIONS_USAGE: &str = "Usage:\n  selt sessions list [--json]\n  selt sessions read (<session-id> | --session <id> | --terminal <id>) [--limit <n>] [--offset <n>] [--include-tool-results] [--json]\n  selt sessions search <query...> [--limit <n>] [--json]\n  selt sessions send (--terminal <id> | --session <id>) [--notify-on-done] (--stdin | <message...>)\n  selt sessions spawn [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions close (--terminal <id> | --session <id>) [--force]";
-const PREVIEW_USAGE: &str = "Usage:\n  selt preview [open] <url> [--new-tab] [--clear-errors] [--preview-id <id>]\n  selt preview [status|reload|back|forward|close] [--preview-id <id>] [--all] [--clear-errors] [--expected-origin <origin>]\n  selt preview screenshot [--format png|jpeg] [--full-scale] [--selector <sel>] [--preview-id <id>]\n  selt preview snapshot [--interactive] [--compact] [--urls] [--selector <sel>] [--preview-id <id>]\n  selt preview (click|hover) <selector> [--preview-id <id>]\n  selt preview (fill|type) <selector> <text> [--preview-id <id>]\n  selt preview press <key> [selector] [--preview-id <id>]\n  selt preview select_option <selector> (--value <v> | --label <l>) [--preview-id <id>]\n  selt preview get <text|html|value|title|url> [selector] [--preview-id <id>]\n  selt preview wait (<ms>|<selector>|--text <t>|--url-contains <u>) [--state visible|hidden|detached] [--timeout-ms <ms>]\n  selt preview scroll <up|down|left|right|top|bottom> [px] [--selector <sel>]\n  selt preview viewport <desktop|tablet|mobile> [--preview-id <id>]\n  selt preview logs [all|console|network|errors] [--clear] [--preview-id <id>]\n  selt preview handoff <reason> [--preview-id <id>]";
+const PREVIEW_USAGE: &str = "Usage:\n  selt preview [open] <url> [--new-tab] [--clear-errors] [--preview-id <id>]\n  selt preview [status|reload|back|forward|close] [--preview-id <id>] [--all] [--clear-errors] [--expected-origin <origin>]\n  selt preview screenshot [--format png|jpeg] [--full-scale] [--selector <sel> | --rect <x,y,w,h>] [--preview-id <id>]\n  selt preview snapshot [--interactive] [--compact] [--urls] [--selector <sel>] [--preview-id <id>]\n  selt preview click (<selector> | --x <px> --y <px>) [--button left|middle|right] [--clicks 1..3] [--preview-id <id>]\n  selt preview hover <selector> [--preview-id <id>]\n  selt preview drag --from-x <px> --from-y <px> --to-x <px> --to-y <px> [--steps 2..30] [--preview-id <id>]\n  selt preview batch (--steps-json '[...]' | --stdin) [--observe delta|snapshot|screenshot|snapshot_and_screenshot|none] [--abort-on-no-effect] [--preview-id <id>]\n  selt preview (fill|type) <selector> <text> [--preview-id <id>]\n  selt preview press <key> [selector] [--preview-id <id>]\n  selt preview select_option <selector> (--value <v> | --label <l>) [--preview-id <id>]\n  selt preview get <text|html|value|title|url> [selector] [--preview-id <id>]\n  selt preview wait (<ms>|<selector>|--text <t>|--url-contains <u>) [--state visible|hidden|detached] [--timeout-ms <ms>]\n  selt preview scroll <up|down|left|right|top|bottom> [px] [--selector <sel>]\n  selt preview viewport <desktop|tablet|mobile> [--preview-id <id>]\n  selt preview logs [all|console|network|errors] [--clear] [--preview-id <id>]\n  selt preview handoff <reason> [--preview-id <id>]";
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
@@ -2230,6 +2234,7 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
             };
             cmd.insert("action".into(), json!(action));
             let mut pos: Vec<&str> = Vec::new();
+            let mut use_stdin = false;
             let mut after_double_dash = false;
             while i < args.len() {
                 let arg = args[i].as_str();
@@ -2245,7 +2250,8 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
                     }
                     "-h" | "--help" => return Some(Err(PREVIEW_USAGE.to_string())),
                     "--preview-id" | "--expected-origin" | "--selector" | "--text" | "--format"
-                    | "--state" | "--url-contains" | "--value" | "--label" => {
+                    | "--state" | "--url-contains" | "--value" | "--label" | "--button"
+                    | "--observe" => {
                         let Some(val) = args.get(i + 1) else {
                             return Some(Err(format!("Missing value for {arg}")));
                         };
@@ -2259,10 +2265,107 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
                             "--url-contains" => "urlContains",
                             "--value" => "value",
                             "--label" => "label",
+                            "--button" => "button",
+                            "--observe" => "observe",
                             _ => unreachable!(),
                         };
                         cmd.insert(key.into(), json!(val));
                         i += 2;
+                    }
+                    "--x" | "--y" | "--from-x" | "--from-y" | "--to-x" | "--to-y" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return Some(Err(format!("Missing value for {arg}")));
+                        };
+                        let Ok(n) = val.parse::<i32>() else {
+                            return Some(Err(format!("Invalid integer for {arg}: {val}")));
+                        };
+                        let key = match arg {
+                            "--x" => "x",
+                            "--y" => "y",
+                            "--from-x" => "fromX",
+                            "--from-y" => "fromY",
+                            "--to-x" => "toX",
+                            "--to-y" => "toY",
+                            _ => unreachable!(),
+                        };
+                        cmd.insert(key.into(), json!(n));
+                        i += 2;
+                    }
+                    "--clicks" | "--steps" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return Some(Err(format!("Missing value for {arg}")));
+                        };
+                        let Ok(n) = val.parse::<u32>() else {
+                            return Some(Err(format!("Invalid integer for {arg}: {val}")));
+                        };
+                        let key = if arg == "--clicks" { "clicks" } else { "steps" };
+                        cmd.insert(key.into(), json!(n));
+                        i += 2;
+                    }
+                    "--rect" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return Some(Err("Missing value for --rect (x,y,width,height)".into()));
+                        };
+                        let parts: Vec<&str> = val.split(',').map(str::trim).collect();
+                        if parts.len() != 4 {
+                            return Some(Err(format!(
+                                "Invalid --rect (expected x,y,width,height): {val}"
+                            )));
+                        }
+                        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                            parts[0].parse::<i32>(),
+                            parts[1].parse::<i32>(),
+                            parts[2].parse::<u32>(),
+                            parts[3].parse::<u32>(),
+                        ) else {
+                            return Some(Err(format!(
+                                "Invalid --rect numbers (expected x,y,width,height): {val}"
+                            )));
+                        };
+                        if w == 0 || h == 0 {
+                            return Some(Err("--rect width and height must be positive".into()));
+                        }
+                        cmd.insert(
+                            "rect".into(),
+                            json!({ "x": x, "y": y, "width": w, "height": h }),
+                        );
+                        i += 2;
+                    }
+                    "--steps-json" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return Some(Err("Missing value for --steps-json".into()));
+                        };
+                        let parsed: Value = match serde_json::from_str(val) {
+                            Ok(v) if v.is_array() => v,
+                            Ok(_) => {
+                                return Some(Err("--steps-json must be a JSON array".into()));
+                            }
+                            Err(err) => {
+                                return Some(Err(format!("Invalid --steps-json: {err}")));
+                            }
+                        };
+                        cmd.insert("steps".into(), parsed);
+                        i += 2;
+                    }
+                    "--stdin" => {
+                        use_stdin = true;
+                        i += 1;
+                    }
+                    "--abort-on-no-effect" => {
+                        cmd.insert("abortOnNoEffect".into(), json!(true));
+                        i += 1;
+                    }
+                    "--no-stop-on-navigation" => {
+                        cmd.insert("stopOnNavigation".into(), json!(false));
+                        i += 1;
+                    }
+                    "--no-stop-on-dialog" => {
+                        cmd.insert("stopOnDialog".into(), json!(false));
+                        i += 1;
+                    }
+                    "--no-stop-on-popup" => {
+                        cmd.insert("stopOnPopup".into(), json!(false));
+                        i += 1;
                     }
                     "--timeout-ms" => {
                         let Some(val) = args.get(i + 1) else {
@@ -2334,12 +2437,62 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
                         cmd.insert("viewport".into(), json!(vp));
                     }
                 }
-                "click" | "hover" => {
-                    if !cmd.contains_key("selector") {
+                "click" => {
+                    let has_xy = cmd.contains_key("x") && cmd.contains_key("y");
+                    if !cmd.contains_key("selector") && !has_xy {
                         let Some(sel) = pos.first() else {
-                            return Some(Err(format!("Usage: selt preview {action} <selector>")));
+                            return Some(Err(
+                                "Usage: selt preview click <selector> | --x <px> --y <px>".into(),
+                            ));
                         };
                         cmd.insert("selector".into(), json!(sel));
+                    }
+                }
+                "hover" => {
+                    if !cmd.contains_key("selector") {
+                        let Some(sel) = pos.first() else {
+                            return Some(Err("Usage: selt preview hover <selector>".into()));
+                        };
+                        cmd.insert("selector".into(), json!(sel));
+                    }
+                }
+                "drag" => {
+                    if !(cmd.contains_key("fromX")
+                        && cmd.contains_key("fromY")
+                        && cmd.contains_key("toX")
+                        && cmd.contains_key("toY"))
+                    {
+                        return Some(Err(
+                            "Usage: selt preview drag --from-x <px> --from-y <px> --to-x <px> --to-y <px> [--steps <n>]"
+                                .into(),
+                        ));
+                    }
+                }
+                "batch" => {
+                    if !cmd.contains_key("steps") {
+                        let raw = if use_stdin {
+                            match read_stdin() {
+                                Ok(s) => s,
+                                Err(err) => return Some(Err(err)),
+                            }
+                        } else if let Some(first) = pos.first() {
+                            (*first).to_string()
+                        } else {
+                            return Some(Err(
+                                "Usage: selt preview batch --steps-json '[...]' | --stdin [--observe delta|snapshot|screenshot|snapshot_and_screenshot|none]"
+                                    .into(),
+                            ));
+                        };
+                        let parsed: Value = match serde_json::from_str(&raw) {
+                            Ok(v) if v.is_array() => v,
+                            Ok(_) => {
+                                return Some(Err("batch steps must be a JSON array".into()));
+                            }
+                            Err(err) => {
+                                return Some(Err(format!("Invalid batch steps JSON: {err}")));
+                            }
+                        };
+                        cmd.insert("steps".into(), parsed);
                     }
                 }
                 "fill" | "type" => {

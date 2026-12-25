@@ -31,7 +31,7 @@ use selt_shared::web_preview::{
 };
 
 use crate::cef_backend::{
-    dispatch_native_click, dispatch_native_hover, dispatch_native_key, dispatch_native_text,
+    dispatch_native_click_ex, dispatch_native_hover, dispatch_native_key, dispatch_native_text,
     spawn_browser_for_session, zoom_factor,
 };
 use crate::cef_dom::{
@@ -41,7 +41,7 @@ use crate::cef_requests::{
     create_request_handler, is_url_external, validate_navigation_url_nonblocking,
 };
 use crate::cef_state::{
-    CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX, CefSessionState, MAX_FRAMEBUFFER_DIM,
+    BATCH_INNER_PREFIX, CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX, CefSessionState, MAX_FRAMEBUFFER_DIM,
     MAX_TRACKED_DIRTY_RECTS, NATIVE_ACTION_SETTLE_GRACE, PendingClick, PendingNativeAction,
     SharedState, get_or_create_context,
 };
@@ -181,6 +181,12 @@ pub(crate) fn open_popup_tab_session(
         {
             s.popup_seq += 1;
             let child_id = format!("{parent_preview_id}-tab-{}", s.popup_seq);
+            if let Some(parent) = s.sessions.get_mut(parent_preview_id)
+                && parent.browser_gen == parent_browser_gen
+            {
+                parent.popup_opened_seq = parent.popup_opened_seq.saturating_add(1);
+                parent.last_popup = Some((child_id.clone(), url.to_string()));
+            }
             if p_private {
                 s.private_contexts.insert(child_id.clone(), ctx.clone());
             }
@@ -528,6 +534,7 @@ wrap_load_handler! {
                             if sess.url != u {
                                 sess.hover_js_url = None;
                                 sess.painted_for_nav = false;
+                                sess.url_change_seq = sess.url_change_seq.saturating_add(1);
                             }
                             sess.url = u;
                             sess.update_main_is_localhost(&sess.url);
@@ -538,6 +545,7 @@ wrap_load_handler! {
                             if sess.url != u {
                                 sess.hover_js_url = None;
                                 sess.painted_for_nav = false;
+                                sess.url_change_seq = sess.url_change_seq.saturating_add(1);
                             }
                             sess.url = u;
                             sess.update_main_is_localhost(&sess.url);
@@ -726,6 +734,7 @@ wrap_display_handler! {
                     if changed {
                         sess.hover_js_url = None;
                         sess.painted_for_nav = false;
+                        sess.url_change_seq = sess.url_change_seq.saturating_add(1);
                         sess.pending_history_fallback = None;
                         sess.pending_history_settle = None;
                     }
@@ -965,6 +974,12 @@ wrap_life_span_handler! {
                     }
                     s.popup_seq += 1;
                     let child_id = format!("{}-popup-{}", self.preview_id, s.popup_seq);
+                    if let Some(parent) = s.sessions.get_mut(self.preview_id.as_ref())
+                        && parent.browser_gen == self.browser_gen
+                    {
+                        parent.popup_opened_seq = parent.popup_opened_seq.saturating_add(1);
+                        parent.last_popup = Some((child_id.clone(), valid_url.clone()));
+                    }
                     let mut sess = CefSessionState::new(project_id.clone(), WebPreviewViewport::Desktop, private);
                     sess.nav_seq = 1;
                     sess.opener_is_external = parent_is_external;
@@ -1189,7 +1204,11 @@ wrap_life_span_handler! {
 }
 
 wrap_jsdialog_handler! {
-    struct SeltJsdialogHandler;
+    struct SeltJsdialogHandler {
+        preview_id: Arc<str>,
+        browser_gen: u64,
+        shared: Arc<Mutex<SharedState>>,
+    }
 
     impl JsdialogHandler {
         fn on_jsdialog(
@@ -1197,11 +1216,23 @@ wrap_jsdialog_handler! {
             _browser: Option<&mut Browser>,
             _origin_url: Option<&cef::CefString>,
             _dialog_type: JsdialogType,
-            _message_text: Option<&cef::CefString>,
+            message_text: Option<&cef::CefString>,
             _default_prompt_text: Option<&cef::CefString>,
             callback: Option<&mut JsdialogCallback>,
             suppress_message: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            let msg = sanitize_preview_text(
+                &message_text.map(ToString::to_string).unwrap_or_default(),
+                200,
+            );
+            if let Ok(mut shared) = self.shared.lock()
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                && sess.browser_gen == self.browser_gen
+            {
+                sess.dialog_seq = sess.dialog_seq.saturating_add(1);
+                sess.last_dialog = Some(("js_dialog".to_string(), msg));
+                shared.note_activity();
+            }
             if let Some(suppress) = suppress_message {
                 *suppress = 1;
             }
@@ -1212,10 +1243,22 @@ wrap_jsdialog_handler! {
         fn on_before_unload_dialog(
             &self,
             _browser: Option<&mut Browser>,
-            _message_text: Option<&cef::CefString>,
+            message_text: Option<&cef::CefString>,
             _is_reload: ::std::os::raw::c_int,
             callback: Option<&mut JsdialogCallback>,
         ) -> ::std::os::raw::c_int {
+            let msg = sanitize_preview_text(
+                &message_text.map(ToString::to_string).unwrap_or_default(),
+                200,
+            );
+            if let Ok(mut shared) = self.shared.lock()
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                && sess.browser_gen == self.browser_gen
+            {
+                sess.dialog_seq = sess.dialog_seq.saturating_add(1);
+                sess.last_dialog = Some(("beforeunload".to_string(), msg));
+                shared.note_activity();
+            }
             if let Some(cb) = callback {
                 cef::ImplJsdialogCallback::cont(cb, 1, None);
                 return 1;
@@ -1226,20 +1269,36 @@ wrap_jsdialog_handler! {
 }
 
 wrap_dialog_handler! {
-    struct SeltDialogHandler;
+    struct SeltDialogHandler {
+        preview_id: Arc<str>,
+        browser_gen: u64,
+        shared: Arc<Mutex<SharedState>>,
+    }
 
     impl DialogHandler {
         fn on_file_dialog(
             &self,
             _browser: Option<&mut Browser>,
             _mode: FileDialogMode,
-            _title: Option<&cef::CefString>,
+            title: Option<&cef::CefString>,
             _default_file_path: Option<&cef::CefString>,
             _accept_filters: Option<&mut cef::CefStringList>,
             _accept_extensions: Option<&mut cef::CefStringList>,
             _accept_descriptions: Option<&mut cef::CefStringList>,
             callback: Option<&mut FileDialogCallback>,
         ) -> ::std::os::raw::c_int {
+            let msg = sanitize_preview_text(
+                &title.map(ToString::to_string).unwrap_or_default(),
+                200,
+            );
+            if let Ok(mut shared) = self.shared.lock()
+                && let Some(sess) = shared.sessions.get_mut(self.preview_id.as_ref())
+                && sess.browser_gen == self.browser_gen
+            {
+                sess.dialog_seq = sess.dialog_seq.saturating_add(1);
+                sess.last_dialog = Some(("file_dialog".to_string(), msg));
+                shared.note_activity();
+            }
             if let Some(cb) = callback {
                 cef::ImplFileDialogCallback::cancel(cb);
             }
@@ -1476,7 +1535,7 @@ wrap_client! {
             let mut dispatched_native = false;
             if let (Some(native), Some(b)) = (native_to_run, browser) {
                 match native {
-                    PendingNativeAction::Click => {
+                    PendingNativeAction::Click { button, clicks } => {
                         if let Some(ref d) = data
                             && d["native"].as_bool().unwrap_or(false)
                             && let (Some(x), Some(y)) = (d["x"].as_i64(), d["y"].as_i64())
@@ -1484,7 +1543,7 @@ wrap_client! {
                             let zf = zoom_factor(b);
                             let vx = (x as f64 * zf).round() as i32;
                             let vy = (y as f64 * zf).round() as i32;
-                            dispatch_native_click(b, vx, vy);
+                            dispatch_native_click_ex(b, vx, vy, button, clicks);
                             dispatched_native = true;
                         }
                     }
@@ -1523,7 +1582,11 @@ wrap_client! {
                 {
                     return 1;
                 }
-                let defer_window = if ok && entry.action_kind == "click" {
+                let is_batch_inner = req_id.starts_with(BATCH_INNER_PREFIX);
+                let defer_window = if is_batch_inner {
+                    // `PendingBatch::SettlingStep` handles adaptive quiescence for batch steps.
+                    None
+                } else if ok && entry.action_kind == "click" {
                     Some((CLICK_SETTLE_GRACE, CLICK_SETTLE_MAX))
                 } else if ok && dispatched_native && entry.action_kind == "press" {
                     Some((NATIVE_ACTION_SETTLE_GRACE, CLICK_SETTLE_MAX))
@@ -1551,13 +1614,7 @@ wrap_client! {
                     });
                     shared.pending_dom.insert(req_id, entry);
                 } else {
-                    shared.emit(BrowserEngineEvent::DomActionResult {
-                        request_id: req_id,
-                        preview_id: entry.preview_id,
-                        ok,
-                        data,
-                        error: err,
-                    });
+                    shared.complete_dom_action(req_id, entry.preview_id, ok, data, err);
                 }
             }
             1
@@ -1572,6 +1629,10 @@ pub(crate) fn create_selt_client(
     shared: Arc<Mutex<SharedState>>,
 ) -> Client {
     let preview_id: Arc<str> = Arc::from(preview_id);
+    let net_tracker = shared
+        .lock()
+        .map(|s| Arc::clone(&s.net_tracker))
+        .unwrap_or_else(|e| Arc::clone(&e.into_inner().net_tracker));
     let handlers = SeltClientHandlers {
         render: SeltRenderHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
         load: SeltLoadHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
@@ -1581,14 +1642,19 @@ pub(crate) fn create_selt_client(
             browser_gen,
             main_is_localhost,
             Arc::clone(&shared),
+            net_tracker,
         ),
         life_span: SeltLifeSpanHandler::new(
             Arc::clone(&preview_id),
             browser_gen,
             Arc::clone(&shared),
         ),
-        jsdialog: SeltJsdialogHandler::new(),
-        dialog: SeltDialogHandler::new(),
+        jsdialog: SeltJsdialogHandler::new(
+            Arc::clone(&preview_id),
+            browser_gen,
+            Arc::clone(&shared),
+        ),
+        dialog: SeltDialogHandler::new(Arc::clone(&preview_id), browser_gen, Arc::clone(&shared)),
         download: SeltDownloadHandler::new(),
         permission: SeltPermissionHandler::new(),
     };

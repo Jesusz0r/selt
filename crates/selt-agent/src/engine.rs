@@ -37,7 +37,7 @@ use crate::host::visible_assistant_text;
 use crate::mcp::client::McpSession;
 use crate::mcp::tools::McpClientTool;
 use crate::models::{EffortLevel, clamp_effort, fallback_context_window, supported_effort_levels};
-use crate::projection::RequestOverlays;
+use crate::projection::{ImageBase64Cache, RequestOverlays};
 use crate::protocol::client::ProviderTransport;
 use crate::protocol::wire::StopReason;
 use crate::providers::{ProviderId, ProviderProtocol, provider_definition};
@@ -283,6 +283,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     turn_has_delegated_completion: bool,
     pub(crate) history: Vec<ReplayMessage>,
     pub(crate) overlays: RequestOverlays,
+    pub(crate) image_b64_cache: ImageBase64Cache,
     pub(crate) next_seq: u64,
     pub(crate) total_turns: usize,
     pub(crate) pending_post_revision: bool,
@@ -387,6 +388,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             turn_has_delegated_completion: false,
             history: Vec::new(),
             overlays: RequestOverlays::default(),
+            image_b64_cache: ImageBase64Cache::default(),
             next_seq: 1,
             total_turns: 0,
             pending_post_revision: false,
@@ -1144,6 +1146,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &stream_ctx,
                 &mut compact_ctx,
                 &mut followed_revision,
+                Some(&mut self.image_b64_cache),
                 Some(&mut streaming_exec),
                 on_event,
             )?;

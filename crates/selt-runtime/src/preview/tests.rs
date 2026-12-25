@@ -297,7 +297,11 @@ fn shares_cookies_across_projects_and_captures_logs_and_screenshots() {
 
     // 3b. Click link -> Back -> Forward settlement stays deterministic even with console.error on /.
     let clicked = mgr.handle_agent_request(PreviewAgentRequest::Click {
-        selector: "#next-link".into(),
+        selector: Some("#next-link".into()),
+        x: None,
+        y: None,
+        button: None,
+        clicks: None,
         preview_id: Some(preview_a.clone()),
     });
     assert!(clicked.ok);
@@ -1172,9 +1176,22 @@ fn wait_timeout_propagation_scales_with_ms_and_timeout_ms() {
 
     assert_eq!(
         derive_dom_timeout(&PreviewDomAction::Click {
-            selector: "#ok".into()
+            selector: "#ok".into(),
+            button: selt_shared::web_preview::PreviewMouseButton::Left,
+            clicks: 1,
         }),
         DEFAULT_SIDECAR_WAIT
+    );
+    assert_eq!(
+        derive_dom_timeout(&PreviewDomAction::Batch {
+            steps: Vec::new(),
+            stop_on_navigation: true,
+            stop_on_dialog: true,
+            stop_on_popup: true,
+            abort_on_no_effect: false,
+            observe: selt_shared::computer_use::ComputerObserveMode::Delta,
+        }),
+        Duration::from_millis(23_000)
     );
     assert_eq!(
         derive_dom_timeout(&PreviewDomAction::Wait {
@@ -1531,6 +1548,81 @@ fn agent_screenshot_and_dom_work_while_preview_pane_is_hidden() {
         Some((false, true)),
         "hidden tab must return to hidden & muted after RPC completes"
     );
+
+    drop(mgr);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_executes_steps_with_delta_screenshot_and_stops_on_navigation() {
+    use selt_shared::computer_use::ComputerObserveMode;
+    use selt_shared::web_preview::PreviewBatchStep;
+
+    let srv = spawn_test_http_server();
+    let port = srv.port;
+    let dir = temp_dir("batch-flow");
+    let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+
+    let open = mgr.handle_agent_request(PreviewAgentRequest::Open {
+        url: format!("http://127.0.0.1:{port}/"),
+        preview_id: None,
+        project_id: Some("proj-batch".into()),
+        clear_errors: false,
+        new_tab: false,
+    });
+    assert!(open.ok, "open failed: {:?}", open.error);
+    let pid = open.preview_id.unwrap();
+
+    // First batch: fill input and return snapshot + screenshot in 1 RPC.
+    let res1 = mgr.handle_agent_request(PreviewAgentRequest::Batch {
+        steps: vec![PreviewBatchStep::Fill {
+            selector: "#name-input".into(),
+            text: "Ada".into(),
+        }],
+        stop_on_navigation: true,
+        stop_on_dialog: true,
+        stop_on_popup: true,
+        abort_on_no_effect: false,
+        observe: ComputerObserveMode::SnapshotAndScreenshot,
+        preview_id: Some(pid.clone()),
+    });
+    assert!(res1.ok, "batch 1 failed: {:?}", res1.error);
+    let d1 = res1.data.unwrap();
+    assert_eq!(d1["completed"], true);
+    assert_eq!(d1["completedSteps"], 1);
+    assert!(d1["snapshot"].as_str().is_some());
+    let img_path = std::path::PathBuf::from(d1["imagePath"].as_str().unwrap());
+    assert!(img_path.exists());
+    let _ = std::fs::remove_file(&img_path);
+
+    // Second batch: click link that navigates -> must stop before step 1 with abortReason="navigation".
+    let res2 = mgr.handle_agent_request(PreviewAgentRequest::Batch {
+        steps: vec![
+            PreviewBatchStep::Click {
+                selector: Some("#next-link".into()),
+                x: None,
+                y: None,
+                button: None,
+                clicks: None,
+            },
+            PreviewBatchStep::Fill {
+                selector: "#name-input".into(),
+                text: "ShouldNotRun".into(),
+            },
+        ],
+        stop_on_navigation: true,
+        stop_on_dialog: true,
+        stop_on_popup: true,
+        abort_on_no_effect: false,
+        observe: ComputerObserveMode::Delta,
+        preview_id: Some(pid.clone()),
+    });
+    assert!(res2.ok, "batch 2 failed: {:?}", res2.error);
+    let d2 = res2.data.unwrap();
+    assert_eq!(d2["aborted"], true);
+    assert_eq!(d2["abortReason"], "navigation");
+    assert_eq!(d2["completedSteps"], 1);
 
     drop(mgr);
     drop(srv);

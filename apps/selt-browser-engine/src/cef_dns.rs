@@ -16,7 +16,7 @@ use cef::rc::Rc;
 use cef::{Callback, ImplCallback, ImplTask, Task, ThreadId, WrapTask, wrap_task};
 use selt_shared::web_preview::{PreviewErrorSource, is_restricted_ip};
 
-use crate::cef_state::SharedState;
+use crate::cef_state::{InFlightNetTracker, SharedState};
 
 pub(crate) const DNS_CACHE_OK_TTL: Duration = Duration::from_secs(2);
 pub(crate) const DNS_CACHE_ERR_TTL: Duration = Duration::from_secs(5);
@@ -205,6 +205,13 @@ pub(crate) fn check_dns_rebinding_guard(host: &str, is_localhost: bool) -> Resul
 }
 
 #[derive(Clone)]
+pub(crate) struct NetTrackStart {
+    pub(crate) tracker: Arc<Mutex<InFlightNetTracker>>,
+    pub(crate) preview_id: Arc<str>,
+    pub(crate) url: String,
+}
+
+#[derive(Clone)]
 pub(crate) struct DnsDenyContext {
     pub(crate) preview_id: Arc<str>,
     pub(crate) browser_gen: u64,
@@ -242,6 +249,7 @@ wrap_task! {
         callback: Arc<Mutex<IoCallback>>,
         verdict: Result<(), String>,
         deny_ctx: Option<DnsDenyContext>,
+        net_track: Option<NetTrackStart>,
     }
 
     impl Task {
@@ -250,7 +258,14 @@ wrap_task! {
                 return;
             };
             match &self.verdict {
-                Ok(()) => cb.cont(),
+                Ok(()) => {
+                    if let Some(track) = &self.net_track
+                        && let Ok(mut guard) = track.tracker.lock()
+                    {
+                        guard.record_start(&track.preview_id, &track.url, Instant::now());
+                    }
+                    cb.cont();
+                }
                 Err(err) => {
                     if let Some(ctx) = &self.deny_ctx
                         && let Ok(shared) = ctx.shared.lock()
@@ -278,6 +293,7 @@ struct DnsJob {
     host: String,
     callback: Option<IoCallback>,
     deny_ctx: Option<DnsDenyContext>,
+    net_track: Option<NetTrackStart>,
 }
 
 struct DnsPool {
@@ -333,6 +349,7 @@ fn dns_worker_tx() -> Option<SyncSender<DnsJob>> {
                         Arc::new(Mutex::new(callback)),
                         verdict,
                         job.deny_ctx,
+                        job.net_track,
                     );
                     if cef::post_task(ThreadId::IO, Some(&mut task)) == 0 {
                         // `post_task` fails when CEF's IO thread is tearing down; never call
@@ -366,6 +383,7 @@ pub(crate) fn resolve_async(
     host: String,
     callback: Callback,
     deny_ctx: Option<DnsDenyContext>,
+    net_track: Option<NetTrackStart>,
 ) -> bool {
     let Some(tx) = dns_worker_tx() else {
         return false;
@@ -374,6 +392,7 @@ pub(crate) fn resolve_async(
         host,
         callback: Some(IoCallback::new(callback)),
         deny_ctx,
+        net_track,
     }) {
         Ok(()) => true,
         Err(TrySendError::Full(mut job)) | Err(TrySendError::Disconnected(mut job)) => {
@@ -394,6 +413,7 @@ pub(crate) fn prefetch_dns(host: String) {
         host,
         callback: None,
         deny_ctx: None,
+        net_track: None,
     });
 }
 
