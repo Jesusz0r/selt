@@ -2335,7 +2335,7 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
                         let Some(val) = args.get(i + 1) else {
                             return Some(Err("Missing value for --steps-json".into()));
                         };
-                        let parsed: Value = match serde_json::from_str(val) {
+                        let parsed = match serde_json::from_str::<Value>(val) {
                             Ok(v) if v.is_array() => v,
                             Ok(_) => {
                                 return Some(Err("--steps-json must be a JSON array".into()));
@@ -2490,11 +2490,11 @@ pub fn parse_cli_subcommand_with_stdin<F: FnOnce() -> Result<String, String>>(
                             (*first).to_string()
                         } else {
                             return Some(Err(
-                                "Usage: selt preview batch --steps-json '[...]' | --stdin [--observe delta|snapshot|screenshot|snapshot_and_screenshot|none]"
+                                "Usage: selt preview batch --steps-json '[...]' | --stdin [--observe delta|snapshot|screenshot|foveated|snapshot_and_screenshot|none]"
                                     .into(),
                             ));
                         };
-                        let parsed: Value = match serde_json::from_str(&raw) {
+                        let parsed = match serde_json::from_str::<Value>(&raw) {
                             Ok(v) if v.is_array() => v,
                             Ok(_) => {
                                 return Some(Err("batch steps must be a JSON array".into()));
