@@ -338,250 +338,260 @@ fn insert_opt_str(map: &mut Map<String, Value>, key: &str, val: Option<String>) 
 /// Canonical JSON Schema for the `preview` tool's input parameters.
 /// Shared by `selt-agent` (`input_schema`) and the stdio MCP bridge (`inputSchema`).
 pub(crate) fn preview_input_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    let core_props = json!({
+        "action": {
+            "type": "string",
+            "enum": [
+                "open",
+                "reload",
+                "status",
+                "screenshot",
+                "viewport",
+                "close",
+                "snapshot",
+                "click",
+                "drag",
+                "batch",
+                "fill",
+                "type",
+                "press",
+                "wait",
+                "select_option",
+                "get",
+                "scroll",
+                "hover",
+                "back",
+                "forward",
+                "logs",
+                "handoff"
+            ]
+        },
+        "url": {
+            "type": "string",
+            "description": "Target http(s) URL (open)."
+        },
+        "viewport": {
+            "type": "string",
+            "enum": ["desktop", "tablet", "mobile"]
+        },
+        "selector": {
+            "type": "string",
+            "description": "CSS selector or snapshot @ref."
+        },
+        "text": {
+            "type": "string",
+            "description": "Text for fill/type ('' clears fill) or wait."
+        },
+        "key": {
+            "type": "string",
+            "description": "Key name/chord for press (paste blocked)."
+        },
+        "value": {
+            "type": "string",
+            "description": "Option value (select_option)."
+        },
+        "label": {
+            "type": "string",
+            "description": "Option visible label (select_option)."
+        },
+        "property": {
+            "type": "string",
+            "enum": ["text", "html", "value", "title", "url"]
+        },
+        "direction": {
+            "type": "string",
+            "enum": ["up", "down", "left", "right", "top", "bottom"],
+            "description": "Scroll direction; omit with selector to scroll into view."
+        },
+        "kind": {
+            "type": "string",
+            "enum": ["all", "console", "network", "errors"]
+        },
+        "format": {
+            "type": "string",
+            "enum": ["jpeg", "png"]
+        },
+        "state": {
+            "type": "string",
+            "enum": ["visible", "hidden", "detached"]
+        },
+        "url_contains": {
+            "type": "string",
+            "description": "URL substring (wait)."
+        },
+        "reason": {
+            "type": "string",
+            "description": "Short handoff reason shown to user."
+        },
+        "preview_id": {
+            "type": "string",
+            "description": "Tab ID (e.g. preview-1); omit for active tab."
+        },
+        "expected_origin": {
+            "type": "string",
+            "description": "Origin guard checked before action."
+        },
+        "ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20000,
+            "description": "Fixed wait ms (1-20000)."
+        },
+        "timeout_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20000,
+            "description": "Condition wait timeout ms (1-20000)."
+        },
+        "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "Scroll px (1-10000)."
+        },
+        "interactive": {
+            "type": "boolean",
+            "description": "Snapshot interactive elements + @refs (default true)."
+        },
+        "compact": {
+            "type": "boolean",
+            "description": "Omit empty wrappers in snapshot (default true)."
+        },
+        "urls": {
+            "type": "boolean",
+            "description": "Include link/media URLs in snapshot (default false)."
+        },
+        "delta_since_last": {
+            "type": "boolean",
+            "description": "Return a compact semantic delta since the previous snapshot when churn <= 40% (default false)."
+        },
+        "full_scale": {
+            "type": "boolean",
+            "description": "Native-res screenshot (default false)."
+        },
+        "clear": {
+            "type": "boolean",
+            "description": "Clear buffered logs after read (default false)."
+        },
+        "clear_errors": {
+            "type": "boolean",
+            "description": "Clear page errors (open/reload/status)."
+        },
+        "new_tab": {
+            "type": "boolean",
+            "description": "Open in new tab instead of reusing (default false)."
+        },
+        "all": {
+            "type": "boolean",
+            "description": "Close all non-handoff project tabs (default false)."
+        }
+    });
+    let computer_props = json!({
+        "x": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096,
+            "description": "Logical CSS viewport X coordinate (click)."
+        },
+        "y": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096,
+            "description": "Logical CSS viewport Y coordinate (click)."
+        },
+        "button": {
+            "type": "string",
+            "enum": ["left", "middle", "right"],
+            "description": "Mouse button (click, default left)."
+        },
+        "clicks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3,
+            "description": "Click count 1-3 (click, default 1)."
+        },
+        "from_x": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096,
+            "description": "Drag start X in logical CSS viewport px."
+        },
+        "from_y": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096,
+            "description": "Drag start Y in logical CSS viewport px."
+        },
+        "to_x": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096,
+            "description": "Drag end X in logical CSS viewport px."
+        },
+        "to_y": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096,
+            "description": "Drag end Y in logical CSS viewport px."
+        },
+        "rect": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["x", "y", "width", "height"],
+            "description": "Logical CSS viewport crop rectangle for screenshot (defaults full_scale=true).",
+            "properties": {
+                "x": { "type": "integer", "minimum": 0, "maximum": 4096 },
+                "y": { "type": "integer", "minimum": 0, "maximum": 4096 },
+                "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                "height": { "type": "integer", "minimum": 1, "maximum": 4096 }
+            }
+        },
+        "steps": {
+            "type": "array",
+            "maxItems": 12,
+            "items": { "type": "object" },
+            "description": "Batch step objects (1-12): {action: click|fill|type|press|select_option|hover|scroll|drag|wait|if_present|scroll_until|assert, ...}. Steps accept selector, (x,y), or intent {role, name, text, near, inside, index}."
+        },
+        "drag_steps": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 30,
+            "description": "Interpolation steps for drag (2-30, default 10)."
+        },
+        "observe": {
+            "type": "string",
+            "enum": ["delta", "snapshot", "screenshot", "foveated", "snapshot_and_screenshot", "none"],
+            "description": "Post-batch observation mode (default delta; foveated returns delta + cropped changed region <=45% area)."
+        },
+        "stop_on_navigation": {
+            "type": "boolean",
+            "description": "Abort remaining batch steps on URL change (default true)."
+        },
+        "stop_on_dialog": {
+            "type": "boolean",
+            "description": "Abort remaining batch steps on JS/file dialog (default true)."
+        },
+        "stop_on_popup": {
+            "type": "boolean",
+            "description": "Abort remaining batch steps when a popup opens (default true)."
+        },
+        "abort_on_no_effect": {
+            "type": "boolean",
+            "description": "Abort batch if a mutating step has no observable effect (default false)."
+        }
+    });
+    if let Value::Object(m) = core_props {
+        props.extend(m);
+    }
+    if let Value::Object(m) = computer_props {
+        props.extend(m);
+    }
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["action"],
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": [
-                    "open",
-                    "reload",
-                    "status",
-                    "screenshot",
-                    "viewport",
-                    "close",
-                    "snapshot",
-                    "click",
-                    "drag",
-                    "batch",
-                    "fill",
-                    "type",
-                    "press",
-                    "wait",
-                    "select_option",
-                    "get",
-                    "scroll",
-                    "hover",
-                    "back",
-                    "forward",
-                    "logs",
-                    "handoff"
-                ]
-            },
-            "url": {
-                "type": "string",
-                "description": "Target http(s) URL (open)."
-            },
-            "viewport": {
-                "type": "string",
-                "enum": ["desktop", "tablet", "mobile"]
-            },
-            "selector": {
-                "type": "string",
-                "description": "CSS selector or snapshot @ref."
-            },
-            "text": {
-                "type": "string",
-                "description": "Text for fill/type ('' clears fill) or wait."
-            },
-            "key": {
-                "type": "string",
-                "description": "Key name/chord for press (paste blocked)."
-            },
-            "value": {
-                "type": "string",
-                "description": "Option value (select_option)."
-            },
-            "label": {
-                "type": "string",
-                "description": "Option visible label (select_option)."
-            },
-            "property": {
-                "type": "string",
-                "enum": ["text", "html", "value", "title", "url"]
-            },
-            "direction": {
-                "type": "string",
-                "enum": ["up", "down", "left", "right", "top", "bottom"],
-                "description": "Scroll direction; omit with selector to scroll into view."
-            },
-            "kind": {
-                "type": "string",
-                "enum": ["all", "console", "network", "errors"]
-            },
-            "format": {
-                "type": "string",
-                "enum": ["jpeg", "png"]
-            },
-            "state": {
-                "type": "string",
-                "enum": ["visible", "hidden", "detached"]
-            },
-            "url_contains": {
-                "type": "string",
-                "description": "URL substring (wait)."
-            },
-            "reason": {
-                "type": "string",
-                "description": "Short handoff reason shown to user."
-            },
-            "preview_id": {
-                "type": "string",
-                "description": "Tab ID (e.g. preview-1); omit for active tab."
-            },
-            "expected_origin": {
-                "type": "string",
-                "description": "Origin guard checked before action."
-            },
-            "ms": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 20000,
-                "description": "Fixed wait ms (1-20000)."
-            },
-            "timeout_ms": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 20000,
-                "description": "Condition wait timeout ms (1-20000)."
-            },
-            "amount": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 10000,
-                "description": "Scroll px (1-10000)."
-            },
-            "interactive": {
-                "type": "boolean",
-                "description": "Snapshot interactive elements + @refs (default true)."
-            },
-            "compact": {
-                "type": "boolean",
-                "description": "Omit empty wrappers in snapshot (default true)."
-            },
-            "urls": {
-                "type": "boolean",
-                "description": "Include link/media URLs in snapshot (default false)."
-            },
-            "delta_since_last": {
-                "type": "boolean",
-                "description": "Return a compact semantic delta since the previous snapshot when churn <= 40% (default false)."
-            },
-            "full_scale": {
-                "type": "boolean",
-                "description": "Native-res screenshot (default false)."
-            },
-            "clear": {
-                "type": "boolean",
-                "description": "Clear buffered logs after read (default false)."
-            },
-            "clear_errors": {
-                "type": "boolean",
-                "description": "Clear page errors (open/reload/status)."
-            },
-            "new_tab": {
-                "type": "boolean",
-                "description": "Open in new tab instead of reusing (default false)."
-            },
-            "all": {
-                "type": "boolean",
-                "description": "Close all non-handoff project tabs (default false)."
-            },
-            "x": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096,
-                "description": "Logical CSS viewport X coordinate (click)."
-            },
-            "y": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096,
-                "description": "Logical CSS viewport Y coordinate (click)."
-            },
-            "button": {
-                "type": "string",
-                "enum": ["left", "middle", "right"],
-                "description": "Mouse button (click, default left)."
-            },
-            "clicks": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 3,
-                "description": "Click count 1-3 (click, default 1)."
-            },
-            "from_x": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096,
-                "description": "Drag start X in logical CSS viewport px."
-            },
-            "from_y": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096,
-                "description": "Drag start Y in logical CSS viewport px."
-            },
-            "to_x": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096,
-                "description": "Drag end X in logical CSS viewport px."
-            },
-            "to_y": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096,
-                "description": "Drag end Y in logical CSS viewport px."
-            },
-            "rect": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["x", "y", "width", "height"],
-                "description": "Logical CSS viewport crop rectangle for screenshot (defaults full_scale=true).",
-                "properties": {
-                    "x": { "type": "integer", "minimum": 0, "maximum": 4096 },
-                    "y": { "type": "integer", "minimum": 0, "maximum": 4096 },
-                    "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
-                    "height": { "type": "integer", "minimum": 1, "maximum": 4096 }
-                }
-            },
-            "steps": {
-                "type": "array",
-                "maxItems": 12,
-                "items": { "type": "object" },
-                "description": "Batch step objects (1-12): {action: click|fill|type|press|select_option|hover|scroll|drag|wait|if_present|scroll_until|assert, ...}. Steps accept selector, (x,y), or intent {role, name, text, near, inside, index}."
-            },
-            "drag_steps": {
-                "type": "integer",
-                "minimum": 2,
-                "maximum": 30,
-                "description": "Interpolation steps for drag (2-30, default 10)."
-            },
-            "observe": {
-                "type": "string",
-                "enum": ["delta", "snapshot", "screenshot", "foveated", "snapshot_and_screenshot", "none"],
-                "description": "Post-batch observation mode (default delta; foveated returns delta + cropped changed region <=45% area)."
-            },
-            "stop_on_navigation": {
-                "type": "boolean",
-                "description": "Abort remaining batch steps on URL change (default true)."
-            },
-            "stop_on_dialog": {
-                "type": "boolean",
-                "description": "Abort remaining batch steps on JS/file dialog (default true)."
-            },
-            "stop_on_popup": {
-                "type": "boolean",
-                "description": "Abort remaining batch steps when a popup opens (default true)."
-            },
-            "abort_on_no_effect": {
-                "type": "boolean",
-                "description": "Abort batch if a mutating step has no observable effect (default false)."
-            }
-        }
+        "properties": Value::Object(props)
     })
 }
 
