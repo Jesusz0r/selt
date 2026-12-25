@@ -180,12 +180,12 @@ impl ActivityReducer {
                 entry.pending_intervention_id = Some(request_id.clone());
             }
             SidecarEventKind::InterventionResolved { request_id } => {
+                fn generic_prefix(s: &str) -> Option<&str> {
+                    s.strip_suffix(":permission")
+                        .or_else(|| s.strip_suffix(":question"))
+                        .or_else(|| s.strip_suffix(":elicitation"))
+                }
                 let matches = entry.pending_intervention_id.as_deref().is_some_and(|id| {
-                    let generic_prefix = |s: &str| {
-                        s.strip_suffix(":permission")
-                            .or_else(|| s.strip_suffix(":question"))
-                            .or_else(|| s.strip_suffix(":elicitation"))
-                    };
                     id == request_id
                         || generic_prefix(id)
                             .is_some_and(|prefix| request_id.starts_with(&format!("{prefix}:")))
