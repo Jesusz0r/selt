@@ -11,8 +11,9 @@ use cef::{Browser, ImplBrowser, ImplFrame};
 use selt_computer::{
     CausalSettleConfig, CausalSettleMachine, ComputerBatchAbortReason, ComputerObserveMode,
     DEFAULT_MAGNETIC_SNAP_RADIUS, DEFAULT_SETTLE_MAX_MS, DEFAULT_SETTLE_NAVIGATION_MAX_MS,
-    FoveatedDecision, IntentResolution, MagneticSnapResult, PREVIEW_ORIGIN_MISMATCH_PREFIX,
-    ScreenRect, SemanticNode, SettleDecision, SettleSignals, magnetic_snap, resolve_intent,
+    FoveatedDecision, IntentQuery, IntentResolution, LocatorFingerprint, MagneticSnapResult,
+    PREVIEW_ORIGIN_MISMATCH_PREFIX, ScreenRect, SemanticNode, SettleDecision, SettleSignals,
+    UiMemory, magnetic_snap, resolve_intent,
 };
 use selt_shared::web_preview::{
     BatchResultEnvelope, PreviewBatchStep, PreviewDomAction, PreviewPointerPhase,
@@ -599,6 +600,34 @@ fn parse_semantic_nodes(obs: &serde_json::Value) -> Vec<SemanticNode> {
         .unwrap_or_default()
 }
 
+fn intent_is_interactive_only(query: &IntentQuery) -> bool {
+    let Some(role) = query.role.as_deref().map(str::trim) else {
+        return true;
+    };
+    if role.is_empty() {
+        return true;
+    }
+    matches!(
+        role.to_ascii_lowercase().as_str(),
+        "button"
+            | "link"
+            | "textbox"
+            | "input"
+            | "searchbox"
+            | "checkbox"
+            | "radio"
+            | "combobox"
+            | "select"
+            | "switch"
+            | "tab"
+            | "menuitem"
+            | "option"
+            | "slider"
+            | "spinbutton"
+            | "treeitem"
+    )
+}
+
 fn step_needs_semantic_resolution(step: &PreviewBatchStep) -> bool {
     step.intent().is_some()
         || matches!(
@@ -701,6 +730,10 @@ fn finish_batch(
         None
     };
 
+    let visual_unchanged = batch.observe.wants_foveated()
+        && foveated_crop.is_none()
+        && matches!(net_foveated, FoveatedDecision::Unchanged);
+
     let elapsed_ms = batch.started_at.elapsed().as_millis() as u64;
     let mut payload = build_batch_result_json(BatchResultEnvelope {
         steps: &batch.step_results,
@@ -716,6 +749,7 @@ fn finish_batch(
         observe_error: batch.observe_error.as_deref(),
         changed_bbox,
         foveated_crop,
+        visual_unchanged,
         elapsed_ms,
     });
     if foveated_crop.is_some() || batch.observe.wants_foveated() {
@@ -791,12 +825,15 @@ fn start_batch_observe_or_finish(
     Some(batch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_concrete_batch_step(
     shared: &Arc<Mutex<SharedState>>,
     batch: &mut PendingBatch,
     step_index: usize,
     step: &PreviewBatchStep,
     now: Instant,
+    memory_fallback: Option<(String, IntentQuery, PreviewBatchStep)>,
+    resolved_memory: Option<(String, IntentQuery, String, LocatorFingerprint)>,
 ) -> Result<(), String> {
     let Some(dom_action) = step.to_dom_action() else {
         return Err(format!(
@@ -861,6 +898,8 @@ fn dispatch_concrete_batch_step(
         skip_settle: step.skips_adaptive_settle(),
         expects_nav,
         is_wait_step,
+        memory_fallback,
+        resolved_memory,
     };
     dispatch_dom_action(
         shared,
@@ -1080,8 +1119,9 @@ fn advance_batch_once(
                     (idx, st, rem)
                 };
 
-            // Fast path: reuse in-batch cached semantic nodes for pure IntentQuery steps
-            // when URL/DOM structure hasn't changed, eliminating redundant V8 IPC probes.
+            // Fast paths for pure `IntentQuery` steps:
+            // 1. Reuse in-batch cached semantic nodes when URL/DOM structure hasn't changed.
+            // 2. Reuse verified per-route `UiMemory` CSS selector (self-healing on miss).
             let is_pure_intent_step = step.intent().is_some()
                 && !matches!(
                     step,
@@ -1090,36 +1130,81 @@ fn advance_batch_once(
                         | PreviewBatchStep::Assert { .. }
                 );
             if is_pure_intent_step && let Some(query) = step.intent() {
-                let cur_key = shared.lock().ok().and_then(|s| {
-                    s.sessions
-                        .get(&batch.preview_id)
-                        .map(|sess| (sess.url_change_seq, sess.url.clone()))
+                let cur_meta = shared.lock().ok().and_then(|s| {
+                    s.sessions.get(&batch.preview_id).map(|sess| {
+                        let (lw, lh) = sess.effective_dimensions();
+                        let scope = UiMemory::scope_from_url(&sess.url);
+                        let mem_sel = if batch.skip_memory_for_step == Some(step_index) {
+                            None
+                        } else {
+                            scope
+                                .as_deref()
+                                .and_then(|sc| s.ui_memory.lookup_intent(sc, query))
+                                .map(|r| r.selector.clone())
+                        };
+                        (
+                            sess.url_change_seq,
+                            sess.url.clone(),
+                            lw,
+                            lh,
+                            scope,
+                            mem_sel,
+                        )
+                    })
                 });
-                if let Some((cur_seq, cur_url)) = cur_key
-                    && let Some((c_seq, ref c_url, ref cached_nodes)) = batch.cached_probe_nodes
-                    && c_seq == cur_seq
-                    && *c_url == cur_url
-                    && let IntentResolution::Resolved { candidate, .. } =
-                        resolve_intent(cached_nodes, query)
-                {
-                    let target = if !candidate.node.ref_id.is_empty() {
-                        candidate.node.ref_id
-                    } else {
-                        candidate.node.selector
-                    };
-                    let concrete = step.with_resolved_selector(target);
-                    return match dispatch_concrete_batch_step(
-                        shared, &mut batch, step_index, &concrete, now,
-                    ) {
-                        Ok(()) => BatchStepProgress::Dispatched(batch),
-                        Err(err) => {
-                            batch.failed_step = Some(step_index);
-                            batch.error_message = Some(err);
-                            batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                            observe_or_finish_progress(shared, batch, now)
-                        }
-                    };
+                if let Some((cur_seq, cur_url, lw, lh, scope, mem_sel)) = cur_meta {
+                    if let Some((c_seq, ref c_url, ref cached_nodes)) = batch.cached_probe_nodes
+                        && c_seq == cur_seq
+                        && *c_url == cur_url
+                        && let IntentResolution::Resolved { candidate, .. } =
+                            resolve_intent(cached_nodes, query)
+                    {
+                        let css_sel = candidate.node.selector.clone();
+                        let fp = LocatorFingerprint::from_node(&candidate.node, lw, lh);
+                        let resolved_mem = scope.map(|sc| (sc, query.clone(), css_sel, fp));
+                        let target = if !candidate.node.ref_id.is_empty() {
+                            candidate.node.ref_id
+                        } else {
+                            candidate.node.selector
+                        };
+                        let concrete = step.with_resolved_selector(target);
+                        return match dispatch_concrete_batch_step(
+                            shared,
+                            &mut batch,
+                            step_index,
+                            &concrete,
+                            now,
+                            None,
+                            resolved_mem,
+                        ) {
+                            Ok(()) => BatchStepProgress::Dispatched(batch),
+                            Err(err) => {
+                                batch.failed_step = Some(step_index);
+                                batch.error_message = Some(err);
+                                batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                observe_or_finish_progress(shared, batch, now)
+                            }
+                        };
+                    }
+                    if let (Some(sc), Some(remembered_sel)) = (scope, mem_sel) {
+                        let concrete = step.with_resolved_selector(remembered_sel);
+                        let fallback = Some((sc, query.clone(), step.clone()));
+                        return match dispatch_concrete_batch_step(
+                            shared, &mut batch, step_index, &concrete, now, fallback, None,
+                        ) {
+                            Ok(()) => BatchStepProgress::Dispatched(batch),
+                            Err(err) => {
+                                batch.failed_step = Some(step_index);
+                                batch.error_message = Some(err);
+                                batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                observe_or_finish_progress(shared, batch, now)
+                            }
+                        };
+                    }
                 }
+            }
+            if batch.skip_memory_for_step == Some(step_index) {
+                batch.skip_memory_for_step = None;
             }
 
             if step_needs_semantic_resolution(&step) {
@@ -1130,14 +1215,21 @@ fn advance_batch_once(
                     s.batch_inner_seq = s.batch_inner_seq.saturating_add(1);
                     format!("{BATCH_INNER_PREFIX}res:{}", s.batch_inner_seq)
                 };
-                let interactive_only = matches!(
-                    step,
-                    PreviewBatchStep::Click {
-                        x: Some(_),
-                        y: Some(_),
-                        ..
-                    }
-                );
+                let (interactive_only, skip_refs) = match &step {
+                    PreviewBatchStep::Click { .. }
+                    | PreviewBatchStep::Fill { .. }
+                    | PreviewBatchStep::Type { .. }
+                    | PreviewBatchStep::Press { .. }
+                    | PreviewBatchStep::SelectOption { .. }
+                    | PreviewBatchStep::Hover { .. } => (true, false),
+                    PreviewBatchStep::IfPresent { intent, .. }
+                    | PreviewBatchStep::ScrollUntil { intent, .. }
+                    | PreviewBatchStep::Assert { intent, .. } => match intent {
+                        Some(q) => (intent_is_interactive_only(q), false),
+                        None => (true, true),
+                    },
+                    _ => (true, false),
+                };
                 let probe_selector = match &step {
                     PreviewBatchStep::IfPresent { selector, .. }
                     | PreviewBatchStep::ScrollUntil { selector, .. }
@@ -1151,6 +1243,7 @@ fn advance_batch_once(
                 };
                 match build_semantic_probe_js(
                     interactive_only,
+                    skip_refs,
                     probe_selector,
                     probe_text,
                     batch.expected_origin.as_deref(),
@@ -1201,7 +1294,9 @@ fn advance_batch_once(
                     }
                 }
             } else {
-                match dispatch_concrete_batch_step(shared, &mut batch, step_index, &step, now) {
+                match dispatch_concrete_batch_step(
+                    shared, &mut batch, step_index, &step, now, None, None,
+                ) {
                     Ok(()) => BatchStepProgress::Dispatched(batch),
                     Err(err) => {
                         batch.failed_step = Some(step_index);
@@ -1378,6 +1473,8 @@ fn advance_batch_once(
                             step_index,
                             &scroll_step,
                             now,
+                            None,
+                            None,
                         ) {
                             batch.scroll_until_resume = None;
                             batch.failed_step = Some(step_index);
@@ -1526,6 +1623,8 @@ fn advance_batch_once(
                         step_index,
                         &resolved_step,
                         now,
+                        None,
+                        None,
                     ) {
                         Ok(()) => BatchStepProgress::Dispatched(batch),
                         Err(err) => {
@@ -1544,6 +1643,8 @@ fn advance_batch_once(
                             step_index,
                             &other_step,
                             now,
+                            None,
+                            None,
                         ) {
                             Ok(()) => BatchStepProgress::Dispatched(batch),
                             Err(err) => {
@@ -1556,6 +1657,14 @@ fn advance_batch_once(
                     };
                     match resolve_intent(&nodes, query) {
                         IntentResolution::Resolved { candidate, .. } => {
+                            let css_sel = candidate.node.selector.clone();
+                            let fp = LocatorFingerprint::from_node(
+                                &candidate.node,
+                                logical_w,
+                                logical_h,
+                            );
+                            let resolved_mem = UiMemory::scope_from_url(&cur_url)
+                                .map(|sc| (sc, query.clone(), css_sel, fp));
                             let target = if !candidate.node.ref_id.is_empty() {
                                 candidate.node.ref_id
                             } else {
@@ -1563,7 +1672,13 @@ fn advance_batch_once(
                             };
                             let concrete = other_step.with_resolved_selector(target);
                             match dispatch_concrete_batch_step(
-                                shared, &mut batch, step_index, &concrete, now,
+                                shared,
+                                &mut batch,
+                                step_index,
+                                &concrete,
+                                now,
+                                None,
+                                resolved_mem,
                             ) {
                                 Ok(()) => BatchStepProgress::Dispatched(batch),
                                 Err(err) => {
@@ -1689,6 +1804,19 @@ fn advance_batch_once(
             if !ok {
                 let msg = err.unwrap_or_else(|| "Step failed".to_string());
                 let is_origin = msg.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX);
+                if !is_origin && let Some((scope, query, original_step)) = active.memory_fallback {
+                    // Transparent self-healing: forget stale `UiMemory` selector and fall back
+                    // immediately to semantic resolution without failing the batch.
+                    if let Ok(mut s) = shared.lock() {
+                        s.ui_memory.forget_intent(&scope, &query);
+                    }
+                    batch.skip_memory_for_step = Some(active.step_index);
+                    batch
+                        .reactive_queue
+                        .push_front((active.step_index, original_step));
+                    batch.phase = BatchPhase::ReadyNextStep;
+                    return BatchStepProgress::Chain(batch);
+                }
                 batch.step_results.push(serde_json::json!({
                     "index": active.step_index,
                     "action": active.step_action,
@@ -1902,6 +2030,12 @@ fn advance_batch_once(
                 && !popup_opened
                 && cur_signal_paint_seq == active.pre_signal_paint_seq
                 && cur_net_seq == active.pre_net_seq;
+            if !no_effect
+                && let Some((scope, query, css_sel, fp)) = active.resolved_memory
+                && let Ok(mut s) = shared.lock()
+            {
+                s.ui_memory.remember_intent(&scope, &query, &css_sel, fp);
+            }
             // Keep cached probe nodes warm across form inputs (`fill`/`type`/`select_option`/`hover`)
             // and `<input>` checkbox/radio clicks; invalidate after steps that may alter DOM layout.
             let clicked_input_control = active.step_action == "click"
@@ -2025,6 +2159,7 @@ mod tests {
             pending_batches: Vec::new(),
             batch_inner_seq: 0,
             batch_inner_results: HashMap::new(),
+            ui_memory: UiMemory::new(),
             net_tracker: Arc::new(Mutex::new(InFlightNetTracker::default())),
             wait_probe_seq: 0,
             wait_probe_results: HashMap::new(),

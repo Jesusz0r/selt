@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::intent::SemanticNode;
+use crate::intent::{IntentQuery, SemanticNode};
 use crate::protocol::ScreenRect;
 
 const MAX_MEMORY_SCOPES: usize = 64;
@@ -158,10 +158,19 @@ pub struct UiMemory {
     scopes: HashMap<String, ScopeEntries>,
 }
 
+/// Session-ephemeral remembered selector + structural fingerprint for an `IntentQuery`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RememberedTarget {
+    pub selector: String,
+    pub fingerprint: LocatorFingerprint,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ScopeEntries {
     key_order: VecDeque<String>,
     fingerprints: HashMap<String, LocatorFingerprint>,
+    intent_order: VecDeque<String>,
+    intents: HashMap<String, RememberedTarget>,
     noise_hints: Vec<ScreenRect>,
 }
 
@@ -174,6 +183,55 @@ impl UiMemory {
     pub fn sanitize_scope(origin_or_app: &str, route_path: &str) -> String {
         let clean_route = route_path.split(['?', '#']).next().unwrap_or("/").trim();
         format!("{}|{}", origin_or_app.trim(), clean_route)
+    }
+
+    /// Derives a sanitized scope key directly from a full URL (`scheme://host[:port]/path`).
+    pub fn scope_from_url(url: &str) -> Option<String> {
+        let trimmed = url.trim();
+        let scheme_end = trimmed.find("://")?;
+        let after_scheme = &trimmed[scheme_end + 3..];
+        let (authority, rest) = match after_scheme.find(['/', '?', '#']) {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, "/"),
+        };
+        if authority.is_empty() {
+            return None;
+        }
+        let origin = format!("{}://{}", &trimmed[..scheme_end], authority);
+        let path = if rest.starts_with('/') { rest } else { "/" };
+        Some(Self::sanitize_scope(&origin, path))
+    }
+
+    /// Computes a deterministic, zero-PII hashed key for an `IntentQuery`.
+    pub fn intent_key(query: &IntentQuery) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |tag: u8, s: &str| {
+            h ^= u64::from(tag);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            let sub = fnv1a_64_normalized(s);
+            h ^= sub;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        };
+        if let Some(ref r) = query.role {
+            feed(1, r);
+        }
+        if let Some(ref n) = query.name {
+            feed(2, n);
+        }
+        if let Some(ref t) = query.text {
+            feed(3, t);
+        }
+        if let Some(ref i) = query.inside {
+            feed(4, i);
+        }
+        if let Some(ref n) = query.near {
+            feed(5, n);
+        }
+        if let Some(idx) = query.index {
+            h ^= (idx as u64).wrapping_add(0x9e37_79b9);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        format!("i:{h:016x}")
     }
 
     fn ensure_scope(&mut self, scope: &str) -> &mut ScopeEntries {
@@ -212,6 +270,51 @@ impl UiMemory {
         self.scopes
             .get(scope)
             .and_then(|s| s.fingerprints.get(locator_key))
+    }
+
+    /// Remembers a verified CSS selector (never an ephemeral `@eN` ref) and structural
+    /// fingerprint for an `IntentQuery` under `scope` to enable 1-IPC fast execution on repeat hits.
+    pub fn remember_intent(
+        &mut self,
+        scope: &str,
+        query: &IntentQuery,
+        selector: &str,
+        fingerprint: LocatorFingerprint,
+    ) {
+        let sel = selector.trim();
+        if sel.is_empty() || sel.starts_with('@') {
+            return;
+        }
+        let key = Self::intent_key(query);
+        let entry = self.ensure_scope(scope);
+        if !entry.intents.contains_key(&key) {
+            if entry.intent_order.len() >= MAX_ENTRIES_PER_SCOPE
+                && let Some(evicted) = entry.intent_order.pop_front()
+            {
+                entry.intents.remove(&evicted);
+            }
+            entry.intent_order.push_back(key.clone());
+        }
+        entry.intents.insert(
+            key,
+            RememberedTarget {
+                selector: sel.to_string(),
+                fingerprint,
+            },
+        );
+    }
+
+    pub fn lookup_intent(&self, scope: &str, query: &IntentQuery) -> Option<&RememberedTarget> {
+        let key = Self::intent_key(query);
+        self.scopes.get(scope).and_then(|s| s.intents.get(&key))
+    }
+
+    pub fn forget_intent(&mut self, scope: &str, query: &IntentQuery) {
+        let key = Self::intent_key(query);
+        if let Some(entry) = self.scopes.get_mut(scope) {
+            entry.intents.remove(&key);
+            entry.intent_order.retain(|k| k != &key);
+        }
     }
 
     pub fn record_noise_hint(&mut self, scope: &str, rect: ScreenRect) {
@@ -290,6 +393,10 @@ mod tests {
         let scope =
             UiMemory::sanitize_scope("https://app.example.com", "/billing?token=secret#top");
         assert_eq!(scope, "https://app.example.com|/billing");
+        assert_eq!(
+            UiMemory::scope_from_url("http://127.0.0.1:4123/s1?foo=bar#sec"),
+            Some("http://127.0.0.1:4123|/s1".to_string())
+        );
 
         let mut mem = UiMemory::new();
         let node = SemanticNode {
@@ -298,13 +405,29 @@ mod tests {
             tag: "button".into(),
             name: "Save".into(),
             text: "Save".into(),
-            selector: "#save".into(),
-            rect: ScreenRect::new(10, 10, 80, 30),
+            selector: "#save-btn".into(),
+            rect: ScreenRect::new(10, 10, 80, 32),
             interactive: true,
             disabled: false,
             ancestor_text: String::new(),
         };
         let fp = LocatorFingerprint::from_node(&node, 1280, 800);
+        let q = IntentQuery {
+            role: Some("button".into()),
+            name: Some("Save".into()),
+            ..Default::default()
+        };
+        // Ephemeral `@e1` refs must never be cached in cross-turn memory.
+        mem.remember_intent(&scope, &q, "@e1", fp.clone());
+        assert!(mem.lookup_intent(&scope, &q).is_none());
+        // Durable CSS selectors are cached and can be invalidated on self-heal.
+        mem.remember_intent(&scope, &q, "#save-btn", fp.clone());
+        assert_eq!(
+            mem.lookup_intent(&scope, &q).map(|r| r.selector.as_str()),
+            Some("#save-btn")
+        );
+        mem.forget_intent(&scope, &q);
+        assert!(mem.lookup_intent(&scope, &q).is_none());
         mem.remember_locator(&scope, "#save", fp.clone());
         assert_eq!(mem.lookup_locator(&scope, "#save"), Some(&fp));
     }

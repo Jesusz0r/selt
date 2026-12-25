@@ -20,7 +20,7 @@ pub use intent::{
     DEFAULT_MAGNETIC_SNAP_RADIUS, INTENT_MIN_CONFIDENCE, INTENT_MIN_MARGIN, IntentCandidate,
     IntentQuery, IntentResolution, MagneticSnapResult, SemanticNode, magnetic_snap, resolve_intent,
 };
-pub use memory::{LocatorFingerprint, UiMemory, heal_locator};
+pub use memory::{LocatorFingerprint, RememberedTarget, UiMemory, heal_locator};
 pub use protocol::{
     BATCH_AGENT_TOOL_TIMEOUT_MS, BATCH_CLI_SERVER_TIMEOUT_MS, BATCH_DOM_TIMEOUT_MS,
     COMPUTER_DELTA_MAX_BYTES, ComputerBatchAbortReason, ComputerObserveMode,

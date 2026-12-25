@@ -14,16 +14,22 @@ pub(crate) const DOM_RESULT_MSG_NAME: &str = "selt.dom.result";
 pub(crate) const PICK_MSG_NAME: &str = "selt.pick";
 pub(crate) const PICK_RESULT_MSG_NAME: &str = "selt.pick.result";
 
-/// Common JS preamble resolved inside the page's V8 context via CEF process messages.
-/// Ref state (`@e1`..`@eN`) and captured intrinsics are passed in via `__SELT_REF_STORE__`,
-/// held solely in the renderer process's Rust thread-local table (never attached to `document`
-/// or `Symbol.for`) so page JavaScript cannot inspect or tamper with them.
-const JS_HELPERS: &str = r#"
-const _store = __SELT_REF_STORE__ || Object.create(null);
-const _Map = _store.Map || Map;
-const _WeakMap = _store.WeakMap || WeakMap;
-const _defineProperty = _store.defineProperty || Object.defineProperty;
-const _getOwnPropDesc = _store.getOwnPropDesc || Object.getOwnPropertyDescriptor;
+/// Compiled once per main-frame V8 context inside `cef_app::create_ref_store` so per-action
+/// IPC payloads never resend or recompile the ~14 KiB helper library.
+/// Ref state (`@e1`..`@eN`), captured intrinsics, and helpers live strictly in the renderer
+/// process's Rust thread-local table (never attached to `window`, `document`, or `Symbol.for`).
+pub(crate) const REF_STORE_INIT_JS: &str = r#"(function(){
+const _store = Object.assign(Object.create(null), {
+  entry: null,
+  Map,
+  WeakMap,
+  defineProperty: Object.defineProperty,
+  getOwnPropDesc: Object.getOwnPropertyDescriptor,
+});
+const _Map = _store.Map;
+const _WeakMap = _store.WeakMap;
+const _defineProperty = _store.defineProperty;
+const _getOwnPropDesc = _store.getOwnPropDesc;
 const _SECRET_RE = /(?:password|passwd|pwd|secret|token|api[_-]?key|auth[_-]?key|private[_-]?key|cvv|cvc|ssn)/i;
 const _SECRET_VAL_RE = /^(?:sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9_-]{10,}|rk_(?:live|test)_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{10,}|github_pat_[A-Za-z0-9_]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+[A-Za-z0-9._-]{16,})/;
 function getRefEntry() {
@@ -529,7 +535,21 @@ function cssSelectorFor(el) {
   }
   return parts.join(' > ') || 'body';
 }
-"#;
+_store.H = {
+  _Map, _WeakMap, _defineProperty, _getOwnPropDesc,
+  getRefEntry, getOrInitRefState, redactedElementValue, normText,
+  isEditable, isSecretInput, isVisible, isInteractive, isDisabled,
+  defaultRole, ariaStates, elementLabel, ancestorLabel, collectRoots,
+  deepQueryAll, deepQueryFirst, frameContentOffset, isDeepConnected,
+  scrollIntoViewDeep, deepElementFromPoint, isHitTarget, deepRectObj,
+  cloneWithRedactedSecrets, redactedOuterHtml, redactedText,
+  resolveElementWithError, setNativeValue, scrollGeometry, cssSelectorFor,
+};
+return _store;
+})()"#;
+
+/// Tiny ~470-byte binding header injected into per-action scripts instead of recompiling helpers.
+const JS_HELPERS_BIND: &str = "const { _Map, _WeakMap, _defineProperty, _getOwnPropDesc, getRefEntry, getOrInitRefState, redactedElementValue, normText, isEditable, isSecretInput, isVisible, isInteractive, isDisabled, defaultRole, ariaStates, elementLabel, ancestorLabel, collectRoots, deepQueryAll, deepQueryFirst, frameContentOffset, isDeepConnected, scrollIntoViewDeep, deepElementFromPoint, isHitTarget, deepRectObj, cloneWithRedactedSecrets, redactedOuterHtml, redactedText, resolveElementWithError, setNativeValue, scrollGeometry, cssSelectorFor } = __SELT_REF_STORE__.H;";
 
 pub(crate) fn build_dom_action_js(
     action: &PreviewDomAction,
@@ -1019,14 +1039,14 @@ return {{ ok: true, data: {{ rect: deepRectObj(res.el) }} }};
     };
 
     Ok(format!(
-        "(function(__SELT_REF_STORE__){{ return JSON.stringify((function(){{\n{origin_guard}{JS_HELPERS}\n{body}\n}})()); }})"
+        "(function(__SELT_REF_STORE__){{ return JSON.stringify((function(){{\n{origin_guard}{JS_HELPERS_BIND}\n{body}\n}})()); }})"
     ))
 }
 
 pub(crate) fn build_pick_at_js(x: i32, y: i32) -> String {
     format!(
         r#"(function(__SELT_REF_STORE__){{ return JSON.stringify((function(){{
-{JS_HELPERS}
+{JS_HELPERS_BIND}
 let ov = document.getElementById('__selt_inspect_overlay__');
 const lbl = document.getElementById('__selt_inspect_label__');
 if (ov) ov.style.display = 'none';
@@ -1225,6 +1245,7 @@ pub(crate) fn bgra_to_rgba_rects(
 ///   so arbitrary CSS selectors (`.cookie-banner`, `[data-testid=...]`, non-interactive nodes) match.
 pub(crate) fn build_semantic_probe_js(
     interactive_only: bool,
+    skip_refs: bool,
     probe_selector: Option<&str>,
     probe_text: Option<&str>,
     expected_origin: Option<&str>,
@@ -1280,27 +1301,34 @@ if (probeText) {{
   }}
 }}
 const interactiveOnly = {interactive_only};
+const skipRefs = {skip_refs};
 const maxRefs = {PREVIEW_SNAPSHOT_MAX_REFS};
 const refState = getOrInitRefState();
 const shouldSeedBaseline = !(refState.prevSemantics instanceof _Map) || refState.prevSemantics.size === 0;
+if (skipRefs && !shouldSeedBaseline) {{
+  return {{ ok: true, data: {{ refs: [], selectorMatched, textMatched }} }};
+}}
 const seedSemantics = shouldSeedBaseline ? new _Map() : null;
 const refs = [];
-const candidateSel = interactiveOnly
+const scanInteractiveOnly = skipRefs ? true : interactiveOnly;
+const candidateSel = scanInteractiveOnly
   ? 'canvas, a[href], button, input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="tab"], [role="menuitem"], [role="option"], [role="slider"], [role="spinbutton"], [role="treeitem"], [tabindex]:not([tabindex="-1"])'
   : 'canvas, h1, h2, h3, h4, h5, h6, p, a, button, input:not([type="hidden"]), select, textarea, label, li, summary, img[alt], [contenteditable="true"], [contenteditable=""], [role], [tabindex]';
+let scanned = 0;
 for (const r of roots) {{
   let found = [];
   try {{ found = r.querySelectorAll(candidateSel); }} catch (_) {{}}
   for (const el of found) {{
-    if (refs.length >= maxRefs) break;
+    if (scanned >= maxRefs) break;
     if (el.id === '__selt_inspect_overlay__' || el.id === '__selt_inspect_label__') continue;
     if (!isVisible(el)) continue;
     const tag = (el.tagName || '').toLowerCase();
     const isCanvas = tag === 'canvas';
     const inter = isInteractive(el);
-    if (interactiveOnly && !inter && !isCanvas) continue;
+    if (scanInteractiveOnly && !inter && !isCanvas) continue;
     const label = elementLabel(el);
     if (!inter && !isCanvas && !label) continue;
+    scanned++;
     let refId = refState.elToRef.get(el);
     if (!refId) {{
       refId = '@e' + (refState.nextId++);
@@ -1315,21 +1343,23 @@ for (const r of roots) {{
       const sig = role + '\0' + label + '\0' + states.join(',') + '\0' + redactedElementValue(el);
       seedSemantics.set(refId, {{ sig, line }});
     }}
-    refs.push({{
-      ref: refId,
-      label,
-      name: label,
-      tag,
-      role,
-      text: label,
-      selector: cssSelectorFor(el),
-      rect: deepRectObj(el),
-      interactive: inter,
-      disabled: isDisabled(el),
-      ancestorText: ancestorLabel(el)
-    }});
+    if (!skipRefs) {{
+      refs.push({{
+        ref: refId,
+        label,
+        name: label,
+        tag,
+        role,
+        text: label,
+        selector: cssSelectorFor(el),
+        rect: deepRectObj(el),
+        interactive: inter,
+        disabled: isDisabled(el),
+        ancestorText: ancestorLabel(el)
+      }});
+    }}
   }}
-  if (refs.length >= maxRefs) break;
+  if (scanned >= maxRefs) break;
 }}
 if (seedSemantics && seedSemantics.size > 0) {{
   refState.prevSemantics = seedSemantics;
@@ -1339,7 +1369,7 @@ return {{ ok: true, data: {{ refs, selectorMatched, textMatched }} }};
 "#
     );
     Ok(format!(
-        "(function(__SELT_REF_STORE__){{ return JSON.stringify((function(){{\n{origin_guard}{JS_HELPERS}\ntry {{\n{body}\n}} catch (err) {{\n  return {{ ok: false, error: String(err && err.message ? err.message : err) }};\n}}\n}})()); }})"
+        "(function(__SELT_REF_STORE__){{ return JSON.stringify((function(){{\n{origin_guard}{JS_HELPERS_BIND}\ntry {{\n{body}\n}} catch (err) {{\n  return {{ ok: false, error: String(err && err.message ? err.message : err) }};\n}}\n}})()); }})"
     ))
 }
 
@@ -1397,17 +1427,24 @@ mod tests {
         assert!(js.contains("new TextEncoder()"));
         assert!(js.contains("byteLen(line)"));
         assert!(js.contains("location.origin !== \"http://localhost:3000\""));
-        assert!(js.contains("__SELT_REF_STORE__"));
+        assert!(js.contains("__SELT_REF_STORE__.H"));
+        assert!(
+            js.len() < 6_000,
+            "per-action JS should bind precompiled helpers, got {} B",
+            js.len()
+        );
         assert!(js.contains("refState.elToRef"));
         assert!(js.contains("mode: 'delta'"));
         assert!(!js.contains("Symbol.for"));
-        assert!(js.contains("sk_(?:live|test)_"));
-        assert!(js.contains("cur.parentNode || cur.host || null"));
+        assert!(REF_STORE_INIT_JS.contains("sk_(?:live|test)_"));
+        assert!(REF_STORE_INIT_JS.contains("cur.parentNode || cur.host || null"));
+        assert!(!REF_STORE_INIT_JS.contains("Symbol.for"));
     }
 
     #[test]
     fn semantic_probe_js_matches_renderer_bridge_and_preserves_delta_baseline() {
         let js = build_semantic_probe_js(
+            true,
             false,
             Some(".cookie-banner"),
             Some("Accept"),
@@ -1415,10 +1452,12 @@ mod tests {
         )
         .unwrap();
         assert!(js.starts_with("(function(__SELT_REF_STORE__){ return JSON.stringify("));
+        assert!(js.contains("__SELT_REF_STORE__.H"));
         assert!(js.contains("location.origin !== \"http://localhost:3000\""));
         assert!(js.contains("cssSelectorFor(el)"));
         assert!(js.contains("selectorMatched"));
         assert!(js.contains("textMatched"));
         assert!(js.contains("shouldSeedBaseline"));
+        assert!(js.contains("const skipRefs = false;"));
     }
 }

@@ -2460,11 +2460,16 @@ impl WebPreviewManager {
                     let is_cross_origin = batch_data.get("abortReason").and_then(|v| v.as_str())
                         == Some("cross_origin_navigation");
                     let foveated_rect = foveated_crop_from_batch_data(&batch_data);
+                    let skip_unchanged_foveated =
+                        observe.wants_foveated() && batch_visual_unchanged(&batch_data);
                     let wants_ambiguous_crop =
                         batch_data.get("abortReason").and_then(|v| v.as_str())
                             == Some("ambiguous_target")
                             && foveated_rect.is_some();
-                    if (observe.wants_screenshot() || wants_ambiguous_crop) && !is_cross_origin {
+                    if ((observe.wants_screenshot() && !skip_unchanged_foveated)
+                        || wants_ambiguous_crop)
+                        && !is_cross_origin
+                    {
                         if mgr
                             .check_session_expected_origin(&id, norm_origin.as_deref())
                             .is_err()
@@ -2961,11 +2966,15 @@ impl WebPreviewManager {
                             batch_data.get("abortReason").and_then(|v| v.as_str())
                                 == Some("cross_origin_navigation");
                         let foveated_rect = foveated_crop_from_batch_data(&batch_data);
+                        let skip_unchanged_foveated =
+                            observe.wants_foveated() && batch_visual_unchanged(&batch_data);
                         let wants_ambiguous_crop =
                             batch_data.get("abortReason").and_then(|v| v.as_str())
                                 == Some("ambiguous_target")
                                 && foveated_rect.is_some();
-                        if (observe.wants_screenshot() || wants_ambiguous_crop) && !is_cross_origin
+                        if ((observe.wants_screenshot() && !skip_unchanged_foveated)
+                            || wants_ambiguous_crop)
+                            && !is_cross_origin
                         {
                             if self
                                 .check_session_expected_origin(
@@ -5027,6 +5036,12 @@ fn foveated_crop_from_batch_data(data: &serde_json::Value) -> Option<WebPreviewR
     data.get("foveatedCrop")
         .and_then(|v| serde_json::from_value::<WebPreviewRect>(v.clone()).ok())
         .filter(|r| !r.is_empty())
+}
+
+fn batch_visual_unchanged(data: &serde_json::Value) -> bool {
+    data.get("visualUnchanged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 fn reject_vaulted_secrets_in_batch(steps: &[PreviewBatchStep]) -> Result<(), String> {

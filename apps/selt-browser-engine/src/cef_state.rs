@@ -18,8 +18,8 @@ use cef::{
     RequestContext, RequestContextSettings,
 };
 use selt_computer::{
-    CausalSettleMachine, ComputerBatchAbortReason, ComputerObserveMode, ScreenRect, SemanticNode,
-    TileGrid,
+    CausalSettleMachine, ComputerBatchAbortReason, ComputerObserveMode, IntentQuery,
+    LocatorFingerprint, ScreenRect, SemanticNode, TileGrid, UiMemory,
 };
 use selt_shared::frame_shm::{MappedFrameWriter, copy_rgba_rects};
 use selt_shared::web_preview::{
@@ -247,6 +247,11 @@ pub(crate) struct ActiveBatchStep {
     pub(crate) skip_settle: bool,
     pub(crate) expects_nav: bool,
     pub(crate) is_wait_step: bool,
+    /// When this step was dispatched speculatively from `UiMemory`, stores `(scope, query, original_step)`
+    /// so a stale selector self-heals transparently via semantic probe without failing the batch.
+    pub(crate) memory_fallback: Option<(String, IntentQuery, PreviewBatchStep)>,
+    /// Verified `(scope, query, css_selector, fingerprint)` to commit into `UiMemory` once settled.
+    pub(crate) resolved_memory: Option<(String, IntentQuery, String, LocatorFingerprint)>,
 }
 
 pub(crate) enum BatchPhase {
@@ -285,6 +290,7 @@ pub(crate) struct PendingBatch {
     pub(crate) reactive_queue: VecDeque<(usize, PreviewBatchStep)>,
     pub(crate) scroll_until_resume: Option<(usize, PreviewBatchStep, u8)>,
     pub(crate) cached_probe_nodes: Option<(u64, String, Vec<SemanticNode>)>,
+    pub(crate) skip_memory_for_step: Option<usize>,
     pub(crate) stop_on_navigation: bool,
     pub(crate) stop_on_dialog: bool,
     pub(crate) stop_on_popup: bool,
@@ -837,6 +843,7 @@ pub(crate) struct SharedState {
     pub(crate) batch_inner_seq: u64,
     pub(crate) batch_inner_results:
         HashMap<String, (bool, Option<serde_json::Value>, Option<String>)>,
+    pub(crate) ui_memory: UiMemory,
     pub(crate) net_tracker: Arc<Mutex<InFlightNetTracker>>,
     pub(crate) wait_probe_seq: u64,
     pub(crate) wait_probe_results:

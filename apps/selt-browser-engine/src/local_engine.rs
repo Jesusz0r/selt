@@ -1225,6 +1225,7 @@ impl LocalHttpBackend {
             observe_error: None,
             changed_bbox: None,
             foveated_crop: None,
+            visual_unchanged: false,
             elapsed_ms: started_at.elapsed().as_millis() as u64,
         });
         if observe.wants_foveated() {

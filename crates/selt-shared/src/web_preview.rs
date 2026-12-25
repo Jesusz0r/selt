@@ -996,6 +996,7 @@ pub struct BatchResultEnvelope<'a> {
     pub observe_error: Option<&'a str>,
     pub changed_bbox: Option<ScreenRect>,
     pub foveated_crop: Option<ScreenRect>,
+    pub visual_unchanged: bool,
     pub elapsed_ms: u64,
 }
 
@@ -1040,6 +1041,8 @@ pub fn build_batch_result_json(env: BatchResultEnvelope<'_>) -> serde_json::Valu
     out.insert("elapsedMs".to_string(), serde_json::json!(env.elapsed_ms));
     if let Some(crop) = env.foveated_crop {
         out.insert("foveatedCrop".to_string(), serde_json::json!(crop));
+    } else if env.visual_unchanged {
+        out.insert("visualUnchanged".to_string(), serde_json::json!(true));
     } else if let Some(bbox) = env.changed_bbox {
         out.insert("changedBbox".to_string(), serde_json::json!(bbox));
     }
@@ -2825,11 +2828,33 @@ mod tests {
             observe_error: None,
             changed_bbox: Some(ScreenRect::new(10, 20, 200, 100)),
             foveated_crop: Some(ScreenRect::new(0, 0, 258, 168)),
+            visual_unchanged: false,
             elapsed_ms: 42,
         });
         assert!(env.get("refs").is_none());
         assert_eq!(env["snapshot"], "@e1 button \"OK\"");
         assert_eq!(env["foveatedCrop"]["width"], 258);
+        assert!(env.get("visualUnchanged").is_none());
+
+        let unchanged_env = build_batch_result_json(BatchResultEnvelope {
+            steps: &[],
+            total: 1,
+            aborted_reason: None,
+            abort_detail: None,
+            failed_step: None,
+            error_message: None,
+            url: "http://localhost:3000/app",
+            title: "App",
+            observe: ComputerObserveMode::Foveated,
+            observe_data: Some(&obs),
+            observe_error: None,
+            changed_bbox: None,
+            foveated_crop: None,
+            visual_unchanged: true,
+            elapsed_ms: 12,
+        });
+        assert_eq!(unchanged_env["visualUnchanged"], true);
+        assert!(unchanged_env.get("foveatedCrop").is_none());
 
         // Monotonic timeout hierarchy for Batch.
         let batch_dom = PreviewDomAction::Batch {

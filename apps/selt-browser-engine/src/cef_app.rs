@@ -12,7 +12,9 @@ use cef::{
     WrapRenderProcessHandler, wrap_app, wrap_render_process_handler,
 };
 
-use crate::cef_dom::{DOM_MSG_NAME, DOM_RESULT_MSG_NAME, PICK_MSG_NAME, PICK_RESULT_MSG_NAME};
+use crate::cef_dom::{
+    DOM_MSG_NAME, DOM_RESULT_MSG_NAME, PICK_MSG_NAME, PICK_RESULT_MSG_NAME, REF_STORE_INIT_JS,
+};
 
 thread_local! {
     /// Renderer-main-thread map of V8 context -> hidden `@ref` store object (plus captured intrinsics).
@@ -25,9 +27,7 @@ fn create_ref_store(v8: &V8Context) -> Option<V8Value> {
     let mut retval: Option<V8Value> = None;
     let mut exc: Option<V8Exception> = None;
     let ok = v8.eval(
-        Some(&cef::CefString::from(
-            "Object.assign(Object.create(null), { entry: null, Map, WeakMap, defineProperty: Object.defineProperty, getOwnPropDesc: Object.getOwnPropertyDescriptor })",
-        )),
+        Some(&cef::CefString::from(REF_STORE_INIT_JS)),
         Some(&cef::CefString::from("selt://dom-bridge-init")),
         1,
         Some(&mut retval),
