@@ -11,7 +11,9 @@ use rune::tok::{TextStyle, radius};
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use selt_runtime::external_cli::ExternalCli;
 use selt_runtime::external_cli::activity::{
-    hook_facts, hook_facts_to_sidecar_events, hook_transcript_path, parse_hook_payload,
+    HookFact, hook_event_name, hook_facts, hook_facts_to_sidecar_events, hook_transcript_path,
+    is_post_stop_payload, is_subagent_tool_payload, is_tracked_subagent_payload,
+    is_turn_start_hook, parse_hook_payload,
 };
 use selt_runtime::external_cli::config::{
     HOOK_SCRIPT_NAME, hook_command, muse_config_dir, muse_managed_hooks_path,
@@ -869,8 +871,54 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         return false;
     };
 
+    let was_run_active = state
+        .terminals
+        .activity
+        .activity_for(&msg.terminal_id)
+        .is_some_and(|a| a.run_active);
+    let event_name = hook_event_name(&payload);
+    let (tracked_subagent, has_active_subagents) = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+        .map(|t| {
+            (
+                is_tracked_subagent_payload(cli, &payload, &t.active_subagent_ids),
+                !t.active_subagent_ids.is_empty(),
+            )
+        })
+        .unwrap_or_else(|| (is_subagent_tool_payload(&payload), false));
+    let post_stop_event = is_post_stop_payload(&payload)
+        && !matches!(
+            event_name,
+            Some("Notification" | "SessionStart" | "SessionEnd" | "UserPromptSubmit")
+        );
+    let is_subagent_event = !matches!(event_name, Some("SubagentStart" | "SubagentStop"))
+        && (tracked_subagent
+            || post_stop_event
+            || (!was_run_active
+                && has_active_subagents
+                && matches!(
+                    event_name,
+                    Some(
+                        "PreToolUse"
+                            | "ToolUseStart"
+                            | "PostToolUse"
+                            | "PostToolUseFailure"
+                            | "PermissionRequest"
+                            | "PermissionDenied"
+                            | "Stop"
+                            | "StopFailure"
+                            | "Interrupt"
+                    )
+                )));
+    let skip_session_metadata =
+        is_subagent_event || matches!(event_name, Some("SubagentStart" | "SubagentStop"));
+
     let mut changed = false;
-    if let Some(sess_id) = hook_session_id(cli, &payload)
+    if !skip_session_metadata
+        && let Some(sess_id) = hook_session_id(cli, &payload)
         && let Some(tab) = state
             .terminals
             .tabs
@@ -895,7 +943,8 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         save_roster_for_project(state, &tab_proj_key);
         changed = true;
     }
-    if let Some(tp) = hook_transcript_path(&payload)
+    if !skip_session_metadata
+        && let Some(tp) = hook_transcript_path(&payload)
         && let Some(tab) = state.terminals.tabs.iter_mut().find(|t| {
             t.id == msg.terminal_id
                 && t.generation == msg.generation
@@ -909,7 +958,9 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
     let mut facts = hook_facts(cli, &payload);
     // Reset no-progress hops for successful file-mutating PostToolUse BEFORE applying
     // hops from any inbox messages synchronously delivered on the same hook (matching HookServer).
-    if selt_runtime::external_cli::activity::is_external_file_mutating_tool_success(&payload) {
+    if !is_subagent_event
+        && selt_runtime::external_cli::activity::is_external_file_mutating_tool_success(&payload)
+    {
         state
             .plan_board_ui
             .external_no_progress_hops
@@ -1001,7 +1052,8 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
                 .insert(msg.terminal_id.clone(), next);
         }
     }
-    if selt_runtime::external_cli::activity::is_turn_start_hook(cli, &payload)
+    let turn_start = !is_subagent_event && is_turn_start_hook(cli, &payload);
+    if turn_start
         && let Some(tab) = state
             .terminals
             .tabs
@@ -1009,13 +1061,12 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
             .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
     {
         tab.user_input_dirty = false;
+        tab.active_subagent_ids.clear();
     }
-    let has_session_end = facts.iter().any(|f| {
-        matches!(
-            f,
-            selt_runtime::external_cli::activity::HookFact::ExternalSessionEnd
-        )
-    });
+    let has_session_end = !is_subagent_event
+        && facts
+            .iter()
+            .any(|f| matches!(f, HookFact::ExternalSessionEnd));
     if has_session_end {
         if let Some(tab) = state
             .terminals
@@ -1024,6 +1075,7 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
             .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
         {
             tab.session_ending = true;
+            tab.active_subagent_ids.clear();
         }
         state
             .plan_board_ui
@@ -1054,6 +1106,38 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         }
         return true;
     }
+    // Track background subagents (e.g. Muse's post-Stop `goal-reminder`) so their
+    // tool calls cannot falsely flip an Idle main tab back into `Working`.
+    if let Some(tab) = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+    {
+        for fact in &facts {
+            match fact {
+                HookFact::ExternalSubagentStart { id } => {
+                    if tab.active_subagent_ids.len() < 64 {
+                        tab.active_subagent_ids
+                            .insert(id.clone().unwrap_or_else(|| "__anon__".to_string()));
+                    }
+                }
+                HookFact::ExternalSubagentStop { id } => {
+                    if let Some(key) = id.as_deref() {
+                        tab.active_subagent_ids.remove(key);
+                    } else {
+                        tab.active_subagent_ids.remove("__anon__");
+                    }
+                }
+                HookFact::ExternalReady
+                    if !is_subagent_event && event_name == Some("SessionStart") =>
+                {
+                    tab.active_subagent_ids.clear();
+                }
+                _ => {}
+            }
+        }
+    }
     let session_ending = state
         .terminals
         .tabs
@@ -1062,21 +1146,20 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         .is_some_and(|t| t.session_ending);
     if msg.stop_continued && !session_ending {
         for fact in &mut facts {
-            if matches!(
-                fact,
-                selt_runtime::external_cli::activity::HookFact::ExternalStop
-            ) {
-                *fact = selt_runtime::external_cli::activity::HookFact::ExternalTurn;
+            if matches!(fact, HookFact::ExternalStop) {
+                *fact = HookFact::ExternalTurn;
             }
         }
     }
-    let has_stop = facts.iter().any(|f| {
-        matches!(
-            f,
-            selt_runtime::external_cli::activity::HookFact::ExternalStop
-                | selt_runtime::external_cli::activity::HookFact::ExternalStopFailure
-        )
-    });
+    let has_stop = !is_subagent_event
+        && facts.iter().any(|f| {
+            matches!(
+                f,
+                HookFact::ExternalStop
+                    | HookFact::ExternalStopFailure
+                    | HookFact::ExternalInterrupt
+            )
+        });
     let suppress_initial_idle = if has_stop {
         if let Some(tab) = state
             .terminals
@@ -1095,25 +1178,48 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
             .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
             .is_some_and(|t| t.suppress_initial_idle)
     };
-    let filtered_facts: Vec<selt_runtime::external_cli::activity::HookFact> = facts
+    let suppress_idle_post_tool_turn =
+        !was_run_active && matches!(event_name, Some("PostToolUse" | "PostToolUseFailure"));
+    let suppress_idle_async_tool_start = !was_run_active && event_name == Some("ToolUseStart");
+    let filtered_facts: Vec<HookFact> = facts
         .into_iter()
         .filter(|f| {
             if session_ending
                 && matches!(
                     f,
-                    selt_runtime::external_cli::activity::HookFact::ExternalReady
-                        | selt_runtime::external_cli::activity::HookFact::ExternalTurn
-                        | selt_runtime::external_cli::activity::HookFact::ExternalStop
-                        | selt_runtime::external_cli::activity::HookFact::ExternalStopFailure
+                    HookFact::ExternalReady
+                        | HookFact::ExternalTurn
+                        | HookFact::ExternalStop
+                        | HookFact::ExternalStopFailure
+                        | HookFact::ExternalInterrupt
                 )
             {
                 return false;
             }
-            if suppress_initial_idle
+            if suppress_initial_idle && matches!(f, HookFact::ExternalReady) {
+                return false;
+            }
+            if is_subagent_event
                 && matches!(
                     f,
-                    selt_runtime::external_cli::activity::HookFact::ExternalReady
+                    HookFact::ExternalReady
+                        | HookFact::ExternalTurn
+                        | HookFact::ExternalTool { .. }
+                        | HookFact::ExternalToolEnd { .. }
+                        | HookFact::ExternalPermission { .. }
+                        | HookFact::ExternalPermissionClear { .. }
+                        | HookFact::ExternalStop
+                        | HookFact::ExternalStopFailure
+                        | HookFact::ExternalInterrupt
                 )
+            {
+                return false;
+            }
+            if suppress_idle_post_tool_turn && matches!(f, HookFact::ExternalTurn) {
+                return false;
+            }
+            if suppress_idle_async_tool_start
+                && matches!(f, HookFact::ExternalTurn | HookFact::ExternalTool { .. })
             {
                 return false;
             }

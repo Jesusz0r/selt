@@ -3,6 +3,7 @@
 //! 1:1 port of `v0.1.80:electron/external-cli/activity.ts` and
 //! `muse.ts:museNotificationFacts`. Observational only.
 
+use std::collections::HashSet;
 use std::path::{Component, PathBuf};
 
 use regex::Regex;
@@ -34,9 +35,11 @@ pub enum HookFact {
     ExternalTurn,
     ExternalStop,
     ExternalStopFailure,
+    ExternalInterrupt,
     ExternalSessionEnd,
     ExternalPermission {
         request_id: String,
+        reason: Option<String>,
     },
     ExternalPermissionClear {
         request_id: String,
@@ -50,7 +53,12 @@ pub enum HookFact {
         path: Option<String>,
         is_error: bool,
     },
-    ExternalSubagentStop,
+    ExternalSubagentStart {
+        id: Option<String>,
+    },
+    ExternalSubagentStop {
+        id: Option<String>,
+    },
 }
 
 fn text_field(map: &Map<String, Value>, keys: &[&str]) -> String {
@@ -121,11 +129,16 @@ fn normalize_event_name(raw: &str) -> Option<&'static str> {
     match key.as_str() {
         "userpromptsubmit" => Some("UserPromptSubmit"),
         "pretooluse" => Some("PreToolUse"),
+        "toolusestart" => Some("ToolUseStart"),
         "posttooluse" => Some("PostToolUse"),
         "posttoolusefailure" => Some("PostToolUseFailure"),
         "permissionrequest" => Some("PermissionRequest"),
+        "permissiondenied" => Some("PermissionDenied"),
+        "elicitation" => Some("Elicitation"),
+        "elicitationresult" => Some("ElicitationResult"),
         "stop" => Some("Stop"),
         "stopfailure" => Some("StopFailure"),
+        "interrupt" | "stopcancelled" | "stopcanceled" => Some("Interrupt"),
         "sessionstart" => Some("SessionStart"),
         "sessionend" => Some("SessionEnd"),
         "subagentstart" => Some("SubagentStart"),
@@ -148,6 +161,142 @@ fn event_name(map: &Map<String, Value>) -> Option<&'static str> {
         ],
     );
     normalize_event_name(&raw)
+}
+
+/// Return the canonical normalized hook event name from a hook payload.
+pub fn hook_event_name(payload: &Value) -> Option<&'static str> {
+    payload.as_object().and_then(event_name)
+}
+
+/// Return the `turn_id` / `turnId` field from a hook payload when present.
+pub fn hook_turn_id(payload: &Value) -> Option<String> {
+    let map = payload.as_object()?;
+    let id = text_field(map, &["turn_id", "turnId"]);
+    (!id.is_empty()).then_some(id)
+}
+
+fn subagent_tracking_id_from_map(map: &Map<String, Value>) -> Option<String> {
+    let id = text_field(
+        map,
+        &[
+            "child_session_id",
+            "childSessionId",
+            "agent_id",
+            "agentId",
+            "subagent_id",
+            "subagentId",
+        ],
+    );
+    (!id.is_empty()).then_some(id)
+}
+
+/// Return the tracking ID for a `SubagentStart` / `SubagentStop` hook payload.
+pub fn subagent_tracking_id(payload: &Value) -> Option<String> {
+    payload.as_object().and_then(subagent_tracking_id_from_map)
+}
+
+fn is_internal_observer_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "submit_reminder_decision"
+    )
+}
+
+fn is_interactive_user_input_tool(cli: ExternalCli, name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "askuserquestion"
+        | "ask_user_question"
+        | "exitplanmode"
+        | "exit_plan_mode"
+        | "ask_question"
+        | "ask_custom_permission" => true,
+        // Muse's `request_user_input` can be asynchronous and signals waiting via
+        // `Stop { pending_async_questions: true }` + `Notification(question_prompt)`.
+        "request_user_input" => cli != ExternalCli::Muse,
+        _ => false,
+    }
+}
+
+fn is_subagent_tool_map(map: &Map<String, Value>) -> bool {
+    let explicit_subagent = !text_field(
+        map,
+        &[
+            "subagent_id",
+            "subagentId",
+            "child_session_id",
+            "childSessionId",
+            "parent_session_id",
+            "parentSessionId",
+            "agent_id",
+            "agentId",
+        ],
+    )
+    .is_empty();
+    let root_conv = text_field(map, &["rootConversationId", "root_conversation_id"]);
+    let conv = text_field(map, &["conversationId", "conversation_id"]);
+    let agy_subagent = !root_conv.is_empty() && !conv.is_empty() && root_conv != conv;
+    explicit_subagent || agy_subagent || is_internal_observer_tool(&tool_name(map))
+}
+
+fn bool_true_field(map: &Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|&key| map.get(key) == Some(&Value::Bool(true)))
+}
+
+fn is_post_stop_map(map: &Map<String, Value>) -> bool {
+    bool_true_field(map, &["post_stop", "postStop"])
+}
+
+fn has_pending_async_questions_map(map: &Map<String, Value>) -> bool {
+    bool_true_field(map, &["pending_async_questions", "pendingAsyncQuestions"])
+}
+
+/// Returns `true` when a hook payload is stamped `post_stop: true` (Muse's
+/// authoritative marker for episode-stale post-turn events such as background
+/// reminder tools or late completions after root `Stop`).
+pub fn is_post_stop_payload(payload: &Value) -> bool {
+    payload.as_object().is_some_and(is_post_stop_map)
+}
+
+/// Returns `true` when a `Stop` or `Interrupt` payload indicates unanswered
+/// async questions (`pending_async_questions: true`, e.g. Muse `request_user_input`).
+pub fn has_pending_async_questions(payload: &Value) -> bool {
+    payload
+        .as_object()
+        .is_some_and(has_pending_async_questions_map)
+}
+
+/// Returns `true` when a tool hook payload explicitly identifies a background
+/// subagent or an internal post-turn observer tool (e.g. Muse's `goal-reminder`
+/// calling `submit_reminder_decision`).
+pub fn is_subagent_tool_payload(payload: &Value) -> bool {
+    payload.as_object().is_some_and(is_subagent_tool_map)
+}
+
+/// Returns `true` when a hook payload belongs to a background/tracked subagent
+/// by explicit subagent fields, internal observer tool name, or matching
+/// `turn_id` / `session_id` against `active_subagents`.
+pub fn is_tracked_subagent_payload(
+    cli: ExternalCli,
+    payload: &Value,
+    active_subagents: &HashSet<String>,
+) -> bool {
+    if is_subagent_tool_payload(payload) {
+        return true;
+    }
+    if active_subagents.is_empty() {
+        return false;
+    }
+    if hook_turn_id(payload)
+        .as_deref()
+        .is_some_and(|tid| active_subagents.contains(tid))
+    {
+        return true;
+    }
+    super::session::hook_session_id(cli, payload)
+        .as_deref()
+        .is_some_and(|sid| active_subagents.contains(sid))
 }
 
 fn clean_path_str(raw: &str) -> Option<String> {
@@ -484,6 +633,10 @@ fn normalized_from_map(map: &Map<String, Value>) -> Option<Value> {
     if !typ.is_empty() {
         out.insert("type".into(), Value::String(typ));
     }
+    let message = text_field(map, &["message", "reason"]);
+    if !message.is_empty() {
+        out.insert("message".into(), Value::String(message));
+    }
     if let Some(resp) = map
         .get("tool_response")
         .or_else(|| map.get("toolResponse"))
@@ -498,6 +651,12 @@ fn normalized_from_map(map: &Map<String, Value>) -> Option<Value> {
     if !term_reason.is_empty() {
         out.insert("terminationReason".into(), Value::String(term_reason));
     }
+    if is_post_stop_map(map) {
+        out.insert("post_stop".into(), Value::Bool(true));
+    }
+    if has_pending_async_questions_map(map) {
+        out.insert("pending_async_questions".into(), Value::Bool(true));
+    }
     if let Some(inv_num) = map
         .get("invocationNum")
         .or_else(|| map.get("invocation_num"))
@@ -509,6 +668,28 @@ fn normalized_from_map(map: &Map<String, Value>) -> Option<Value> {
         let v = text_field(map, &[key]);
         if !v.is_empty() {
             out.insert(key.into(), Value::String(v));
+        }
+    }
+    let root_conv = text_field(map, &["rootConversationId", "root_conversation_id"]);
+    if !root_conv.is_empty() {
+        out.insert("rootConversationId".into(), Value::String(root_conv));
+    }
+    for (canonical, aliases) in [
+        ("turn_id", &["turn_id", "turnId"][..]),
+        ("subagent_id", &["subagent_id", "subagentId"][..]),
+        (
+            "child_session_id",
+            &["child_session_id", "childSessionId"][..],
+        ),
+        (
+            "parent_session_id",
+            &["parent_session_id", "parentSessionId"][..],
+        ),
+        ("agent_id", &["agent_id", "agentId"][..]),
+    ] {
+        let v = text_field(map, aliases);
+        if !v.is_empty() {
+            out.insert(canonical.into(), Value::String(v));
         }
     }
     let paths = tool_paths(map);
@@ -575,6 +756,9 @@ pub fn parse_hook_payload(
     {
         out.insert("type".into(), Value::String(typ));
     }
+    if let Some(message) = extract_any_field(&both, &["message", "reason"]) {
+        out.insert("message".into(), Value::String(message));
+    }
     if let Some(resp) = extract_response(head).or_else(|| extract_response(tail)) {
         out.insert("tool_response".into(), resp);
     }
@@ -583,6 +767,18 @@ pub fn parse_hook_payload(
     }
     if let Some(reason) = extract_any_field(&both, &["terminationReason", "termination_reason"]) {
         out.insert("terminationReason".into(), Value::String(reason));
+    }
+    if Regex::new(r#""(?:post_stop|postStop)"\s*:\s*true"#)
+        .ok()
+        .is_some_and(|re| re.is_match(&both))
+    {
+        out.insert("post_stop".into(), Value::Bool(true));
+    }
+    if Regex::new(r#""(?:pending_async_questions|pendingAsyncQuestions)"\s*:\s*true"#)
+        .ok()
+        .is_some_and(|re| re.is_match(&both))
+    {
+        out.insert("pending_async_questions".into(), Value::Bool(true));
     }
     if let Some(inv_num) = Regex::new(r#""(?:invocationNum|invocation_num)"\s*:\s*(\d+)"#)
         .ok()
@@ -595,6 +791,28 @@ pub fn parse_hook_payload(
     for key in ["session_id", "sessionId", "conversationId"] {
         if let Some(val) = extract_str_field(&both, key) {
             out.insert(key.into(), Value::String(val));
+        }
+    }
+    if let Some(root_conv) =
+        extract_any_field(&both, &["rootConversationId", "root_conversation_id"])
+    {
+        out.insert("rootConversationId".into(), Value::String(root_conv));
+    }
+    for (canonical, aliases) in [
+        ("turn_id", &["turn_id", "turnId"][..]),
+        ("subagent_id", &["subagent_id", "subagentId"][..]),
+        (
+            "child_session_id",
+            &["child_session_id", "childSessionId"][..],
+        ),
+        (
+            "parent_session_id",
+            &["parent_session_id", "parentSessionId"][..],
+        ),
+        ("agent_id", &["agent_id", "agentId"][..]),
+    ] {
+        if let Some(val) = extract_any_field(&both, aliases) {
+            out.insert(canonical.into(), Value::String(val));
         }
     }
     let trunc_paths = if let Some(p) = extract_any_path_field(&both, FILE_PATH_KEYS) {
@@ -706,7 +924,11 @@ pub fn is_external_file_mutating_tool_success(payload: &Value) -> bool {
     let Some(map) = payload.as_object() else {
         return false;
     };
-    if event_name(map) != Some("PostToolUse") || tool_errored(map, false) {
+    if is_post_stop_map(map)
+        || is_subagent_tool_map(map)
+        || event_name(map) != Some("PostToolUse")
+        || tool_errored(map, false)
+    {
         return false;
     }
     canonical_external_mutating_tool_name(&tool_name(map)).is_some()
@@ -757,6 +979,9 @@ pub fn is_turn_start_hook(cli: ExternalCli, payload: &Value) -> bool {
     let Some(map) = payload.as_object() else {
         return false;
     };
+    if is_subagent_tool_map(map) {
+        return false;
+    }
     match event_name(map) {
         Some("UserPromptSubmit") => true,
         Some("PreInvocation") => {
@@ -771,54 +996,262 @@ pub fn is_turn_start_hook(cli: ExternalCli, payload: &Value) -> bool {
     }
 }
 
+fn notification_reason(map: &Map<String, Value>) -> Option<String> {
+    let msg = text_field(map, &["message", "reason"]);
+    (!msg.is_empty()).then_some(msg)
+}
+
+fn notification_facts(cli: ExternalCli, map: &Map<String, Value>) -> Vec<HookFact> {
+    if is_subagent_tool_map(map) {
+        return Vec::new();
+    }
+    let raw_type = text_field(map, &["type", "notification_type", "notificationType"]);
+    let norm_type: String = raw_type
+        .chars()
+        .filter(|&c| c != '_' && c != '-' && !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    let reason = notification_reason(map);
+    match norm_type.as_str() {
+        "idleprompt" | "idle" => Vec::new(),
+        "permissionprompt" | "approvalrequired" | "permissionrequired" | "permission"
+        | "questionprompt" | "elicitationdialog" | "elicitation" | "userinput"
+        | "inputrequired" => vec![
+            HookFact::ExternalTurn,
+            HookFact::ExternalPermission {
+                request_id: permission_id(cli, map),
+                reason,
+            },
+        ],
+        "" => match cli {
+            ExternalCli::Muse => vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermission {
+                    request_id: permission_id(cli, map),
+                    reason,
+                },
+            ],
+            ExternalCli::Grok => {
+                let needs_focus = reason.as_deref().is_some_and(|m| {
+                    let lower = m.to_ascii_lowercase();
+                    lower.contains("permission")
+                        || lower.contains("approv")
+                        || lower.contains("confirm")
+                        || lower.contains("allow")
+                        || lower.contains("input")
+                        || lower.contains("question")
+                });
+                if needs_focus {
+                    vec![
+                        HookFact::ExternalTurn,
+                        HookFact::ExternalPermission {
+                            request_id: permission_id(cli, map),
+                            reason,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn pending_question_fact(cli: ExternalCli) -> HookFact {
+    HookFact::ExternalPermission {
+        request_id: format!("{}:question", cli.id()),
+        reason: Some("Waiting for your input".to_string()),
+    }
+}
+
+fn stop_fact(cli: ExternalCli, map: &Map<String, Value>) -> HookFact {
+    let raw_reason = text_field(map, &["terminationReason", "termination_reason"]);
+    let norm_reason: String = raw_reason
+        .chars()
+        .filter(|&c| c != '_' && c != '-' && !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    match norm_reason.as_str() {
+        "usercanceled" | "usercancelled" | "canceled" | "cancelled" | "interrupted" | "abort"
+        | "aborted" => {
+            return if has_pending_async_questions_map(map) {
+                pending_question_fact(cli)
+            } else {
+                HookFact::ExternalInterrupt
+            };
+        }
+        "error" | "failed" | "failure" => return HookFact::ExternalStopFailure,
+        _ => {}
+    }
+    let has_error = match map.get("error") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(_)) => true,
+        _ => false,
+    };
+    if has_error {
+        HookFact::ExternalStopFailure
+    } else if has_pending_async_questions_map(map) {
+        pending_question_fact(cli)
+    } else {
+        HookFact::ExternalStop
+    }
+}
+
 /// Derive canonical observational `HookFact`s from one external CLI hook payload.
 pub fn hook_facts(cli: ExternalCli, payload: &Value) -> Vec<HookFact> {
     let Some(map) = payload.as_object() else {
         return Vec::new();
     };
     match event_name(map) {
-        Some("UserPromptSubmit") => vec![HookFact::ExternalTurn],
-        Some("SessionStart") => vec![HookFact::ExternalReady],
-        Some("SubagentStart" | "PostInvocation") | None => Vec::new(),
+        Some("UserPromptSubmit") => {
+            if is_subagent_tool_map(map) {
+                Vec::new()
+            } else {
+                vec![HookFact::ExternalTurn]
+            }
+        }
+        Some("SessionStart") => {
+            if is_subagent_tool_map(map) {
+                Vec::new()
+            } else {
+                vec![HookFact::ExternalReady]
+            }
+        }
+        Some("PostInvocation") | None => Vec::new(),
+        Some("SubagentStart") => vec![HookFact::ExternalSubagentStart {
+            id: subagent_tracking_id_from_map(map),
+        }],
+        Some("SubagentStop") => vec![HookFact::ExternalSubagentStop {
+            id: subagent_tracking_id_from_map(map),
+        }],
         Some("PreInvocation") => {
-            if cli == ExternalCli::Gemini {
+            if cli == ExternalCli::Gemini && !is_subagent_tool_map(map) {
                 vec![HookFact::ExternalTurn]
             } else {
                 Vec::new()
             }
         }
         Some("PreToolUse") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                return Vec::new();
+            }
             let target = tool_target(map);
-            if target.is_empty() {
-                vec![HookFact::ExternalTurn]
-            } else {
-                vec![HookFact::ExternalTurn, HookFact::ExternalTool { target }]
+            let mut facts = vec![HookFact::ExternalTurn];
+            if !target.is_empty() {
+                facts.push(HookFact::ExternalTool { target });
             }
+            if is_interactive_user_input_tool(cli, &tool_name(map)) {
+                facts.push(HookFact::ExternalPermission {
+                    request_id: permission_id(cli, map),
+                    reason: Some("Waiting for your input".to_string()),
+                });
+            }
+            facts
         }
-        Some("PermissionRequest") => vec![
-            HookFact::ExternalTurn,
-            HookFact::ExternalPermission {
+        Some("ToolUseStart") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                return Vec::new();
+            }
+            let mut facts = vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermissionClear {
+                    request_id: permission_id(cli, map),
+                },
+            ];
+            let target = tool_target(map);
+            if !target.is_empty() {
+                facts.push(HookFact::ExternalTool { target });
+            }
+            facts
+        }
+        Some("PermissionRequest") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                return Vec::new();
+            }
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermission {
+                    request_id: permission_id(cli, map),
+                    reason: notification_reason(map),
+                },
+            ]
+        }
+        Some("PermissionDenied") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                return Vec::new();
+            }
+            vec![HookFact::ExternalPermissionClear {
                 request_id: permission_id(cli, map),
-            },
-        ],
-        Some("Notification") => {
-            if cli == ExternalCli::Muse {
-                vec![
-                    HookFact::ExternalTurn,
-                    HookFact::ExternalPermission {
-                        request_id: permission_id(cli, map),
-                    },
-                ]
-            } else {
+            }]
+        }
+        Some("Elicitation") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                return Vec::new();
+            }
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermission {
+                    request_id: format!("{}:elicitation", cli.id()),
+                    reason: notification_reason(map)
+                        .or_else(|| Some("Waiting for your input".to_string())),
+                },
+            ]
+        }
+        Some("ElicitationResult") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                return Vec::new();
+            }
+            vec![HookFact::ExternalPermissionClear {
+                request_id: format!("{}:elicitation", cli.id()),
+            }]
+        }
+        Some("Notification") => notification_facts(cli, map),
+        Some("PostToolUse") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
                 Vec::new()
+            } else {
+                tool_end_facts(cli, map, false)
             }
         }
-        Some("PostToolUse") => tool_end_facts(cli, map, false),
-        Some("PostToolUseFailure") => tool_end_facts(cli, map, true),
-        Some("Stop") => vec![HookFact::ExternalStop],
-        Some("StopFailure") => vec![HookFact::ExternalStopFailure],
-        Some("SessionEnd") => vec![HookFact::ExternalSessionEnd],
-        Some("SubagentStop") => vec![HookFact::ExternalSubagentStop],
+        Some("PostToolUseFailure") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                Vec::new()
+            } else {
+                tool_end_facts(cli, map, true)
+            }
+        }
+        Some("Stop") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                Vec::new()
+            } else {
+                vec![stop_fact(cli, map)]
+            }
+        }
+        Some("StopFailure") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                Vec::new()
+            } else {
+                vec![HookFact::ExternalStopFailure]
+            }
+        }
+        Some("Interrupt") => {
+            if is_post_stop_map(map) || is_subagent_tool_map(map) {
+                Vec::new()
+            } else if has_pending_async_questions_map(map) {
+                vec![pending_question_fact(cli)]
+            } else {
+                vec![HookFact::ExternalInterrupt]
+            }
+        }
+        Some("SessionEnd") => {
+            if is_subagent_tool_map(map) {
+                Vec::new()
+            } else {
+                vec![HookFact::ExternalSessionEnd]
+            }
+        }
         Some(_) => Vec::new(),
     }
 }
@@ -861,10 +1294,13 @@ pub fn hook_facts_to_sidecar_events(
                     path: path.clone(),
                 }
             }
-            HookFact::ExternalPermission { request_id } => {
+            HookFact::ExternalPermission { request_id, reason } => {
                 SidecarEventKind::InterventionRequested {
                     request_id: request_id.clone(),
-                    reason: format!("Approval requested ({request_id})"),
+                    reason: reason
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("Approval requested ({request_id})")),
                 }
             }
             HookFact::ExternalPermissionClear { request_id } => {
@@ -880,7 +1316,13 @@ pub fn hook_facts_to_sidecar_events(
                 outcome: Some("failure".to_string()),
                 critical_class: None,
             },
-            HookFact::ExternalSessionEnd | HookFact::ExternalSubagentStop => continue,
+            HookFact::ExternalInterrupt => SidecarEventKind::AgentSettled {
+                outcome: Some("interrupted".to_string()),
+                critical_class: None,
+            },
+            HookFact::ExternalSessionEnd
+            | HookFact::ExternalSubagentStart { .. }
+            | HookFact::ExternalSubagentStop { .. } => continue,
         };
         events.push(SidecarEvent {
             terminal_id: terminal_id.to_string(),
@@ -924,7 +1366,8 @@ mod tests {
             vec![
                 HookFact::ExternalTurn,
                 HookFact::ExternalPermission {
-                    request_id: "claude:Write".into()
+                    request_id: "claude:Write".into(),
+                    reason: None,
                 }
             ]
         );
@@ -960,7 +1403,8 @@ mod tests {
             vec![
                 HookFact::ExternalTurn,
                 HookFact::ExternalPermission {
-                    request_id: "muse:permission".into()
+                    request_id: "muse:permission".into(),
+                    reason: None,
                 }
             ]
         );
@@ -1244,5 +1688,408 @@ mod tests {
             "transcript_path": tmp.join("sub/../escape.jsonl").to_string_lossy(),
         });
         assert!(hook_transcript_path(&bad_dotdot).is_none());
+    }
+
+    #[test]
+    fn filters_subagent_observer_tools_and_maps_notifications_interrupts_and_agy_stops() {
+        // Muse post-Stop `goal-reminder` subagent lifecycle and internal observer tool.
+        let sub_start = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"SubagentStart","subagent_id":"goal-reminder","child_session_id":"child-42"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Muse, &sub_start),
+            vec![HookFact::ExternalSubagentStart {
+                id: Some("child-42".into()),
+            }]
+        );
+        assert_eq!(
+            subagent_tracking_id(&sub_start).as_deref(),
+            Some("child-42")
+        );
+
+        let reminder_pre = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"PreToolUse","tool_name":"submit_reminder_decision","turn_id":"child-42"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_subagent_tool_payload(&reminder_pre));
+        assert!(hook_facts(ExternalCli::Muse, &reminder_pre).is_empty());
+        assert_eq!(hook_turn_id(&reminder_pre).as_deref(), Some("child-42"));
+
+        let subagent_edit = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"PostToolUse","tool_name":"Edit","subagent_id":"worker-1"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_subagent_tool_payload(&subagent_edit));
+        assert!(!is_external_file_mutating_tool_success(&subagent_edit));
+        assert!(hook_facts(ExternalCli::Muse, &subagent_edit).is_empty());
+
+        let sub_stop = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"SubagentStop","subagent_id":"goal-reminder","child_session_id":"child-42"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Muse, &sub_stop),
+            vec![HookFact::ExternalSubagentStop {
+                id: Some("child-42".into()),
+            }]
+        );
+
+        // Notifications across Claude, Muse, and Grok.
+        let claude_elicit = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"Notification","notification_type":"elicitation_dialog","message":"Claude needs your input"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        let claude_elicit_facts = hook_facts(ExternalCli::Claude, &claude_elicit);
+        assert_eq!(
+            claude_elicit_facts,
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermission {
+                    request_id: "claude:permission".into(),
+                    reason: Some("Claude needs your input".into()),
+                }
+            ]
+        );
+        let claude_events = hook_facts_to_sidecar_events("term-1", 1, &claude_elicit_facts);
+        assert!(claude_events.iter().any(|ev| {
+            ev.kind
+                == SidecarEventKind::InterventionRequested {
+                    request_id: "claude:permission".into(),
+                    reason: "Claude needs your input".into(),
+                }
+        }));
+
+        let idle_notif = parse_hook_payload(
+            Some(r#"{"hook_event_name":"Notification","notification_type":"idle_prompt"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(hook_facts(ExternalCli::Muse, &idle_notif).is_empty());
+        assert!(hook_facts(ExternalCli::Claude, &idle_notif).is_empty());
+
+        let subagent_notif = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","subagent_id":"worker-1"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(hook_facts(ExternalCli::Muse, &subagent_notif).is_empty());
+
+        let subagent_stop = parse_hook_payload(
+            Some(r#"{"hook_event_name":"Stop","child_session_id":"child-42"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(hook_facts(ExternalCli::Muse, &subagent_stop).is_empty());
+
+        let mut active_subs = HashSet::new();
+        active_subs.insert("child-42".to_string());
+        let child_sess_tool = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"PostToolUse","tool_name":"read_file","session_id":"child-42"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_tracked_subagent_payload(
+            ExternalCli::Muse,
+            &child_sess_tool,
+            &active_subs
+        ));
+
+        let auth_notif = parse_hook_payload(
+            Some(r#"{"hook_event_name":"Notification","notification_type":"auth_success"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(hook_facts(ExternalCli::Claude, &auth_notif).is_empty());
+
+        let grok_perm_notif = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"Notification","message":"Permission required to run shell command"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Grok, &grok_perm_notif),
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermission {
+                    request_id: "grok:permission".into(),
+                    reason: Some("Permission required to run shell command".into()),
+                }
+            ]
+        );
+
+        // PermissionDenied clears pending approval without forcing ExternalTurn.
+        let grok_denied = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PermissionDenied","tool_name":"Bash"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Grok, &grok_denied),
+            vec![HookFact::ExternalPermissionClear {
+                request_id: "grok:Bash".into(),
+            }]
+        );
+
+        // Interrupt (Muse / Codex) settles as interrupted.
+        let interrupt =
+            parse_hook_payload(Some(r#"{"hook_event_name":"Interrupt"}"#), None, None).unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Muse, &interrupt),
+            vec![HookFact::ExternalInterrupt]
+        );
+        assert_eq!(
+            hook_facts_to_sidecar_events("term-1", 1, &[HookFact::ExternalInterrupt])[0].kind,
+            SidecarEventKind::AgentSettled {
+                outcome: Some("interrupted".to_string()),
+                critical_class: None,
+            }
+        );
+
+        // Antigravity (`agy`) Stop terminationReason variants.
+        let agy_cancel = parse_hook_payload(
+            Some(r#"{"hookEventName":"Stop","terminationReason":"USER_CANCELED","error":"canceled"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Gemini, &agy_cancel),
+            vec![HookFact::ExternalInterrupt]
+        );
+
+        let agy_err = parse_hook_payload(
+            Some(r#"{"hookEventName":"Stop","terminationReason":"ERROR"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Gemini, &agy_err),
+            vec![HookFact::ExternalStopFailure]
+        );
+
+        let agy_ok = parse_hook_payload(
+            Some(r#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Gemini, &agy_ok),
+            vec![HookFact::ExternalStop]
+        );
+
+        // Muse `post_stop: true` suppresses stale tool/permission/stop hooks,
+        // while `Notification` still surfaces live human attention needs.
+        let post_stop_tool = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PostToolUse","tool_name":"Write","post_stop":true}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_post_stop_payload(&post_stop_tool));
+        assert!(hook_facts(ExternalCli::Muse, &post_stop_tool).is_empty());
+        assert!(!is_external_file_mutating_tool_success(&post_stop_tool));
+
+        let post_stop_notif = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Muse Code needs approval","post_stop":true}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Muse, &post_stop_notif),
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermission {
+                    request_id: "muse:permission".into(),
+                    reason: Some("Muse Code needs approval".into()),
+                }
+            ]
+        );
+
+        // Muse `ToolUseStart` clears pending approval immediately when execution begins.
+        let tool_start = parse_hook_payload(
+            Some(r#"{"hook_event_name":"ToolUseStart","tool_name":"shell","tool_use_id":"t9"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Muse, &tool_start),
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermissionClear {
+                    request_id: "muse:shell".into(),
+                },
+                HookFact::ExternalTool {
+                    target: "t9".into(),
+                }
+            ]
+        );
+
+        // Muse `Stop` / `Interrupt` with `pending_async_questions: true` keeps tab Blocked.
+        let stop_pending_q = parse_hook_payload(
+            Some(r#"{"hook_event_name":"Stop","pending_async_questions":true}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(has_pending_async_questions(&stop_pending_q));
+        assert_eq!(
+            hook_facts(ExternalCli::Muse, &stop_pending_q),
+            vec![HookFact::ExternalPermission {
+                request_id: "muse:question".into(),
+                reason: Some("Waiting for your input".into()),
+            }]
+        );
+        let int_pending_q = parse_hook_payload(
+            Some(r#"{"hook_event_name":"Interrupt","pending_async_questions":true}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Muse, &int_pending_q),
+            vec![HookFact::ExternalPermission {
+                request_id: "muse:question".into(),
+                reason: Some("Waiting for your input".into()),
+            }]
+        );
+
+        // Claude Elicitation / ElicitationResult and interactive user-input tools across CLIs.
+        let claude_elicit_ev = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"Elicitation","message":"MCP server asks for credentials"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &claude_elicit_ev),
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalPermission {
+                    request_id: "claude:elicitation".into(),
+                    reason: Some("MCP server asks for credentials".into()),
+                }
+            ]
+        );
+        let claude_elicit_done = parse_hook_payload(
+            Some(r#"{"hook_event_name":"ElicitationResult"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &claude_elicit_done),
+            vec![HookFact::ExternalPermissionClear {
+                request_id: "claude:elicitation".into(),
+            }]
+        );
+
+        let claude_ask = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"q1"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &claude_ask),
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalTool {
+                    target: "q1".into()
+                },
+                HookFact::ExternalPermission {
+                    request_id: "claude:AskUserQuestion".into(),
+                    reason: Some("Waiting for your input".into()),
+                }
+            ]
+        );
+
+        let agy_ask = parse_hook_payload(
+            Some(r#"{"hookEventName":"PreToolUse","stepIdx":3,"conversationId":"c1","rootConversationId":"c1","toolCall":{"name":"ask_question"}}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Gemini, &agy_ask),
+            vec![
+                HookFact::ExternalTurn,
+                HookFact::ExternalTool {
+                    target: "step:3".into()
+                },
+                HookFact::ExternalPermission {
+                    request_id: "gemini:ask_question".into(),
+                    reason: Some("Waiting for your input".into()),
+                }
+            ]
+        );
+
+        // Antigravity (`agy`) subagent (`rootConversationId != conversationId`) is filtered out.
+        let agy_sub = parse_hook_payload(
+            Some(r#"{"hookEventName":"PreInvocation","conversationId":"sub-1","rootConversationId":"root-1"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_subagent_tool_payload(&agy_sub));
+        assert!(hook_facts(ExternalCli::Gemini, &agy_sub).is_empty());
+
+        let codex_ask = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PreToolUse","tool_name":"request_user_input","tool_use_id":"c-q1"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            hook_facts(ExternalCli::Codex, &codex_ask).last(),
+            Some(HookFact::ExternalPermission { request_id, .. }) if request_id == "codex:request_user_input"
+        ));
+        // Muse `request_user_input` stays Working on PreToolUse (signals via pending_async_questions/Notification).
+        assert!(
+            !hook_facts(ExternalCli::Muse, &codex_ask)
+                .iter()
+                .any(|f| matches!(f, HookFact::ExternalPermission { .. }))
+        );
     }
 }

@@ -27,7 +27,10 @@ use uuid::Uuid;
 
 use super::ExternalCli;
 #[cfg(unix)]
-use super::activity::{is_external_file_mutating_tool_success, parse_hook_payload};
+use super::activity::{
+    has_pending_async_questions, is_external_file_mutating_tool_success, is_post_stop_payload,
+    is_tracked_subagent_payload, parse_hook_payload, subagent_tracking_id,
+};
 
 pub const HOOK_MESSAGE_MAX_BYTES: usize = 256 * 1024;
 pub const HOOK_HEAD_MAX_BYTES: usize = 32 * 1024;
@@ -139,6 +142,8 @@ pub struct HookServer {
     tokens: Arc<Mutex<HashMap<String, BoundToken>>>,
     terminal_hops: Arc<Mutex<HashMap<String, u8>>>,
     paused_projects: Arc<Mutex<HashSet<String>>>,
+    active_subagents: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    idle_after_stop: Arc<Mutex<HashSet<String>>>,
     inbox: Arc<Mutex<Vec<HookMessage>>>,
     stop: Arc<AtomicBool>,
     #[cfg(unix)]
@@ -221,6 +226,12 @@ impl HookServer {
         if let Ok(mut map) = self.tokens.lock() {
             map.retain(|_, v| v.terminal_id != terminal_id);
         }
+        if let Ok(mut map) = self.active_subagents.lock() {
+            map.remove(terminal_id);
+        }
+        if let Ok(mut set) = self.idle_after_stop.lock() {
+            set.remove(terminal_id);
+        }
         self.clear_terminal_hops(terminal_id);
     }
 
@@ -243,6 +254,8 @@ impl HookServer {
             tokens: Arc::new(Mutex::new(HashMap::new())),
             terminal_hops: Arc::new(Mutex::new(HashMap::new())),
             paused_projects: Arc::new(Mutex::new(HashSet::new())),
+            active_subagents: Arc::new(Mutex::new(HashMap::new())),
+            idle_after_stop: Arc::new(Mutex::new(HashSet::new())),
             inbox: Arc::new(Mutex::new(Vec::new())),
             stop: Arc::new(AtomicBool::new(true)),
             #[cfg(unix)]
@@ -277,11 +290,15 @@ impl HookServer {
         let tokens = Arc::new(Mutex::new(HashMap::new()));
         let terminal_hops = Arc::new(Mutex::new(HashMap::new()));
         let paused_projects = Arc::new(Mutex::new(HashSet::new()));
+        let active_subagents = Arc::new(Mutex::new(HashMap::new()));
+        let idle_after_stop = Arc::new(Mutex::new(HashSet::new()));
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let t_ref = tokens.clone();
         let h_ref = terminal_hops.clone();
         let p_ref = paused_projects.clone();
+        let sub_ref = active_subagents.clone();
+        let idle_ref = idle_after_stop.clone();
         let i_ref = inbox.clone();
         let s_ref = stop.clone();
 
@@ -325,6 +342,8 @@ impl HookServer {
                                     &t_ref,
                                     &h_ref,
                                     &p_ref,
+                                    &sub_ref,
+                                    &idle_ref,
                                 ) {
                                     HookInboxEvaluation::Reply(prepared) => {
                                         let wrote_ok = stream
@@ -351,6 +370,11 @@ impl HookServer {
                                             msg.undelivered_inbox = prepared.overflow_messages;
                                             msg.stop_continued =
                                                 prepared.mode == HookInboxMode::Stop;
+                                            if msg.stop_continued
+                                                && let Ok(mut set) = idle_ref.lock()
+                                            {
+                                                set.remove(&msg.terminal_id);
+                                            }
                                         } else {
                                             let mut all = prepared.messages;
                                             all.extend(prepared.overflow_messages);
@@ -395,6 +419,8 @@ impl HookServer {
             tokens,
             terminal_hops,
             paused_projects,
+            active_subagents,
+            idle_after_stop,
             inbox,
             stop,
             wake_write: Some(wake_write),
@@ -431,6 +457,9 @@ fn is_stop_eligible_for_inbox_continuation(parsed: &Value) -> bool {
     let Some(map) = parsed.as_object() else {
         return false;
     };
+    if is_post_stop_payload(parsed) || has_pending_async_questions(parsed) {
+        return false;
+    }
     match map.get("error") {
         Some(Value::String(s)) if !s.trim().is_empty() => return false,
         Some(Value::Object(_)) => return false,
@@ -462,6 +491,7 @@ fn serialize_hook_inbox_reply(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn prepare_hook_inbox_reply(
     msg: &HookMessage,
     bound: &BoundToken,
@@ -469,6 +499,8 @@ fn prepare_hook_inbox_reply(
     tokens: &Mutex<HashMap<String, BoundToken>>,
     terminal_hops: &Mutex<HashMap<String, u8>>,
     paused_projects: &Mutex<HashSet<String>>,
+    active_subagents: &Mutex<HashMap<String, HashSet<String>>>,
+    idle_after_stop: &Mutex<HashSet<String>>,
 ) -> HookInboxEvaluation {
     let Some(cli) = msg.cli else {
         return HookInboxEvaluation::NoDelivery {
@@ -490,7 +522,35 @@ fn prepare_hook_inbox_reply(
         .get("hook_event_name")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if event == "SessionEnd" {
+    let (tracked_subagent, has_active_subagents) = active_subagents
+        .lock()
+        .ok()
+        .map(|map| {
+            let empty = HashSet::new();
+            let set = map.get(&msg.terminal_id).unwrap_or(&empty);
+            (
+                is_tracked_subagent_payload(cli, &parsed, set),
+                !set.is_empty(),
+            )
+        })
+        .unwrap_or_else(|| {
+            let empty = HashSet::new();
+            (is_tracked_subagent_payload(cli, &parsed, &empty), false)
+        });
+    let is_idle = idle_after_stop
+        .lock()
+        .ok()
+        .is_some_and(|set| set.contains(&msg.terminal_id));
+    let post_stop = is_post_stop_payload(&parsed)
+        && !matches!(
+            event,
+            "Notification" | "SessionStart" | "SessionEnd" | "UserPromptSubmit"
+        );
+    let is_subagent_turn = !matches!(event, "SubagentStart" | "SubagentStop")
+        && (tracked_subagent
+            || post_stop
+            || (is_idle && has_active_subagents && matches!(event, "PostToolUse" | "Stop")));
+    if event == "SessionEnd" && !is_subagent_turn {
         if let Ok(mut map) = tokens.lock() {
             for entry in map.values_mut() {
                 if entry.terminal_id == msg.terminal_id && entry.generation == msg.generation {
@@ -498,12 +558,66 @@ fn prepare_hook_inbox_reply(
                 }
             }
         }
+        if let Ok(mut map) = active_subagents.lock() {
+            map.remove(&msg.terminal_id);
+        }
+        if let Ok(mut set) = idle_after_stop.lock() {
+            set.remove(&msg.terminal_id);
+        }
         return HookInboxEvaluation::NoDelivery {
             authoritative_on_disk: None,
             observed_at: None,
         };
     }
-    if is_external_file_mutating_tool_success(&parsed)
+    match event {
+        "SubagentStart" => {
+            if let Ok(mut map) = active_subagents.lock() {
+                let set = map.entry(msg.terminal_id.clone()).or_default();
+                if set.len() < 64 {
+                    set.insert(
+                        subagent_tracking_id(&parsed).unwrap_or_else(|| "__anon__".to_string()),
+                    );
+                }
+            }
+        }
+        "SubagentStop" => {
+            if let Ok(mut map) = active_subagents.lock()
+                && let Some(set) = map.get_mut(&msg.terminal_id)
+            {
+                if let Some(id) = subagent_tracking_id(&parsed) {
+                    set.remove(&id);
+                } else {
+                    set.remove("__anon__");
+                }
+                if set.is_empty() {
+                    map.remove(&msg.terminal_id);
+                }
+            }
+        }
+        "UserPromptSubmit" | "SessionStart" if !is_subagent_turn => {
+            if let Ok(mut map) = active_subagents.lock() {
+                map.remove(&msg.terminal_id);
+            }
+            if let Ok(mut set) = idle_after_stop.lock() {
+                set.remove(&msg.terminal_id);
+            }
+        }
+        "PreInvocation" if !is_subagent_turn => {
+            if let Ok(mut set) = idle_after_stop.lock() {
+                set.remove(&msg.terminal_id);
+            }
+        }
+        "Stop" | "StopFailure" | "Interrupt"
+            if !is_subagent_turn && !has_pending_async_questions(&parsed) =>
+        {
+            if let Ok(mut set) = idle_after_stop.lock() {
+                set.insert(msg.terminal_id.clone());
+            }
+        }
+        _ => {}
+    }
+    if !is_subagent_turn
+        && is_external_file_mutating_tool_success(&parsed)
         && let Ok(mut map) = terminal_hops.lock()
     {
         map.remove(&msg.terminal_id);
@@ -524,9 +638,11 @@ fn prepare_hook_inbox_reply(
         (
             ExternalCli::Claude | ExternalCli::Codex | ExternalCli::Muse | ExternalCli::Grok,
             "PostToolUse",
-        ) => HookInboxMode::PostToolUse,
-        (ExternalCli::Gemini, "PreInvocation") => HookInboxMode::PreInvocation,
-        (_, "Stop") if is_stop_eligible_for_inbox_continuation(&parsed) => HookInboxMode::Stop,
+        ) if !is_subagent_turn => HookInboxMode::PostToolUse,
+        (ExternalCli::Gemini, "PreInvocation") if !is_subagent_turn => HookInboxMode::PreInvocation,
+        (_, "Stop") if !is_subagent_turn && is_stop_eligible_for_inbox_continuation(&parsed) => {
+            HookInboxMode::Stop
+        }
         _ => {
             return HookInboxEvaluation::NoDelivery {
                 authoritative_on_disk: None,

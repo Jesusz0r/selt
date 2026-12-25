@@ -27,6 +27,7 @@ pub struct TerminalActivity {
     pub active_tool: Option<String>,
     pub blocked_reason: Option<String>,
     pub last_failure: Option<String>,
+    pub last_interrupted: bool,
     pub pending_intervention_id: Option<String>,
     pub consecutive_tool_failures: u32,
     pub run_active: bool,
@@ -46,6 +47,7 @@ impl TerminalActivity {
             active_tool: None,
             blocked_reason: None,
             last_failure: None,
+            last_interrupted: false,
             pending_intervention_id: None,
             consecutive_tool_failures: 0,
             run_active: false,
@@ -99,6 +101,8 @@ impl ActivityReducer {
         entry.run_active = true;
         entry.idle_since = None;
         entry.blocked_reason = None;
+        entry.pending_intervention_id = None;
+        entry.last_interrupted = false;
     }
 
     pub fn mark_exiting(&mut self, terminal_id: &str) {
@@ -112,6 +116,7 @@ impl ActivityReducer {
         entry.pending_intervention_id = None;
         entry.blocked_reason = None;
         entry.idle_since = None;
+        entry.last_interrupted = false;
     }
 
     pub fn set_idle_since(&mut self, terminal_id: &str, when: Option<Instant>) {
@@ -133,7 +138,9 @@ impl ActivityReducer {
                 entry.idle_since = None;
                 entry.run_active = true;
                 entry.blocked_reason = None;
+                entry.pending_intervention_id = None;
                 entry.last_failure = None;
+                entry.last_interrupted = false;
                 if fresh_run {
                     entry.consecutive_tool_failures = 0;
                 }
@@ -141,6 +148,8 @@ impl ActivityReducer {
             SidecarEventKind::ToolStart { name, .. } => {
                 entry.status = ActivityStatus::Working;
                 entry.idle_since = None;
+                entry.blocked_reason = None;
+                entry.pending_intervention_id = None;
                 entry.active_tool = Some(name.clone());
             }
             SidecarEventKind::ToolEnd { ok: true, .. } => {
@@ -171,10 +180,18 @@ impl ActivityReducer {
                 entry.pending_intervention_id = Some(request_id.clone());
             }
             SidecarEventKind::InterventionResolved { request_id } => {
-                let matches = entry
-                    .pending_intervention_id
-                    .as_deref()
-                    .is_some_and(|id| id == request_id);
+                let matches = entry.pending_intervention_id.as_deref().is_some_and(|id| {
+                    let generic_prefix = |s: &str| {
+                        s.strip_suffix(":permission")
+                            .or_else(|| s.strip_suffix(":question"))
+                            .or_else(|| s.strip_suffix(":elicitation"))
+                    };
+                    id == request_id
+                        || generic_prefix(id)
+                            .is_some_and(|prefix| request_id.starts_with(&format!("{prefix}:")))
+                        || generic_prefix(request_id)
+                            .is_some_and(|prefix| id.starts_with(&format!("{prefix}:")))
+                });
                 if matches || request_id.is_empty() {
                     entry.pending_intervention_id = None;
                     entry.blocked_reason = None;
@@ -200,6 +217,7 @@ impl ActivityReducer {
                 entry.blocked_reason = None;
                 entry.pending_intervention_id = None;
                 entry.consecutive_tool_failures = 0;
+                entry.last_interrupted = outcome.as_deref() == Some("interrupted");
                 entry.last_failure = if outcome.as_deref() == Some("failure") {
                     Some(
                         match critical_class
@@ -222,6 +240,7 @@ impl ActivityReducer {
                 entry.active_tool = None;
                 entry.blocked_reason = None;
                 entry.last_failure = None;
+                entry.last_interrupted = false;
                 entry.pending_intervention_id = None;
                 entry.consecutive_tool_failures = 0;
             }
@@ -546,5 +565,89 @@ mod tests {
         assert!(r.activity_for("term-1").unwrap().idle_since.is_some());
         r.on_process_exit("term-1", Some(0));
         assert!(r.activity_for("term-1").unwrap().idle_since.is_none());
+    }
+
+    #[test]
+    fn resolves_generic_permission_interventions_and_tracks_interrupted_settles() {
+        let mut r = ActivityReducer::new();
+        r.apply_sidecar_event(&ev("term-1", SidecarEventKind::AgentStart { run_id: None }));
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::InterventionRequested {
+                request_id: "muse:permission".to_string(),
+                reason: "Muse Code needs approval".to_string(),
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Blocked);
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::InterventionResolved {
+                request_id: "muse:shell".to_string(),
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Working);
+        assert!(
+            r.activity_for("term-1")
+                .unwrap()
+                .pending_intervention_id
+                .is_none()
+        );
+
+        // Reverse direction: tool-specific request cleared by generic `<cli>:permission`.
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::InterventionRequested {
+                request_id: "claude:Bash".to_string(),
+                reason: "Approve Bash".to_string(),
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Blocked);
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::InterventionResolved {
+                request_id: "claude:permission".to_string(),
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Working);
+
+        // AgentStart / ToolStart clears any stale pending_intervention_id.
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::InterventionRequested {
+                request_id: "claude:permission".to_string(),
+                reason: "Question".to_string(),
+            },
+        ));
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::ToolStart {
+                name: "Read".to_string(),
+                path: None,
+            },
+        ));
+        assert_eq!(r.status_for("term-1"), ActivityStatus::Working);
+        assert!(
+            r.activity_for("term-1")
+                .unwrap()
+                .pending_intervention_id
+                .is_none()
+        );
+
+        // Interrupted settle transitions to Idle with last_interrupted = true and no failure.
+        r.apply_sidecar_event(&ev(
+            "term-1",
+            SidecarEventKind::AgentSettled {
+                outcome: Some("interrupted".to_string()),
+                critical_class: None,
+            },
+        ));
+        let act = r.activity_for("term-1").unwrap();
+        assert_eq!(act.status, ActivityStatus::Idle);
+        assert!(act.last_interrupted);
+        assert!(act.last_failure.is_none());
+
+        // Starting a fresh turn clears last_interrupted.
+        r.apply_sidecar_event(&ev("term-1", SidecarEventKind::AgentStart { run_id: None }));
+        assert!(!r.activity_for("term-1").unwrap().last_interrupted);
     }
 }

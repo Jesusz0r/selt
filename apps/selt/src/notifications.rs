@@ -647,6 +647,7 @@ impl AppState {
                     currently_working.insert(tab.id.clone());
                 } else if act.status == ActivityStatus::Idle
                     && act.last_failure.is_none()
+                    && !act.last_interrupted
                     && self.previously_working_terminals.contains(&tab.id)
                     && tab.handoff_parent.is_none()
                     && active_focused_id.as_deref() != Some(tab.id.as_str())

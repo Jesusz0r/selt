@@ -12,6 +12,7 @@ use selt_runtime::cli_server::send_cli_command;
 use selt_runtime::external_cli::ExternalCli;
 use selt_runtime::external_cli::server::HookMessage;
 use selt_shared::web_preview::{PickKind, PreviewPointerPhase};
+use selt_terminal::state::TerminalTabKind;
 use serde_json::json;
 
 use crate::app::AppState;
@@ -297,6 +298,201 @@ fn late_external_hook_after_tab_close_does_not_resurrect_working_count() {
         crate::notifications::project_work_counts(&state, &proj_key, &[]).0,
         0
     );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn muse_post_stop_subagent_interrupt_and_permission_notifications_stay_accurate() {
+    let data_dir = temp_dir("muse-lifecycle");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let tid = state.terminals.seed_demo_tab("muse", b"m\r\n");
+    let generation = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == tid)
+        .map(|t| {
+            t.kind = TerminalTabKind::ExternalCli {
+                id: "muse".to_string(),
+                label: "Muse Code".to_string(),
+                program: "muse".to_string(),
+                session_id: Some("parent-sess-1".to_string()),
+            };
+            t.generation
+        })
+        .expect("muse tab");
+
+    let send = |state: &mut AppState, payload: &str| {
+        let msg = HookMessage {
+            terminal_id: tid.clone(),
+            generation,
+            token: "tok-muse".to_string(),
+            cli: Some(ExternalCli::Muse),
+            payload: Some(payload.to_string()),
+            head: None,
+            tail: None,
+            delivered_inbox: Vec::new(),
+            undelivered_inbox: Vec::new(),
+            remaining_on_disk: 0,
+            authoritative_on_disk: None,
+            observed_at: None,
+            stop_continued: false,
+        };
+        crate::terminal_chooser::apply_external_hook_message(state, &msg);
+    };
+
+    // 1. Main turn starts, requests approval via Notification, resumes on PostToolUse, then Stops.
+    send(&mut state, r#"{"hook_event_name":"SessionStart"}"#);
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Idle
+    );
+
+    send(&mut state, r#"{"hook_event_name":"UserPromptSubmit"}"#);
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Working
+    );
+
+    send(
+        &mut state,
+        r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Muse Code needs approval"}"#,
+    );
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Blocked
+    );
+    assert_eq!(
+        state
+            .terminals
+            .activity
+            .activity_for(&tid)
+            .unwrap()
+            .blocked_reason
+            .as_deref(),
+        Some("Muse Code needs approval")
+    );
+
+    send(
+        &mut state,
+        r#"{"hook_event_name":"ToolUseStart","tool_name":"shell","tool_use_id":"u1"}"#,
+    );
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Working
+    );
+
+    send(
+        &mut state,
+        r#"{"hook_event_name":"PostToolUse","tool_name":"shell","tool_use_id":"u1"}"#,
+    );
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Working
+    );
+
+    // Stop with pending_async_questions keeps the tab Blocked (Waiting for your input).
+    send(
+        &mut state,
+        r#"{"hook_event_name":"Stop","pending_async_questions":true}"#,
+    );
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Blocked
+    );
+
+    // Answering starts a new turn and clears Blocked -> Working, then real Stop settles to Idle.
+    send(&mut state, r#"{"hook_event_name":"UserPromptSubmit"}"#);
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Working
+    );
+
+    send(&mut state, r#"{"hook_event_name":"Stop"}"#);
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Idle
+    );
+    assert_eq!(state.terminals.activity.working_count(), 0);
+
+    // Post-Stop event stamped `post_stop: true` never flips Idle back to Working.
+    send(
+        &mut state,
+        r#"{"hook_event_name":"PreToolUse","tool_name":"read_file","tool_use_id":"ps1","post_stop":true}"#,
+    );
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Idle
+    );
+    assert_eq!(state.terminals.activity.working_count(), 0);
+
+    // Late async `ToolUseStart` arriving after `Stop` (even without `post_stop: true`)
+    // never flips an already-Idle tab back to Working.
+    send(
+        &mut state,
+        r#"{"hook_event_name":"ToolUseStart","tool_name":"read_file","tool_use_id":"late-1"}"#,
+    );
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Idle
+    );
+    assert_eq!(state.terminals.activity.working_count(), 0);
+
+    // 2. Post-Stop background observer (`goal-reminder`) runs tools and emits duplicate SubagentStop.
+    // Must NEVER flip the Idle main tab back into Working or overwrite parent session_id.
+    send(
+        &mut state,
+        r#"{"hook_event_name":"SubagentStart","subagent_id":"goal-reminder","child_session_id":"child-sess-99","session_id":"child-sess-99"}"#,
+    );
+    send(
+        &mut state,
+        r#"{"hook_event_name":"PreToolUse","tool_name":"read_file","tool_use_id":"su1","turn_id":"child-sess-99","session_id":"child-sess-99"}"#,
+    );
+    send(
+        &mut state,
+        r#"{"hook_event_name":"PostToolUse","tool_name":"read_file","tool_use_id":"su1","turn_id":"child-sess-99","session_id":"child-sess-99"}"#,
+    );
+    send(
+        &mut state,
+        r#"{"hook_event_name":"PreToolUse","tool_name":"submit_reminder_decision","tool_use_id":"su2","turn_id":"child-sess-99"}"#,
+    );
+    send(
+        &mut state,
+        r#"{"hook_event_name":"PostToolUse","tool_name":"submit_reminder_decision","tool_use_id":"su2","turn_id":"child-sess-99"}"#,
+    );
+    send(
+        &mut state,
+        r#"{"hook_event_name":"SubagentStop","subagent_id":"goal-reminder","child_session_id":"child-sess-99"}"#,
+    );
+    send(
+        &mut state,
+        r#"{"hook_event_name":"SubagentStop","subagent_id":"goal-reminder","child_session_id":"child-sess-99"}"#,
+    );
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Idle
+    );
+    assert_eq!(state.terminals.activity.working_count(), 0);
+    let tab = state.terminals.tabs.iter().find(|t| t.id == tid).unwrap();
+    assert!(tab.active_subagent_ids.is_empty());
+    assert!(matches!(
+        &tab.kind,
+        TerminalTabKind::ExternalCli { session_id, .. } if session_id.as_deref() == Some("parent-sess-1")
+    ));
+
+    // 3. Interrupt during an active turn settles cleanly to Idle with last_interrupted = true.
+    send(&mut state, r#"{"hook_event_name":"UserPromptSubmit"}"#);
+    assert_eq!(
+        state.terminals.activity.status_for(&tid),
+        ActivityStatus::Working
+    );
+    send(&mut state, r#"{"hook_event_name":"Interrupt"}"#);
+    let act = state.terminals.activity.activity_for(&tid).unwrap();
+    assert_eq!(act.status, ActivityStatus::Idle);
+    assert!(act.last_interrupted);
+    assert!(act.last_failure.is_none());
+    assert_eq!(state.terminals.activity.working_count(), 0);
 
     let _ = fs::remove_dir_all(&data_dir);
 }

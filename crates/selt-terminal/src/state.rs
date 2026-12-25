@@ -213,6 +213,7 @@ pub struct TerminalTab {
     pub user_input_dirty: bool,
     pub last_injected_at: Option<Instant>,
     pub transcript_path: Option<PathBuf>,
+    pub active_subagent_ids: HashSet<String>,
 }
 
 impl TerminalTab {
@@ -465,6 +466,7 @@ impl TerminalManager {
             user_input_dirty: false,
             last_injected_at: None,
             transcript_path: None,
+            active_subagent_ids: HashSet::new(),
         });
         self.active = Some(self.tabs.len() - 1);
         Ok(id)
@@ -767,6 +769,7 @@ impl TerminalManager {
             user_input_dirty: false,
             last_injected_at: None,
             transcript_path: None,
+            active_subagent_ids: HashSet::new(),
         });
         self.active = Some(self.tabs.len() - 1);
         id

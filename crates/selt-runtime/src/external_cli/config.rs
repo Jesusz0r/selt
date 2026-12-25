@@ -18,12 +18,17 @@ const CLAUDE_EVENTS: &[&str] = &[
     "UserPromptSubmit",
     "PreToolUse",
     "PermissionRequest",
+    "PermissionDenied",
     "PostToolUse",
     "PostToolUseFailure",
     "Stop",
     "StopFailure",
+    "Interrupt",
+    "Elicitation",
+    "ElicitationResult",
     "SubagentStart",
     "SubagentStop",
+    "Notification",
 ];
 
 const CODEX_EVENTS: &[&str] = &[
@@ -34,6 +39,7 @@ const CODEX_EVENTS: &[&str] = &[
     "PermissionRequest",
     "PostToolUse",
     "Stop",
+    "Interrupt",
     "SubagentStart",
     "SubagentStop",
 ];
@@ -45,10 +51,12 @@ const GROK_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
+    "PermissionDenied",
     "Stop",
     "StopFailure",
     "SubagentStart",
     "SubagentStop",
+    "Notification",
 ];
 
 const MUSE_EVENTS: &[&str] = &[
@@ -496,15 +504,39 @@ pub fn install_muse_hooks(config_dir: &Path, command: &str) -> Result<(), String
     let settings_path = config_dir.join("settings.json");
     let current = read_json_object(&settings_path, "muse settings are not a JSON object")?;
     fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    write_json(&managed, &hook_config(MUSE_EVENTS, command, 5))?;
+    let mut muse_cfg = hook_config(MUSE_EVENTS, command, 5);
+    // Muse requires `async: true` on `Interrupt` and `ToolUseStart` hooks;
+    // synchronous handlers for these events are rejected with `UnsupportedHandler`.
+    if let Some(hooks) = muse_cfg.get_mut("hooks").and_then(Value::as_object_mut) {
+        for event in ["Interrupt", "ToolUseStart"] {
+            hooks.insert(
+                event.into(),
+                json!([{
+                    "hooks": [{
+                        "type": "command",
+                        "command": command,
+                        "timeout": 5,
+                        "async": true,
+                    }]
+                }]),
+            );
+        }
+    }
+    write_json(&managed, &muse_cfg)?;
 
     let existed = current.is_some();
     let mut settings = current.unwrap_or_default();
     let managed_str = managed.to_string_lossy().into_owned();
+    let legacy_termina = config_dir
+        .join("termina-hooks.json")
+        .to_string_lossy()
+        .into_owned();
     let foreign = settings
         .get("managed_hooks_path")
         .and_then(Value::as_str)
-        .is_some_and(|p| p != managed_str);
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .is_some_and(|p| p != managed_str && p != legacy_termina);
     // Muse strips SELT_* env vars from `settings.json["hooks"]`; remove any legacy
     // Selt entries there so hooks run via `managed_hooks_path` + `managed_hooks_env_vars`
     // (on disk when non-foreign, and via per-launch `-c` flags from Selt).
@@ -604,6 +636,11 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(saved["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert!(saved["hooks"]["Notification"].is_array());
+        assert!(saved["hooks"]["PermissionDenied"].is_array());
+        assert!(saved["hooks"]["Interrupt"].is_array());
+        assert!(saved["hooks"]["Elicitation"].is_array());
+        assert!(saved["hooks"]["ElicitationResult"].is_array());
 
         install_codex_hooks(&home.join(".codex"), &cmd).unwrap();
         let codex_hooks: Value =
@@ -611,6 +648,7 @@ mod tests {
                 .unwrap();
         assert!(codex_hooks["hooks"]["PostToolUse"].is_array());
         assert!(codex_hooks["hooks"]["Stop"].is_array());
+        assert!(codex_hooks["hooks"]["Interrupt"].is_array());
         assert!(codex_hooks["hooks"].get("PostToolUseFailure").is_none());
         assert!(codex_hooks["hooks"].get("StopFailure").is_none());
         install_agy_hooks(&home.join(".gemini"), &cmd).unwrap();
@@ -625,6 +663,8 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(home.join(".grok/hooks/selt.json")).unwrap())
                 .unwrap();
         assert!(grok_hooks["hooks"]["StopFailure"].is_array());
+        assert!(grok_hooks["hooks"]["Notification"].is_array());
+        assert!(grok_hooks["hooks"]["PermissionDenied"].is_array());
         assert!(grok_hooks["hooks"].get("PermissionRequest").is_none());
 
         // Fresh Muse config sets managed_hooks_path + managed_hooks_env_vars and preserves custom vars.
@@ -677,9 +717,51 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(muse_dir.join("selt-hooks.json")).unwrap())
                 .unwrap();
         assert!(muse_hooks["hooks"]["StopFailure"].is_array());
+        assert_eq!(
+            muse_hooks["hooks"]["Interrupt"][0]["hooks"][0]["async"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            muse_hooks["hooks"]["ToolUseStart"][0]["hooks"][0]["async"],
+            Value::Bool(true)
+        );
         assert!(HOOK_SCRIPT.contains("inboxMode"));
         assert!(HOOK_SCRIPT.contains("additionalContext"));
         assert!(HOOK_SCRIPT.contains("injectSteps"));
+
+        // Legacy `termina-hooks.json` managed_hooks_path migrates cleanly to `selt-hooks.json`.
+        let legacy_muse = home.join("legacy-muse");
+        fs::create_dir_all(&legacy_muse).unwrap();
+        fs::write(
+            legacy_muse.join("settings.json"),
+            format!(
+                r#"{{"managed_hooks_path":"{}"}}"#,
+                legacy_muse
+                    .join("termina-hooks.json")
+                    .to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            ),
+        )
+        .unwrap();
+        install_muse_hooks(&legacy_muse, &cmd).unwrap();
+        let migrated_settings: Value =
+            serde_json::from_str(&fs::read_to_string(legacy_muse.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            migrated_settings["managed_hooks_path"],
+            legacy_muse
+                .join("selt-hooks.json")
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert!(
+            migrated_settings["managed_hooks_env_vars"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "SELT_EXTERNAL_HOOK_SOCKET")
+        );
 
         // muse_mcp_server_defined detects user settings.json and project .mcp.json definitions.
         let proj = home.join("proj");
