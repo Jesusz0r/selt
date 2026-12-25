@@ -67,6 +67,9 @@ pub struct TileGrid {
     signal_paint_seq: u64,
     raw_paint_seq: u64,
     accumulated_signal_bbox: Option<ScreenRect>,
+    batch_baseline_dims: (u32, u32),
+    batch_baseline_hashes: Vec<u64>,
+    scratch_visited: Vec<usize>,
 }
 
 /// Chooses an adaptive tile edge length (`32..=128`, multiple of 16) that keeps
@@ -138,14 +141,175 @@ impl TileGrid {
         (self.width, self.height)
     }
 
-    /// Resets the accumulated signal bounding box at the start of an agent action or batch.
+    /// Resets the accumulated signal bounding box at the start of an agent action or batch
+    /// and snapshots per-tile hashes (~5 KB) so `finish_batch` can compute the exact net diff.
     pub fn reset_accumulated_bbox(&mut self) {
         self.accumulated_signal_bbox = None;
+        if self.initialized {
+            self.batch_baseline_dims = (self.width, self.height);
+            self.batch_baseline_hashes.clear();
+            self.batch_baseline_hashes
+                .extend(self.tiles.iter().map(|t| t.hash));
+        } else {
+            self.batch_baseline_dims = (0, 0);
+            self.batch_baseline_hashes.clear();
+        }
     }
 
     /// Returns the union of all non-noise changed tile rectangles since `reset_accumulated_bbox()`.
     pub const fn accumulated_signal_bbox(&self) -> Option<ScreenRect> {
         self.accumulated_signal_bbox
+    }
+
+    /// Computes connected components (8-connected flood-fill) of all non-noise tiles whose
+    /// current perceptual hash differs from the batch-start baseline, scaled into logical
+    /// viewport coordinates `(viewport_w, viewport_h)`.
+    ///
+    /// Returns clusters sorted by tile count descending (largest visual change first).
+    pub fn net_changed_clusters_logical(
+        &self,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> Vec<(u32, ScreenRect)> {
+        if !self.initialized
+            || self.width == 0
+            || self.height == 0
+            || viewport_w == 0
+            || viewport_h == 0
+            || self.batch_baseline_dims != (self.width, self.height)
+            || self.batch_baseline_hashes.len() != self.tiles.len()
+        {
+            return Vec::new();
+        }
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        let total = self.tiles.len();
+        let mut changed = vec![false; total];
+        let mut any_changed = false;
+        for (slot, (&base_hash, is_changed)) in self
+            .tiles
+            .iter()
+            .zip(self.batch_baseline_hashes.iter().zip(changed.iter_mut()))
+        {
+            if !slot.is_noise && slot.hash != base_hash {
+                *is_changed = true;
+                any_changed = true;
+            }
+        }
+        if !any_changed {
+            return Vec::new();
+        }
+
+        let sx = (self.width as f64 / viewport_w as f64).max(1.0);
+        let sy = (self.height as f64 / viewport_h as f64).max(1.0);
+        let mut visited = vec![false; total];
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut clusters: Vec<(u32, ScreenRect)> = Vec::new();
+
+        for start_y in 0..rows {
+            for start_x in 0..cols {
+                let start_idx = start_y * cols + start_x;
+                if !changed[start_idx] || visited[start_idx] {
+                    continue;
+                }
+                visited[start_idx] = true;
+                stack.clear();
+                stack.push((start_x, start_y));
+                let mut min_tx = start_x;
+                let mut max_tx = start_x;
+                let mut min_ty = start_y;
+                let mut max_ty = start_y;
+                let mut tile_count = 0u32;
+
+                while let Some((cx, cy)) = stack.pop() {
+                    tile_count += 1;
+                    min_tx = min_tx.min(cx);
+                    max_tx = max_tx.max(cx);
+                    min_ty = min_ty.min(cy);
+                    max_ty = max_ty.max(cy);
+
+                    let y_lo = cy.saturating_sub(1);
+                    let y_hi = (cy + 1).min(rows - 1);
+                    let x_lo = cx.saturating_sub(1);
+                    let x_hi = (cx + 1).min(cols - 1);
+                    for ny in y_lo..=y_hi {
+                        for nx in x_lo..=x_hi {
+                            let nidx = ny * cols + nx;
+                            if changed[nidx] && !visited[nidx] {
+                                visited[nidx] = true;
+                                stack.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+
+                let px0 = (min_tx as u32).saturating_mul(self.tile_px);
+                let py0 = (min_ty as u32).saturating_mul(self.tile_px);
+                let px1 = ((max_tx as u32) + 1)
+                    .saturating_mul(self.tile_px)
+                    .min(self.width);
+                let py1 = ((max_ty as u32) + 1)
+                    .saturating_mul(self.tile_px)
+                    .min(self.height);
+                let lx0 = ((f64::from(px0) / sx).floor() as i32).clamp(0, viewport_w as i32);
+                let ly0 = ((f64::from(py0) / sy).floor() as i32).clamp(0, viewport_h as i32);
+                let lx1 = ((f64::from(px1) / sx).ceil() as i32).clamp(lx0, viewport_w as i32);
+                let ly1 = ((f64::from(py1) / sy).ceil() as i32).clamp(ly0, viewport_h as i32);
+                let rect = ScreenRect::new(lx0, ly0, (lx1 - lx0) as u32, (ly1 - ly0) as u32);
+                if !rect.is_empty() {
+                    clusters.push((tile_count, rect));
+                }
+            }
+        }
+
+        clusters.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.area().cmp(&a.1.area())));
+        clusters
+    }
+
+    /// Plans the optimal foveated crop using the exact net diff since `reset_accumulated_bbox()`
+    /// combined with connected-component clustering.
+    pub fn plan_net_foveated_crop(&self, viewport_w: u32, viewport_h: u32) -> FoveatedDecision {
+        let clusters = self.net_changed_clusters_logical(viewport_w, viewport_h);
+        if clusters.is_empty() {
+            if self.batch_baseline_dims != (self.width, self.height)
+                && let Some(acc) = self.accumulated_signal_bbox
+                && self.width > 0
+                && self.height > 0
+            {
+                let sx = (self.width as f64 / viewport_w.max(1) as f64).max(1.0);
+                let sy = (self.height as f64 / viewport_h.max(1) as f64).max(1.0);
+                let lx0 = ((f64::from(acc.x) / sx).floor() as i32).clamp(0, viewport_w as i32);
+                let ly0 = ((f64::from(acc.y) / sy).floor() as i32).clamp(0, viewport_h as i32);
+                let lx1 =
+                    ((f64::from(acc.right()) / sx).ceil() as i32).clamp(lx0, viewport_w as i32);
+                let ly1 =
+                    ((f64::from(acc.bottom()) / sy).ceil() as i32).clamp(ly0, viewport_h as i32);
+                let scaled = ScreenRect::new(lx0, ly0, (lx1 - lx0) as u32, (ly1 - ly0) as u32);
+                return plan_foveated_crop(
+                    (!scaled.is_empty()).then_some(scaled),
+                    viewport_w,
+                    viewport_h,
+                );
+            }
+            return FoveatedDecision::Unchanged;
+        }
+
+        let union_all = clusters
+            .iter()
+            .fold(ScreenRect::default(), |acc, (_, r)| acc.union(*r));
+        let sum_cluster_areas: u64 = clusters.iter().map(|(_, r)| r.area()).sum();
+
+        if clusters.len() == 1 || union_all.area() <= sum_cluster_areas.saturating_mul(2) {
+            return plan_foveated_crop(Some(union_all), viewport_w, viewport_h);
+        }
+
+        let (_, primary_rect) = clusters[0];
+        let primary_decision = plan_foveated_crop(Some(primary_rect), viewport_w, viewport_h);
+        if matches!(primary_decision, FoveatedDecision::Crop(_)) {
+            primary_decision
+        } else {
+            plan_foveated_crop(Some(union_all), viewport_w, viewport_h)
+        }
     }
 
     /// Clears all grid state (e.g. on context swap or full session reset).
@@ -160,6 +324,9 @@ impl TileGrid {
         self.signal_paint_seq = 0;
         self.raw_paint_seq = 0;
         self.accumulated_signal_bbox = None;
+        self.batch_baseline_dims = (0, 0);
+        self.batch_baseline_hashes.clear();
+        self.scratch_visited.clear();
     }
 
     /// Updates tile hashes from an RGBA8 framebuffer. When `dirty_rects` is non-empty and
@@ -232,8 +399,9 @@ impl TileGrid {
         let mut signal_changed = 0u32;
         let mut signal_bbox: Option<ScreenRect> = None;
 
-        // First pass: identify changed tiles (either across dirty_rects or whole grid).
-        let mut visited: Vec<usize> = Vec::new();
+        // First pass: identify changed tiles (either across dirty_rects or whole grid)
+        // using reusable scratch storage so 60fps `on_paint` stays zero-allocation.
+        self.scratch_visited.clear();
         if dirty_rects.is_empty() {
             for ty in 0..self.rows {
                 for tx in 0..self.cols {
@@ -241,7 +409,7 @@ impl TileGrid {
                     let new_hash = hash_tile_rgba(rgba, width, height, tx, ty, self.tile_px);
                     if self.tiles[idx].hash != new_hash {
                         self.tiles[idx].hash = new_hash;
-                        visited.push(idx);
+                        self.scratch_visited.push(idx);
                     }
                 }
             }
@@ -268,7 +436,7 @@ impl TileGrid {
                         let new_hash = hash_tile_rgba(rgba, width, height, tx, ty, self.tile_px);
                         if self.tiles[idx].hash != new_hash {
                             self.tiles[idx].hash = new_hash;
-                            visited.push(idx);
+                            self.scratch_visited.push(idx);
                         }
                     }
                 }
@@ -277,9 +445,9 @@ impl TileGrid {
 
         // Major transition (>50% of screen changed, e.g. navigation/scroll): do not treat as noise.
         let total_tiles = self.tiles.len().max(1);
-        let major_transition = visited.len().saturating_mul(2) > total_tiles;
+        let major_transition = self.scratch_visited.len().saturating_mul(2) > total_tiles;
 
-        for idx in visited {
+        for &idx in &self.scratch_visited {
             raw_changed += 1;
             let slot = &mut self.tiles[idx];
             if major_transition {
@@ -386,7 +554,7 @@ mod tests {
 
     fn solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px[0] = r;
             px[1] = g;
             px[2] = b;
@@ -468,5 +636,38 @@ mod tests {
             plan_foveated_crop(None, 1280, 800),
             FoveatedDecision::Unchanged
         );
+    }
+
+    #[test]
+    fn net_diff_eliminates_closed_modal_and_clusters_disjoint_2k_popover() {
+        let (w, h) = (2560, 1440);
+        let mut buf = solid_rgba(w, h, 15, 23, 42);
+        let mut grid = TileGrid::new();
+        grid.update_rgba(w, h, &buf, &[], 0);
+        grid.reset_accumulated_bbox();
+
+        // Tiny focus outline on top-left + big popover on top-right + transient center modal.
+        paint_rect(&mut buf, w, 32, 20, 40, 24, [56, 189, 248]);
+        paint_rect(&mut buf, w, 900, 500, 500, 400, [255, 255, 255]);
+        paint_rect(&mut buf, w, 2180, 84, 340, 180, [30, 41, 59]);
+        grid.update_rgba(w, h, &buf, &[], 50);
+
+        // Transient center modal closes (pixels return to pre-batch baseline).
+        paint_rect(&mut buf, w, 900, 500, 500, 400, [15, 23, 42]);
+        grid.update_rgba(w, h, &buf, &[[900, 500, 500, 400]], 100);
+
+        match grid.plan_net_foveated_crop(w, h) {
+            FoveatedDecision::Crop(crop) => {
+                assert!(
+                    crop.x >= 2000,
+                    "expected top-right popover crop, got {crop:?}"
+                );
+                assert!(
+                    crop.width <= 550,
+                    "expected tight popover crop, got {crop:?}"
+                );
+            }
+            other => panic!("expected tight foveated crop, got {other:?}"),
+        }
     }
 }

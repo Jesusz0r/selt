@@ -163,6 +163,31 @@ fn canonical_role(raw: &str) -> Cow<'static, str> {
     }
 }
 
+fn starts_with_word_boundary(haystack: &str, prefix: &str) -> bool {
+    let Some(rest) = haystack.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(' ')
+}
+
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || haystack.as_bytes()[abs - 1] == b' ';
+        let after_idx = abs + needle.len();
+        let after_ok = after_idx == haystack.len() || haystack.as_bytes()[after_idx] == b' ';
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
 fn text_similarity(query_norm: &str, candidate_norm: &str) -> f32 {
     if query_norm.is_empty() || candidate_norm.is_empty() {
         return 0.0;
@@ -170,12 +195,14 @@ fn text_similarity(query_norm: &str, candidate_norm: &str) -> f32 {
     if query_norm == candidate_norm {
         return 1.0;
     }
-    if candidate_norm.starts_with(query_norm) || query_norm.starts_with(candidate_norm) {
+    if starts_with_word_boundary(candidate_norm, query_norm)
+        || starts_with_word_boundary(query_norm, candidate_norm)
+    {
         let ratio = (query_norm.len().min(candidate_norm.len()) as f32)
             / (query_norm.len().max(candidate_norm.len()) as f32);
         return 0.84 + 0.12 * ratio;
     }
-    if candidate_norm.contains(query_norm) {
+    if contains_word_bounded(candidate_norm, query_norm) {
         let ratio = (query_norm.len() as f32) / (candidate_norm.len() as f32);
         return 0.74 + 0.16 * ratio;
     }
@@ -186,7 +213,12 @@ fn text_similarity(query_norm: &str, candidate_norm: &str) -> f32 {
     }
     let matches = q_tokens
         .iter()
-        .filter(|qt| c_tokens.iter().any(|ct| ct == *qt || ct.contains(**qt)))
+        .filter(|qt| {
+            let is_num = qt.bytes().all(|b| b.is_ascii_digit());
+            c_tokens
+                .iter()
+                .any(|ct| ct == *qt || (!is_num && qt.len() >= 3 && ct.contains(**qt)))
+        })
         .count();
     if matches == 0 {
         return 0.0;
@@ -285,10 +317,14 @@ pub fn resolve_intent(nodes: &[SemanticNode], query: &IntentQuery) -> IntentReso
             weight_total += 0.45;
         }
 
+        let mut inside_mismatch = false;
         if let Some(ref qi) = q_inside {
             let s = text_similarity(qi, &node_anc);
-            weighted_sum += s * 0.22;
-            weight_total += 0.22;
+            if s < 0.70 {
+                inside_mismatch = true;
+            }
+            weighted_sum += s * 0.28;
+            weight_total += 0.28;
         }
 
         if weight_total <= 0.0 {
@@ -296,6 +332,9 @@ pub fn resolve_intent(nodes: &[SemanticNode], query: &IntentQuery) -> IntentReso
         }
 
         let mut score = weighted_sum / weight_total;
+        if inside_mismatch {
+            score *= 0.60;
+        }
 
         // Spatial proximity bonus/tie-breaker when `near` resolved to an anchor.
         if let Some((ax, ay)) = near_anchor {
@@ -555,6 +594,51 @@ mod tests {
                 assert_eq!(candidate.node.ref_id, "e2");
             }
             other => panic!("expected Resolved to e2, got {other:?}"),
+        }
+
+        // Numeric token disambiguation: "Assign #42" must not tie with "Assign #4" or "Assign #41".
+        let table_nodes = vec![
+            node(
+                "a4",
+                "button",
+                "Assign #4",
+                ScreenRect::new(0, 0, 80, 24),
+                "",
+            ),
+            node(
+                "a41",
+                "button",
+                "Assign #41",
+                ScreenRect::new(0, 30, 80, 24),
+                "",
+            ),
+            node(
+                "a42",
+                "button",
+                "Assign #42",
+                ScreenRect::new(0, 60, 80, 24),
+                "",
+            ),
+            node(
+                "a43",
+                "button",
+                "Assign #43",
+                ScreenRect::new(0, 90, 80, 24),
+                "",
+            ),
+        ];
+        match resolve_intent(
+            &table_nodes,
+            &IntentQuery {
+                role: Some("button".into()),
+                name: Some("Assign #42".into()),
+                ..Default::default()
+            },
+        ) {
+            IntentResolution::Resolved { candidate, .. } => {
+                assert_eq!(candidate.node.ref_id, "a42");
+            }
+            other => panic!("expected Resolved to a42, got {other:?}"),
         }
     }
 

@@ -168,20 +168,23 @@ function elementLabel(el) {
     if (alt) return normText(alt, 200);
   }
   if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    const inpType = tag === 'input' ? (el.type || 'text').toLowerCase() : '';
+    const isCheckable = inpType === 'checkbox' || inpType === 'radio';
     if (el.id) {
       try {
         const lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
         if (lbl) {
           const lt = normText(lbl.innerText || lbl.textContent || '', 200);
-          if (lt && (tag === 'select' || isSecretInput(el) || !el.value)) return lt;
+          if (lt && (tag === 'select' || isCheckable || isSecretInput(el) || !el.value)) return lt;
         }
       } catch (_) {}
     }
     const wrap = el.closest ? el.closest('label') : null;
-    if (wrap && (tag === 'select' || isSecretInput(el) || !el.value)) {
+    if (wrap && (tag === 'select' || isCheckable || isSecretInput(el) || !el.value)) {
       const wt = normText(wrap.innerText || wrap.textContent || '', 200);
       if (wt) return wt;
     }
+    if (isCheckable) return '';
   }
   if (tag === 'input' || tag === 'textarea') {
     if (isSecretInput(el)) {
@@ -578,7 +581,7 @@ const snapMode = interactiveOnly + ':' + compact + ':' + includeUrls;
 const map = new _Map();
 const curSemantics = new _Map();
 const lines = [];
-const refs = [];
+const keptEls = [];
 const xorigin = [];
 const enc = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const byteLen = (s) => enc ? enc.encode(s).length : s.length;
@@ -611,14 +614,13 @@ for (const el of nodes) {{
     seenText.add(key);
   }}
   total++;
-  if (refs.length >= maxRefs) {{ truncated = true; continue; }}
+  if (keptEls.length >= maxRefs) {{ truncated = true; continue; }}
   let refId = refState.elToRef.get(el);
   if (!refId) {{
     refId = '@e' + (refState.nextId++);
     refState.elToRef.set(el, refId);
   }}
   const role = defaultRole(el);
-  const tag = (el.tagName || '').toLowerCase();
   const states = ariaStates(el);
   const stateSuffix = states.length > 0 ? ' [' + states.join(', ') + ']' : '';
   const href = includeUrls && el.getAttribute('href') ? ` (${{el.getAttribute('href')}})` : '';
@@ -630,7 +632,7 @@ for (const el of nodes) {{
   const sig = role + '\0' + label + '\0' + states.join(',') + '\0' + redactedElementValue(el);
   curSemantics.set(refId, {{ sig, line }});
   lines.push(line);
-  refs.push({{ ref: refId, label, name: label, tag, role, text: label, selector: cssSelectorFor(el), rect: deepRectObj(el), interactive: inter, disabled: isDisabled(el), ancestorText: ancestorLabel(el) }});
+  keptEls.push([el, refId, label, role, inter]);
 }}
 for (const src of xorigin) {{
   const line = `[iframe (cross-origin) src="${{normText(src, 120)}}"]`;
@@ -648,6 +650,20 @@ if (rootSel) {{
   refState.prevSemantics = curSemantics;
   refState.prevMode = snapMode;
 }}
+
+const buildRefs = () => keptEls.map(([el, refId, label, role, inter]) => ({{
+  ref: refId,
+  label,
+  name: label,
+  tag: (el.tagName || '').toLowerCase(),
+  role,
+  text: label,
+  selector: cssSelectorFor(el),
+  rect: deepRectObj(el),
+  interactive: inter,
+  disabled: isDisabled(el),
+  ancestorText: ancestorLabel(el)
+}}));
 
 if (wantDelta && prevSemantics instanceof _Map && prevSemantics.size > 0 && prevMode === snapMode && !rootSel) {{
   const added = [];
@@ -692,13 +708,13 @@ if (wantDelta && prevSemantics instanceof _Map && prevSemantics.size > 0 && prev
       mode: 'snapshot',
       deltaFallback: 'high_churn',
       snapshot: lines.join('\n'),
-      refs,
+      refs: buildRefs(),
       truncated,
       total
     }}
   }};
 }}
-return {{ ok: true, data: {{ mode: 'snapshot', snapshot: lines.join('\n'), refs, truncated, total }} }};
+return {{ ok: true, data: {{ mode: 'snapshot', snapshot: lines.join('\n'), refs: buildRefs(), truncated, total }} }};
 "#
             )
         }
@@ -1266,6 +1282,8 @@ if (probeText) {{
 const interactiveOnly = {interactive_only};
 const maxRefs = {PREVIEW_SNAPSHOT_MAX_REFS};
 const refState = getOrInitRefState();
+const shouldSeedBaseline = !(refState.prevSemantics instanceof _Map) || refState.prevSemantics.size === 0;
+const seedSemantics = shouldSeedBaseline ? new _Map() : null;
 const refs = [];
 const candidateSel = interactiveOnly
   ? 'canvas, a[href], button, input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="tab"], [role="menuitem"], [role="option"], [role="slider"], [role="spinbutton"], [role="treeitem"], [tabindex]:not([tabindex="-1"])'
@@ -1289,12 +1307,20 @@ for (const r of roots) {{
       refState.elToRef.set(el, refId);
     }}
     refState.map.set(refId, el);
+    const role = defaultRole(el);
+    if (seedSemantics && inter) {{
+      const states = ariaStates(el);
+      const stateSuffix = states.length > 0 ? ' [' + states.join(', ') + ']' : '';
+      const line = `[${{refId}}] ${{role}} "${{label}}"${{stateSuffix}}`;
+      const sig = role + '\0' + label + '\0' + states.join(',') + '\0' + redactedElementValue(el);
+      seedSemantics.set(refId, {{ sig, line }});
+    }}
     refs.push({{
       ref: refId,
       label,
       name: label,
       tag,
-      role: defaultRole(el),
+      role,
       text: label,
       selector: cssSelectorFor(el),
       rect: deepRectObj(el),
@@ -1304,6 +1330,10 @@ for (const r of roots) {{
     }});
   }}
   if (refs.length >= maxRefs) break;
+}}
+if (seedSemantics && seedSemantics.size > 0) {{
+  refState.prevSemantics = seedSemantics;
+  refState.prevMode = 'true:true:false';
 }}
 return {{ ok: true, data: {{ refs, selectorMatched, textMatched }} }};
 "#
@@ -1389,7 +1419,6 @@ mod tests {
         assert!(js.contains("cssSelectorFor(el)"));
         assert!(js.contains("selectorMatched"));
         assert!(js.contains("textMatched"));
-        assert!(!js.contains("refState.prevSemantics ="));
-        assert!(!js.contains("refState.prevMode ="));
+        assert!(js.contains("shouldSeedBaseline"));
     }
 }

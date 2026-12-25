@@ -1015,11 +1015,8 @@ pub fn build_batch_result_json(env: BatchResultEnvelope<'_>) -> serde_json::Valu
         serde_json::json!(completed_steps),
     );
     out.insert("totalSteps".to_string(), serde_json::json!(env.total));
-    out.insert(
-        "aborted".to_string(),
-        serde_json::json!(env.aborted_reason.is_some()),
-    );
     if let Some(reason) = env.aborted_reason {
+        out.insert("aborted".to_string(), serde_json::json!(true));
         out.insert("abortReason".to_string(), serde_json::json!(reason));
     }
     if let Some(detail) = env.abort_detail {
@@ -1036,14 +1033,15 @@ pub fn build_batch_result_json(env: BatchResultEnvelope<'_>) -> serde_json::Valu
         serde_json::Value::Array(env.steps.to_vec()),
     );
     out.insert("url".to_string(), serde_json::json!(env.url));
-    out.insert("title".to_string(), serde_json::json!(env.title));
+    if !env.title.is_empty() {
+        out.insert("title".to_string(), serde_json::json!(env.title));
+    }
     out.insert("observe".to_string(), serde_json::json!(env.observe));
     out.insert("elapsedMs".to_string(), serde_json::json!(env.elapsed_ms));
-    if let Some(bbox) = env.changed_bbox {
-        out.insert("changedBbox".to_string(), serde_json::json!(bbox));
-    }
     if let Some(crop) = env.foveated_crop {
         out.insert("foveatedCrop".to_string(), serde_json::json!(crop));
+    } else if let Some(bbox) = env.changed_bbox {
+        out.insert("changedBbox".to_string(), serde_json::json!(bbox));
     }
     if let Some(obs_err) = env.observe_error {
         out.insert("observeError".to_string(), serde_json::json!(obs_err));
@@ -1055,11 +1053,32 @@ pub fn build_batch_result_json(env: BatchResultEnvelope<'_>) -> serde_json::Valu
         if let Some(snapshot) = obs.get("snapshot") {
             out.insert("snapshot".to_string(), snapshot.clone());
         }
-        if let Some(delta_mode) = obs.get("deltaMode") {
-            out.insert("deltaMode".to_string(), delta_mode.clone());
+        if let Some(mode) = obs.get("mode").and_then(|v| v.as_str()) {
+            let expected = match env.observe {
+                ComputerObserveMode::Delta => "delta",
+                ComputerObserveMode::Snapshot => "snapshot",
+                _ => "",
+            };
+            if mode != expected {
+                out.insert("observeMode".to_string(), serde_json::json!(mode));
+            }
         }
-        if let Some(truncated) = obs.get("truncated") {
-            out.insert("truncated".to_string(), truncated.clone());
+        for key in ["addedCount", "removedCount", "changedCount"] {
+            if let Some(n) = obs.get(key).and_then(|v| v.as_u64())
+                && n > 0
+            {
+                out.insert(key.to_string(), serde_json::json!(n));
+            }
+        }
+        if let Some(fallback) = obs.get("deltaFallback") {
+            out.insert("deltaFallback".to_string(), fallback.clone());
+        }
+        if obs
+            .get("truncated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            out.insert("truncated".to_string(), serde_json::json!(true));
         }
         if let Some(total_refs) = obs.get("total") {
             out.insert("totalRefs".to_string(), total_refs.clone());

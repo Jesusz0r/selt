@@ -12,8 +12,7 @@ use selt_computer::{
     CausalSettleConfig, CausalSettleMachine, ComputerBatchAbortReason, ComputerObserveMode,
     DEFAULT_MAGNETIC_SNAP_RADIUS, DEFAULT_SETTLE_MAX_MS, DEFAULT_SETTLE_NAVIGATION_MAX_MS,
     FoveatedDecision, IntentResolution, MagneticSnapResult, PREVIEW_ORIGIN_MISMATCH_PREFIX,
-    ScreenRect, SemanticNode, SettleDecision, SettleSignals, magnetic_snap, plan_foveated_crop,
-    resolve_intent,
+    ScreenRect, SemanticNode, SettleDecision, SettleSignals, magnetic_snap, resolve_intent,
 };
 use selt_shared::web_preview::{
     BatchResultEnvelope, PreviewBatchStep, PreviewDomAction, PreviewPointerPhase,
@@ -154,7 +153,7 @@ pub(crate) fn next_pump_wait(state: &SharedState, now: Instant) -> Duration {
                 }
             }
             BatchPhase::SettlingStep { .. } => {
-                consider_deadline(now + Duration::from_millis(12));
+                consider_deadline(now + Duration::from_millis(4));
             }
             BatchPhase::ObservingDom {
                 inner_req_id,
@@ -607,12 +606,15 @@ fn step_needs_semantic_resolution(step: &PreviewBatchStep) -> bool {
             PreviewBatchStep::IfPresent { .. }
                 | PreviewBatchStep::ScrollUntil { .. }
                 | PreviewBatchStep::Assert { .. }
-                | PreviewBatchStep::Click {
-                    x: Some(_),
-                    y: Some(_),
-                    snap,
-                    ..
-                } if *snap != Some(false)
+        )
+        || matches!(
+            step,
+            PreviewBatchStep::Click {
+                x: Some(_),
+                y: Some(_),
+                snap,
+                ..
+            } if *snap != Some(false)
         )
 }
 
@@ -651,21 +653,35 @@ fn finish_batch(
     // Ensure the latest rendered pixels are flushed to SHM BEFORE emitting DomActionResult
     // so `selt-runtime` sees the up-to-date `paint_seq` immediately when taking a screenshot.
     s.flush_dirty_frame(&batch.preview_id, true);
-    let (url, title, paint_seq, logical_w, logical_h, changed_bbox) = s
+    let (url, title, logical_w, logical_h, changed_bbox, net_foveated) = s
         .sessions
         .get(&batch.preview_id)
         .map(|sess| {
             let (lw, lh) = sess.effective_dimensions();
+            let net_decision = sess.tile_grid.plan_net_foveated_crop(lw, lh);
+            let net_bbox = match net_decision {
+                FoveatedDecision::Crop(r) => Some(r),
+                _ => sess.signal_changed_bbox_logical(),
+            };
             (
                 sess.url.clone(),
                 sess.title.clone(),
-                sess.paint_seq,
                 lw,
                 lh,
-                sess.signal_changed_bbox_logical(),
+                net_bbox,
+                net_decision,
             )
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            (
+                String::new(),
+                String::new(),
+                0,
+                0,
+                None,
+                FoveatedDecision::Unchanged,
+            )
+        });
 
     let foveated_crop = if batch.aborted_reason == Some(ComputerBatchAbortReason::AmbiguousTarget) {
         batch
@@ -677,7 +693,7 @@ fn finish_batch(
             .map(|r| r.expand_clamped(48, logical_w, logical_h))
             .filter(|r| !r.is_empty())
     } else if batch.observe.wants_foveated() {
-        match plan_foveated_crop(changed_bbox, logical_w, logical_h) {
+        match net_foveated {
             FoveatedDecision::Crop(crop) => Some(crop),
             FoveatedDecision::Unchanged | FoveatedDecision::FullViewport => None,
         }
@@ -702,25 +718,9 @@ fn finish_batch(
         foveated_crop,
         elapsed_ms,
     });
-    payload["paintSeq"] = serde_json::json!(paint_seq);
-    payload["logicalWidth"] = serde_json::json!(logical_w);
-    payload["logicalHeight"] = serde_json::json!(logical_h);
-    if let Some(obs) = semantic_obs {
-        if let Some(mode) = obs.get("mode") {
-            payload["observeMode"] = mode.clone();
-        }
-        if let Some(n) = obs.get("addedCount") {
-            payload["addedCount"] = n.clone();
-        }
-        if let Some(n) = obs.get("removedCount") {
-            payload["removedCount"] = n.clone();
-        }
-        if let Some(n) = obs.get("changedCount") {
-            payload["changedCount"] = n.clone();
-        }
-        if let Some(fallback) = obs.get("deltaFallback") {
-            payload["deltaFallback"] = fallback.clone();
-        }
+    if foveated_crop.is_some() || batch.observe.wants_foveated() {
+        payload["logicalWidth"] = serde_json::json!(logical_w);
+        payload["logicalHeight"] = serde_json::json!(logical_h);
     }
     s.complete_dom_action(
         batch.request_id,
@@ -932,6 +932,24 @@ fn apply_post_step_guards(
     has_more_steps
 }
 
+enum BatchStepProgress {
+    Done,
+    Dispatched(PendingBatch),
+    Waiting(PendingBatch),
+    Chain(PendingBatch),
+}
+
+fn observe_or_finish_progress(
+    shared: &Arc<Mutex<SharedState>>,
+    batch: PendingBatch,
+    now: Instant,
+) -> BatchStepProgress {
+    match start_batch_observe_or_finish(shared, batch, now) {
+        Some(b) => BatchStepProgress::Dispatched(b),
+        None => BatchStepProgress::Done,
+    }
+}
+
 fn tick_pending_batches(shared: &Arc<Mutex<SharedState>>, now: Instant) {
     let batches = {
         let Ok(mut s) = shared.lock() else {
@@ -944,595 +962,530 @@ fn tick_pending_batches(shared: &Arc<Mutex<SharedState>>, now: Instant) {
     };
     let mut remaining = Vec::with_capacity(batches.len());
 
-    for mut batch in batches {
-        let session_exists = shared
-            .lock()
-            .ok()
-            .is_some_and(|s| s.sessions.contains_key(&batch.preview_id));
-        if !session_exists {
-            if let Ok(mut s) = shared.lock() {
-                s.complete_dom_action(
-                    batch.request_id,
-                    batch.preview_id,
-                    false,
-                    None,
-                    Some("Preview session closed".to_string()),
-                );
+    for batch in batches {
+        let mut cur = Some(batch);
+        for _ in 0..8 {
+            let Some(b) = cur.take() else {
+                break;
+            };
+            match advance_batch_once(shared, b, now) {
+                BatchStepProgress::Done => break,
+                BatchStepProgress::Dispatched(next) | BatchStepProgress::Waiting(next) => {
+                    remaining.push(next);
+                    break;
+                }
+                BatchStepProgress::Chain(next) => {
+                    cur = Some(next);
+                }
             }
-            continue;
         }
+        if let Some(left) = cur {
+            remaining.push(left);
+        }
+    }
 
-        match std::mem::replace(&mut batch.phase, BatchPhase::ReadyNextStep) {
-            BatchPhase::WaitingInitialLoad { deadline } => {
-                let loading = shared
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.sessions.get(&batch.preview_id).map(|sess| sess.loading))
-                    .unwrap_or(false);
-                if !loading || now >= deadline || now >= batch.deadline {
-                    batch.phase = BatchPhase::ReadyNextStep;
-                } else {
-                    batch.phase = BatchPhase::WaitingInitialLoad { deadline };
-                }
-                remaining.push(batch);
+    if !remaining.is_empty()
+        && let Ok(mut s) = shared.lock()
+    {
+        s.pending_batches.extend(remaining);
+    }
+}
+
+fn advance_batch_once(
+    shared: &Arc<Mutex<SharedState>>,
+    mut batch: PendingBatch,
+    now: Instant,
+) -> BatchStepProgress {
+    let session_exists = shared
+        .lock()
+        .ok()
+        .is_some_and(|s| s.sessions.contains_key(&batch.preview_id));
+    if !session_exists {
+        if let Ok(mut s) = shared.lock() {
+            s.complete_dom_action(
+                batch.request_id,
+                batch.preview_id,
+                false,
+                None,
+                Some("Preview session closed".to_string()),
+            );
+        }
+        return BatchStepProgress::Done;
+    }
+
+    match std::mem::replace(&mut batch.phase, BatchPhase::ReadyNextStep) {
+        BatchPhase::WaitingInitialLoad { deadline } => {
+            let loading = shared
+                .lock()
+                .ok()
+                .and_then(|s| s.sessions.get(&batch.preview_id).map(|sess| sess.loading))
+                .unwrap_or(false);
+            if !loading || now >= deadline || now >= batch.deadline {
+                batch.phase = BatchPhase::ReadyNextStep;
+                BatchStepProgress::Chain(batch)
+            } else {
+                batch.phase = BatchPhase::WaitingInitialLoad { deadline };
+                BatchStepProgress::Waiting(batch)
             }
-            BatchPhase::ReadyNextStep => {
-                if batch.aborted_reason.is_some() || !has_remaining_batch_work(&batch) {
-                    if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                        remaining.push(b);
-                    }
-                    continue;
-                }
-                if now >= batch.deadline {
-                    batch.aborted_reason = Some(ComputerBatchAbortReason::Timeout);
-                    batch.error_message = Some("Batch execution budget exceeded".to_string());
-                    if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                        remaining.push(b);
-                    }
-                    continue;
-                }
-                let Some(browser) = browser_for(shared, &batch.preview_id) else {
-                    batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                    batch.error_message = Some("Preview browser is unavailable".to_string());
-                    finish_batch(shared, batch, None);
-                    continue;
+        }
+        BatchPhase::ReadyNextStep => {
+            if batch.aborted_reason.is_some() || !has_remaining_batch_work(&batch) {
+                return observe_or_finish_progress(shared, batch, now);
+            }
+            if now >= batch.deadline {
+                batch.aborted_reason = Some(ComputerBatchAbortReason::Timeout);
+                batch.error_message = Some("Batch execution budget exceeded".to_string());
+                return observe_or_finish_progress(shared, batch, now);
+            }
+            let Some(browser) = browser_for(shared, &batch.preview_id) else {
+                batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                batch.error_message = Some("Preview browser is unavailable".to_string());
+                finish_batch(shared, batch, None);
+                return BatchStepProgress::Done;
+            };
+            let pre_url = shared
+                .lock()
+                .ok()
+                .and_then(|s| {
+                    s.sessions
+                        .get(&batch.preview_id)
+                        .map(|sess| sess.url.clone())
+                })
+                .unwrap_or_default();
+            if let Err(err) =
+                verify_live_origin(&browser, &pre_url, batch.expected_origin.as_deref())
+            {
+                batch.aborted_reason = Some(ComputerBatchAbortReason::CrossOriginNavigation);
+                batch.error_message = Some(err);
+                finish_batch(shared, batch, None);
+                return BatchStepProgress::Done;
+            }
+
+            // Pop next step: resume active ScrollUntil loop, then reactive_queue, then main list.
+            let (step_index, step, scroll_remaining) =
+                if let Some((idx, su_step, rem)) = batch.scroll_until_resume.take() {
+                    (idx, su_step, rem)
+                } else if let Some((idx, r_step)) = batch.reactive_queue.pop_front() {
+                    (idx, r_step, 0)
+                } else {
+                    let idx = batch.next_index;
+                    batch.next_index += 1;
+                    let st = batch.steps[idx].clone();
+                    let rem = match &st {
+                        PreviewBatchStep::ScrollUntil { max_scrolls, .. } => {
+                            max_scrolls.unwrap_or(8).clamp(1, 12)
+                        }
+                        _ => 0,
+                    };
+                    (idx, st, rem)
                 };
-                let pre_url = shared
-                    .lock()
-                    .ok()
-                    .and_then(|s| {
-                        s.sessions
-                            .get(&batch.preview_id)
-                            .map(|sess| sess.url.clone())
-                    })
-                    .unwrap_or_default();
-                if let Err(err) =
-                    verify_live_origin(&browser, &pre_url, batch.expected_origin.as_deref())
+
+            // Fast path: reuse in-batch cached semantic nodes for pure IntentQuery steps
+            // when URL/DOM structure hasn't changed, eliminating redundant V8 IPC probes.
+            let is_pure_intent_step = step.intent().is_some()
+                && !matches!(
+                    step,
+                    PreviewBatchStep::IfPresent { .. }
+                        | PreviewBatchStep::ScrollUntil { .. }
+                        | PreviewBatchStep::Assert { .. }
+                );
+            if is_pure_intent_step && let Some(query) = step.intent() {
+                let cur_key = shared.lock().ok().and_then(|s| {
+                    s.sessions
+                        .get(&batch.preview_id)
+                        .map(|sess| (sess.url_change_seq, sess.url.clone()))
+                });
+                if let Some((cur_seq, cur_url)) = cur_key
+                    && let Some((c_seq, ref c_url, ref cached_nodes)) = batch.cached_probe_nodes
+                    && c_seq == cur_seq
+                    && *c_url == cur_url
+                    && let IntentResolution::Resolved { candidate, .. } =
+                        resolve_intent(cached_nodes, query)
                 {
-                    batch.aborted_reason = Some(ComputerBatchAbortReason::CrossOriginNavigation);
-                    batch.error_message = Some(err);
-                    finish_batch(shared, batch, None);
-                    continue;
-                }
-
-                // Pop next step: resume active ScrollUntil loop, then reactive_queue, then main list.
-                let (step_index, step, scroll_remaining) =
-                    if let Some((idx, su_step, rem)) = batch.scroll_until_resume.take() {
-                        (idx, su_step, rem)
-                    } else if let Some((idx, r_step)) = batch.reactive_queue.pop_front() {
-                        (idx, r_step, 0)
+                    let target = if !candidate.node.ref_id.is_empty() {
+                        candidate.node.ref_id
                     } else {
-                        let idx = batch.next_index;
-                        batch.next_index += 1;
-                        let st = batch.steps[idx].clone();
-                        let rem = match &st {
-                            PreviewBatchStep::ScrollUntil { max_scrolls, .. } => {
-                                max_scrolls.unwrap_or(8).clamp(1, 12)
-                            }
-                            _ => 0,
-                        };
-                        (idx, st, rem)
+                        candidate.node.selector
                     };
-
-                if step_needs_semantic_resolution(&step) {
-                    let inner_req_id = {
-                        let Ok(mut s) = shared.lock() else {
-                            continue;
-                        };
-                        s.batch_inner_seq = s.batch_inner_seq.saturating_add(1);
-                        format!("{BATCH_INNER_PREFIX}res:{}", s.batch_inner_seq)
-                    };
-                    let interactive_only = matches!(
-                        step,
-                        PreviewBatchStep::Click {
-                            x: Some(_),
-                            y: Some(_),
-                            ..
-                        }
-                    );
-                    let probe_selector = match &step {
-                        PreviewBatchStep::IfPresent { selector, .. }
-                        | PreviewBatchStep::ScrollUntil { selector, .. }
-                        | PreviewBatchStep::Assert { selector, .. } => selector.as_deref(),
-                        _ => None,
-                    };
-                    let probe_text = match &step {
-                        PreviewBatchStep::ScrollUntil { text, .. }
-                        | PreviewBatchStep::Assert { text, .. } => text.as_deref(),
-                        _ => None,
-                    };
-                    match build_semantic_probe_js(
-                        interactive_only,
-                        probe_selector,
-                        probe_text,
-                        batch.expected_origin.as_deref(),
+                    let concrete = step.with_resolved_selector(target);
+                    return match dispatch_concrete_batch_step(
+                        shared, &mut batch, step_index, &concrete, now,
                     ) {
-                        Ok(js) => {
-                            let sent = {
-                                if let Ok(mut s) = shared.lock() {
-                                    s.pending_dom.insert(
-                                        inner_req_id.clone(),
-                                        PendingDomEntry {
-                                            preview_id: batch.preview_id.clone(),
-                                            action_kind: "probe",
-                                            ok: false,
-                                            data: None,
-                                            error: None,
-                                            deferred_click: None,
-                                            native_action: None,
-                                            deadline: now + DOM_ACTION_TIMEOUT,
-                                        },
-                                    );
-                                }
-                                send_frame_message(&browser, DOM_MSG_NAME, &inner_req_id, &js)
-                            };
-                            if sent {
-                                batch.phase = BatchPhase::ResolvingStep {
-                                    inner_req_id,
-                                    step_index,
-                                    step,
-                                    deadline: (now + Duration::from_secs(3)).min(batch.deadline),
-                                    scroll_remaining,
-                                };
-                                remaining.push(batch);
-                            } else {
-                                if let Ok(mut s) = shared.lock() {
-                                    s.pending_dom.remove(&inner_req_id);
-                                }
-                                batch.failed_step = Some(step_index);
-                                batch.error_message = Some("Page frame is not ready".to_string());
-                                batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                                if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                    remaining.push(b);
-                                }
-                            }
-                        }
+                        Ok(()) => BatchStepProgress::Dispatched(batch),
                         Err(err) => {
                             batch.failed_step = Some(step_index);
                             batch.error_message = Some(err);
                             batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                            if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                remaining.push(b);
+                            observe_or_finish_progress(shared, batch, now)
+                        }
+                    };
+                }
+            }
+
+            if step_needs_semantic_resolution(&step) {
+                let inner_req_id = {
+                    let Ok(mut s) = shared.lock() else {
+                        return BatchStepProgress::Done;
+                    };
+                    s.batch_inner_seq = s.batch_inner_seq.saturating_add(1);
+                    format!("{BATCH_INNER_PREFIX}res:{}", s.batch_inner_seq)
+                };
+                let interactive_only = matches!(
+                    step,
+                    PreviewBatchStep::Click {
+                        x: Some(_),
+                        y: Some(_),
+                        ..
+                    }
+                );
+                let probe_selector = match &step {
+                    PreviewBatchStep::IfPresent { selector, .. }
+                    | PreviewBatchStep::ScrollUntil { selector, .. }
+                    | PreviewBatchStep::Assert { selector, .. } => selector.as_deref(),
+                    _ => None,
+                };
+                let probe_text = match &step {
+                    PreviewBatchStep::ScrollUntil { text, .. }
+                    | PreviewBatchStep::Assert { text, .. } => text.as_deref(),
+                    _ => None,
+                };
+                match build_semantic_probe_js(
+                    interactive_only,
+                    probe_selector,
+                    probe_text,
+                    batch.expected_origin.as_deref(),
+                ) {
+                    Ok(js) => {
+                        let sent = {
+                            if let Ok(mut s) = shared.lock() {
+                                s.pending_dom.insert(
+                                    inner_req_id.clone(),
+                                    PendingDomEntry {
+                                        preview_id: batch.preview_id.clone(),
+                                        action_kind: "probe",
+                                        ok: false,
+                                        data: None,
+                                        error: None,
+                                        deferred_click: None,
+                                        native_action: None,
+                                        deadline: now + DOM_ACTION_TIMEOUT,
+                                    },
+                                );
                             }
+                            send_frame_message(&browser, DOM_MSG_NAME, &inner_req_id, &js)
+                        };
+                        if sent {
+                            batch.phase = BatchPhase::ResolvingStep {
+                                inner_req_id,
+                                step_index,
+                                step,
+                                deadline: (now + Duration::from_secs(3)).min(batch.deadline),
+                                scroll_remaining,
+                            };
+                            BatchStepProgress::Dispatched(batch)
+                        } else {
+                            if let Ok(mut s) = shared.lock() {
+                                s.pending_dom.remove(&inner_req_id);
+                            }
+                            batch.failed_step = Some(step_index);
+                            batch.error_message = Some("Page frame is not ready".to_string());
+                            batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            observe_or_finish_progress(shared, batch, now)
                         }
                     }
-                } else {
-                    match dispatch_concrete_batch_step(shared, &mut batch, step_index, &step, now) {
-                        Ok(()) => remaining.push(batch),
-                        Err(err) => {
-                            batch.failed_step = Some(step_index);
-                            batch.error_message = Some(err);
-                            batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                            if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                remaining.push(b);
-                            }
-                        }
+                    Err(err) => {
+                        batch.failed_step = Some(step_index);
+                        batch.error_message = Some(err);
+                        batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        observe_or_finish_progress(shared, batch, now)
+                    }
+                }
+            } else {
+                match dispatch_concrete_batch_step(shared, &mut batch, step_index, &step, now) {
+                    Ok(()) => BatchStepProgress::Dispatched(batch),
+                    Err(err) => {
+                        batch.failed_step = Some(step_index);
+                        batch.error_message = Some(err);
+                        batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        observe_or_finish_progress(shared, batch, now)
                     }
                 }
             }
-            BatchPhase::ResolvingStep {
-                inner_req_id,
-                step_index,
-                step,
-                deadline,
-                scroll_remaining,
-            } => {
-                let maybe_res = shared
-                    .lock()
-                    .ok()
-                    .and_then(|mut s| s.batch_inner_results.remove(&inner_req_id));
-                let Some((ok, data, err)) = maybe_res else {
-                    if now >= deadline || now >= batch.deadline {
-                        if let Ok(mut s) = shared.lock() {
-                            s.pending_dom.remove(&inner_req_id);
-                        }
-                        batch.failed_step = Some(step_index);
-                        batch.error_message =
-                            Some("Timed out resolving semantic target".to_string());
-                        batch.aborted_reason = Some(ComputerBatchAbortReason::Timeout);
-                        if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                            remaining.push(b);
-                        }
-                    } else {
-                        batch.phase = BatchPhase::ResolvingStep {
-                            inner_req_id,
-                            step_index,
-                            step,
-                            deadline,
-                            scroll_remaining,
-                        };
-                        remaining.push(batch);
+        }
+        BatchPhase::ResolvingStep {
+            inner_req_id,
+            step_index,
+            step,
+            deadline,
+            scroll_remaining,
+        } => {
+            let maybe_res = shared
+                .lock()
+                .ok()
+                .and_then(|mut s| s.batch_inner_results.remove(&inner_req_id));
+            let Some((ok, data, err)) = maybe_res else {
+                if now >= deadline || now >= batch.deadline {
+                    if let Ok(mut s) = shared.lock() {
+                        s.pending_dom.remove(&inner_req_id);
                     }
-                    continue;
-                };
-                if !ok {
-                    let msg =
-                        err.unwrap_or_else(|| "Semantic resolution snapshot failed".to_string());
-                    let is_origin = msg.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX);
                     batch.failed_step = Some(step_index);
-                    batch.error_message = Some(msg);
-                    batch.aborted_reason = Some(if is_origin {
-                        ComputerBatchAbortReason::CrossOriginNavigation
-                    } else {
-                        ComputerBatchAbortReason::StepFailed
-                    });
-                    if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                        remaining.push(b);
-                    }
-                    continue;
+                    batch.error_message = Some("Timed out resolving semantic target".to_string());
+                    batch.aborted_reason = Some(ComputerBatchAbortReason::Timeout);
+                    return observe_or_finish_progress(shared, batch, now);
                 }
+                batch.phase = BatchPhase::ResolvingStep {
+                    inner_req_id,
+                    step_index,
+                    step,
+                    deadline,
+                    scroll_remaining,
+                };
+                return BatchStepProgress::Waiting(batch);
+            };
+            if !ok {
+                let msg = err.unwrap_or_else(|| "Semantic resolution snapshot failed".to_string());
+                let is_origin = msg.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX);
+                batch.failed_step = Some(step_index);
+                batch.error_message = Some(msg);
+                batch.aborted_reason = Some(if is_origin {
+                    ComputerBatchAbortReason::CrossOriginNavigation
+                } else {
+                    ComputerBatchAbortReason::StepFailed
+                });
+                return observe_or_finish_progress(shared, batch, now);
+            }
 
-                let nodes = data.as_ref().map(parse_semantic_nodes).unwrap_or_default();
-                let dom_selector_matched = data
-                    .as_ref()
-                    .and_then(|d| d.get("selectorMatched"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let dom_text_matched = data
-                    .as_ref()
-                    .and_then(|d| d.get("textMatched"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let (cur_url, logical_w, logical_h) = shared
-                    .lock()
-                    .ok()
-                    .and_then(|s| {
-                        s.sessions.get(&batch.preview_id).map(|sess| {
-                            let (lw, lh) = sess.effective_dimensions();
-                            (sess.url.clone(), lw, lh)
-                        })
+            let nodes = data.as_ref().map(parse_semantic_nodes).unwrap_or_default();
+            let dom_selector_matched = data
+                .as_ref()
+                .and_then(|d| d.get("selectorMatched"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dom_text_matched = data
+                .as_ref()
+                .and_then(|d| d.get("textMatched"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (cur_url, cur_url_seq, logical_w, logical_h) = shared
+                .lock()
+                .ok()
+                .and_then(|s| {
+                    s.sessions.get(&batch.preview_id).map(|sess| {
+                        let (lw, lh) = sess.effective_dimensions();
+                        (sess.url.clone(), sess.url_change_seq, lw, lh)
                     })
-                    .unwrap_or_else(|| (String::new(), 1280, 800));
+                })
+                .unwrap_or_else(|| (String::new(), 0, 1280, 800));
+            if !nodes.is_empty() {
+                batch.cached_probe_nodes = Some((cur_url_seq, cur_url.clone(), nodes.clone()));
+            }
 
-                match step {
-                    PreviewBatchStep::IfPresent {
-                        selector,
-                        intent,
-                        then,
-                    } => {
-                        let matched = if let Some(ref q) = intent {
-                            matches!(resolve_intent(&nodes, q), IntentResolution::Resolved { .. })
-                        } else if let Some(ref sel) = selector {
-                            dom_selector_matched || selector_matches_nodes(&nodes, sel)
+            match step {
+                PreviewBatchStep::IfPresent {
+                    selector,
+                    intent,
+                    then,
+                } => {
+                    let matched = if let Some(ref q) = intent {
+                        matches!(resolve_intent(&nodes, q), IntentResolution::Resolved { .. })
+                    } else if let Some(ref sel) = selector {
+                        dom_selector_matched || selector_matches_nodes(&nodes, sel)
+                    } else {
+                        false
+                    };
+                    batch.step_results.push(serde_json::json!({
+                        "index": step_index,
+                        "action": "if_present",
+                        "ok": true,
+                        "data": { "matched": matched, "queued": if matched { then.len() } else { 0 } },
+                    }));
+                    if matched {
+                        for sub in then.into_iter().rev() {
+                            batch.reactive_queue.push_front((step_index, sub));
+                        }
+                    }
+                    batch.phase = BatchPhase::ReadyNextStep;
+                    BatchStepProgress::Chain(batch)
+                }
+                PreviewBatchStep::ScrollUntil {
+                    ref selector,
+                    ref intent,
+                    ref text,
+                    direction,
+                    amount,
+                    ref container,
+                    ..
+                } => {
+                    let mut matched_all = true;
+                    let mut matched_label: Option<String> = None;
+                    if let Some(q) = intent {
+                        match resolve_intent(&nodes, q) {
+                            IntentResolution::Resolved { candidate, .. } => {
+                                matched_label = Some(candidate.node.ref_id);
+                            }
+                            _ => matched_all = false,
+                        }
+                    }
+                    if let Some(sel) = selector {
+                        if dom_selector_matched || selector_matches_nodes(&nodes, sel) {
+                            matched_label.get_or_insert_with(|| sel.clone());
                         } else {
-                            false
-                        };
+                            matched_all = false;
+                        }
+                    }
+                    if let Some(txt) = text {
+                        if dom_text_matched || text_matches_nodes(&nodes, txt) {
+                            matched_label.get_or_insert_with(|| txt.clone());
+                        } else {
+                            matched_all = false;
+                        }
+                    }
+                    let found_ref = matched_all.then_some(matched_label).flatten();
+
+                    if let Some(matched) = found_ref {
                         batch.step_results.push(serde_json::json!({
                             "index": step_index,
-                            "action": "if_present",
+                            "action": "scroll_until",
                             "ok": true,
-                            "data": { "matched": matched, "queued": if matched { then.len() } else { 0 } },
+                            "data": { "found": true, "match": matched },
                         }));
-                        if matched {
-                            for sub in then.into_iter().rev() {
-                                batch.reactive_queue.push_front((step_index, sub));
-                            }
-                        }
                         batch.phase = BatchPhase::ReadyNextStep;
-                        remaining.push(batch);
-                    }
-                    PreviewBatchStep::ScrollUntil {
-                        ref selector,
-                        ref intent,
-                        ref text,
-                        direction,
-                        amount,
-                        ref container,
-                        ..
-                    } => {
-                        let mut matched_all = true;
-                        let mut matched_label: Option<String> = None;
-                        if let Some(q) = intent {
-                            match resolve_intent(&nodes, q) {
-                                IntentResolution::Resolved { candidate, .. } => {
-                                    matched_label = Some(candidate.node.ref_id);
-                                }
-                                _ => matched_all = false,
-                            }
-                        }
-                        if let Some(sel) = selector {
-                            if dom_selector_matched || selector_matches_nodes(&nodes, sel) {
-                                matched_label.get_or_insert_with(|| sel.clone());
-                            } else {
-                                matched_all = false;
-                            }
-                        }
-                        if let Some(txt) = text {
-                            if dom_text_matched || text_matches_nodes(&nodes, txt) {
-                                matched_label.get_or_insert_with(|| txt.clone());
-                            } else {
-                                matched_all = false;
-                            }
-                        }
-                        let found_ref = matched_all.then_some(matched_label).flatten();
-
-                        if let Some(matched) = found_ref {
-                            batch.step_results.push(serde_json::json!({
-                                "index": step_index,
-                                "action": "scroll_until",
-                                "ok": true,
-                                "data": { "found": true, "match": matched },
-                            }));
-                            batch.phase = BatchPhase::ReadyNextStep;
-                            remaining.push(batch);
-                        } else if scroll_remaining == 0 {
-                            let err = "scroll_until exhausted max_scrolls without finding target"
-                                .to_string();
-                            batch.step_results.push(serde_json::json!({
-                                "index": step_index,
-                                "action": "scroll_until",
-                                "ok": false,
-                                "error": err,
-                            }));
-                            batch.failed_step = Some(step_index);
-                            batch.error_message = Some(err);
-                            batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                            if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                remaining.push(b);
-                            }
-                        } else {
-                            let scroll_step = PreviewBatchStep::Scroll {
-                                direction: Some(direction.unwrap_or(PreviewScrollDirection::Down)),
-                                amount: Some(amount.unwrap_or(700)),
-                                selector: container.clone(),
-                            };
-                            batch.scroll_until_resume =
-                                Some((step_index, step.clone(), scroll_remaining - 1));
-                            if let Err(err) = dispatch_concrete_batch_step(
-                                shared,
-                                &mut batch,
-                                step_index,
-                                &scroll_step,
-                                now,
-                            ) {
-                                batch.scroll_until_resume = None;
-                                batch.failed_step = Some(step_index);
-                                batch.error_message = Some(err);
-                                batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                                if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                    remaining.push(b);
-                                }
-                            } else {
-                                remaining.push(batch);
-                            }
-                        }
-                    }
-                    PreviewBatchStep::Assert {
-                        selector,
-                        intent,
-                        text,
-                        url_contains,
-                        absent,
-                    } => {
-                        let mut present = true;
-                        if let Some(ref q) = intent {
-                            present &= match resolve_intent(&nodes, q) {
-                                IntentResolution::Resolved { .. } => true,
-                                IntentResolution::Ambiguous { .. } => absent,
-                                IntentResolution::NotFound => false,
-                            };
-                        }
-                        if let Some(ref sel) = selector {
-                            present &= dom_selector_matched || selector_matches_nodes(&nodes, sel);
-                        }
-                        if let Some(ref txt) = text {
-                            present &= dom_text_matched || text_matches_nodes(&nodes, txt);
-                        }
-                        if let Some(ref sub) = url_contains {
-                            present &= cur_url.contains(sub.as_str());
-                        }
-                        let passed = if absent { !present } else { present };
-                        if passed {
-                            batch.step_results.push(serde_json::json!({
-                                "index": step_index,
-                                "action": "assert",
-                                "ok": true,
-                                "data": { "passed": true, "absent": absent },
-                            }));
-                            batch.phase = BatchPhase::ReadyNextStep;
-                            remaining.push(batch);
-                        } else {
-                            let err = if absent {
-                                "Assertion failed: expected target to be absent".to_string()
-                            } else {
-                                "Assertion failed: expected target/text/url condition was not met"
-                                    .to_string()
-                            };
-                            batch.step_results.push(serde_json::json!({
-                                "index": step_index,
-                                "action": "assert",
-                                "ok": false,
-                                "error": err,
-                            }));
-                            batch.failed_step = Some(step_index);
-                            batch.error_message = Some(err);
-                            batch.aborted_reason = Some(ComputerBatchAbortReason::AssertionFailed);
-                            if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                remaining.push(b);
-                            }
-                        }
-                    }
-                    PreviewBatchStep::Click {
-                        selector: None,
-                        intent: None,
-                        x: Some(px),
-                        y: Some(py),
-                        button,
-                        clicks,
-                        snap,
-                    } => {
-                        let resolved_step = if snap != Some(false) {
-                            match magnetic_snap(&nodes, px, py, DEFAULT_MAGNETIC_SNAP_RADIUS) {
-                                MagneticSnapResult::Snapped {
-                                    target_x, target_y, ..
-                                } => {
-                                    let in_view = target_x >= 0
-                                        && target_y >= 0
-                                        && target_x < logical_w as i32
-                                        && target_y < logical_h as i32;
-                                    let (fx, fy) = if in_view {
-                                        (target_x, target_y)
-                                    } else {
-                                        (px, py)
-                                    };
-                                    PreviewBatchStep::Click {
-                                        selector: None,
-                                        intent: None,
-                                        x: Some(fx),
-                                        y: Some(fy),
-                                        button,
-                                        clicks,
-                                        snap: Some(false),
-                                    }
-                                }
-                                MagneticSnapResult::Ambiguous {
-                                    candidates,
-                                    union_bbox,
-                                } => {
-                                    let err = format!(
-                                        "Ambiguous coordinate ({px}, {py}) near {} interactive targets",
-                                        candidates.len()
-                                    );
-                                    batch.step_results.push(serde_json::json!({
-                                        "index": step_index,
-                                        "action": "click",
-                                        "ok": false,
-                                        "error": err,
-                                    }));
-                                    batch.failed_step = Some(step_index);
-                                    batch.error_message = Some(err);
-                                    batch.aborted_reason =
-                                        Some(ComputerBatchAbortReason::AmbiguousTarget);
-                                    batch.abort_detail = Some(serde_json::json!({
-                                        "candidates": candidates,
-                                        "unionBbox": union_bbox,
-                                    }));
-                                    if let Some(b) =
-                                        start_batch_observe_or_finish(shared, batch, now)
-                                    {
-                                        remaining.push(b);
-                                    }
-                                    continue;
-                                }
-                                MagneticSnapResult::RawPoint { x, y } => PreviewBatchStep::Click {
-                                    selector: None,
-                                    intent: None,
-                                    x: Some(x),
-                                    y: Some(y),
-                                    button,
-                                    clicks,
-                                    snap: Some(false),
-                                },
-                            }
-                        } else {
-                            PreviewBatchStep::Click {
-                                selector: None,
-                                intent: None,
-                                x: Some(px),
-                                y: Some(py),
-                                button,
-                                clicks,
-                                snap: Some(false),
-                            }
+                        BatchStepProgress::Chain(batch)
+                    } else if scroll_remaining == 0 {
+                        let err =
+                            "scroll_until exhausted max_scrolls without finding target".to_string();
+                        batch.step_results.push(serde_json::json!({
+                            "index": step_index,
+                            "action": "scroll_until",
+                            "ok": false,
+                            "error": err,
+                        }));
+                        batch.failed_step = Some(step_index);
+                        batch.error_message = Some(err);
+                        batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        observe_or_finish_progress(shared, batch, now)
+                    } else {
+                        let scroll_step = PreviewBatchStep::Scroll {
+                            direction: Some(direction.unwrap_or(PreviewScrollDirection::Down)),
+                            amount: Some(amount.unwrap_or(700)),
+                            selector: container.clone(),
                         };
-                        match dispatch_concrete_batch_step(
+                        batch.scroll_until_resume =
+                            Some((step_index, step.clone(), scroll_remaining - 1));
+                        if let Err(err) = dispatch_concrete_batch_step(
                             shared,
                             &mut batch,
                             step_index,
-                            &resolved_step,
+                            &scroll_step,
                             now,
                         ) {
-                            Ok(()) => remaining.push(batch),
-                            Err(err) => {
-                                batch.failed_step = Some(step_index);
-                                batch.error_message = Some(err);
-                                batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                                if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                    remaining.push(b);
-                                }
-                            }
+                            batch.scroll_until_resume = None;
+                            batch.failed_step = Some(step_index);
+                            batch.error_message = Some(err);
+                            batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            observe_or_finish_progress(shared, batch, now)
+                        } else {
+                            BatchStepProgress::Dispatched(batch)
                         }
                     }
-                    other_step => {
-                        let Some(query) = other_step.intent() else {
-                            match dispatch_concrete_batch_step(
-                                shared,
-                                &mut batch,
-                                step_index,
-                                &other_step,
-                                now,
-                            ) {
-                                Ok(()) => remaining.push(batch),
-                                Err(err) => {
-                                    batch.failed_step = Some(step_index);
-                                    batch.error_message = Some(err);
-                                    batch.aborted_reason =
-                                        Some(ComputerBatchAbortReason::StepFailed);
-                                    if let Some(b) =
-                                        start_batch_observe_or_finish(shared, batch, now)
-                                    {
-                                        remaining.push(b);
-                                    }
-                                }
-                            }
-                            continue;
+                }
+                PreviewBatchStep::Assert {
+                    selector,
+                    intent,
+                    text,
+                    url_contains,
+                    absent,
+                } => {
+                    let mut present = true;
+                    if let Some(ref q) = intent {
+                        present &= match resolve_intent(&nodes, q) {
+                            IntentResolution::Resolved { .. } => true,
+                            IntentResolution::Ambiguous { .. } => absent,
+                            IntentResolution::NotFound => false,
                         };
-                        match resolve_intent(&nodes, query) {
-                            IntentResolution::Resolved { candidate, .. } => {
-                                let target = if !candidate.node.ref_id.is_empty() {
-                                    candidate.node.ref_id
+                    }
+                    if let Some(ref sel) = selector {
+                        present &= dom_selector_matched || selector_matches_nodes(&nodes, sel);
+                    }
+                    if let Some(ref txt) = text {
+                        present &= dom_text_matched || text_matches_nodes(&nodes, txt);
+                    }
+                    if let Some(ref sub) = url_contains {
+                        present &= cur_url.contains(sub.as_str());
+                    }
+                    let passed = if absent { !present } else { present };
+                    if passed {
+                        batch.step_results.push(serde_json::json!({
+                            "index": step_index,
+                            "action": "assert",
+                            "ok": true,
+                            "data": { "passed": true, "absent": absent },
+                        }));
+                        batch.phase = BatchPhase::ReadyNextStep;
+                        BatchStepProgress::Chain(batch)
+                    } else {
+                        let err = if absent {
+                            "Assertion failed: expected target to be absent".to_string()
+                        } else {
+                            "Assertion failed: expected target/text/url condition was not met"
+                                .to_string()
+                        };
+                        batch.step_results.push(serde_json::json!({
+                            "index": step_index,
+                            "action": "assert",
+                            "ok": false,
+                            "error": err,
+                        }));
+                        batch.failed_step = Some(step_index);
+                        batch.error_message = Some(err);
+                        batch.aborted_reason = Some(ComputerBatchAbortReason::AssertionFailed);
+                        observe_or_finish_progress(shared, batch, now)
+                    }
+                }
+                PreviewBatchStep::Click {
+                    selector: None,
+                    intent: None,
+                    x: Some(px),
+                    y: Some(py),
+                    button,
+                    clicks,
+                    snap,
+                } => {
+                    let resolved_step = if snap != Some(false) {
+                        match magnetic_snap(&nodes, px, py, DEFAULT_MAGNETIC_SNAP_RADIUS) {
+                            MagneticSnapResult::Snapped {
+                                target_x, target_y, ..
+                            } => {
+                                let in_view = target_x >= 0
+                                    && target_y >= 0
+                                    && target_x < logical_w as i32
+                                    && target_y < logical_h as i32;
+                                let (fx, fy) = if in_view {
+                                    (target_x, target_y)
                                 } else {
-                                    candidate.node.selector
+                                    (px, py)
                                 };
-                                let concrete = other_step.with_resolved_selector(target);
-                                match dispatch_concrete_batch_step(
-                                    shared, &mut batch, step_index, &concrete, now,
-                                ) {
-                                    Ok(()) => remaining.push(batch),
-                                    Err(err) => {
-                                        batch.failed_step = Some(step_index);
-                                        batch.error_message = Some(err);
-                                        batch.aborted_reason =
-                                            Some(ComputerBatchAbortReason::StepFailed);
-                                        if let Some(b) =
-                                            start_batch_observe_or_finish(shared, batch, now)
-                                        {
-                                            remaining.push(b);
-                                        }
-                                    }
+                                PreviewBatchStep::Click {
+                                    selector: None,
+                                    intent: None,
+                                    x: Some(fx),
+                                    y: Some(fy),
+                                    button,
+                                    clicks,
+                                    snap: Some(false),
                                 }
                             }
-                            IntentResolution::Ambiguous {
+                            MagneticSnapResult::Ambiguous {
                                 candidates,
                                 union_bbox,
                             } => {
                                 let err = format!(
-                                    "Ambiguous intent matched {} candidates; disambiguate with inside/near/index",
+                                    "Ambiguous coordinate ({px}, {py}) near {} interactive targets",
                                     candidates.len()
                                 );
                                 batch.step_results.push(serde_json::json!({
                                     "index": step_index,
-                                    "action": other_step.action_name(),
+                                    "action": "click",
                                     "ok": false,
                                     "error": err,
                                 }));
@@ -1544,370 +1497,505 @@ fn tick_pending_batches(shared: &Arc<Mutex<SharedState>>, now: Instant) {
                                     "candidates": candidates,
                                     "unionBbox": union_bbox,
                                 }));
-                                if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                    remaining.push(b);
-                                }
+                                return observe_or_finish_progress(shared, batch, now);
                             }
-                            IntentResolution::NotFound => {
-                                let err = format!(
-                                    "Intent target not found for step {step_index} ({})",
-                                    other_step.action_name()
-                                );
-                                batch.step_results.push(serde_json::json!({
-                                    "index": step_index,
-                                    "action": other_step.action_name(),
-                                    "ok": false,
-                                    "error": err,
-                                }));
+                            MagneticSnapResult::RawPoint { x, y } => PreviewBatchStep::Click {
+                                selector: None,
+                                intent: None,
+                                x: Some(x),
+                                y: Some(y),
+                                button,
+                                clicks,
+                                snap: Some(false),
+                            },
+                        }
+                    } else {
+                        PreviewBatchStep::Click {
+                            selector: None,
+                            intent: None,
+                            x: Some(px),
+                            y: Some(py),
+                            button,
+                            clicks,
+                            snap: Some(false),
+                        }
+                    };
+                    match dispatch_concrete_batch_step(
+                        shared,
+                        &mut batch,
+                        step_index,
+                        &resolved_step,
+                        now,
+                    ) {
+                        Ok(()) => BatchStepProgress::Dispatched(batch),
+                        Err(err) => {
+                            batch.failed_step = Some(step_index);
+                            batch.error_message = Some(err);
+                            batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            observe_or_finish_progress(shared, batch, now)
+                        }
+                    }
+                }
+                other_step => {
+                    let Some(query) = other_step.intent() else {
+                        return match dispatch_concrete_batch_step(
+                            shared,
+                            &mut batch,
+                            step_index,
+                            &other_step,
+                            now,
+                        ) {
+                            Ok(()) => BatchStepProgress::Dispatched(batch),
+                            Err(err) => {
                                 batch.failed_step = Some(step_index);
                                 batch.error_message = Some(err);
                                 batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                                if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                                    remaining.push(b);
+                                observe_or_finish_progress(shared, batch, now)
+                            }
+                        };
+                    };
+                    match resolve_intent(&nodes, query) {
+                        IntentResolution::Resolved { candidate, .. } => {
+                            let target = if !candidate.node.ref_id.is_empty() {
+                                candidate.node.ref_id
+                            } else {
+                                candidate.node.selector
+                            };
+                            let concrete = other_step.with_resolved_selector(target);
+                            match dispatch_concrete_batch_step(
+                                shared, &mut batch, step_index, &concrete, now,
+                            ) {
+                                Ok(()) => BatchStepProgress::Dispatched(batch),
+                                Err(err) => {
+                                    batch.failed_step = Some(step_index);
+                                    batch.error_message = Some(err);
+                                    batch.aborted_reason =
+                                        Some(ComputerBatchAbortReason::StepFailed);
+                                    observe_or_finish_progress(shared, batch, now)
                                 }
                             }
+                        }
+                        IntentResolution::Ambiguous {
+                            candidates,
+                            union_bbox,
+                        } => {
+                            let err = format!(
+                                "Ambiguous intent matched {} candidates; disambiguate with inside/near/index",
+                                candidates.len()
+                            );
+                            batch.step_results.push(serde_json::json!({
+                                "index": step_index,
+                                "action": other_step.action_name(),
+                                "ok": false,
+                                "error": err,
+                            }));
+                            batch.failed_step = Some(step_index);
+                            batch.error_message = Some(err);
+                            batch.aborted_reason = Some(ComputerBatchAbortReason::AmbiguousTarget);
+                            batch.abort_detail = Some(serde_json::json!({
+                                "candidates": candidates,
+                                "unionBbox": union_bbox,
+                            }));
+                            observe_or_finish_progress(shared, batch, now)
+                        }
+                        IntentResolution::NotFound => {
+                            let err = format!(
+                                "Intent target not found for step {step_index} ({})",
+                                other_step.action_name()
+                            );
+                            batch.step_results.push(serde_json::json!({
+                                "index": step_index,
+                                "action": other_step.action_name(),
+                                "ok": false,
+                                "error": err,
+                            }));
+                            batch.failed_step = Some(step_index);
+                            batch.error_message = Some(err);
+                            batch.aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            observe_or_finish_progress(shared, batch, now)
                         }
                     }
                 }
             }
-            BatchPhase::WaitingStepDom {
-                inner_req_id,
-                active,
-            } => {
-                let maybe_res = shared
-                    .lock()
-                    .ok()
-                    .and_then(|mut s| s.batch_inner_results.remove(&inner_req_id));
-                let Some((ok, data, err)) = maybe_res else {
-                    if now >= batch.deadline {
-                        let aborted_drags = if let Ok(mut s) = shared.lock() {
-                            s.pending_dom.remove(&inner_req_id);
-                            let old_waits = std::mem::take(&mut s.pending_waits);
-                            for w in old_waits {
-                                if w.request_id == inner_req_id {
-                                    if let Some(pid) = w.probe_id {
-                                        s.wait_probe_results.remove(&pid);
-                                    }
-                                } else {
-                                    s.pending_waits.push(w);
+        }
+        BatchPhase::WaitingStepDom {
+            inner_req_id,
+            active,
+        } => {
+            let maybe_res = shared
+                .lock()
+                .ok()
+                .and_then(|mut s| s.batch_inner_results.remove(&inner_req_id));
+            let Some((ok, data, err)) = maybe_res else {
+                if now >= batch.deadline {
+                    let aborted_drags = if let Ok(mut s) = shared.lock() {
+                        s.pending_dom.remove(&inner_req_id);
+                        let old_waits = std::mem::take(&mut s.pending_waits);
+                        for w in old_waits {
+                            if w.request_id == inner_req_id {
+                                if let Some(pid) = w.probe_id {
+                                    s.wait_probe_results.remove(&pid);
                                 }
+                            } else {
+                                s.pending_waits.push(w);
                             }
-                            let old_drags = std::mem::take(&mut s.pending_drags);
-                            let mut to_release = Vec::new();
-                            for d in old_drags {
-                                if d.request_id == inner_req_id {
-                                    if d.current_step > 0 {
-                                        let done = d.current_step.saturating_sub(1);
-                                        let (rx, ry) = if done == 0 {
-                                            (d.from_x, d.from_y)
-                                        } else {
-                                            let t = f64::from(done.min(d.total_steps))
-                                                / f64::from(d.total_steps);
-                                            (
-                                                (f64::from(d.from_x)
-                                                    + f64::from(d.to_x - d.from_x) * t)
-                                                    .round()
-                                                    as i32,
-                                                (f64::from(d.from_y)
-                                                    + f64::from(d.to_y - d.from_y) * t)
-                                                    .round()
-                                                    as i32,
-                                            )
-                                        };
-                                        to_release.push((d.preview_id, rx, ry));
-                                    }
-                                } else {
-                                    s.pending_drags.push(d);
+                        }
+                        let old_drags = std::mem::take(&mut s.pending_drags);
+                        let mut to_release = Vec::new();
+                        for d in old_drags {
+                            if d.request_id == inner_req_id {
+                                if d.current_step > 0 {
+                                    let done = d.current_step.saturating_sub(1);
+                                    let (rx, ry) = if done == 0 {
+                                        (d.from_x, d.from_y)
+                                    } else {
+                                        let t = f64::from(done.min(d.total_steps))
+                                            / f64::from(d.total_steps);
+                                        (
+                                            (f64::from(d.from_x) + f64::from(d.to_x - d.from_x) * t)
+                                                .round()
+                                                as i32,
+                                            (f64::from(d.from_y) + f64::from(d.to_y - d.from_y) * t)
+                                                .round()
+                                                as i32,
+                                        )
+                                    };
+                                    to_release.push((d.preview_id, rx, ry));
                                 }
-                            }
-                            to_release
-                        } else {
-                            Vec::new()
-                        };
-                        for (pid, tx, ty) in aborted_drags {
-                            if let Some(browser) = browser_for(shared, &pid) {
-                                dispatch_drag_step(&browser, PreviewPointerPhase::Up, tx, ty);
+                            } else {
+                                s.pending_drags.push(d);
                             }
                         }
-                        batch.aborted_reason = Some(ComputerBatchAbortReason::Timeout);
-                        batch.failed_step = Some(active.step_index);
-                        batch.error_message = Some("Batch execution budget exceeded".to_string());
-                        if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                            remaining.push(b);
-                        }
+                        to_release
                     } else {
-                        batch.phase = BatchPhase::WaitingStepDom {
-                            inner_req_id,
-                            active,
-                        };
-                        remaining.push(batch);
-                    }
-                    continue;
-                };
-                if !ok {
-                    let msg = err.unwrap_or_else(|| "Step failed".to_string());
-                    let is_origin = msg.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX);
-                    batch.step_results.push(serde_json::json!({
-                        "index": active.step_index,
-                        "action": active.step_action,
-                        "ok": false,
-                        "error": msg,
-                    }));
-                    batch.failed_step = Some(active.step_index);
-                    batch.error_message = Some(msg);
-                    batch.aborted_reason = Some(if is_origin {
-                        ComputerBatchAbortReason::CrossOriginNavigation
-                    } else {
-                        ComputerBatchAbortReason::StepFailed
-                    });
-                    if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                        remaining.push(b);
-                    }
-                    continue;
-                }
-                let step_data = data.unwrap_or_else(|| serde_json::json!({}));
-                if active.skip_settle {
-                    batch.step_results.push(serde_json::json!({
-                        "index": active.step_index,
-                        "action": active.step_action,
-                        "ok": true,
-                        "data": step_data,
-                    }));
-                    batch.phase = BatchPhase::ReadyNextStep;
-                    remaining.push(batch);
-                } else {
-                    let cfg = if active.is_wait_step {
-                        CausalSettleConfig {
-                            ack_window_ms: 0,
-                            quiet_ms: 40,
-                            max_ms: 150,
-                            animation_cap_ms: 120,
-                            navigation_max_ms: 300,
-                        }
-                    } else if active.is_mutating {
-                        CausalSettleConfig::default()
-                    } else {
-                        CausalSettleConfig {
-                            ack_window_ms: 20,
-                            quiet_ms: 40,
-                            max_ms: 250,
-                            animation_cap_ms: 160,
-                            navigation_max_ms: 500,
-                        }
+                        Vec::new()
                     };
-                    let hard_budget_ms =
-                        batch.deadline.saturating_duration_since(now).as_millis() as u64;
-                    let settle = CausalSettleMachine::new(
-                        cfg,
-                        0,
-                        hard_budget_ms,
-                        active.pre_signal_paint_seq,
-                        active.pre_net_seq,
-                    );
+                    for (pid, tx, ty) in aborted_drags {
+                        if let Some(browser) = browser_for(shared, &pid) {
+                            dispatch_drag_step(&browser, PreviewPointerPhase::Up, tx, ty);
+                        }
+                    }
+                    batch.aborted_reason = Some(ComputerBatchAbortReason::Timeout);
+                    batch.failed_step = Some(active.step_index);
+                    batch.error_message = Some("Batch execution budget exceeded".to_string());
+                    return observe_or_finish_progress(shared, batch, now);
+                }
+                batch.phase = BatchPhase::WaitingStepDom {
+                    inner_req_id,
+                    active,
+                };
+                return BatchStepProgress::Waiting(batch);
+            };
+            if !ok {
+                let msg = err.unwrap_or_else(|| "Step failed".to_string());
+                let is_origin = msg.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX);
+                batch.step_results.push(serde_json::json!({
+                    "index": active.step_index,
+                    "action": active.step_action,
+                    "ok": false,
+                    "error": msg,
+                }));
+                batch.failed_step = Some(active.step_index);
+                batch.error_message = Some(msg);
+                batch.aborted_reason = Some(if is_origin {
+                    ComputerBatchAbortReason::CrossOriginNavigation
+                } else {
+                    ComputerBatchAbortReason::StepFailed
+                });
+                return observe_or_finish_progress(shared, batch, now);
+            }
+            let step_data = data.unwrap_or_else(|| serde_json::json!({}));
+            if active.skip_settle {
+                batch.step_results.push(serde_json::json!({
+                    "index": active.step_index,
+                    "action": active.step_action,
+                    "ok": true,
+                    "data": step_data,
+                }));
+                batch.phase = BatchPhase::ReadyNextStep;
+                BatchStepProgress::Chain(batch)
+            } else {
+                let is_fast_dom_step = matches!(
+                    active.step_action,
+                    "fill" | "type" | "select_option" | "scroll"
+                );
+                let has_more = has_remaining_batch_work(&batch);
+                let cfg = if active.is_wait_step {
+                    CausalSettleConfig {
+                        ack_window_ms: 0,
+                        quiet_ms: 12,
+                        max_ms: 150,
+                        animation_cap_ms: 120,
+                        navigation_max_ms: 300,
+                    }
+                } else if is_fast_dom_step && has_more && !batch.abort_on_no_effect {
+                    // Intermediate synchronous form/scroll mutations inside a multi-step batch:
+                    // yield briefly to detect any immediate fetch/navigation, else advance fast.
+                    CausalSettleConfig {
+                        ack_window_ms: 0,
+                        quiet_ms: if batch.scroll_until_resume.is_some() {
+                            6
+                        } else {
+                            2
+                        },
+                        max_ms: 400,
+                        animation_cap_ms: 120,
+                        navigation_max_ms: DEFAULT_SETTLE_NAVIGATION_MAX_MS,
+                    }
+                } else if is_fast_dom_step {
+                    CausalSettleConfig {
+                        ack_window_ms: if batch.abort_on_no_effect { 24 } else { 6 },
+                        quiet_ms: 14,
+                        max_ms: 400,
+                        animation_cap_ms: 160,
+                        navigation_max_ms: DEFAULT_SETTLE_NAVIGATION_MAX_MS,
+                    }
+                } else if active.is_mutating && has_more {
+                    CausalSettleConfig {
+                        ack_window_ms: 28,
+                        quiet_ms: 16,
+                        max_ms: DEFAULT_SETTLE_MAX_MS,
+                        animation_cap_ms: 160,
+                        navigation_max_ms: DEFAULT_SETTLE_NAVIGATION_MAX_MS,
+                    }
+                } else if active.is_mutating {
+                    CausalSettleConfig {
+                        ack_window_ms: 36,
+                        quiet_ms: 24,
+                        max_ms: DEFAULT_SETTLE_MAX_MS,
+                        animation_cap_ms: 180,
+                        navigation_max_ms: DEFAULT_SETTLE_NAVIGATION_MAX_MS,
+                    }
+                } else {
+                    CausalSettleConfig {
+                        ack_window_ms: 8,
+                        quiet_ms: 16,
+                        max_ms: 250,
+                        animation_cap_ms: 140,
+                        navigation_max_ms: 500,
+                    }
+                };
+                let hard_budget_ms =
+                    batch.deadline.saturating_duration_since(now).as_millis() as u64;
+                let settle = CausalSettleMachine::new(
+                    cfg,
+                    0,
+                    hard_budget_ms,
+                    active.pre_signal_paint_seq,
+                    active.pre_net_seq,
+                );
+                batch.phase = BatchPhase::SettlingStep {
+                    active,
+                    step_data,
+                    settle,
+                    settle_origin_ms: now,
+                };
+                BatchStepProgress::Waiting(batch)
+            }
+        }
+        BatchPhase::SettlingStep {
+            active,
+            step_data,
+            mut settle,
+            settle_origin_ms,
+        } => {
+            let probe = {
+                let Ok(s) = shared.lock() else {
+                    return BatchStepProgress::Done;
+                };
+                let loading_now = s
+                    .sessions
+                    .get(&batch.preview_id)
+                    .is_some_and(|sess| sess.loading);
+                let max_net_age = Duration::from_millis(if loading_now {
+                    DEFAULT_SETTLE_NAVIGATION_MAX_MS
+                } else {
+                    DEFAULT_SETTLE_MAX_MS
+                });
+                let in_flight = s
+                    .net_tracker
+                    .lock()
+                    .map(|mut t| {
+                        t.in_flight_since(
+                            &batch.preview_id,
+                            active.step_started_at,
+                            now,
+                            max_net_age,
+                        )
+                    })
+                    .unwrap_or(0);
+                let net_seq = s
+                    .net_tracker
+                    .lock()
+                    .map(|t| t.session_seq(&batch.preview_id))
+                    .unwrap_or(0);
+                s.sessions.get(&batch.preview_id).map(|sess| {
+                    (
+                        sess.loading,
+                        sess.url.clone(),
+                        sess.url_change_seq,
+                        sess.tile_grid.signal_paint_seq(),
+                        sess.tile_grid.raw_paint_seq(),
+                        sess.dialog_seq,
+                        sess.last_dialog.clone(),
+                        sess.popup_opened_seq,
+                        sess.last_popup.clone(),
+                        in_flight,
+                        net_seq,
+                    )
+                })
+            };
+            let Some((
+                loading,
+                cur_url,
+                cur_url_seq,
+                cur_signal_paint_seq,
+                cur_raw_paint_seq,
+                cur_dialog_seq,
+                last_dialog,
+                cur_popup_seq,
+                last_popup,
+                in_flight,
+                cur_net_seq,
+            )) = probe
+            else {
+                return BatchStepProgress::Done;
+            };
+
+            let dialog_opened = cur_dialog_seq > active.pre_dialog_seq;
+            let popup_opened = cur_popup_seq > active.pre_popup_seq;
+            let navigated = !active.expects_nav
+                && cur_url_seq > active.pre_url_seq
+                && cur_url != active.pre_url;
+            let signals = SettleSignals {
+                now_ms: now.saturating_duration_since(settle_origin_ms).as_millis() as u64,
+                loading,
+                in_flight_requests: in_flight,
+                signal_paint_seq: cur_signal_paint_seq,
+                raw_paint_seq: cur_raw_paint_seq,
+                net_seq: cur_net_seq,
+                navigated,
+                dialog_or_popup: (batch.stop_on_dialog && dialog_opened)
+                    || (batch.stop_on_popup && popup_opened),
+            };
+
+            let report = match settle.tick(signals) {
+                SettleDecision::Pending { .. } if now < batch.deadline => {
                     batch.phase = BatchPhase::SettlingStep {
                         active,
                         step_data,
                         settle,
-                        settle_origin_ms: now,
+                        settle_origin_ms,
                     };
-                    remaining.push(batch);
+                    return BatchStepProgress::Waiting(batch);
                 }
+                SettleDecision::Pending { .. } => None,
+                SettleDecision::Settled(rep) => Some(rep),
+            };
+
+            let is_sync_dom_write = matches!(active.step_action, "fill" | "type" | "select_option");
+            let no_effect = active.is_mutating
+                && !is_sync_dom_write
+                && !active.is_wait_step
+                && !navigated
+                && !dialog_opened
+                && !popup_opened
+                && cur_signal_paint_seq == active.pre_signal_paint_seq
+                && cur_net_seq == active.pre_net_seq;
+            // Keep cached probe nodes warm across form inputs (`fill`/`type`/`select_option`/`hover`)
+            // and `<input>` checkbox/radio clicks; invalidate after steps that may alter DOM layout.
+            let clicked_input_control = active.step_action == "click"
+                && step_data.get("tag").and_then(|v| v.as_str()) == Some("input");
+            if navigated
+                || dialog_opened
+                || popup_opened
+                || (!matches!(
+                    active.step_action,
+                    "fill" | "type" | "select_option" | "hover"
+                ) && !clicked_input_control)
+            {
+                batch.cached_probe_nodes = None;
             }
-            BatchPhase::SettlingStep {
-                active,
-                step_data,
-                mut settle,
-                settle_origin_ms,
-            } => {
-                let probe = {
-                    let Ok(s) = shared.lock() else {
-                        continue;
-                    };
-                    let loading_now = s
-                        .sessions
-                        .get(&batch.preview_id)
-                        .is_some_and(|sess| sess.loading);
-                    let max_net_age = Duration::from_millis(if loading_now {
-                        DEFAULT_SETTLE_NAVIGATION_MAX_MS
-                    } else {
-                        DEFAULT_SETTLE_MAX_MS
-                    });
-                    let in_flight = s
-                        .net_tracker
-                        .lock()
-                        .map(|mut t| {
-                            t.in_flight_since(
-                                &batch.preview_id,
-                                active.step_started_at,
-                                now,
-                                max_net_age,
-                            )
-                        })
-                        .unwrap_or(0);
-                    let net_seq = s
-                        .net_tracker
-                        .lock()
-                        .map(|t| t.session_seq(&batch.preview_id))
-                        .unwrap_or(0);
-                    s.sessions.get(&batch.preview_id).map(|sess| {
-                        (
-                            sess.loading,
-                            sess.url.clone(),
-                            sess.url_change_seq,
-                            sess.tile_grid.signal_paint_seq(),
-                            sess.tile_grid.raw_paint_seq(),
-                            sess.dialog_seq,
-                            sess.last_dialog.clone(),
-                            sess.popup_opened_seq,
-                            sess.last_popup.clone(),
-                            in_flight,
-                            net_seq,
-                        )
-                    })
-                };
-                let Some((
-                    loading,
-                    cur_url,
-                    cur_url_seq,
-                    cur_signal_paint_seq,
-                    cur_raw_paint_seq,
-                    cur_dialog_seq,
-                    last_dialog,
-                    cur_popup_seq,
-                    last_popup,
-                    in_flight,
-                    cur_net_seq,
-                )) = probe
-                else {
-                    continue;
-                };
-
-                let dialog_opened = cur_dialog_seq > active.pre_dialog_seq;
-                let popup_opened = cur_popup_seq > active.pre_popup_seq;
-                let navigated = !active.expects_nav
-                    && cur_url_seq > active.pre_url_seq
-                    && cur_url != active.pre_url;
-                let signals = SettleSignals {
-                    now_ms: now.saturating_duration_since(settle_origin_ms).as_millis() as u64,
-                    loading,
-                    in_flight_requests: in_flight,
-                    signal_paint_seq: cur_signal_paint_seq,
-                    raw_paint_seq: cur_raw_paint_seq,
-                    net_seq: cur_net_seq,
-                    navigated,
-                    dialog_or_popup: (batch.stop_on_dialog && dialog_opened)
-                        || (batch.stop_on_popup && popup_opened),
-                };
-
-                let report = match settle.tick(signals) {
-                    SettleDecision::Pending { .. } if now < batch.deadline => {
-                        batch.phase = BatchPhase::SettlingStep {
-                            active,
-                            step_data,
-                            settle,
-                            settle_origin_ms,
-                        };
-                        remaining.push(batch);
-                        continue;
-                    }
-                    SettleDecision::Pending { .. } => None,
-                    SettleDecision::Settled(rep) => Some(rep),
-                };
-
-                let no_effect = active.is_mutating
-                    && !active.is_wait_step
-                    && !navigated
-                    && !dialog_opened
-                    && !popup_opened
-                    && cur_signal_paint_seq == active.pre_signal_paint_seq
-                    && cur_net_seq == active.pre_net_seq;
-                // Do not clutter step_results with intermediate scroll_until scroll ticks.
-                if batch.scroll_until_resume.is_none() {
-                    let mut step_entry = serde_json::json!({
-                        "index": active.step_index,
-                        "action": active.step_action,
-                        "ok": true,
-                        "data": step_data,
-                    });
-                    if no_effect {
-                        step_entry["noEffect"] = serde_json::json!(true);
-                    }
-                    if let Some(rep) = report {
-                        step_entry["settleMs"] = serde_json::json!(rep.elapsed_ms);
-                    }
-                    batch.step_results.push(step_entry);
+            // Do not clutter step_results with intermediate scroll_until scroll ticks.
+            if batch.scroll_until_resume.is_none() {
+                let mut step_entry = serde_json::json!({
+                    "index": active.step_index,
+                    "action": active.step_action,
+                    "ok": true,
+                });
+                if no_effect {
+                    step_entry["noEffect"] = serde_json::json!(true);
+                    step_entry["data"] = step_data;
                 }
-
-                let has_more_steps = apply_post_step_guards(
-                    shared,
-                    &mut batch,
-                    active.step_index,
-                    &active.pre_url,
-                    &cur_url,
-                    navigated,
-                    dialog_opened,
-                    last_dialog,
-                    popup_opened,
-                    last_popup,
-                    no_effect,
-                );
-
-                if batch.aborted_reason.is_some() || !has_more_steps {
-                    if let Some(b) = start_batch_observe_or_finish(shared, batch, now) {
-                        remaining.push(b);
-                    }
-                } else {
-                    batch.phase = BatchPhase::ReadyNextStep;
-                    remaining.push(batch);
+                if let Some(rep) = report
+                    && rep.elapsed_ms >= 150
+                {
+                    step_entry["settleMs"] = serde_json::json!(rep.elapsed_ms);
                 }
+                batch.step_results.push(step_entry);
             }
-            BatchPhase::ObservingDom {
-                inner_req_id,
-                deadline,
-            } => {
-                let maybe_res = shared
-                    .lock()
-                    .ok()
-                    .and_then(|mut s| s.batch_inner_results.remove(&inner_req_id));
-                if let Some((ok, data, err)) = maybe_res {
-                    if !ok
-                        && err
-                            .as_deref()
-                            .is_some_and(|m| m.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX))
-                    {
-                        batch.aborted_reason =
-                            Some(ComputerBatchAbortReason::CrossOriginNavigation);
-                        batch.error_message = err;
-                        finish_batch(shared, batch, None);
-                    } else {
-                        if !ok {
-                            batch.observe_error = Some(
-                                err.unwrap_or_else(|| "Post-batch observe failed".to_string()),
-                            );
-                        }
-                        finish_batch(shared, batch, if ok { data } else { None });
-                    }
-                } else if now >= deadline {
-                    if let Ok(mut s) = shared.lock() {
-                        s.pending_dom.remove(&inner_req_id);
-                    }
-                    batch.observe_error = Some("Post-batch observe timed out".to_string());
-                    finish_batch(shared, batch, None);
-                } else {
-                    batch.phase = BatchPhase::ObservingDom {
-                        inner_req_id,
-                        deadline,
-                    };
-                    remaining.push(batch);
-                }
+
+            let has_more_steps = apply_post_step_guards(
+                shared,
+                &mut batch,
+                active.step_index,
+                &active.pre_url,
+                &cur_url,
+                navigated,
+                dialog_opened,
+                last_dialog,
+                popup_opened,
+                last_popup,
+                no_effect,
+            );
+
+            if batch.aborted_reason.is_some() || !has_more_steps {
+                observe_or_finish_progress(shared, batch, now)
+            } else {
+                batch.phase = BatchPhase::ReadyNextStep;
+                BatchStepProgress::Chain(batch)
             }
         }
-    }
-
-    if !remaining.is_empty()
-        && let Ok(mut s) = shared.lock()
-    {
-        s.pending_batches.extend(remaining);
+        BatchPhase::ObservingDom {
+            inner_req_id,
+            deadline,
+        } => {
+            let maybe_res = shared
+                .lock()
+                .ok()
+                .and_then(|mut s| s.batch_inner_results.remove(&inner_req_id));
+            if let Some((ok, data, err)) = maybe_res {
+                if !ok
+                    && err
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX))
+                {
+                    batch.aborted_reason = Some(ComputerBatchAbortReason::CrossOriginNavigation);
+                    batch.error_message = err;
+                    finish_batch(shared, batch, None);
+                } else {
+                    if !ok {
+                        batch.observe_error =
+                            Some(err.unwrap_or_else(|| "Post-batch observe failed".to_string()));
+                    }
+                    finish_batch(shared, batch, if ok { data } else { None });
+                }
+                BatchStepProgress::Done
+            } else if now >= deadline {
+                if let Ok(mut s) = shared.lock() {
+                    s.pending_dom.remove(&inner_req_id);
+                }
+                batch.observe_error = Some("Post-batch observe timed out".to_string());
+                finish_batch(shared, batch, None);
+                BatchStepProgress::Done
+            } else {
+                batch.phase = BatchPhase::ObservingDom {
+                    inner_req_id,
+                    deadline,
+                };
+                BatchStepProgress::Waiting(batch)
+            }
+        }
     }
 }
 

@@ -1904,6 +1904,7 @@ pub(crate) fn dispatch_dom_action(
                 steps: steps.clone(),
                 reactive_queue: VecDeque::new(),
                 scroll_until_resume: None,
+                cached_probe_nodes: None,
                 stop_on_navigation: *stop_on_navigation,
                 stop_on_dialog: *stop_on_dialog,
                 stop_on_popup: *stop_on_popup,

@@ -18,7 +18,8 @@ use cef::{
     RequestContext, RequestContextSettings,
 };
 use selt_computer::{
-    CausalSettleMachine, ComputerBatchAbortReason, ComputerObserveMode, ScreenRect, TileGrid,
+    CausalSettleMachine, ComputerBatchAbortReason, ComputerObserveMode, ScreenRect, SemanticNode,
+    TileGrid,
 };
 use selt_shared::frame_shm::{MappedFrameWriter, copy_rgba_rects};
 use selt_shared::web_preview::{
@@ -283,6 +284,7 @@ pub(crate) struct PendingBatch {
     pub(crate) steps: Vec<PreviewBatchStep>,
     pub(crate) reactive_queue: VecDeque<(usize, PreviewBatchStep)>,
     pub(crate) scroll_until_resume: Option<(usize, PreviewBatchStep, u8)>,
+    pub(crate) cached_probe_nodes: Option<(u64, String, Vec<SemanticNode>)>,
     pub(crate) stop_on_navigation: bool,
     pub(crate) stop_on_dialog: bool,
     pub(crate) stop_on_popup: bool,

@@ -1227,25 +1227,9 @@ impl LocalHttpBackend {
             foveated_crop: None,
             elapsed_ms: started_at.elapsed().as_millis() as u64,
         });
-        payload["paintSeq"] = serde_json::json!(page.paint_seq);
-        payload["logicalWidth"] = serde_json::json!(lw);
-        payload["logicalHeight"] = serde_json::json!(lh);
-        if let Some(obs) = semantic_obs {
-            if let Some(mode) = obs.get("mode") {
-                payload["observeMode"] = mode.clone();
-            }
-            if let Some(n) = obs.get("addedCount") {
-                payload["addedCount"] = n.clone();
-            }
-            if let Some(n) = obs.get("removedCount") {
-                payload["removedCount"] = n.clone();
-            }
-            if let Some(n) = obs.get("changedCount") {
-                payload["changedCount"] = n.clone();
-            }
-            if let Some(fallback) = obs.get("deltaFallback") {
-                payload["deltaFallback"] = fallback.clone();
-            }
+        if observe.wants_foveated() {
+            payload["logicalWidth"] = serde_json::json!(lw);
+            payload["logicalHeight"] = serde_json::json!(lh);
         }
 
         events.push(BrowserEngineEvent::DomActionResult {

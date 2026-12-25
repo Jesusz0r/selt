@@ -686,10 +686,32 @@ def run_s1_form(
     )
 
 
-def run_s2_animated(client: EngineClient, pid: str, base_url: str, supports_batch: bool) -> ScenarioMetrics:
+def run_s2_animated(
+    client: EngineClient,
+    pid: str,
+    base_url: str,
+    supports_batch: bool,
+    supports_reactive: bool,
+) -> ScenarioMetrics:
     client.navigate(pid, f"{base_url}/s2")
     text_bytes = 0
-    if supports_batch:
+    if supports_batch and supports_reactive:
+        res, dt = client.dom_action(
+            pid,
+            {
+                "action": "batch",
+                "steps": [
+                    {"action": "click", "intent": {"role": "button", "name": "Open Panel"}},
+                    {"action": "click", "intent": {"role": "button", "name": "Confirm Panel"}},
+                ],
+                "observe": "delta",
+            },
+        )
+        text_bytes += payload_bytes(res)
+        engine_ms = dt
+        llm_turns = 1
+        mode = "intent_batch"
+    elif supports_batch:
         res, dt = client.dom_action(
             pid,
             {
@@ -728,11 +750,30 @@ def run_s2_animated(client: EngineClient, pid: str, base_url: str, supports_batc
     )
 
 
-def run_s3_sse(client: EngineClient, pid: str, base_url: str, supports_batch: bool) -> ScenarioMetrics:
+def run_s3_sse(
+    client: EngineClient,
+    pid: str,
+    base_url: str,
+    supports_batch: bool,
+    supports_reactive: bool,
+) -> ScenarioMetrics:
     client.navigate(pid, f"{base_url}/s3")
     time.sleep(0.25)  # Let EventSource connect and start streaming.
     text_bytes = 0
-    if supports_batch:
+    if supports_batch and supports_reactive:
+        res, dt = client.dom_action(
+            pid,
+            {
+                "action": "batch",
+                "steps": [{"action": "click", "intent": {"role": "button", "name": "Deploy Now"}}],
+                "observe": "delta",
+            },
+        )
+        text_bytes += payload_bytes(res)
+        engine_ms = dt
+        llm_turns = 1
+        mode = "intent_batch"
+    elif supports_batch:
         res, dt = client.dom_action(
             pid,
             {
@@ -767,16 +808,27 @@ def run_s3_sse(client: EngineClient, pid: str, base_url: str, supports_batch: bo
     )
 
 
-def run_s4_slow_ssr(client: EngineClient, pid: str, base_url: str, supports_batch: bool) -> ScenarioMetrics:
+def run_s4_slow_ssr(
+    client: EngineClient,
+    pid: str,
+    base_url: str,
+    supports_batch: bool,
+    supports_reactive: bool,
+) -> ScenarioMetrics:
     client.navigate(pid, f"{base_url}/s4-start")
     text_bytes = 0
     if supports_batch:
+        step0 = (
+            {"action": "click", "intent": {"role": "link", "name": "Go to Dashboard"}}
+            if supports_reactive
+            else {"action": "click", "selector": "#slow-link"}
+        )
         res, dt = client.dom_action(
             pid,
             {
                 "action": "batch",
                 "steps": [
-                    {"action": "click", "selector": "#slow-link"},
+                    step0,
                     {"action": "fill", "selector": "#should-not-fill", "text": "WRONG"},
                 ],
                 "stop_on_navigation": True,
@@ -791,8 +843,8 @@ def run_s4_slow_ssr(client: EngineClient, pid: str, base_url: str, supports_batc
         passed = aborted and arrived
         detail = f"abortReason={data.get('abortReason')} arrived={arrived}"
         engine_ms = dt
-        llm_turns = 2
-        mode = "batch"
+        llm_turns = 1 if supports_reactive else 2
+        mode = "intent_batch" if supports_reactive else "batch"
     else:
         res, dt = client.dom_action(pid, {"action": "click", "selector": "#slow-link"})
         text_bytes += payload_bytes(res)
@@ -997,14 +1049,40 @@ def run_s6_long_scroll(
     )
 
 
-def run_s7_canvas_zoom(client: EngineClient, pid: str, base_url: str, supports_click_at: bool) -> ScenarioMetrics:
+def run_s7_canvas_zoom(
+    client: EngineClient,
+    pid: str,
+    base_url: str,
+    supports_click_at: bool,
+    supports_reactive: bool,
+) -> ScenarioMetrics:
     client.navigate(pid, f"{base_url}/s7")
     # Set zoom to ~150% (1.2 ^ 2.22 = 1.499x).
     # The canvas target center is CSS (260, 170) -> post-zoom viewport DIPs (390, 255).
     client.set_zoom(pid, 222)
     screenshot_x, screenshot_y = 390, 255
     text_bytes = 0
-    if supports_click_at:
+    vis_tokens = estimate_vision_tokens(1280, 800)
+    if supports_click_at and supports_reactive:
+        # Turn 1 (modeled): initial screenshot to see canvas target.
+        # Turn 2: click_at inside foveated batch so verification returns only the changed canvas box!
+        res, dt = client.dom_action(
+            pid,
+            {
+                "action": "batch",
+                "steps": [
+                    {"action": "click", "x": screenshot_x, "y": screenshot_y, "button": "left", "clicks": 1},
+                ],
+                "observe": "foveated",
+            },
+        )
+        text_bytes += payload_bytes(res)
+        data = res.get("data") or {}
+        foveated = data.get("foveatedCrop") or data.get("changedBbox")
+        if isinstance(foveated, dict) and foveated.get("width", 0) > 0 and foveated.get("height", 0) > 0:
+            vis_tokens = estimate_vision_tokens(int(foveated["width"]), int(foveated["height"]))
+        mode = "foveated_xy"
+    elif supports_click_at:
         res, dt = client.dom_action(
             pid,
             {"action": "click_at", "x": screenshot_x, "y": screenshot_y, "button": "left", "clicks": 1},
@@ -1026,26 +1104,53 @@ def run_s7_canvas_zoom(client: EngineClient, pid: str, base_url: str, supports_c
         modeled_e2e_ms=round(dt + 2 * ESTIMATED_LLM_TURN_MS, 1),
         text_bytes=text_bytes,
         est_text_tokens=estimate_text_tokens(text_bytes),
-        est_vision_tokens=estimate_vision_tokens(1280, 800),
-        detail=val,
+        est_vision_tokens=vis_tokens,
+        detail=f"{val} (vis={vis_tokens}tok)",
     )
 
 
-def run_s8_drag(client: EngineClient, pid: str, base_url: str, supports_drag: bool) -> ScenarioMetrics:
+def run_s8_drag(
+    client: EngineClient,
+    pid: str,
+    base_url: str,
+    supports_drag: bool,
+    supports_reactive: bool,
+) -> ScenarioMetrics:
     client.navigate(pid, f"{base_url}/s8")
     # Track starts at (40, 40), width 400. Knob starts at left=20 (center x=76, y=52).
     # Drag to ~85% (x=380, y=52).
     text_bytes = 0
-    if supports_drag:
+    vis_tokens = estimate_vision_tokens(1280, 800)
+    if supports_drag and supports_reactive:
+        res, dt = client.dom_action(
+            pid,
+            {
+                "action": "batch",
+                "steps": [
+                    {"action": "drag", "from_x": 76, "from_y": 52, "to_x": 380, "to_y": 52, "steps": 10},
+                ],
+                "observe": "foveated",
+            },
+        )
+        text_bytes += payload_bytes(res)
+        data = res.get("data") or {}
+        foveated = data.get("foveatedCrop") or data.get("changedBbox")
+        if isinstance(foveated, dict) and foveated.get("width", 0) > 0 and foveated.get("height", 0) > 0:
+            vis_tokens = estimate_vision_tokens(int(foveated["width"]), int(foveated["height"]))
+        mode = "foveated_drag"
+        llm_turns = 1
+    elif supports_drag:
         res, dt = client.dom_action(
             pid,
             {"action": "drag", "from_x": 76, "from_y": 52, "to_x": 380, "to_y": 52, "steps": 10},
         )
         text_bytes += payload_bytes(res)
         mode = "dom_drag"
+        llm_turns = 2
     else:
         dt = client.pointer_drag_fallback(pid, 76, 52, 380, 52, steps=10)
         mode = "pointer_drag"
+        llm_turns = 2
     check, _ = client.dom_action(pid, {"action": "get", "property": "text", "selector": "#slider-val"})
     val = (check.get("data") or {}).get("value", "")
     pct = 0
@@ -1060,12 +1165,12 @@ def run_s8_drag(client: EngineClient, pid: str, base_url: str, supports_drag: bo
         mode=mode,
         passed=passed,
         engine_ms=round(dt, 1),
-        llm_turns=2,
-        modeled_e2e_ms=round(dt + 2 * ESTIMATED_LLM_TURN_MS, 1),
+        llm_turns=llm_turns,
+        modeled_e2e_ms=round(dt + llm_turns * ESTIMATED_LLM_TURN_MS, 1),
         text_bytes=text_bytes,
         est_text_tokens=estimate_text_tokens(text_bytes),
-        est_vision_tokens=estimate_vision_tokens(1280, 800),
-        detail=val,
+        est_vision_tokens=vis_tokens,
+        detail=f"{val} (vis={vis_tokens}tok)",
     )
 
 
@@ -1334,13 +1439,13 @@ def main() -> int:
 
         scenarios = [
             run_s1_form(client, pid, base_url, supports_batch, supports_reactive),
-            run_s2_animated(client, pid, base_url, supports_batch),
-            run_s3_sse(client, pid, base_url, supports_batch),
-            run_s4_slow_ssr(client, pid, base_url, supports_batch),
+            run_s2_animated(client, pid, base_url, supports_batch, supports_reactive),
+            run_s3_sse(client, pid, base_url, supports_batch, supports_reactive),
+            run_s4_slow_ssr(client, pid, base_url, supports_batch, supports_reactive),
             run_s5_cookie_modal(client, pid, base_url, supports_batch, supports_reactive),
             run_s6_long_scroll(client, pid, base_url, supports_reactive),
-            run_s7_canvas_zoom(client, pid, base_url, supports_click_at),
-            run_s8_drag(client, pid, base_url, supports_drag),
+            run_s7_canvas_zoom(client, pid, base_url, supports_click_at, supports_reactive),
+            run_s8_drag(client, pid, base_url, supports_drag, supports_reactive),
             run_s9_dense_saas(client, pid, base_url, supports_batch, supports_reactive),
             run_s10_large_2k(client, pid, base_url, supports_batch, supports_reactive),
         ]
