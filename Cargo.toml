@@ -9,6 +9,7 @@ members = [
     "crates/selt-terminal",
     "apps/selt",
     "apps/selt-browser-engine",
+    "apps/selt-desktop-engine",
     "crates/selt-agent",
 ]
 
@@ -77,6 +78,9 @@ debug = false
 opt-level = 2
 
 [profile.dev.package.selt-computer]
+opt-level = 2
+
+[profile.dev.package.selt-desktop-engine]
 opt-level = 2
 
 [profile.test]

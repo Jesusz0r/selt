@@ -207,11 +207,16 @@ pub fn classify_bash_command(command: &str) -> BashSafety {
         }
         if bin_name == "selt" {
             let sub = core.get(1).map(String::as_str).unwrap_or("");
-            if matches!(sub, "preview" | "secret") {
+            if matches!(sub, "preview" | "secret" | "desktop") {
                 return BashSafety::Dangerous(format!(
-                    "selt {sub} accesses live desktop preview or secrets; use the dedicated tool"
+                    "selt {sub} accesses live desktop/preview or secrets; use the dedicated tool"
                 ));
             }
+        }
+        if matches!(bin_name, "selt-desktop-engine" | "selt-browser-engine") {
+            return BashSafety::Dangerous(format!(
+                "direct invocation of '{bin_name}' bypasses Selt tool guards; use the dedicated tool"
+            ));
         }
         if bin_name == "git" {
             let sub = core.get(1).map(String::as_str).unwrap_or("");

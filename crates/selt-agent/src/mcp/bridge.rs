@@ -1536,8 +1536,8 @@ mod tests {
         // 5: wait succeeded with derived timeout (> 30s).
         assert_eq!(resps[4]["result"]["isError"], false);
 
-        // 6: paste chord rejected client-side before IPC dispatch.
-        assert_eq!(resps[5]["result"]["isError"], true);
+        // 6: clipboard paste chord is permitted and dispatched over IPC.
+        assert_eq!(resps[5]["result"]["isError"], false);
 
         // 7: sidecar crash surfaces as isError: true with restart guidance.
         assert_eq!(resps[6]["result"]["isError"], true);
@@ -1549,7 +1549,7 @@ mod tests {
         );
 
         let sent = seen.into_inner();
-        assert_eq!(sent.len(), 5);
+        assert_eq!(sent.len(), 6);
         assert_eq!(sent[0].0["type"], "preview");
         assert_eq!(sent[0].0["mcpBridge"], true);
         assert_eq!(sent[0].0["projectId"], "proj-web");
@@ -1557,6 +1557,8 @@ mod tests {
         assert_eq!(sent[0].1, Duration::from_secs(30));
         assert_eq!(sent[2].1, Duration::from_secs(305));
         assert_eq!(sent[3].1, Duration::from_millis(31_000));
+        assert_eq!(sent[4].0["action"], "press");
+        assert_eq!(sent[4].0["key"], "Cmd+V");
     }
 
     #[test]

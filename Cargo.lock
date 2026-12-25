@@ -3671,6 +3671,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "selt-desktop-engine"
+version = "0.3.34"
+dependencies = [
+ "cc",
+ "selt-computer",
+ "selt-shared",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "selt-editor"
 version = "0.3.34"
 dependencies = [

@@ -17,13 +17,12 @@ use selt_shared::frame_shm::{
 use selt_shared::project_keys::GENERAL_WORKSPACE_KEY;
 use selt_shared::web_preview::{
     BrowserEngineCommand, BrowserEngineEvent, HandoffDecision, MAX_OPEN_PREVIEWS,
-    MAX_PREVIEW_CONSOLE_LOGS, MAX_PREVIEW_ERRORS, MAX_PREVIEW_NETWORK_LOGS,
-    PREVIEW_PASTE_CHORD_ERROR, PickKind, PreviewAgentRequest, PreviewAgentResponse,
-    PreviewBatchStep, PreviewCursor, PreviewDomAction, PreviewErrorSource, PreviewLogKind,
-    PreviewMouseButton, PreviewPointerPhase, ScreenshotFormat, WebPreviewHandoff,
-    WebPreviewPickedElement, WebPreviewRect, WebPreviewState, WebPreviewViewport,
-    format_preview_error_line, format_preview_errors_draft, format_preview_selection_draft,
-    is_preview_paste_chord, normalize_preview_url, sanitize_preview_text,
+    MAX_PREVIEW_CONSOLE_LOGS, MAX_PREVIEW_ERRORS, MAX_PREVIEW_NETWORK_LOGS, PickKind,
+    PreviewAgentRequest, PreviewAgentResponse, PreviewBatchStep, PreviewCursor, PreviewDomAction,
+    PreviewErrorSource, PreviewLogKind, PreviewMouseButton, PreviewPointerPhase, ScreenshotFormat,
+    WebPreviewHandoff, WebPreviewPickedElement, WebPreviewRect, WebPreviewState,
+    WebPreviewViewport, format_preview_error_line, format_preview_errors_draft,
+    format_preview_selection_draft, normalize_preview_url, sanitize_preview_text,
     sanitize_preview_url_for_prompt, validate_preview_batch_steps,
 };
 
@@ -5065,17 +5064,9 @@ fn reject_vaulted_secrets_in_batch(steps: &[PreviewBatchStep]) -> Result<(), Str
 }
 
 fn validate_agent_request_security(req: &PreviewAgentRequest) -> Result<(), String> {
-    match req {
-        PreviewAgentRequest::Press { key, .. } => {
-            if is_preview_paste_chord(key) {
-                return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
-            }
-        }
-        PreviewAgentRequest::Batch { steps, .. } => {
-            validate_preview_batch_steps(steps)?;
-            reject_vaulted_secrets_in_batch(steps)?;
-        }
-        _ => {}
+    if let PreviewAgentRequest::Batch { steps, .. } = req {
+        validate_preview_batch_steps(steps)?;
+        reject_vaulted_secrets_in_batch(steps)?;
     }
     Ok(())
 }

@@ -103,10 +103,10 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     [[ -n "$OFFLINE_FLAG" ]] && build_args+=("$OFFLINE_FLAG")
     [[ -n "$CARGO_PROFILE_FLAG" ]] && build_args+=("$CARGO_PROFILE_FLAG")
     if [[ "$HAS_CEF" -eq 1 ]]; then
-        CEF_PATH="$CEF_PATH" cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine --features selt-browser-engine/cef
+        CEF_PATH="$CEF_PATH" cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine -p selt-desktop-engine --features selt-browser-engine/cef
         CEF_PATH="$CEF_PATH" bash scripts/bundle-browser-engine.sh "$PROFILE" --copy-framework --skip-build --skip-sign
     else
-        cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine
+        cargo "${build_args[@]}" -p selt -p selt-agent -p selt-core -p selt-browser-engine -p selt-desktop-engine
     fi
 fi
 
@@ -118,7 +118,7 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-for bin in selt selt-agent selt-core; do
+for bin in selt selt-agent selt-core selt-desktop-engine; do
     if [[ ! -x "$TARGET_DIR/$bin" ]]; then
         echo "Missing built binary: $TARGET_DIR/$bin" >&2
         exit 1
@@ -132,7 +132,8 @@ mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
 cp "$TARGET_DIR/selt" "$MACOS_DIR/selt"
 cp "$TARGET_DIR/selt-agent" "$MACOS_DIR/selt-agent"
 cp "$TARGET_DIR/selt-core" "$MACOS_DIR/selt-core"
-chmod +x "$MACOS_DIR/selt" "$MACOS_DIR/selt-agent" "$MACOS_DIR/selt-core"
+cp "$TARGET_DIR/selt-desktop-engine" "$MACOS_DIR/selt-desktop-engine"
+chmod +x "$MACOS_DIR/selt" "$MACOS_DIR/selt-agent" "$MACOS_DIR/selt-core" "$MACOS_DIR/selt-desktop-engine"
 
 if [[ -d "$TARGET_DIR/SeltBrowserEngine.app" ]]; then
     copy_tree R "$TARGET_DIR/SeltBrowserEngine.app" "$FRAMEWORKS_DIR/SeltBrowserEngine.app"
@@ -238,7 +239,15 @@ if [[ -d "$FRAMEWORKS_DIR/SeltBrowserEngine.app" ]]; then
 fi
 
 for bin in "$MACOS_DIR/"*; do
-    [[ -f "$bin" ]] && sign_item "$bin"
+    if [[ ! -f "$bin" ]]; then
+        continue
+    fi
+    # selt-desktop-engine runs under hardened runtime without CEF JIT/unsigned-memory entitlements.
+    if [[ "$(basename "$bin")" == "selt-desktop-engine" ]]; then
+        sign_library "$bin"
+    else
+        sign_item "$bin"
+    fi
 done
 sign_item "$APP_DIR"
 

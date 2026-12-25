@@ -1048,8 +1048,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         continue;
                     }
                 };
-                let is_ui_cleanup_close = matches!(name.as_str(), "preview" | "browser")
-                    && input_obj.get("action").and_then(Value::as_str) == Some("close");
+                let is_ui_cleanup_close = (matches!(name.as_str(), "preview" | "browser")
+                    && input_obj.get("action").and_then(Value::as_str) == Some("close"))
+                    || (name == "desktop"
+                        && matches!(
+                            input_obj.get("action").and_then(Value::as_str),
+                            Some("detach" | "close")
+                        ));
                 if ui_halted
                     && !is_ui_cleanup_close
                     && matches!(name.as_str(), "preview" | "browser" | "desktop")

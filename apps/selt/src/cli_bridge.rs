@@ -14,10 +14,9 @@ use selt_runtime::cli_server::{
 };
 use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::web_preview::{
-    HandoffDecision, PREVIEW_PASTE_CHORD_ERROR, PreviewAgentRequest, PreviewBatchStep,
-    PreviewGetProperty, PreviewLogKind, PreviewMouseButton, PreviewScrollDirection,
-    ScreenshotFormat, WebPreviewRect, WebPreviewViewport, is_preview_paste_chord,
-    validate_preview_batch_steps,
+    HandoffDecision, PreviewAgentRequest, PreviewBatchStep, PreviewGetProperty, PreviewLogKind,
+    PreviewMouseButton, PreviewScrollDirection, ScreenshotFormat, WebPreviewRect,
+    WebPreviewViewport, validate_preview_batch_steps,
 };
 use serde_json::{Value, json};
 
@@ -840,9 +839,6 @@ fn json_to_preview_request(cmd: &Value, project_id: &str) -> Result<PreviewAgent
                 .and_then(Value::as_str)
                 .ok_or_else(|| "key is required".to_string())?
                 .to_string();
-            if is_preview_paste_chord(&key) {
-                return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
-            }
             PreviewAgentRequest::Press {
                 key,
                 selector,

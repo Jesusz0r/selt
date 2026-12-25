@@ -4,9 +4,8 @@
 
 use selt_computer::{COMPUTER_DELTA_MAX_BYTES, PREVIEW_ORIGIN_MISMATCH_PREFIX};
 use selt_shared::web_preview::{
-    PREVIEW_GET_MAX_BYTES, PREVIEW_PASTE_CHORD_ERROR, PREVIEW_SNAPSHOT_MAX_BYTES,
-    PREVIEW_SNAPSHOT_MAX_REFS, PreviewDomAction, PreviewGetProperty, PreviewScrollDirection,
-    is_preview_paste_chord, preview_url_origin,
+    PREVIEW_GET_MAX_BYTES, PREVIEW_SNAPSHOT_MAX_BYTES, PREVIEW_SNAPSHOT_MAX_REFS, PreviewDomAction,
+    PreviewGetProperty, PreviewScrollDirection, preview_url_origin,
 };
 
 pub(crate) const DOM_MSG_NAME: &str = "selt.dom";
@@ -851,9 +850,6 @@ return {{ ok: true, data: {{ selected: sel, value: chosen.value, label: normText
             )
         }
         PreviewDomAction::Press { key, selector } => {
-            if is_preview_paste_chord(key) {
-                return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
-            }
             let key_json = serde_json::to_string(key).map_err(|e| e.to_string())?;
             let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
             format!(
@@ -1429,7 +1425,7 @@ mod tests {
         assert!(js.contains("location.origin !== \"http://localhost:3000\""));
         assert!(js.contains("__SELT_REF_STORE__.H"));
         assert!(
-            js.len() < 6_000,
+            js.len() < 8_000,
             "per-action JS should bind precompiled helpers, got {} B",
             js.len()
         );

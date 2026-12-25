@@ -4,10 +4,9 @@ use std::collections::HashMap;
 
 use selt_computer::{COMPUTER_DELTA_MAX_BYTES, SemanticNode};
 use selt_shared::web_preview::{
-    PREVIEW_GET_MAX_BYTES, PREVIEW_PASTE_CHORD_ERROR, PREVIEW_SNAPSHOT_MAX_BYTES,
-    PREVIEW_SNAPSHOT_MAX_REFS, PickKind, PreviewDomAction, PreviewGetProperty,
-    PreviewScrollDirection, PreviewSnapshotRef, WebPreviewPickedElement, WebPreviewRect,
-    is_preview_paste_chord, sanitize_preview_text, truncate_utf8_bytes,
+    PREVIEW_GET_MAX_BYTES, PREVIEW_SNAPSHOT_MAX_BYTES, PREVIEW_SNAPSHOT_MAX_REFS, PickKind,
+    PreviewDomAction, PreviewGetProperty, PreviewScrollDirection, PreviewSnapshotRef,
+    WebPreviewPickedElement, WebPreviewRect, sanitize_preview_text, truncate_utf8_bytes,
 };
 
 #[derive(Clone, Debug)]
@@ -603,9 +602,6 @@ impl DomDocument {
                 DomActionOutcome::ok(serde_json::json!({ "typed": selector }), true)
             }
             PreviewDomAction::Press { key, selector } => {
-                if is_preview_paste_chord(&key) {
-                    return DomActionOutcome::err(PREVIEW_PASTE_CHORD_ERROR.to_string());
-                }
                 if let Some(sel) = &selector
                     && self.resolve_selector(sel).is_none()
                 {

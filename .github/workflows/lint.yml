@@ -81,8 +81,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build browser engine binary for runtime preview tests
-        run: cargo build -p selt-browser-engine
+      - name: Build browser and desktop engine binaries for runtime/agent tests
+        run: cargo build -p selt-browser-engine -p selt-desktop-engine
       - name: Run full workspace test suite
         run: cargo test --workspace
       - name: Headless Rune UI smoke check
@@ -129,13 +129,13 @@ jobs:
           shared-key: macos-15-${{ runner.arch }}
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build browser engine binary for runtime preview tests
-        run: cargo build -p selt-browser-engine
+      - name: Build browser and desktop engine binaries for runtime/agent tests
+        run: cargo build -p selt-browser-engine -p selt-desktop-engine
       - name: Run macOS crate and UI tests
         # crates/selt-core/tests/path_utf8.rs requires a filesystem permitting
         # non-UTF-8 filenames and is covered on ubuntu-24.04 above.
         run: |
-          cargo test -p selt-computer -p selt-shared -p selt-runtime -p selt-editor -p selt-terminal -p selt-agent -p selt
+          cargo test -p selt-computer -p selt-shared -p selt-desktop-engine -p selt-runtime -p selt-editor -p selt-terminal -p selt-agent -p selt
           cargo test -p selt-core --lib
       - name: Headless Rune UI smoke check
         run: |

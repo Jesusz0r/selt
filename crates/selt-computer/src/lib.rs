@@ -10,17 +10,28 @@
 
 #![forbid(unsafe_code)]
 
+pub mod icon_hash;
 pub mod intent;
 pub mod memory;
+pub mod menu;
 pub mod protocol;
+pub mod reflex;
 pub mod settle;
 pub mod tile_diff;
 
+pub use icon_hash::{
+    DEFAULT_ICON_MAX_HAMMING, IconLandmark, IconSignature, OcrTextSpan, ScreenTextMap,
+    compute_gradient_dhash_rgba, find_icon_in_region_rgba, hamming_distance,
+};
 pub use intent::{
     DEFAULT_MAGNETIC_SNAP_RADIUS, INTENT_MIN_CONFIDENCE, INTENT_MIN_MARGIN, IntentCandidate,
     IntentQuery, IntentResolution, MagneticSnapResult, SemanticNode, magnetic_snap, resolve_intent,
 };
 pub use memory::{LocatorFingerprint, RememberedTarget, UiMemory, heal_locator};
+pub use menu::{
+    MENU_MIN_CONFIDENCE, MENU_MIN_MARGIN, MenuCandidate, MenuCommand, MenuGraph, MenuQuery,
+    MenuResolution, resolve_menu_command,
+};
 pub use protocol::{
     BATCH_AGENT_TOOL_TIMEOUT_MS, BATCH_CLI_SERVER_TIMEOUT_MS, BATCH_DOM_TIMEOUT_MS,
     COMPUTER_DELTA_MAX_BYTES, ComputerBatchAbortReason, ComputerObserveMode,
@@ -30,6 +41,7 @@ pub use protocol::{
     MAX_COMPUTER_BATCH_STEPS, PREVIEW_ORIGIN_MISMATCH_PREFIX, ScreenRect,
     batch_result_is_hard_error, verify_origin_match,
 };
+pub use reflex::{ProceduralReflex, ReflexStep, ReflexStore};
 pub use settle::{
     CausalSettleConfig, CausalSettleMachine, SettleDecision, SettleReason, SettleReport,
     SettleSignals,

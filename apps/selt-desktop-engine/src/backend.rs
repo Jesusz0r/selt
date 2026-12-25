@@ -1,0 +1,153 @@
+//! Cross-platform `DesktopBackend` abstraction implemented by `macos` (native AppKit/AX/SCK/Vision)
+//! and `mock` (deterministic offline/CI engine).
+
+use selt_computer::{MenuGraph, OcrTextSpan, ScreenRect, SemanticNode};
+use selt_shared::desktop_use::{DesktopExecutionPlane, DesktopWindowInfo};
+use selt_shared::web_preview::{PreviewMouseButton, PreviewScrollDirection};
+
+/// Backend interface isolating all OS-specific calls behind a clean, testable trait.
+pub trait DesktopBackend {
+    fn backend_name(&self) -> &'static str;
+
+    fn list_windows(&mut self) -> Result<Vec<DesktopWindowInfo>, String>;
+
+    fn find_window(
+        &mut self,
+        app: Option<&str>,
+        bundle_id: Option<&str>,
+        window_id: Option<u32>,
+    ) -> Result<DesktopWindowInfo, String> {
+        let windows = self.list_windows()?;
+        if let Some(wid) = window_id {
+            return windows
+                .into_iter()
+                .find(|w| w.window_id == wid)
+                .ok_or_else(|| format!("Window {wid} not found"));
+        }
+        let bid_q = bundle_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let app_q = app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        windows
+            .into_iter()
+            .find(|w| {
+                let bid_ok = bid_q
+                    .as_ref()
+                    .is_none_or(|q| w.bundle_id.to_ascii_lowercase() == *q);
+                let app_ok = app_q.as_ref().is_none_or(|q| {
+                    let an = w.app_name.to_ascii_lowercase();
+                    let ti = w.title.to_ascii_lowercase();
+                    an == *q || an.contains(q.as_str()) || ti.contains(q.as_str())
+                });
+                bid_ok && app_ok && !w.is_minimized
+            })
+            .ok_or_else(|| {
+                format!("No matching visible desktop window (app={app:?}, bundle_id={bundle_id:?})")
+            })
+    }
+
+    fn is_secure_input_enabled(&self) -> bool;
+
+    fn frontmost_bundle_id(&self) -> Option<String>;
+
+    /// Breakthrough #1: Extract the full structured `MenuGraph` from `AXMenuBar`.
+    fn extract_menu_graph(&mut self, pid: i32, bundle_id: &str) -> Result<MenuGraph, String>;
+
+    /// Plane 0: Invoke a menu item directly via `AXPress` on its `ax_index_path` (0 focus, 0 mouse).
+    fn invoke_menu_command(&mut self, pid: i32, ax_index_path: &[u16]) -> Result<(), String>;
+
+    /// Scan AX nodes using batched `AXUIElementCopyMultipleAttributeValues` (bounded by node cap + timeout).
+    /// Returns `(nodes, has_sheet)` in window-relative logical coordinates.
+    fn scan_ax_nodes(
+        &mut self,
+        pid: i32,
+        window_id: u32,
+        window_bounds: ScreenRect,
+        interactive_only: bool,
+        timeout_ms: u64,
+    ) -> Result<(Vec<SemanticNode>, bool), String>;
+
+    /// Plane 1 Shadow-AX: Press an element by its `ax_selector` without raising the window or moving the cursor.
+    /// Returns `Ok(true)` if handled in background, `Ok(false)` if caller should escalate to Plane 2/3.
+    fn ax_press(&mut self, pid: i32, window_id: u32, ax_selector: &str) -> Result<bool, String>;
+
+    /// Plane 1 Shadow-AX: Set a text/control value directly in background.
+    fn ax_set_value(
+        &mut self,
+        pid: i32,
+        window_id: u32,
+        ax_selector: &str,
+        value: &str,
+    ) -> Result<bool, String>;
+
+    /// Scroll a window or AX container.
+    fn ax_scroll(
+        &mut self,
+        pid: i32,
+        window_id: u32,
+        window_bounds: ScreenRect,
+        direction: PreviewScrollDirection,
+        amount: i32,
+        allow_foreground: bool,
+    ) -> Result<DesktopExecutionPlane, String>;
+
+    /// Capture the target window's RGBA8 framebuffer in place (`SCContentFilter(desktopIndependentWindow:)`).
+    fn capture_window_rgba(&mut self, window_id: u32) -> Result<(u32, u32, Vec<u8>), String>;
+
+    /// Breakthrough #2: Run Apple Vision OCR (`VNRecognizeTextRequest`) on ONLY the dirty crop rect.
+    /// Returned `OcrTextSpan` rects are in window-relative logical coordinates `(0..logical_w, 0..logical_h)`.
+    #[allow(clippy::too_many_arguments)]
+    fn ocr_rgba_region(
+        &mut self,
+        rgba: &[u8],
+        frame_w: u32,
+        frame_h: u32,
+        crop_rect_px: ScreenRect,
+        logical_w: u32,
+        logical_h: u32,
+    ) -> Result<Vec<OcrTextSpan>, String>;
+
+    /// Plane 2 (`CGEventPostToPid`) -> Plane 3 (`MicroLeaseTeleport` with 250ms idle guard).
+    #[allow(clippy::too_many_arguments)]
+    fn post_targeted_click(
+        &mut self,
+        pid: i32,
+        window_bounds: ScreenRect,
+        x: i32,
+        y: i32,
+        button: PreviewMouseButton,
+        clicks: u32,
+        allow_foreground: bool,
+    ) -> Result<DesktopExecutionPlane, String>;
+
+    fn post_targeted_key(
+        &mut self,
+        pid: i32,
+        key: &str,
+        allow_foreground: bool,
+    ) -> Result<DesktopExecutionPlane, String>;
+
+    fn post_targeted_text(
+        &mut self,
+        pid: i32,
+        text: &str,
+        allow_foreground: bool,
+    ) -> Result<DesktopExecutionPlane, String>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_drag(
+        &mut self,
+        pid: i32,
+        window_bounds: ScreenRect,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        steps: u8,
+        allow_foreground: bool,
+    ) -> Result<DesktopExecutionPlane, String>;
+}

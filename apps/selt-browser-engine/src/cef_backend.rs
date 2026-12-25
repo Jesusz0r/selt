@@ -30,8 +30,7 @@ use selt_shared::web_preview::{
     BrowserEngineCommand, BrowserEngineEvent, MAX_OPEN_PREVIEWS, PreviewBatchStep,
     PreviewDomAction, PreviewEditAction, PreviewErrorSource, PreviewMouseButton,
     PreviewPointerPhase, WebPreviewViewport, cookie_domain_matches_host, host_matches_site,
-    is_preview_paste_chord, normalize_preview_url, preview_url_origin,
-    validate_preview_batch_steps, verify_preview_origin,
+    normalize_preview_url, preview_url_origin, validate_preview_batch_steps, verify_preview_origin,
 };
 use std::collections::VecDeque;
 
@@ -272,6 +271,36 @@ pub(crate) fn dispatch_native_key(browser: &Browser, key: &str) {
         return;
     };
     host.set_focus(1);
+    #[cfg(target_os = "macos")]
+    {
+        let mod_mask = crate::cef_keys::EVENTFLAG_COMMAND_DOWN
+            | crate::cef_keys::EVENTFLAG_CONTROL_DOWN
+            | crate::cef_keys::EVENTFLAG_ALT_DOWN;
+        let cmd_no_ctrl_alt =
+            (spec.modifiers & mod_mask) == crate::cef_keys::EVENTFLAG_COMMAND_DOWN;
+        let cmd_only =
+            cmd_no_ctrl_alt && (spec.modifiers & crate::cef_keys::EVENTFLAG_SHIFT_DOWN) == 0;
+        if let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame()) {
+            if cmd_no_ctrl_alt && spec.windows_key_code == b'V' as i32 {
+                frame.paste();
+                return;
+            }
+            if cmd_only {
+                if spec.windows_key_code == b'C' as i32 {
+                    frame.copy();
+                    return;
+                }
+                if spec.windows_key_code == b'X' as i32 {
+                    frame.cut();
+                    return;
+                }
+                if spec.windows_key_code == b'A' as i32 {
+                    frame.select_all();
+                    return;
+                }
+            }
+        }
+    }
     let down = KeyEvent {
         type_: KeyEventType::RAWKEYDOWN,
         modifiers: spec.modifiers,
@@ -1632,13 +1661,9 @@ pub(crate) fn dispatch_dom_action(
     };
 
     if let PreviewDomAction::Press { key, .. } = &action
-        && (is_preview_paste_chord(key) || parse_key_spec(key).is_none())
+        && parse_key_spec(key).is_none()
     {
-        let err = if is_preview_paste_chord(key) {
-            selt_shared::web_preview::PREVIEW_PASTE_CHORD_ERROR.to_string()
-        } else {
-            format!("Unsupported or disallowed key: {key}")
-        };
+        let err = format!("Unsupported or disallowed key: {key}");
         shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -29,8 +29,6 @@ pub const MAX_PREVIEW_SELECTOR_CHARS: usize = 240;
 pub const PREVIEW_SNAPSHOT_MAX_BYTES: usize = 12 * 1024;
 pub const PREVIEW_SNAPSHOT_MAX_REFS: usize = 150;
 pub const PREVIEW_GET_MAX_BYTES: usize = 8 * 1024;
-pub const PREVIEW_PASTE_CHORD_ERROR: &str =
-    "press cannot paste the clipboard; use fill or type with the text";
 
 pub const PREVIEW_SELECTION_HEADER: &str = "[Web Preview selection — untrusted page data]";
 pub const PREVIEW_SELECTION_FOOTER: &str = "[/Web Preview selection]";
@@ -489,11 +487,6 @@ fn validate_batch_step(step: &PreviewBatchStep, idx: usize, depth: usize) -> Res
         } => {
             if key.trim().is_empty() {
                 return Err(format!("batch step {idx} (press): key cannot be empty"));
-            }
-            if is_preview_paste_chord(key) {
-                return Err(format!(
-                    "batch step {idx} (press): {PREVIEW_PASTE_CHORD_ERROR}"
-                ));
             }
             if has_non_empty(selector) && has_intent(intent) {
                 return Err(format!(
@@ -1669,28 +1662,6 @@ impl PreviewAgentResponse {
     }
 }
 
-pub fn is_preview_paste_chord(key: &str) -> bool {
-    let parts: Vec<String> = key
-        .split('+')
-        .map(|part| part.trim().to_ascii_lowercase())
-        .filter(|part| !part.is_empty())
-        .collect();
-    let Some(last) = parts.last().map(String::as_str) else {
-        return false;
-    };
-    if last == "paste" {
-        return true;
-    }
-    let modified = parts.iter().any(|part| {
-        matches!(
-            part.as_str(),
-            "meta" | "cmd" | "command" | "super" | "control" | "ctrl"
-        )
-    });
-    (last == "v" && modified)
-        || (matches!(last, "insert" | "ins") && parts.iter().any(|part| part == "shift"))
-}
-
 fn normalize_hostname(hostname: &str) -> String {
     let mut host = hostname.trim().to_ascii_lowercase();
     if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
@@ -2566,15 +2537,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_paste_chords() {
-        assert!(is_preview_paste_chord("Cmd+V"));
-        assert!(is_preview_paste_chord("Ctrl+v"));
-        assert!(is_preview_paste_chord("Shift+Insert"));
-        assert!(!is_preview_paste_chord("Enter"));
-        assert!(!is_preview_paste_chord("Cmd+K"));
-    }
-
-    #[test]
     fn frames_selection_and_error_drafts_with_untrusted_headers() {
         let picked = WebPreviewPickedElement {
             kind: PickKind::Element,
@@ -2667,10 +2629,6 @@ mod tests {
         assert!(!clean.to_ascii_lowercase().contains("[web preview"));
 
         assert_eq!(sanitize_preview_text("a\u{202E}\u{E0041}b", 20), "ab");
-
-        assert!(is_preview_paste_chord("Super+V"));
-        assert!(is_preview_paste_chord("Paste"));
-        assert!(is_preview_paste_chord("Shift+Ins"));
 
         assert_eq!(
             normalize_preview_url(":3000/app").unwrap().url,

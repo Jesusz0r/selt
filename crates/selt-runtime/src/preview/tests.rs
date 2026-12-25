@@ -280,7 +280,7 @@ fn shares_cookies_across_projects_and_captures_logs_and_screenshots() {
         selector: Some("#name-input".into()),
         preview_id: Some(preview_a.clone()),
     });
-    assert!(!paste.ok);
+    assert!(paste.ok);
 
     let filled = mgr.handle_agent_request(PreviewAgentRequest::Fill {
         selector: "#name-input".into(),

@@ -88,7 +88,7 @@ jobs:
           RUSTFLAGS: -C link-arg=-fuse-ld=lld
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo build -p selt-browser-engine
+          cargo build -p selt-browser-engine -p selt-desktop-engine
           cargo test --workspace
 
   build:

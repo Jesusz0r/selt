@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod crash_log;
+pub mod desktop_use;
 pub mod durable_write;
 pub mod frame_shm;
 pub mod fsync;

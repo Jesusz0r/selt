@@ -1,0 +1,954 @@
+// Native macOS bridge for `selt-desktop-engine` using 100% public Apple SDK APIs:
+// - ApplicationServices (`AXUIElementCopyMultipleAttributeValues`, `AXMenuBar`, `AXPress`)
+// - ScreenCaptureKit (`SCContentFilter(desktopIndependentWindow:)`, `SCScreenshotManager`)
+// - Vision (`VNRecognizeTextRequest` on Apple Neural Engine over dirty TileGrid crops)
+// - CoreGraphics + Carbon (`CGWindowListCopyWindowInfo`, `CGEventPostToPid`, `IsSecureEventInputEnabled`)
+
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <Vision/Vision.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *copy_json_cstr(id obj) {
+    if (!obj) return NULL;
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&err];
+    if (!data || err) return NULL;
+    char *out = (char *)malloc(data.length + 1);
+    if (!out) return NULL;
+    memcpy(out, data.bytes, data.length);
+    out[data.length] = '\0';
+    return out;
+}
+
+static char *copy_nsstring_cstr(NSString *s) {
+    if (!s) return NULL;
+    const char *utf8 = [s UTF8String];
+    if (!utf8) return NULL;
+    return strdup(utf8);
+}
+
+void selt_mac_free(void *ptr) {
+    if (ptr) free(ptr);
+}
+
+int selt_mac_is_ax_trusted(void) {
+    return AXIsProcessTrusted() ? 1 : 0;
+}
+
+int selt_mac_is_secure_input_enabled(void) {
+    return IsSecureEventInputEnabled() ? 1 : 0;
+}
+
+char *selt_mac_frontmost_bundle_id(void) {
+    @autoreleasepool {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        return copy_nsstring_cstr(front.bundleIdentifier);
+    }
+}
+
+char *selt_mac_list_windows_json(void) {
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!list) return copy_json_cstr(@[]);
+        NSArray *windows = (__bridge_transfer NSArray *)list;
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:windows.count];
+        NSMutableDictionary<NSNumber *, NSRunningApplication *> *appCache = [NSMutableDictionary dictionary];
+        CGFloat mainScale = [NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 2.0;
+
+        for (NSDictionary *info in windows) {
+            NSNumber *layer = info[(id)kCGWindowLayer];
+            if (layer && layer.intValue != 0) continue;
+            NSNumber *wid = info[(id)kCGWindowNumber];
+            NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
+            if (!wid || !pidNum) continue;
+
+            CGRect bounds = CGRectZero;
+            CFDictionaryRef bdict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+            if (bdict) CGRectMakeWithDictionaryRepresentation(bdict, &bounds);
+            if (bounds.size.width < 40 || bounds.size.height < 40) continue;
+
+            NSRunningApplication *app = appCache[pidNum];
+            if (!app) {
+                app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pidNum.intValue];
+                if (app) appCache[pidNum] = app;
+            }
+            NSString *bundleId = app.bundleIdentifier ?: @"";
+            NSString *appName = info[(id)kCGWindowOwnerName] ?: (app.localizedName ?: @"");
+            NSString *title = info[(id)kCGWindowName] ?: @"";
+            BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+
+            [out addObject:@{
+                @"windowId": wid,
+                @"pid": pidNum,
+                @"bundleId": bundleId,
+                @"appName": appName,
+                @"title": title,
+                @"bounds": @{
+                    @"x": @((int)llround(bounds.origin.x)),
+                    @"y": @((int)llround(bounds.origin.y)),
+                    @"width": @((uint32_t)llround(fmax(0.0, bounds.size.width))),
+                    @"height": @((uint32_t)llround(fmax(0.0, bounds.size.height))),
+                },
+                @"scaleFactor": @(mainScale),
+                @"isOnScreen": @(onScreen),
+                @"isMinimized": @(NO),
+            }];
+        }
+        return copy_json_cstr(out);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Breakthrough #1: AXMenuBar -> MenuGraph Extractor + Plane-0 Direct AXPress
+// -----------------------------------------------------------------------------
+
+static NSString *format_menu_shortcut(NSString *cmdChar, NSNumber *modsNum) {
+    if (!cmdChar || cmdChar.length == 0) return nil;
+    uint32_t m = modsNum ? modsNum.unsignedIntValue : 0;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    // macOS AXMenuItemCmdModifiers bit flags:
+    // bit 0 = Shift, bit 1 = Option/Alt, bit 2 = Control, bit 3 = No Command.
+    if ((m & (1u << 2)) != 0) [parts addObject:@"Ctrl"];
+    if ((m & (1u << 1)) != 0) [parts addObject:@"Alt"];
+    if ((m & (1u << 0)) != 0) [parts addObject:@"Shift"];
+    if ((m & (1u << 3)) == 0) [parts addObject:@"Cmd"];
+    [parts addObject:cmdChar.uppercaseString];
+    return [parts componentsJoinedByString:@"+"];
+}
+
+static void walk_menu_container(
+    AXUIElementRef container,
+    NSArray<NSString *> *prefixPath,
+    NSArray<NSNumber *> *indexPath,
+    int depth,
+    NSMutableArray *outCommands
+) {
+    if (depth > 4 || outCommands.count >= 256) return;
+    CFTypeRef childrenRef = NULL;
+    if (AXUIElementCopyAttributeValue(container, kAXChildrenAttribute, &childrenRef) != kAXErrorSuccess || !childrenRef) {
+        return;
+    }
+    NSArray *children = (__bridge_transfer NSArray *)childrenRef;
+    CFArrayRef attrNames = (__bridge CFArrayRef)@[
+        (__bridge NSString *)kAXTitleAttribute,
+        (__bridge NSString *)kAXEnabledAttribute,
+        (__bridge NSString *)kAXMenuItemMarkCharAttribute,
+        (__bridge NSString *)kAXMenuItemCmdCharAttribute,
+        (__bridge NSString *)kAXMenuItemCmdModifiersAttribute,
+        (__bridge NSString *)kAXChildrenAttribute,
+    ];
+
+    for (NSUInteger i = 0; i < children.count && outCommands.count < 256; i++) {
+        if (depth == 0 && i == 0) continue; // Skip Apple system menu.
+        AXUIElementRef item = (__bridge AXUIElementRef)children[i];
+        CFArrayRef valuesRef = NULL;
+        if (AXUIElementCopyMultipleAttributeValues(item, attrNames, 0, &valuesRef) != kAXErrorSuccess || !valuesRef) {
+            continue;
+        }
+        NSArray *vals = (__bridge_transfer NSArray *)valuesRef;
+        NSString *title = (vals.count > 0 && [vals[0] isKindOfClass:[NSString class]]) ? vals[0] : @"";
+        title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (title.length == 0) continue;
+
+        BOOL enabled = (vals.count > 1 && [vals[1] isKindOfClass:[NSNumber class]]) ? [vals[1] boolValue] : YES;
+        NSString *mark = (vals.count > 2 && [vals[2] isKindOfClass:[NSString class]]) ? vals[2] : nil;
+        NSString *cmdChar = (vals.count > 3 && [vals[3] isKindOfClass:[NSString class]]) ? vals[3] : nil;
+        NSNumber *cmdMods = (vals.count > 4 && [vals[4] isKindOfClass:[NSNumber class]]) ? vals[4] : nil;
+        NSArray *subChildren = (vals.count > 5 && [vals[5] isKindOfClass:[NSArray class]]) ? vals[5] : nil;
+
+        NSArray<NSString *> *nextPath = [prefixPath arrayByAddingObject:title];
+        NSArray<NSNumber *> *nextIdx = [indexPath arrayByAddingObject:@((uint16_t)i)];
+
+        if (subChildren.count > 0) {
+            // Submenu wrapper (`AXMenu`) is the first child of an `AXMenuBarItem` / parent `AXMenuItem`.
+            AXUIElementRef subMenu = (__bridge AXUIElementRef)subChildren[0];
+            walk_menu_container(subMenu, nextPath, nextIdx, depth + 1, outCommands);
+        } else {
+            NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"path": nextPath,
+                @"title": title,
+                @"enabled": @(enabled),
+                @"checked": @(mark != nil && mark.length > 0),
+                @"axIndexPath": nextIdx,
+            }];
+            NSString *sc = format_menu_shortcut(cmdChar, cmdMods);
+            if (sc) entry[@"shortcut"] = sc;
+            [outCommands addObject:entry];
+        }
+    }
+}
+
+char *selt_mac_extract_menu_graph_json(int32_t pid, const char *bundle_id) {
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) return NULL;
+        CFTypeRef menuBarRef = NULL;
+        AXError err = AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &menuBarRef);
+        CFRelease(app);
+        if (err != kAXErrorSuccess || !menuBarRef) {
+            return copy_json_cstr(@{
+                @"appScope": bundle_id ? [NSString stringWithUTF8String:bundle_id] : @"",
+                @"commands": @[],
+            });
+        }
+        AXUIElementRef menuBar = (AXUIElementRef)menuBarRef;
+        NSMutableArray *commands = [NSMutableArray array];
+        walk_menu_container(menuBar, @[], @[], 0, commands);
+        CFRelease(menuBar);
+        return copy_json_cstr(@{
+            @"appScope": bundle_id ? [NSString stringWithUTF8String:bundle_id] : @"",
+            @"commands": commands,
+        });
+    }
+}
+
+int selt_mac_invoke_menu_command(int32_t pid, const uint16_t *indices, size_t len) {
+    @autoreleasepool {
+        if (!indices || len == 0) return 0;
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) return 0;
+        CFTypeRef menuBarRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &menuBarRef) != kAXErrorSuccess || !menuBarRef) {
+            CFRelease(app);
+            return 0;
+        }
+        CFRelease(app);
+        AXUIElementRef curContainer = (AXUIElementRef)menuBarRef;
+        AXUIElementRef targetItem = NULL;
+
+        for (size_t step = 0; step < len; step++) {
+            CFTypeRef childrenRef = NULL;
+            if (AXUIElementCopyAttributeValue(curContainer, kAXChildrenAttribute, &childrenRef) != kAXErrorSuccess || !childrenRef) {
+                CFRelease(curContainer);
+                return 0;
+            }
+            NSArray *children = (__bridge_transfer NSArray *)childrenRef;
+            uint16_t idx = indices[step];
+            if (idx >= children.count) {
+                CFRelease(curContainer);
+                return 0;
+            }
+            AXUIElementRef item = (__bridge AXUIElementRef)children[idx];
+            if (step + 1 == len) {
+                targetItem = (AXUIElementRef)CFRetain(item);
+                CFRelease(curContainer);
+                break;
+            }
+            // Descend into item's submenu (`AXMenu` child 0).
+            CFTypeRef subRef = NULL;
+            if (AXUIElementCopyAttributeValue(item, kAXChildrenAttribute, &subRef) != kAXErrorSuccess || !subRef) {
+                CFRelease(curContainer);
+                return 0;
+            }
+            NSArray *subs = (__bridge_transfer NSArray *)subRef;
+            if (subs.count == 0) {
+                CFRelease(curContainer);
+                return 0;
+            }
+            AXUIElementRef nextContainer = (AXUIElementRef)CFRetain((__bridge AXUIElementRef)subs[0]);
+            CFRelease(curContainer);
+            curContainer = nextContainer;
+        }
+
+        if (!targetItem) return 0;
+        AXError pressErr = AXUIElementPerformAction(targetItem, kAXPressAction);
+        CFRelease(targetItem);
+        return pressErr == kAXErrorSuccess ? 1 : 0;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Breakthrough #2 (AX Fast-Path): Batched `AXUIElementCopyMultipleAttributeValues`
+// -----------------------------------------------------------------------------
+
+static NSString *canonical_ax_role(NSString *axRole, NSString *subrole) {
+    if ([subrole isEqualToString:@"AXSecureTextField"]) return @"textbox";
+    if ([axRole isEqualToString:@"AXButton"]) return @"button";
+    if ([axRole isEqualToString:@"AXCheckBox"]) return @"checkbox";
+    if ([axRole isEqualToString:@"AXRadioButton"]) return @"radio";
+    if ([axRole isEqualToString:@"AXTextField"] || [axRole isEqualToString:@"AXTextArea"] || [axRole isEqualToString:@"AXComboBox"]) return @"textbox";
+    if ([axRole isEqualToString:@"AXPopUpButton"] || [axRole isEqualToString:@"AXMenuButton"]) return @"combobox";
+    if ([axRole isEqualToString:@"AXLink"]) return @"link";
+    if ([axRole isEqualToString:@"AXSlider"]) return @"slider";
+    if ([axRole isEqualToString:@"AXTabGroup"] || [axRole isEqualToString:@"AXTab"]) return @"tab";
+    if ([axRole isEqualToString:@"AXMenuItem"]) return @"menuitem";
+    if ([axRole isEqualToString:@"AXStaticText"]) return @"statictext";
+    return axRole.lowercaseString ?: @"unknown";
+}
+
+static BOOL is_interactive_ax_role(NSString *axRole) {
+    static NSSet<NSString *> *roles = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        roles = [NSSet setWithArray:@[
+            @"AXButton", @"AXCheckBox", @"AXRadioButton", @"AXTextField", @"AXTextArea",
+            @"AXComboBox", @"AXPopUpButton", @"AXMenuButton", @"AXLink", @"AXSlider",
+            @"AXMenuItem", @"AXDisclosureTriangle", @"AXIncrementor", @"AXTab",
+            @"AXSegmentedControl", @"AXSwitch", @"AXColorWell", @"AXRow", @"AXCell"
+        ]];
+    });
+    return [roles containsObject:axRole];
+}
+
+static BOOL extract_ax_point(id val, CGPoint *outPt) {
+    if (!val || CFGetTypeID((__bridge CFTypeRef)val) != AXValueGetTypeID()) return NO;
+    return AXValueGetValue((__bridge AXValueRef)val, kAXValueTypeCGPoint, outPt);
+}
+
+static BOOL extract_ax_size(id val, CGSize *outSz) {
+    if (!val || CFGetTypeID((__bridge CFTypeRef)val) != AXValueGetTypeID()) return NO;
+    return AXValueGetValue((__bridge AXValueRef)val, kAXValueTypeCGSize, outSz);
+}
+
+static AXUIElementRef find_target_ax_window(AXUIElementRef app, CGRect targetBounds, NSUInteger *outWinIdx) {
+    *outWinIdx = 0;
+    CFTypeRef winsRef = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+        NSArray *wins = (__bridge_transfer NSArray *)winsRef;
+        AXUIElementRef best = NULL;
+        double bestDist = 1e18;
+        for (NSUInteger i = 0; i < wins.count; i++) {
+            AXUIElementRef w = (__bridge AXUIElementRef)wins[i];
+            CFTypeRef posRef = NULL, szRef = NULL;
+            CGPoint pt = CGPointZero;
+            CGSize sz = CGSizeZero;
+            BOOL okP = (AXUIElementCopyAttributeValue(w, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef && extract_ax_point((__bridge_transfer id)posRef, &pt));
+            BOOL okS = (AXUIElementCopyAttributeValue(w, kAXSizeAttribute, &szRef) == kAXErrorSuccess && szRef && extract_ax_size((__bridge_transfer id)szRef, &sz));
+            if (okP && okS) {
+                double d = fabs(pt.x - targetBounds.origin.x) + fabs(pt.y - targetBounds.origin.y)
+                         + fabs(sz.width - targetBounds.size.width) + fabs(sz.height - targetBounds.size.height);
+                if (d < bestDist) {
+                    bestDist = d;
+                    if (best) CFRelease(best);
+                    best = (AXUIElementRef)CFRetain(w);
+                    *outWinIdx = i;
+                }
+            }
+        }
+        if (best) return best;
+        if (wins.count > 0) return (AXUIElementRef)CFRetain((__bridge AXUIElementRef)wins[0]);
+    }
+    CFTypeRef focused = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &focused) == kAXErrorSuccess && focused) {
+        return (AXUIElementRef)focused;
+    }
+    return NULL;
+}
+
+char *selt_mac_scan_ax_nodes_json(
+    int32_t pid,
+    uint32_t window_id,
+    int32_t win_x,
+    int32_t win_y,
+    uint32_t win_w,
+    uint32_t win_h,
+    int interactive_only,
+    uint64_t timeout_ms
+) {
+    (void)window_id;
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) return NULL;
+        // Enable Chromium/Electron accessibility lazily without global AXEnhancedUserInterface.
+        AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+
+        CGRect winBounds = CGRectMake(win_x, win_y, win_w, win_h);
+        NSUInteger winIdx = 0;
+        AXUIElementRef win = find_target_ax_window(app, winBounds, &winIdx);
+        CFRelease(app);
+        if (!win) {
+            return copy_json_cstr(@{ @"nodes": @[], @"hasSheet": @(NO) });
+        }
+
+        BOOL hasSheet = NO;
+        CFTypeRef sheetsRef = NULL;
+        if (AXUIElementCopyAttributeValue(win, CFSTR("AXSheets"), &sheetsRef) == kAXErrorSuccess && sheetsRef) {
+            NSArray *sheets = (__bridge_transfer NSArray *)sheetsRef;
+            hasSheet = sheets.count > 0;
+        }
+
+        CFArrayRef attrNames = (__bridge CFArrayRef)@[
+            (__bridge NSString *)kAXRoleAttribute,
+            (__bridge NSString *)kAXSubroleAttribute,
+            (__bridge NSString *)kAXTitleAttribute,
+            (__bridge NSString *)kAXDescriptionAttribute,
+            (__bridge NSString *)kAXValueAttribute,
+            (__bridge NSString *)kAXEnabledAttribute,
+            (__bridge NSString *)kAXPositionAttribute,
+            (__bridge NSString *)kAXSizeAttribute,
+            (__bridge NSString *)kAXChildrenAttribute,
+        ];
+
+        NSMutableArray *outNodes = [NSMutableArray array];
+        // Iterative BFS queue: [AXUIElementRef, pathString, depth, ancestorLabel]
+        NSMutableArray *queue = [NSMutableArray array];
+        [queue addObject:@[(__bridge id)win, [NSString stringWithFormat:@"%lu", (unsigned long)winIdx], @0, @""]];
+        CFRelease(win);
+
+        uint64_t startNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t budgetNs = (timeout_ms > 0 ? timeout_ms : 150) * 1000000ULL;
+        NSUInteger qHead = 0;
+        NSUInteger refCounter = 1;
+
+        while (qHead < queue.count && outNodes.count < 250) {
+            if ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - startNs) >= budgetNs) break;
+            NSArray *item = queue[qHead++];
+            AXUIElementRef el = (__bridge AXUIElementRef)item[0];
+            NSString *pathStr = item[1];
+            int depth = [item[2] intValue];
+            NSString *anc = item[3];
+            if (depth > 14) continue;
+
+            CFArrayRef valuesRef = NULL;
+            if (AXUIElementCopyMultipleAttributeValues(el, attrNames, 0, &valuesRef) != kAXErrorSuccess || !valuesRef) {
+                continue;
+            }
+            NSArray *vals = (__bridge_transfer NSArray *)valuesRef;
+            NSString *role = (vals.count > 0 && [vals[0] isKindOfClass:[NSString class]]) ? vals[0] : @"";
+            NSString *subrole = (vals.count > 1 && [vals[1] isKindOfClass:[NSString class]]) ? vals[1] : @"";
+            NSString *title = (vals.count > 2 && [vals[2] isKindOfClass:[NSString class]]) ? vals[2] : @"";
+            NSString *desc = (vals.count > 3 && [vals[3] isKindOfClass:[NSString class]]) ? vals[3] : @"";
+            id rawVal = (vals.count > 4) ? vals[4] : nil;
+            BOOL enabled = (vals.count > 5 && [vals[5] isKindOfClass:[NSNumber class]]) ? [vals[5] boolValue] : YES;
+            CGPoint pt = CGPointZero;
+            CGSize sz = CGSizeZero;
+            BOOL hasPos = (vals.count > 6) && extract_ax_point(vals[6], &pt);
+            BOOL hasSz = (vals.count > 7) && extract_ax_size(vals[7], &sz);
+            NSArray *children = (vals.count > 8 && [vals[8] isKindOfClass:[NSArray class]]) ? vals[8] : nil;
+
+            BOOL isSecure = [subrole isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXSecureTextField"];
+            NSString *valStr = @"";
+            if (isSecure) {
+                valStr = @"[redacted]";
+            } else if ([rawVal isKindOfClass:[NSString class]]) {
+                valStr = rawVal;
+                if (valStr.length > 160) {
+                    NSRange r = [valStr rangeOfComposedCharacterSequenceAtIndex:160];
+                    valStr = [valStr substringToIndex:r.location];
+                }
+            } else if ([rawVal isKindOfClass:[NSNumber class]]) {
+                valStr = [rawVal stringValue];
+            }
+
+            NSString *name = title.length > 0 ? title : (desc.length > 0 ? desc : ([role isEqualToString:@"AXStaticText"] ? valStr : @""));
+            BOOL interactive = is_interactive_ax_role(role);
+            BOOL include = interactive || (!interactive_only && [role isEqualToString:@"AXStaticText"] && name.length > 0);
+
+            if (include && hasPos && hasSz && sz.width > 1 && sz.height > 1) {
+                int relX = (int)llround(pt.x - winBounds.origin.x);
+                int relY = (int)llround(pt.y - winBounds.origin.y);
+                uint32_t rw = (uint32_t)llround(sz.width);
+                uint32_t rh = (uint32_t)llround(sz.height);
+                if (relX + (int)rw > 0 && relY + (int)rh > 0 && relX < (int)win_w && relY < (int)win_h) {
+                    NSString *refId = [NSString stringWithFormat:@"@d%lu", (unsigned long)(refCounter++)];
+                    [outNodes addObject:@{
+                        @"ref": refId,
+                        @"role": canonical_ax_role(role, subrole),
+                        @"tag": role,
+                        @"name": name,
+                        @"text": valStr.length > 0 ? valStr : name,
+                        @"selector": [NSString stringWithFormat:@"ax:%@", pathStr],
+                        @"rect": @{
+                            @"x": @(relX),
+                            @"y": @(relY),
+                            @"width": @(rw),
+                            @"height": @(rh),
+                        },
+                        @"interactive": @(interactive),
+                        @"disabled": @(!enabled),
+                        @"ancestorText": anc,
+                    }];
+                }
+            }
+
+            NSString *nextAnc = anc;
+            if (([role isEqualToString:@"AXSheet"] || [role isEqualToString:@"AXDialog"] || [role isEqualToString:@"AXGroup"] || [role isEqualToString:@"AXRow"]) && name.length > 0) {
+                nextAnc = name;
+            }
+            if (children.count > 0) {
+                NSUInteger limit = children.count > 120 ? 120 : children.count;
+                for (NSUInteger ci = 0; ci < limit; ci++) {
+                    NSString *cpath = [NSString stringWithFormat:@"%@.%lu", pathStr, (unsigned long)ci];
+                    [queue addObject:@[children[ci], cpath, @(depth + 1), nextAnc]];
+                }
+            }
+        }
+
+        return copy_json_cstr(@{
+            @"nodes": outNodes,
+            @"hasSheet": @(hasSheet),
+        });
+    }
+}
+
+static BOOL parse_nonneg_index(NSString *part, NSUInteger *out) {
+    if (part.length == 0 || part.length > 10) return NO;
+    NSUInteger val = 0;
+    for (NSUInteger i = 0; i < part.length; i++) {
+        unichar c = [part characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+        val = val * 10 + (NSUInteger)(c - '0');
+    }
+    *out = val;
+    return YES;
+}
+
+static AXUIElementRef resolve_ax_path(int32_t pid, const char *ax_selector) {
+    if (!ax_selector || strncmp(ax_selector, "ax:", 3) != 0) return NULL;
+    NSString *path = [NSString stringWithUTF8String:(ax_selector + 3)];
+    if (!path || path.length == 0) return NULL;
+    NSArray<NSString *> *parts = [path componentsSeparatedByString:@"."];
+    if (parts.count == 0) return NULL;
+
+    NSUInteger winIdx = 0;
+    if (!parse_nonneg_index(parts[0], &winIdx)) return NULL;
+
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+    if (!app) return NULL;
+    CFTypeRef winsRef = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) != kAXErrorSuccess || !winsRef) {
+        CFRelease(app);
+        return NULL;
+    }
+    CFRelease(app);
+    NSArray *wins = (__bridge_transfer NSArray *)winsRef;
+    if (winIdx >= wins.count) return NULL;
+
+    AXUIElementRef cur = (AXUIElementRef)CFRetain((__bridge AXUIElementRef)wins[winIdx]);
+    for (NSUInteger i = 1; i < parts.count; i++) {
+        NSUInteger ci = 0;
+        if (!parse_nonneg_index(parts[i], &ci)) {
+            CFRelease(cur);
+            return NULL;
+        }
+        CFTypeRef childrenRef = NULL;
+        if (AXUIElementCopyAttributeValue(cur, kAXChildrenAttribute, &childrenRef) != kAXErrorSuccess || !childrenRef) {
+            CFRelease(cur);
+            return NULL;
+        }
+        NSArray *children = (__bridge_transfer NSArray *)childrenRef;
+        if (ci >= children.count) {
+            CFRelease(cur);
+            return NULL;
+        }
+        AXUIElementRef next = (AXUIElementRef)CFRetain((__bridge AXUIElementRef)children[ci]);
+        CFRelease(cur);
+        cur = next;
+    }
+    return cur;
+}
+
+int selt_mac_ax_press(int32_t pid, const char *ax_selector) {
+    @autoreleasepool {
+        AXUIElementRef el = resolve_ax_path(pid, ax_selector);
+        if (!el) return 0;
+        AXError err = AXUIElementPerformAction(el, kAXPressAction);
+        CFRelease(el);
+        return err == kAXErrorSuccess ? 1 : 0;
+    }
+}
+
+int selt_mac_ax_set_value(int32_t pid, const char *ax_selector, const char *value) {
+    @autoreleasepool {
+        AXUIElementRef el = resolve_ax_path(pid, ax_selector);
+        if (!el) return 0;
+        NSString *nsVal = value ? [NSString stringWithUTF8String:value] : @"";
+        AXError err = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFTypeRef)nsVal);
+        if (err == kAXErrorSuccess) {
+            // Confirm/notify AppKit controls if supported.
+            (void)AXUIElementPerformAction(el, kAXConfirmAction);
+        }
+        CFRelease(el);
+        return err == kAXErrorSuccess ? 1 : 0;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// ScreenCaptureKit In-Place Window Capture (macOS 14+ SCScreenshotManager)
+// -----------------------------------------------------------------------------
+
+uint8_t *selt_mac_capture_window_rgba(uint32_t window_id, uint32_t *out_w, uint32_t *out_h) {
+    @autoreleasepool {
+        *out_w = 0;
+        *out_h = 0;
+        if (@available(macOS 14.0, *)) {
+            NSLock *lock = [[NSLock alloc] init];
+            __block BOOL timedOut = NO;
+            __block CGImageRef captured = NULL;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+            [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                                       onScreenWindowsOnly:NO
+                                                         completionHandler:^(SCShareableContent *content, NSError *err) {
+                if (err || !content) {
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+                SCWindow *target = nil;
+                for (SCWindow *w in content.windows) {
+                    if (w.windowID == window_id) {
+                        target = w;
+                        break;
+                    }
+                }
+                if (!target) {
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                cfg.width = (size_t)fmax(1.0, target.frame.size.width);
+                cfg.height = (size_t)fmax(1.0, target.frame.size.height);
+                cfg.showsCursor = NO;
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:cfg
+                                          completionHandler:^(CGImageRef image, NSError *capErr) {
+                    [lock lock];
+                    if (!timedOut && image && !capErr) {
+                        captured = CGImageRetain(image);
+                    }
+                    [lock unlock];
+                    dispatch_semaphore_signal(sem);
+                }];
+            }];
+
+            long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+            [lock lock];
+            if (waited != 0) {
+                timedOut = YES;
+            }
+            CGImageRef img = captured;
+            captured = NULL;
+            [lock unlock];
+            if (!img) return NULL;
+
+            size_t w = CGImageGetWidth(img);
+            size_t h = CGImageGetHeight(img);
+            if (w == 0 || h == 0 || w > 8192 || h > 8192) {
+                CGImageRelease(img);
+                return NULL;
+            }
+            size_t byteCount = w * h * 4;
+            uint8_t *buf = (uint8_t *)calloc(1, byteCount);
+            if (!buf) {
+                CGImageRelease(img);
+                return NULL;
+            }
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                buf,
+                w,
+                h,
+                8,
+                w * 4,
+                cs,
+                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+            );
+            CGColorSpaceRelease(cs);
+            if (!ctx) {
+                free(buf);
+                CGImageRelease(img);
+                return NULL;
+            }
+            CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
+            CGContextRelease(ctx);
+            CGImageRelease(img);
+
+            *out_w = (uint32_t)w;
+            *out_h = (uint32_t)h;
+            return buf;
+        }
+        return NULL;
+    }
+}
+
+static void selt_free_data_provider(void *info, const void *data, size_t size) {
+    (void)info;
+    (void)size;
+    free((void *)data);
+}
+
+// -----------------------------------------------------------------------------
+// Breakthrough #2 (OCR): Dirty-Tile Apple Vision ANE OCR (`VNRecognizeTextRequest`)
+// -----------------------------------------------------------------------------
+
+char *selt_mac_ocr_rgba_region_json(
+    const uint8_t *rgba,
+    uint32_t frame_w,
+    uint32_t frame_h,
+    int32_t cx,
+    int32_t cy,
+    uint32_t cw,
+    uint32_t ch,
+    uint32_t logical_w,
+    uint32_t logical_h
+) {
+    @autoreleasepool {
+        if (!rgba || frame_w == 0 || frame_h == 0 || cw == 0 || ch == 0) {
+            return copy_json_cstr(@[]);
+        }
+        uint32_t x0 = cx < 0 ? 0 : (uint32_t)cx;
+        uint32_t y0 = cy < 0 ? 0 : (uint32_t)cy;
+        if (x0 >= frame_w || y0 >= frame_h) return copy_json_cstr(@[]);
+        uint32_t rw = (x0 + cw > frame_w) ? (frame_w - x0) : cw;
+        uint32_t rh = (y0 + ch > frame_h) ? (frame_h - y0) : ch;
+
+        // Extract tight cropped RGBA buffer for Apple Vision.
+        size_t cropRowBytes = (size_t)rw * 4;
+        uint8_t *cropBuf = (uint8_t *)malloc(cropRowBytes * rh);
+        if (!cropBuf) return copy_json_cstr(@[]);
+        for (uint32_t row = 0; row < rh; row++) {
+            const uint8_t *src = rgba + (((size_t)(y0 + row) * frame_w + x0) * 4);
+            memcpy(cropBuf + ((size_t)row * cropRowBytes), src, cropRowBytes);
+        }
+
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, cropBuf, cropRowBytes * rh, selt_free_data_provider);
+        if (!provider) {
+            free(cropBuf);
+            return copy_json_cstr(@[]);
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGImageRef img = CGImageCreate(
+            rw, rh, 8, 32, cropRowBytes, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+            provider, NULL, false, kCGRenderingIntentDefault
+        );
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+        if (!img) {
+            return copy_json_cstr(@[]);
+        }
+
+        NSMutableArray *spans = [NSMutableArray array];
+        VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *r, NSError *e) {
+            if (e) return;
+            double sx = fmax(0.01, (double)frame_w / fmax(1.0, (double)logical_w));
+            double sy = fmax(0.01, (double)frame_h / fmax(1.0, (double)logical_h));
+            for (VNRecognizedTextObservation *obs in r.results) {
+                VNRecognizedText *top = [[obs topCandidates:1] firstObject];
+                if (!top || top.string.length == 0) continue;
+                // Vision boundingBox is normalized [0..1] with bottom-left origin.
+                CGRect bb = obs.boundingBox;
+                double px = (double)x0 + bb.origin.x * (double)rw;
+                double py = (double)y0 + (1.0 - bb.origin.y - bb.size.height) * (double)rh;
+                double pw = bb.size.width * (double)rw;
+                double ph = bb.size.height * (double)rh;
+                [spans addObject:@{
+                    @"text": top.string,
+                    @"confidence": @(top.confidence),
+                    @"rect": @{
+                        @"x": @((int)llround(px / sx)),
+                        @"y": @((int)llround(py / sy)),
+                        @"width": @((uint32_t)llround(fmax(1.0, pw / sx))),
+                        @"height": @((uint32_t)llround(fmax(1.0, ph / sy))),
+                    },
+                }];
+            }
+        }];
+        req.recognitionLevel = VNRequestTextRecognitionLevelFast;
+        req.usesLanguageCorrection = NO;
+
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
+        NSError *performErr = nil;
+        [handler performRequests:@[req] error:&performErr];
+        CGImageRelease(img);
+
+        return copy_json_cstr(spans);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Breakthrough #3: Plane 2 (`CGEventPostToPid`) + Plane 3 (`MicroLeaseTeleport`)
+// -----------------------------------------------------------------------------
+
+int selt_mac_post_click(
+    int32_t pid,
+    int32_t screen_x,
+    int32_t screen_y,
+    int button,
+    uint32_t clicks,
+    int allow_foreground
+) {
+    @autoreleasepool {
+        CGPoint target = CGPointMake(screen_x, screen_y);
+        CGMouseButton cgBtn = (button == 1) ? kCGMouseButtonCenter : (button == 2 ? kCGMouseButtonRight : kCGMouseButtonLeft);
+        CGEventType downType = (button == 1) ? kCGEventOtherMouseDown : (button == 2 ? kCGEventRightMouseDown : kCGEventLeftMouseDown);
+        CGEventType upType = (button == 1) ? kCGEventOtherMouseUp : (button == 2 ? kCGEventRightMouseUp : kCGEventLeftMouseUp);
+
+        if (!allow_foreground) {
+            // Plane 2: Direct PID-targeted event without stealing cursor or focus.
+            for (uint32_t c = 1; c <= clicks; c++) {
+                CGEventRef down = CGEventCreateMouseEvent(NULL, downType, target, cgBtn);
+                CGEventRef up = CGEventCreateMouseEvent(NULL, upType, target, cgBtn);
+                if (down && up) {
+                    CGEventSetIntegerValueField(down, kCGMouseEventClickState, (int64_t)c);
+                    CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)c);
+                    CGEventPostToPid((pid_t)pid, down);
+                    CGEventPostToPid((pid_t)pid, up);
+                }
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+            }
+            return 2; // TargetedPid
+        }
+
+        // Plane 3: Sub-40ms Micro-Lease Cursor Teleport with 250ms user-idle courtesy wait.
+        for (int wait_i = 0; wait_i < 8; wait_i++) {
+            CFTimeInterval idle = CGEventSourceSecondsSinceLastEventType(
+                kCGEventSourceStateHIDSystemState,
+                kCGEventMouseMoved
+            );
+            if (idle >= 0.25) break;
+            usleep(40000);
+        }
+        CGEventRef curEv = CGEventCreate(NULL);
+        CGPoint savedPos = curEv ? CGEventGetLocation(curEv) : target;
+        if (curEv) CFRelease(curEv);
+
+        for (uint32_t c = 1; c <= clicks; c++) {
+            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, target, cgBtn);
+            CGEventRef down = CGEventCreateMouseEvent(NULL, downType, target, cgBtn);
+            CGEventRef up = CGEventCreateMouseEvent(NULL, upType, target, cgBtn);
+            if (move) { CGEventPost(kCGHIDEventTap, move); CFRelease(move); }
+            if (down) {
+                CGEventSetIntegerValueField(down, kCGMouseEventClickState, (int64_t)c);
+                CGEventPost(kCGHIDEventTap, down);
+                CFRelease(down);
+            }
+            if (up) {
+                CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)c);
+                CGEventPost(kCGHIDEventTap, up);
+                CFRelease(up);
+            }
+        }
+        // Teleport cursor right back so user never loses pointer position.
+        CGWarpMouseCursorPosition(savedPos);
+        return 3; // MicroLeaseTeleport
+    }
+}
+
+int selt_mac_post_text(int32_t pid, const char *utf8_text, int allow_foreground) {
+    @autoreleasepool {
+        if (!utf8_text) return 0;
+        NSString *text = [NSString stringWithUTF8String:utf8_text];
+        if (!text || text.length == 0) return 2;
+        NSUInteger len = text.length;
+        UniChar *buf = (UniChar *)malloc(sizeof(UniChar) * len);
+        if (!buf) return 0;
+        [text getCharacters:buf range:NSMakeRange(0, len)];
+
+        // Send in 16-char chunks so CGEventKeyboardSetUnicodeString never truncates.
+        for (NSUInteger off = 0; off < len; off += 16) {
+            NSUInteger chunk = (len - off > 16) ? 16 : (len - off);
+            CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+            CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+            if (down && up) {
+                CGEventKeyboardSetUnicodeString(down, chunk, buf + off);
+                CGEventKeyboardSetUnicodeString(up, chunk, buf + off);
+                if (allow_foreground) {
+                    CGEventPost(kCGHIDEventTap, down);
+                    CGEventPost(kCGHIDEventTap, up);
+                } else {
+                    CGEventPostToPid((pid_t)pid, down);
+                    CGEventPostToPid((pid_t)pid, up);
+                }
+            }
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
+        }
+        free(buf);
+        return allow_foreground ? 3 : 2;
+    }
+}
+
+int selt_mac_post_key(int32_t pid, uint16_t keycode, uint64_t flags, int allow_foreground) {
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, false);
+    if (!down || !up) {
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+        return 0;
+    }
+    if (flags != 0) {
+        CGEventSetFlags(down, (CGEventFlags)flags);
+        CGEventSetFlags(up, (CGEventFlags)flags);
+    }
+    if (allow_foreground) {
+        CGEventPost(kCGHIDEventTap, down);
+        CGEventPost(kCGHIDEventTap, up);
+    } else {
+        CGEventPostToPid((pid_t)pid, down);
+        CGEventPostToPid((pid_t)pid, up);
+    }
+    CFRelease(down);
+    CFRelease(up);
+    return allow_foreground ? 3 : 2;
+}
+
+int selt_mac_post_scroll(int32_t pid, int32_t screen_x, int32_t screen_y, int32_t dx, int32_t dy, int allow_foreground) {
+    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
+    if (!ev) return 0;
+    CGEventSetLocation(ev, CGPointMake(screen_x, screen_y));
+    if (allow_foreground) {
+        CGEventPost(kCGHIDEventTap, ev);
+    } else {
+        CGEventPostToPid((pid_t)pid, ev);
+    }
+    CFRelease(ev);
+    return allow_foreground ? 3 : 2;
+}
+
+int selt_mac_post_drag(
+    int32_t pid,
+    int32_t from_x,
+    int32_t from_y,
+    int32_t to_x,
+    int32_t to_y,
+    uint8_t steps,
+    int allow_foreground
+) {
+    CGEventRef curEv = CGEventCreate(NULL);
+    CGPoint savedPos = curEv ? CGEventGetLocation(curEv) : CGPointMake(from_x, from_y);
+    if (curEv) CFRelease(curEv);
+
+    CGPoint start = CGPointMake(from_x, from_y);
+    CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, start, kCGMouseButtonLeft);
+    if (down) {
+        if (allow_foreground) CGEventPost(kCGHIDEventTap, down);
+        else CGEventPostToPid((pid_t)pid, down);
+        CFRelease(down);
+    }
+    uint8_t n = steps < 2 ? 2 : steps;
+    for (uint8_t i = 1; i <= n; i++) {
+        double t = (double)i / (double)n;
+        CGPoint p = CGPointMake(from_x + (to_x - from_x) * t, from_y + (to_y - from_y) * t);
+        CGEventRef drag = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, p, kCGMouseButtonLeft);
+        if (drag) {
+            if (allow_foreground) CGEventPost(kCGHIDEventTap, drag);
+            else CGEventPostToPid((pid_t)pid, drag);
+            CFRelease(drag);
+        }
+        usleep(12000);
+    }
+    CGPoint end = CGPointMake(to_x, to_y);
+    CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, end, kCGMouseButtonLeft);
+    if (up) {
+        if (allow_foreground) CGEventPost(kCGHIDEventTap, up);
+        else CGEventPostToPid((pid_t)pid, up);
+        CFRelease(up);
+    }
+    if (allow_foreground) {
+        CGWarpMouseCursorPosition(savedPos);
+    }
+    return allow_foreground ? 3 : 2;
+}

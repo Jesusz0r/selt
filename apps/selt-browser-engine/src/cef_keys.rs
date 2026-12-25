@@ -3,7 +3,7 @@
 #![cfg(feature = "cef")]
 
 use selt_shared::web_preview::{
-    PREVIEW_MOD_ALT, PREVIEW_MOD_CTRL, PREVIEW_MOD_META, PREVIEW_MOD_SHIFT, is_preview_paste_chord,
+    PREVIEW_MOD_ALT, PREVIEW_MOD_CTRL, PREVIEW_MOD_META, PREVIEW_MOD_SHIFT,
 };
 
 pub(crate) const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
@@ -169,16 +169,7 @@ fn mac_native_key_code_for_ascii(c: char) -> i32 {
     }
 }
 
-pub(crate) fn is_paste_chord_modifiers(vk: i32, modifiers: u32) -> bool {
-    let has_ctrl_or_cmd = (modifiers & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_COMMAND_DOWN)) != 0;
-    let has_shift = (modifiers & EVENTFLAG_SHIFT_DOWN) != 0;
-    (vk == b'V' as i32 && has_ctrl_or_cmd) || (vk == 0x2D && has_shift)
-}
-
 pub(crate) fn parse_key_spec(key: &str) -> Option<CefKeySpec> {
-    if is_preview_paste_chord(key) {
-        return None;
-    }
     let (mod_parts, main): (Vec<&str>, &str) = if key == " " || key == "+" {
         (Vec::new(), key)
     } else if let Some(prefix) = key.strip_suffix('+') {
@@ -389,11 +380,6 @@ pub(crate) fn parse_key_spec(key: &str) -> Option<CefKeySpec> {
         }
     };
 
-    // Re-check paste chord using parsed modifiers and VK code.
-    if is_paste_chord_modifiers(vk, modifiers) {
-        return None;
-    }
-
     #[cfg(target_os = "macos")]
     let native_key_code = mac_nk;
     #[cfg(not(target_os = "macos"))]
@@ -417,12 +403,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_paste_chords_and_parses_enter_and_oem_keys() {
-        assert!(parse_key_spec("Cmd+V").is_none());
-        assert!(parse_key_spec("Ctrl+V").is_none());
-        assert!(parse_key_spec("Shift+Insert").is_none());
-        assert!(parse_key_spec("Shift+Ins").is_none());
-        assert!(parse_key_spec("Ctrl+Shift+V").is_none());
+    fn parses_clipboard_chords_enter_and_oem_keys() {
+        let cmd_v = parse_key_spec("Cmd+V").unwrap();
+        assert_eq!(cmd_v.windows_key_code, b'V' as i32);
+        assert_ne!(cmd_v.modifiers & EVENTFLAG_COMMAND_DOWN, 0);
+        let ctrl_v = parse_key_spec("Ctrl+V").unwrap();
+        assert_eq!(ctrl_v.windows_key_code, b'V' as i32);
+        assert_ne!(ctrl_v.modifiers & EVENTFLAG_CONTROL_DOWN, 0);
+        assert!(parse_key_spec("Shift+Insert").is_some());
+        assert!(parse_key_spec("Shift+Ins").is_some());
+        assert!(parse_key_spec("Ctrl+Shift+V").is_some());
 
         let enter = parse_key_spec("Enter").unwrap();
         assert_eq!(enter.windows_key_code, 0x0D);

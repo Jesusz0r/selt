@@ -1426,6 +1426,7 @@ mod tests {
             last_input_at: now - Duration::from_secs(30),
             last_paint_at: now - Duration::from_secs(30),
             last_activity_at: now - Duration::from_secs(30),
+            ui_memory: selt_computer::UiMemory::new(),
         };
         (state, rx)
     }

@@ -16,13 +16,16 @@ pub fn session_omits_tool(name: &str, scope: SessionToolScope) -> bool {
     if !scope.subagent_tools_visible
         && matches!(
             name,
-            "spawn_subagent" | "message_subagent" | "handoff" | "schedule" | "secret"
+            "spawn_subagent" | "message_subagent" | "handoff" | "schedule" | "secret" | "desktop"
         )
     {
         return true;
     }
     scope.worldline_candidate
-        && matches!(name, "spawn_subagent" | "handoff" | "schedule" | "secret")
+        && matches!(
+            name,
+            "spawn_subagent" | "handoff" | "schedule" | "secret" | "desktop"
+        )
 }
 
 /// Pure helper evaluating host tool visibility without reading process environment.
@@ -109,6 +112,25 @@ mod tests {
             false
         ));
         assert!(is_host_tool_available_with("bash", true, true, true));
+    }
+
+    #[test]
+    fn desktop_is_omitted_in_worldlines_and_restricted_subagents() {
+        let normal = SessionToolScope {
+            worldline_candidate: false,
+            subagent_tools_visible: true,
+        };
+        let worldline = SessionToolScope {
+            worldline_candidate: true,
+            subagent_tools_visible: true,
+        };
+        let deep_subagent = SessionToolScope {
+            worldline_candidate: false,
+            subagent_tools_visible: false,
+        };
+        assert!(!session_omits_tool("desktop", normal));
+        assert!(session_omits_tool("desktop", worldline));
+        assert!(session_omits_tool("desktop", deep_subagent));
     }
 
     #[test]

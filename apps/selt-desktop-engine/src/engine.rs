@@ -1,0 +1,2152 @@
+//! Safe-Rust Desktop Computer Use engine orchestrating all 5 breakthroughs:
+//! 1. `MenuGraph` Plane-0 native command execution.
+//! 2. Tile-gated incremental Fusion Graph (`AX` ∪ `Dirty-Tile ANE OCR` ∪ `IconHash`).
+//! 3. 3-Plane zero-interference execution (`MenuGraph` -> `ShadowAx` -> `TargetedPid` -> `MicroLeaseTeleport`).
+//! 4. Compiled `DesktopBatch` with local `expect` postconditions, `Wait`, `IfPresent`, `ScrollUntil`, `Assert`.
+//! 5. `ProceduralReflex` compilation & self-healing replay + `UiMemory` + Net-Diff `foveated` / `visualUnchanged`.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use selt_computer::{
+    CausalSettleConfig, CausalSettleMachine, ComputerBatchAbortReason, ComputerObserveMode,
+    DEFAULT_ICON_MAX_HAMMING, DEFAULT_MAGNETIC_SNAP_RADIUS, FoveatedDecision, IconLandmark,
+    IntentQuery, IntentResolution, LocatorFingerprint, MagneticSnapResult, MenuGraph,
+    MenuResolution, ProceduralReflex, ReflexStep, ReflexStore, ScreenRect, ScreenTextMap,
+    SemanticNode, SettleDecision, SettleSignals, TileGrid, UiMemory, compute_gradient_dhash_rgba,
+    find_icon_in_region_rgba, heal_locator, magnetic_snap, resolve_intent, resolve_menu_command,
+};
+use selt_shared::desktop_use::{
+    DESKTOP_AX_SCAN_TIMEOUT_MS, DESKTOP_SNAPSHOT_MAX_BYTES, DESKTOP_SNAPSHOT_MAX_NODES,
+    DesktopBatchStep, DesktopEngineCommand, DesktopEngineEvent, DesktopExecutionPlane,
+    DesktopWindowInfo, check_desktop_app_allowed, validate_desktop_batch_steps,
+};
+use selt_shared::web_preview::{
+    BatchResultEnvelope, PreviewMouseButton, PreviewScrollDirection, build_batch_result_json,
+};
+
+use crate::backend::DesktopBackend;
+
+const MAX_DESKTOP_BATCH_BUDGET_MS: u64 = 20_000;
+
+struct DesktopSession {
+    window: DesktopWindowInfo,
+    tile_grid: TileGrid,
+    text_map: ScreenTextMap,
+    latest_rgba: Vec<u8>,
+    frame_w: u32,
+    frame_h: u32,
+    created_at: Instant,
+    prev_semantics: HashMap<String, (String, String)>,
+    last_sheet_present: bool,
+    last_ocr_frame_seq: u64,
+    ocr_dirty_bbox: Option<ScreenRect>,
+}
+
+impl DesktopSession {
+    fn new(window: DesktopWindowInfo) -> Self {
+        Self {
+            window,
+            tile_grid: TileGrid::new(),
+            text_map: ScreenTextMap::new(),
+            latest_rgba: Vec::new(),
+            frame_w: 0,
+            frame_h: 0,
+            created_at: Instant::now(),
+            prev_semantics: HashMap::new(),
+            last_sheet_present: false,
+            last_ocr_frame_seq: 0,
+            ocr_dirty_bbox: None,
+        }
+    }
+
+    fn logical_size(&self) -> (u32, u32) {
+        (
+            self.window.bounds.width.max(1),
+            self.window.bounds.height.max(1),
+        )
+    }
+
+    fn scope_key(&self) -> String {
+        UiMemory::sanitize_scope(&self.window.bundle_id, &self.window.title)
+    }
+
+    fn app_scope(&self) -> String {
+        self.window.bundle_id.trim().to_ascii_lowercase()
+    }
+}
+
+pub struct DesktopEngine<B: DesktopBackend> {
+    backend: B,
+    sessions: HashMap<String, DesktopSession>,
+    menu_cache: HashMap<String, MenuGraph>,
+    icon_landmarks: HashMap<String, Vec<IconLandmark>>,
+    ui_memory: UiMemory,
+    reflexes: ReflexStore,
+}
+
+type TargetResolveOk = (SemanticNode, Option<LocatorFingerprint>);
+type TargetResolveErr = (ComputerBatchAbortReason, Option<serde_json::Value>, String);
+
+impl<B: DesktopBackend> DesktopEngine<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            sessions: HashMap::new(),
+            menu_cache: HashMap::new(),
+            icon_landmarks: HashMap::new(),
+            ui_memory: UiMemory::new(),
+            reflexes: ReflexStore::new(),
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.backend_name()
+    }
+
+    pub fn capabilities_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "menu_graph": true,
+            "fused_ax_ocr_icon": true,
+            "three_plane_input": true,
+            "batch": true,
+            "reactive_foveated": true,
+            "procedural_reflex": true,
+        })
+    }
+
+    pub fn handle_command(&mut self, cmd: DesktopEngineCommand) -> DesktopEngineEvent {
+        match cmd {
+            DesktopEngineCommand::ListWindows { request_id } => match self.backend.list_windows() {
+                Ok(wins) => {
+                    let allowed: Vec<DesktopWindowInfo> = wins
+                        .into_iter()
+                        .filter(|w| check_desktop_app_allowed(&w.bundle_id, &w.app_name).is_ok())
+                        .collect();
+                    ok_event(request_id, serde_json::json!({ "windows": allowed }))
+                }
+                Err(e) => err_event(request_id, e),
+            },
+            DesktopEngineCommand::Attach {
+                request_id,
+                session_id,
+                app,
+                bundle_id,
+                window_id,
+            } => self.handle_attach(request_id, session_id, app, bundle_id, window_id),
+            DesktopEngineCommand::Detach {
+                request_id,
+                session_id,
+            } => {
+                self.sessions.remove(&session_id);
+                ok_event(request_id, serde_json::json!({ "detached": true }))
+            }
+            DesktopEngineCommand::MenuGraph {
+                request_id,
+                session_id,
+                refresh,
+            } => self.handle_menu_graph(request_id, &session_id, refresh),
+            DesktopEngineCommand::Snapshot {
+                request_id,
+                session_id,
+                interactive,
+                compact,
+                delta_since_last,
+            } => self.handle_snapshot(
+                request_id,
+                &session_id,
+                interactive,
+                compact,
+                delta_since_last,
+            ),
+            DesktopEngineCommand::Batch {
+                request_id,
+                session_id,
+                steps,
+                observe,
+                expected_bundle_id,
+                allow_foreground,
+                stop_on_app_switch,
+                stop_on_sheet,
+                abort_on_no_effect,
+                save_reflex,
+            } => self.handle_batch(
+                request_id,
+                &session_id,
+                steps,
+                observe,
+                expected_bundle_id.as_deref(),
+                allow_foreground,
+                stop_on_app_switch,
+                stop_on_sheet,
+                abort_on_no_effect,
+                save_reflex.as_deref(),
+            ),
+            DesktopEngineCommand::RunReflex {
+                request_id,
+                session_id,
+                name,
+                params,
+                observe,
+            } => self.handle_run_reflex(request_id, &session_id, &name, &params, observe),
+            DesktopEngineCommand::Screenshot {
+                request_id,
+                session_id,
+                rect,
+            } => self.handle_screenshot(request_id, &session_id, rect),
+            DesktopEngineCommand::Shutdown => {
+                ok_event(String::new(), serde_json::json!({ "shutdown": true }))
+            }
+        }
+    }
+
+    fn handle_attach(
+        &mut self,
+        request_id: String,
+        session_id: String,
+        app: Option<String>,
+        bundle_id: Option<String>,
+        window_id: Option<u32>,
+    ) -> DesktopEngineEvent {
+        let window = match self
+            .backend
+            .find_window(app.as_deref(), bundle_id.as_deref(), window_id)
+        {
+            Ok(w) => w,
+            Err(e) => return err_event(request_id, e),
+        };
+        if let Err(e) = check_desktop_app_allowed(&window.bundle_id, &window.app_name) {
+            return err_event(request_id, e);
+        }
+        let mut sess = DesktopSession::new(window.clone());
+        // Warm initial visual baseline so TileGrid has a clean pre-batch frame.
+        let _ = self.refresh_frame(&mut sess, false);
+        // Warm MenuGraph in cache once per bundle_id.
+        let bid = sess.app_scope();
+        if !self.menu_cache.contains_key(&bid)
+            && let Ok(graph) = self
+                .backend
+                .extract_menu_graph(window.pid, &window.bundle_id)
+        {
+            self.menu_cache.insert(bid, graph);
+        }
+        let menu_count = self
+            .menu_cache
+            .get(&sess.app_scope())
+            .map_or(0, |g| g.commands.len());
+        self.sessions.insert(session_id.clone(), sess);
+        ok_event(
+            request_id,
+            serde_json::json!({
+                "sessionId": session_id,
+                "window": window,
+                "menuCommands": menu_count,
+            }),
+        )
+    }
+
+    fn handle_menu_graph(
+        &mut self,
+        request_id: String,
+        session_id: &str,
+        refresh: bool,
+    ) -> DesktopEngineEvent {
+        let Some((pid, bundle_id, app_scope)) = self
+            .sessions
+            .get(session_id)
+            .map(|s| (s.window.pid, s.window.bundle_id.clone(), s.app_scope()))
+        else {
+            return err_event(request_id, "Desktop session not found");
+        };
+        if refresh || !self.menu_cache.contains_key(&app_scope) {
+            match self.backend.extract_menu_graph(pid, &bundle_id) {
+                Ok(graph) => {
+                    self.menu_cache.insert(app_scope.clone(), graph);
+                }
+                Err(e) => return err_event(request_id, e),
+            }
+        }
+        let graph = self.menu_cache.get(&app_scope).cloned().unwrap_or_default();
+        let summary = graph.compact_summary(4096);
+        ok_event(
+            request_id,
+            serde_json::json!({
+                "app": bundle_id,
+                "count": graph.commands.len(),
+                "summary": summary,
+            }),
+        )
+    }
+
+    fn handle_snapshot(
+        &mut self,
+        request_id: String,
+        session_id: &str,
+        interactive: bool,
+        compact: bool,
+        delta_since_last: bool,
+    ) -> DesktopEngineEvent {
+        let Some(mut sess) = self.sessions.remove(session_id) else {
+            return err_event(request_id, "Desktop session not found");
+        };
+        let res = self.capture_fused_observation(&mut sess, interactive, compact, delta_since_last);
+        self.sessions.insert(session_id.to_string(), sess);
+        match res {
+            Ok(obs) => ok_event(request_id, obs),
+            Err(e) => err_event(request_id, e),
+        }
+    }
+
+    fn handle_screenshot(
+        &mut self,
+        request_id: String,
+        session_id: &str,
+        rect: Option<ScreenRect>,
+    ) -> DesktopEngineEvent {
+        let Some(mut sess) = self.sessions.remove(session_id) else {
+            return err_event(request_id, "Desktop session not found");
+        };
+        let cap_res = self.refresh_frame(&mut sess, false);
+        let (lw, lh) = sess.logical_size();
+        let (fw, fh) = (sess.frame_w, sess.frame_h);
+        let paint_seq = sess.tile_grid.signal_paint_seq();
+        let crop = rect.unwrap_or_else(|| ScreenRect::new(0, 0, lw, lh));
+        self.sessions.insert(session_id.to_string(), sess);
+        match cap_res {
+            Ok(()) => ok_event(
+                request_id,
+                serde_json::json!({
+                    "logicalWidth": lw,
+                    "logicalHeight": lh,
+                    "pixelWidth": fw,
+                    "pixelHeight": fh,
+                    "rect": crop,
+                    "paintSeq": paint_seq,
+                }),
+            ),
+            Err(e) => err_event(request_id, e),
+        }
+    }
+
+    /// Captures a new RGBA8 frame into `sess.latest_rgba`, updates `TileGrid`, and when
+    /// `run_dirty_ocr` is true, runs Apple Vision ANE OCR **only** on the changed `TileGrid` region!
+    fn refresh_frame(
+        &mut self,
+        sess: &mut DesktopSession,
+        run_dirty_ocr: bool,
+    ) -> Result<(), String> {
+        let (fw, fh, rgba) = self.backend.capture_window_rgba(sess.window.window_id)?;
+        let now_ms = sess.created_at.elapsed().as_millis() as u64;
+        let summary = sess.tile_grid.update_rgba(fw, fh, &rgba, &[], now_ms);
+        sess.frame_w = fw;
+        sess.frame_h = fh;
+        sess.latest_rgba = rgba;
+        if summary.full_reset && fw > 0 && fh > 0 {
+            sess.ocr_dirty_bbox = Some(ScreenRect::new(0, 0, fw, fh));
+        } else if let Some(b) = summary.signal_changed_bbox {
+            sess.ocr_dirty_bbox = union_opt_rect(sess.ocr_dirty_bbox, Some(b));
+        }
+
+        if run_dirty_ocr && fw > 0 && fh > 0 {
+            let (lw, lh) = sess.logical_size();
+            let crop_px = if sess.last_ocr_frame_seq == 0 || summary.full_reset {
+                sess.ocr_dirty_bbox = None;
+                Some(ScreenRect::new(0, 0, fw, fh))
+            } else {
+                sess.ocr_dirty_bbox
+                    .take()
+                    .map(|r| r.expand_clamped(24, fw, fh))
+            };
+            if let Some(crop) = crop_px
+                && !crop.is_empty()
+            {
+                if let Ok(spans) =
+                    self.backend
+                        .ocr_rgba_region(&sess.latest_rgba, fw, fh, crop, lw, lh)
+                {
+                    let sx = (fw as f64 / lw as f64).max(0.01);
+                    let sy = (fh as f64 / lh as f64).max(0.01);
+                    let dirty_logical = ScreenRect::new(
+                        (f64::from(crop.x) / sx).floor() as i32,
+                        (f64::from(crop.y) / sy).floor() as i32,
+                        (f64::from(crop.width) / sx).ceil() as u32,
+                        (f64::from(crop.height) / sy).ceil() as u32,
+                    );
+                    sess.text_map.patch_dirty_region(dirty_logical, spans);
+                }
+                sess.last_ocr_frame_seq = sess.tile_grid.raw_paint_seq();
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the Breakthrough #2 **Fused Surface Graph** (`AX` ∪ `Dirty-Tile ANE OCR` ∪ `IconHash`).
+    fn build_fused_nodes(
+        &mut self,
+        sess: &mut DesktopSession,
+        interactive_only: bool,
+        include_ocr: bool,
+    ) -> Result<(Vec<SemanticNode>, bool), String> {
+        let mut ax_error: Option<String> = None;
+        let (mut nodes, has_sheet) = match self.backend.scan_ax_nodes(
+            sess.window.pid,
+            sess.window.window_id,
+            sess.window.bounds,
+            interactive_only,
+            DESKTOP_AX_SCAN_TIMEOUT_MS,
+        ) {
+            Ok(pair) => pair,
+            // When OCR is requested (e.g. zero-AX surfaces or read-only observation without
+            // Accessibility TCC), degrade gracefully to ScreenCaptureKit + Dirty-Tile ANE OCR.
+            Err(err) if include_ocr => {
+                ax_error = Some(err);
+                (Vec::new(), false)
+            }
+            Err(err) => return Err(err),
+        };
+        sess.last_sheet_present = has_sheet;
+
+        // If AX has few interactive nodes (zero-AX canvas / Electron / Flutter) or caller
+        // explicitly needs OCR text, incrementally patch OCR over dirty tiles only!
+        let ax_interactive_count = nodes.iter().filter(|n| n.interactive).count();
+        if include_ocr || ax_interactive_count < 2 {
+            if let Err(cap_err) = self.refresh_frame(sess, true)
+                && let Some(ax_err) = ax_error
+            {
+                return Err(format!("{ax_err}; OCR fallback also failed: {cap_err}"));
+            }
+            let ocr_nodes = sess.text_map.to_fused_nodes(&nodes);
+            nodes.extend(ocr_nodes);
+        }
+
+        // Cold-start baseline seeding so the very first batch can return a compact `ax_delta`!
+        if sess.prev_semantics.is_empty() && !nodes.is_empty() {
+            sess.prev_semantics = build_semantic_map(&nodes);
+        }
+
+        Ok((nodes, has_sheet))
+    }
+
+    /// Locates a learned `IconLandmark` in `< 0.5 ms` by searching a `±64 px` neighborhood
+    /// around its last known rect first, falling back to full-window search only on miss.
+    fn locate_icon_landmark(
+        &mut self,
+        sess: &DesktopSession,
+        icon_label: &str,
+    ) -> Option<(IconLandmark, ScreenRect)> {
+        let app_scope = sess.app_scope();
+        let lm = self
+            .icon_landmarks
+            .get(&app_scope)?
+            .iter()
+            .find(|l| l.label.eq_ignore_ascii_case(icon_label))?
+            .clone();
+        if sess.latest_rgba.is_empty() || sess.frame_w == 0 || sess.frame_h == 0 {
+            return None;
+        }
+        let (lw, lh) = sess.logical_size();
+        let sx = (sess.frame_w as f64 / lw as f64).max(0.01);
+        let sy = (sess.frame_h as f64 / lh as f64).max(0.01);
+        let hint_px = ScreenRect::new(
+            (f64::from(lm.last_rect.x) * sx).round() as i32,
+            (f64::from(lm.last_rect.y) * sy).round() as i32,
+            (f64::from(lm.last_rect.width) * sx).round().max(8.0) as u32,
+            (f64::from(lm.last_rect.height) * sy).round().max(8.0) as u32,
+        );
+        let local_band = hint_px.expand_clamped(64, sess.frame_w, sess.frame_h);
+        let found_px = find_icon_in_region_rgba(
+            &sess.latest_rgba,
+            sess.frame_w,
+            sess.frame_h,
+            local_band,
+            &lm.signature,
+            DEFAULT_ICON_MAX_HAMMING,
+        )
+        .or_else(|| {
+            find_icon_in_region_rgba(
+                &sess.latest_rgba,
+                sess.frame_w,
+                sess.frame_h,
+                ScreenRect::new(0, 0, sess.frame_w, sess.frame_h),
+                &lm.signature,
+                DEFAULT_ICON_MAX_HAMMING,
+            )
+        })
+        .map(|(r, _)| r)?;
+
+        let logical_rect = ScreenRect::new(
+            (f64::from(found_px.x) / sx).round() as i32,
+            (f64::from(found_px.y) / sy).round() as i32,
+            (f64::from(found_px.width) / sx).round().max(1.0) as u32,
+            (f64::from(found_px.height) / sy).round().max(1.0) as u32,
+        );
+        if let Some(list) = self.icon_landmarks.get_mut(&app_scope)
+            && let Some(slot) = list
+                .iter_mut()
+                .find(|l| l.label.eq_ignore_ascii_case(icon_label))
+        {
+            slot.last_rect = logical_rect;
+        }
+        Some((lm, logical_rect))
+    }
+
+    fn capture_fused_observation(
+        &mut self,
+        sess: &mut DesktopSession,
+        interactive: bool,
+        _compact: bool,
+        delta_since_last: bool,
+    ) -> Result<serde_json::Value, String> {
+        let (nodes, has_sheet) = self.build_fused_nodes(sess, interactive, false)?;
+        let cur_map = build_semantic_map(&nodes);
+        let total = nodes.len().min(DESKTOP_SNAPSHOT_MAX_NODES);
+
+        let mut lines = Vec::with_capacity(total);
+        let mut used_bytes = 0usize;
+        let mut truncated = nodes.len() > DESKTOP_SNAPSHOT_MAX_NODES;
+        for n in nodes.iter().take(DESKTOP_SNAPSHOT_MAX_NODES) {
+            let line = format_node_line(n);
+            if used_bytes + line.len() + 1 > DESKTOP_SNAPSHOT_MAX_BYTES {
+                truncated = true;
+                break;
+            }
+            used_bytes += line.len() + 1;
+            lines.push(line);
+        }
+
+        let prev = std::mem::replace(&mut sess.prev_semantics, cur_map.clone());
+        if delta_since_last && !prev.is_empty() {
+            let mut added = Vec::new();
+            let mut changed = Vec::new();
+            let mut removed = Vec::new();
+            for (id, (sig, line)) in &cur_map {
+                match prev.get(id) {
+                    None => added.push(format!("+ {line}")),
+                    Some((prev_sig, _)) if prev_sig != sig => changed.push(format!("~ {line}")),
+                    _ => {}
+                }
+            }
+            for id in prev.keys() {
+                if !cur_map.contains_key(id) {
+                    removed.push(format!("- [{id}]"));
+                }
+            }
+            let denom = prev.len().max(cur_map.len()).max(1) as f32;
+            let churn = (added.len() + changed.len() + removed.len()) as f32 / denom;
+            if churn <= 0.40 {
+                let mut delta_lines = Vec::new();
+                delta_lines.extend(added.iter().cloned());
+                delta_lines.extend(changed.iter().cloned());
+                delta_lines.extend(removed.iter().cloned());
+                return Ok(serde_json::json!({
+                    "mode": "delta",
+                    "delta": if delta_lines.is_empty() { "(no semantic changes)".to_string() } else { delta_lines.join("\n") },
+                    "addedCount": added.len(),
+                    "removedCount": removed.len(),
+                    "changedCount": changed.len(),
+                    "total": total,
+                    "truncated": truncated,
+                    "hasSheet": has_sheet,
+                }));
+            }
+            return Ok(serde_json::json!({
+                "mode": "snapshot",
+                "deltaFallback": "high_churn",
+                "snapshot": lines.join("\n"),
+                "total": total,
+                "truncated": truncated,
+                "hasSheet": has_sheet,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "mode": "snapshot",
+            "snapshot": lines.join("\n"),
+            "total": total,
+            "truncated": truncated,
+            "hasSheet": has_sheet,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_batch(
+        &mut self,
+        request_id: String,
+        session_id: &str,
+        steps: Vec<DesktopBatchStep>,
+        observe: ComputerObserveMode,
+        expected_bundle_id: Option<&str>,
+        allow_foreground: bool,
+        stop_on_app_switch: bool,
+        stop_on_sheet: bool,
+        abort_on_no_effect: bool,
+        save_reflex: Option<&str>,
+    ) -> DesktopEngineEvent {
+        if let Err(e) = validate_desktop_batch_steps(&steps) {
+            return err_event(request_id, e);
+        }
+        let Some(mut sess) = self.sessions.remove(session_id) else {
+            return err_event(request_id, "Desktop session not found");
+        };
+        if let Err(e) = check_desktop_app_allowed(&sess.window.bundle_id, &sess.window.app_name) {
+            self.sessions.insert(session_id.to_string(), sess);
+            return err_event(request_id, e);
+        }
+        if let Some(exp) = expected_bundle_id
+            && !exp.trim().is_empty()
+            && !sess.window.bundle_id.eq_ignore_ascii_case(exp.trim())
+        {
+            let got = sess.window.bundle_id.clone();
+            self.sessions.insert(session_id.to_string(), sess);
+            return err_event(
+                request_id,
+                format!(
+                    "{}expected '{}', got '{}'",
+                    selt_shared::desktop_use::DESKTOP_APP_MISMATCH_PREFIX,
+                    exp,
+                    got
+                ),
+            );
+        }
+
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_millis(MAX_DESKTOP_BATCH_BUDGET_MS);
+        let total_steps = steps.len();
+
+        // Snapshot pre-batch TileGrid hashes for exact Net-Diff foveation & `visualUnchanged`.
+        let _ = self.refresh_frame(&mut sess, false);
+        sess.tile_grid.reset_accumulated_bbox();
+
+        let mut queue: VecDeque<(usize, DesktopBatchStep)> =
+            steps.into_iter().enumerate().collect();
+        let mut step_results: Vec<serde_json::Value> = Vec::with_capacity(total_steps);
+        let mut cached_nodes: Option<Vec<SemanticNode>> = None;
+        let mut aborted_reason: Option<ComputerBatchAbortReason> = None;
+        let mut abort_detail: Option<serde_json::Value> = None;
+        let mut failed_step: Option<usize> = None;
+        let mut error_message: Option<String> = None;
+        let mut focus_stolen = false;
+        let mut compiled_reflex_steps: Vec<ReflexStep> = Vec::new();
+        let mut fill_slot_counter: usize = 0;
+        let mut reflex_param_names: Vec<String> = Vec::new();
+        let mut last_clicked_point: Option<(i32, i32)> = None;
+
+        while let Some((step_idx, step)) = queue.pop_front() {
+            if Instant::now() >= deadline {
+                aborted_reason = Some(ComputerBatchAbortReason::Timeout);
+                failed_step = Some(step_idx);
+                error_message = Some("Desktop batch budget exceeded".into());
+                break;
+            }
+
+            // Refresh window title/bounds lightly via backend if needed.
+            if let Ok(win) = self
+                .backend
+                .find_window(None, None, Some(sess.window.window_id))
+            {
+                sess.window = win;
+            }
+            if let Err(err) =
+                check_desktop_app_allowed(&sess.window.bundle_id, &sess.window.app_name)
+            {
+                aborted_reason = Some(ComputerBatchAbortReason::CrossOriginNavigation);
+                failed_step = Some(step_idx);
+                error_message = Some(err);
+                break;
+            }
+            if let Some(exp) = expected_bundle_id
+                && !exp.trim().is_empty()
+                && !sess.window.bundle_id.eq_ignore_ascii_case(exp.trim())
+            {
+                aborted_reason = Some(ComputerBatchAbortReason::CrossOriginNavigation);
+                failed_step = Some(step_idx);
+                error_message = Some(format!(
+                    "Target window switched bundle_id to '{}'",
+                    sess.window.bundle_id
+                ));
+                break;
+            }
+
+            let pre_paint_seq = sess.tile_grid.signal_paint_seq();
+            let pre_sheet = sess.last_sheet_present;
+            let pre_title = sess.window.title.clone();
+            let step_expect = step.expect().cloned();
+            let action_name = step.action_name();
+            let has_more = !queue.is_empty();
+
+            match step {
+                DesktopBatchStep::LearnIcon { label, rect } => {
+                    let _ = self.refresh_frame(&mut sess, false);
+                    let (lw, lh) = sess.logical_size();
+                    let sx = (sess.frame_w as f64 / lw as f64).max(0.01);
+                    let sy = (sess.frame_h as f64 / lh as f64).max(0.01);
+                    let px_rect = ScreenRect::new(
+                        (f64::from(rect.x) * sx).round() as i32,
+                        (f64::from(rect.y) * sy).round() as i32,
+                        (f64::from(rect.width) * sx).round().max(8.0) as u32,
+                        (f64::from(rect.height) * sy).round().max(8.0) as u32,
+                    );
+                    match compute_gradient_dhash_rgba(
+                        &sess.latest_rgba,
+                        sess.frame_w,
+                        sess.frame_h,
+                        px_rect,
+                    ) {
+                        Some(sig) => {
+                            let app_scope = sess.app_scope();
+                            let entry = self.icon_landmarks.entry(app_scope).or_default();
+                            entry.retain(|l| !l.label.eq_ignore_ascii_case(&label));
+                            entry.push(IconLandmark {
+                                id: format!("i{:x}", sig.hash & 0xffff),
+                                label: label.clone(),
+                                role: "button".into(),
+                                signature: sig,
+                                last_rect: rect,
+                            });
+                            cached_nodes = None;
+                            step_results.push(serde_json::json!({
+                                "index": step_idx,
+                                "action": "learn_icon",
+                                "ok": true,
+                                "label": label,
+                            }));
+                        }
+                        None => {
+                            let msg =
+                                format!("Could not compute icon hash for '{label}' (flat region)");
+                            step_results.push(serde_json::json!({
+                                "index": step_idx,
+                                "action": "learn_icon",
+                                "ok": false,
+                                "error": msg,
+                            }));
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(msg);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                DesktopBatchStep::Command {
+                    command,
+                    menu,
+                    shortcut,
+                    ..
+                } => {
+                    let app_scope = sess.app_scope();
+                    if !self.menu_cache.contains_key(&app_scope) {
+                        match self
+                            .backend
+                            .extract_menu_graph(sess.window.pid, &sess.window.bundle_id)
+                        {
+                            Ok(g) => {
+                                self.menu_cache.insert(app_scope.clone(), g);
+                            }
+                            Err(err) => {
+                                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                failed_step = Some(step_idx);
+                                error_message = Some(err.clone());
+                                step_results.push(serde_json::json!({
+                                    "index": step_idx,
+                                    "action": "command",
+                                    "ok": false,
+                                    "error": err,
+                                }));
+                                break;
+                            }
+                        }
+                    }
+                    let q = selt_computer::MenuQuery {
+                        command,
+                        menu,
+                        shortcut,
+                    };
+                    let graph = self.menu_cache.get(&app_scope).cloned().unwrap_or_default();
+                    match resolve_menu_command(&graph, &q) {
+                        MenuResolution::Resolved { candidate, .. } => {
+                            if let Err(err) = self.backend.invoke_menu_command(
+                                sess.window.pid,
+                                &candidate.command.ax_index_path,
+                            ) {
+                                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                failed_step = Some(step_idx);
+                                error_message = Some(err.clone());
+                                step_results.push(serde_json::json!({
+                                    "index": step_idx,
+                                    "action": "command",
+                                    "ok": false,
+                                    "error": err,
+                                }));
+                                break;
+                            }
+                            compiled_reflex_steps.push(ReflexStep::MenuCommand { query: q });
+                            cached_nodes = None;
+                            let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, false);
+                            step_results.push(serde_json::json!({
+                                "index": step_idx,
+                                "action": "command",
+                                "ok": true,
+                                "plane": DesktopExecutionPlane::MenuGraph,
+                                "matched": candidate.command.full_path(),
+                            }));
+                        }
+                        MenuResolution::Ambiguous { candidates } => {
+                            let msg = format!(
+                                "Ambiguous menu command matched {} items",
+                                candidates.len()
+                            );
+                            aborted_reason = Some(ComputerBatchAbortReason::AmbiguousTarget);
+                            abort_detail = Some(serde_json::json!({ "candidates": candidates }));
+                            failed_step = Some(step_idx);
+                            error_message = Some(msg);
+                            break;
+                        }
+                        MenuResolution::NotFound => {
+                            let msg = format!("Menu command '{}' not found", q.command);
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(msg);
+                            break;
+                        }
+                    }
+                }
+                DesktopBatchStep::IfPresent {
+                    selector,
+                    intent,
+                    text,
+                    then,
+                } => {
+                    let needs_ocr = text.is_some();
+                    let nodes =
+                        match self.ensure_nodes(&mut sess, &mut cached_nodes, true, needs_ocr) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                failed_step = Some(step_idx);
+                                error_message = Some(e);
+                                break;
+                            }
+                        };
+                    let mut matched = true;
+                    if let Some(ref q) = intent {
+                        matched &=
+                            matches!(resolve_intent(&nodes, q), IntentResolution::Resolved { .. });
+                    }
+                    if let Some(ref sel) = selector {
+                        matched &= selector_matches(&nodes, sel);
+                    }
+                    if let Some(ref txt) = text {
+                        matched &= text_matches(&nodes, &sess.text_map, txt);
+                    }
+                    step_results.push(serde_json::json!({
+                        "index": step_idx,
+                        "action": "if_present",
+                        "ok": true,
+                        "matched": matched,
+                    }));
+                    if matched {
+                        for sub in then.into_iter().rev() {
+                            queue.push_front((step_idx, sub));
+                        }
+                    }
+                    continue;
+                }
+                DesktopBatchStep::ScrollUntil {
+                    selector,
+                    intent,
+                    text,
+                    direction,
+                    amount,
+                    max_scrolls,
+                } => {
+                    let limit = max_scrolls.unwrap_or(8).clamp(1, 12);
+                    let dir = direction.unwrap_or(PreviewScrollDirection::Down);
+                    let amt = amount.unwrap_or(500);
+                    let mut found = false;
+                    for _ in 0..=limit {
+                        cached_nodes = None;
+                        let nodes = match self.build_fused_nodes(&mut sess, true, text.is_some()) {
+                            Ok((n, _)) => n,
+                            Err(e) => {
+                                error_message = Some(e);
+                                break;
+                            }
+                        };
+                        let mut ok_here = true;
+                        if let Some(ref q) = intent {
+                            ok_here &= matches!(
+                                resolve_intent(&nodes, q),
+                                IntentResolution::Resolved { .. }
+                            );
+                        }
+                        if let Some(ref sel) = selector {
+                            ok_here &= selector_matches(&nodes, sel);
+                        }
+                        if let Some(ref txt) = text {
+                            ok_here &= text_matches(&nodes, &sess.text_map, txt);
+                        }
+                        if ok_here {
+                            cached_nodes = Some(nodes);
+                            found = true;
+                            break;
+                        }
+                        if let Ok(plane) = self.backend.ax_scroll(
+                            sess.window.pid,
+                            sess.window.window_id,
+                            sess.window.bounds,
+                            dir,
+                            amt,
+                            allow_foreground,
+                        ) && plane == DesktopExecutionPlane::MicroLeaseTeleport
+                        {
+                            focus_stolen = true;
+                        }
+                        let _ = self.refresh_frame(&mut sess, text.is_some());
+                    }
+                    if found {
+                        step_results.push(serde_json::json!({
+                            "index": step_idx,
+                            "action": "scroll_until",
+                            "ok": true,
+                            "found": true,
+                        }));
+                    } else {
+                        let msg = error_message.take().unwrap_or_else(|| {
+                            "scroll_until exhausted max_scrolls without finding target".into()
+                        });
+                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        failed_step = Some(step_idx);
+                        error_message = Some(msg);
+                        break;
+                    }
+                    continue;
+                }
+                DesktopBatchStep::Assert {
+                    selector,
+                    intent,
+                    text,
+                    title_contains,
+                    absent,
+                } => {
+                    let nodes =
+                        match self.ensure_nodes(&mut sess, &mut cached_nodes, true, text.is_some())
+                        {
+                            Ok(n) => n,
+                            Err(e) => {
+                                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                failed_step = Some(step_idx);
+                                error_message = Some(e);
+                                break;
+                            }
+                        };
+                    let mut present = true;
+                    if let Some(ref q) = intent {
+                        present &= match resolve_intent(&nodes, q) {
+                            IntentResolution::Resolved { .. } => true,
+                            IntentResolution::Ambiguous { .. } => absent,
+                            IntentResolution::NotFound => false,
+                        };
+                    }
+                    if let Some(ref sel) = selector {
+                        present &= selector_matches(&nodes, sel);
+                    }
+                    if let Some(ref txt) = text {
+                        present &= text_matches(&nodes, &sess.text_map, txt);
+                    }
+                    if let Some(ref sub) = title_contains {
+                        present &= sess
+                            .window
+                            .title
+                            .to_ascii_lowercase()
+                            .contains(&sub.to_ascii_lowercase());
+                    }
+                    let passed = if absent { !present } else { present };
+                    if passed {
+                        step_results.push(serde_json::json!({
+                            "index": step_idx,
+                            "action": "assert",
+                            "ok": true,
+                        }));
+                    } else {
+                        aborted_reason = Some(ComputerBatchAbortReason::AssertionFailed);
+                        failed_step = Some(step_idx);
+                        error_message = Some("Desktop assertion failed".into());
+                        break;
+                    }
+                    continue;
+                }
+                DesktopBatchStep::Wait {
+                    ms,
+                    text_contains,
+                    title_contains,
+                    visual_stable_ms,
+                    timeout_ms,
+                } => {
+                    let has_cond = text_contains.is_some()
+                        || title_contains.is_some()
+                        || visual_stable_ms.is_some();
+                    if !has_cond {
+                        if let Some(delay) = ms {
+                            std::thread::sleep(Duration::from_millis(delay.min(5_000)));
+                        }
+                        let _ = self.refresh_frame(&mut sess, false);
+                        step_results.push(serde_json::json!({
+                            "index": step_idx,
+                            "action": "wait",
+                            "ok": true,
+                        }));
+                        continue;
+                    }
+                    let cap = Duration::from_millis(timeout_ms.unwrap_or(8_000).min(15_000));
+                    let wait_deadline = (Instant::now() + cap).min(deadline);
+                    let mut last_change = Instant::now();
+                    let mut last_seq = sess.tile_grid.signal_paint_seq();
+                    let mut satisfied = false;
+                    while Instant::now() < wait_deadline {
+                        let _ = self.refresh_frame(&mut sess, text_contains.is_some());
+                        if let Ok(win) =
+                            self.backend
+                                .find_window(None, None, Some(sess.window.window_id))
+                        {
+                            sess.window = win;
+                        }
+                        let cur_seq = sess.tile_grid.signal_paint_seq();
+                        if cur_seq != last_seq {
+                            last_seq = cur_seq;
+                            last_change = Instant::now();
+                        }
+                        let mut ok_now = true;
+                        if let Some(ref needle) = text_contains {
+                            let ax_hit = self
+                                .build_fused_nodes(&mut sess, false, true)
+                                .map(|(n, _)| text_matches(&n, &sess.text_map, needle))
+                                .unwrap_or(false);
+                            ok_now &= ax_hit || sess.text_map.contains_text(needle);
+                        }
+                        if let Some(ref title_sub) = title_contains {
+                            ok_now &= sess
+                                .window
+                                .title
+                                .to_ascii_lowercase()
+                                .contains(&title_sub.to_ascii_lowercase());
+                        }
+                        if let Some(stable) = visual_stable_ms {
+                            ok_now &= last_change.elapsed().as_millis() as u64 >= stable;
+                        }
+                        if ok_now {
+                            satisfied = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    cached_nodes = None;
+                    if satisfied {
+                        // Store only non-PII structural title assertions in compiled reflexes.
+                        if title_contains.is_some() {
+                            compiled_reflex_steps.push(ReflexStep::Expect {
+                                text_contains: None,
+                                title_contains,
+                                visual_changed: false,
+                            });
+                        }
+                        step_results.push(serde_json::json!({
+                            "index": step_idx,
+                            "action": "wait",
+                            "ok": true,
+                        }));
+                    } else {
+                        aborted_reason = Some(ComputerBatchAbortReason::Timeout);
+                        failed_step = Some(step_idx);
+                        error_message = Some("Timed out waiting for desktop condition".into());
+                        break;
+                    }
+                    continue;
+                }
+                DesktopBatchStep::Click {
+                    selector,
+                    intent,
+                    icon,
+                    x,
+                    y,
+                    button,
+                    clicks,
+                    snap,
+                    ..
+                } => {
+                    let btn = button.unwrap_or(PreviewMouseButton::Left);
+                    let click_count = clicks.unwrap_or(1).clamp(1, 3);
+                    let plane = if let Some(icon_label) = icon {
+                        // Breakthrough #2: 64-bit theme-invariant IconHash click (< 0.5 ms)!
+                        let _ = self.refresh_frame(&mut sess, false);
+                        let Some((lm, logical_rect)) =
+                            self.locate_icon_landmark(&sess, &icon_label)
+                        else {
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(format!(
+                                "Icon '{icon_label}' not found on screen (learn_icon first if new)"
+                            ));
+                            break;
+                        };
+                        let (lx, ly) = logical_rect.center();
+                        last_clicked_point = Some((lx, ly));
+                        compiled_reflex_steps.push(ReflexStep::IconClick {
+                            label: icon_label,
+                            signature: lm.signature,
+                        });
+                        match self.backend.post_targeted_click(
+                            sess.window.pid,
+                            sess.window.bounds,
+                            lx,
+                            ly,
+                            btn,
+                            click_count,
+                            allow_foreground,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                failed_step = Some(step_idx);
+                                error_message = Some(e);
+                                break;
+                            }
+                        }
+                    } else if let (Some(px), Some(py)) = (x, y) {
+                        let (fx, fy) = if snap != Some(false) {
+                            let nodes = self
+                                .ensure_nodes(&mut sess, &mut cached_nodes, true, false)
+                                .unwrap_or_default();
+                            match magnetic_snap(&nodes, px, py, DEFAULT_MAGNETIC_SNAP_RADIUS) {
+                                MagneticSnapResult::Snapped {
+                                    target_x, target_y, ..
+                                } => (target_x, target_y),
+                                MagneticSnapResult::Ambiguous {
+                                    candidates,
+                                    union_bbox,
+                                } => {
+                                    aborted_reason =
+                                        Some(ComputerBatchAbortReason::AmbiguousTarget);
+                                    abort_detail = Some(serde_json::json!({
+                                        "candidates": candidates,
+                                        "unionBbox": union_bbox,
+                                    }));
+                                    failed_step = Some(step_idx);
+                                    error_message = Some("Ambiguous desktop click point".into());
+                                    break;
+                                }
+                                MagneticSnapResult::RawPoint { x, y } => (x, y),
+                            }
+                        } else {
+                            (px, py)
+                        };
+                        last_clicked_point = Some((fx, fy));
+                        match self.backend.post_targeted_click(
+                            sess.window.pid,
+                            sess.window.bounds,
+                            fx,
+                            fy,
+                            btn,
+                            click_count,
+                            allow_foreground,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                failed_step = Some(step_idx);
+                                error_message = Some(e);
+                                break;
+                            }
+                        }
+                    } else {
+                        // Resolve selector or IntentQuery over Fused Surface Graph + UiMemory!
+                        match self.resolve_desktop_target(
+                            &mut sess,
+                            &mut cached_nodes,
+                            selector.as_deref(),
+                            intent.as_ref(),
+                        ) {
+                            Ok((node, used_fp)) => {
+                                let (cx, cy) = node.rect.center();
+                                last_clicked_point = Some((cx, cy));
+                                if let Some(ref q) = intent {
+                                    compiled_reflex_steps.push(ReflexStep::IntentAction {
+                                        action: "click".into(),
+                                        intent: q.clone(),
+                                        param_slot: None,
+                                        fingerprint: used_fp.clone(),
+                                    });
+                                }
+                                // Plane 1: Try background Shadow-AX `AXPress` first when left single-click on AX node!
+                                let is_ax_node = node.selector.starts_with("ax:");
+                                let shadow_ok = btn == PreviewMouseButton::Left
+                                    && click_count == 1
+                                    && is_ax_node
+                                    && self
+                                        .backend
+                                        .ax_press(
+                                            sess.window.pid,
+                                            sess.window.window_id,
+                                            &node.selector,
+                                        )
+                                        .unwrap_or(false);
+                                if shadow_ok {
+                                    if let (Some(q), Some(fp)) = (intent.as_ref(), used_fp) {
+                                        let sc = sess.scope_key();
+                                        self.ui_memory.remember_intent(&sc, q, &node.selector, fp);
+                                    }
+                                    DesktopExecutionPlane::ShadowAx
+                                } else {
+                                    match self.backend.post_targeted_click(
+                                        sess.window.pid,
+                                        sess.window.bounds,
+                                        cx,
+                                        cy,
+                                        btn,
+                                        click_count,
+                                        allow_foreground,
+                                    ) {
+                                        Ok(p) => {
+                                            if let (Some(q), Some(fp)) = (intent.as_ref(), used_fp)
+                                            {
+                                                let sc = sess.scope_key();
+                                                self.ui_memory.remember_intent(
+                                                    &sc,
+                                                    q,
+                                                    &node.selector,
+                                                    fp,
+                                                );
+                                            }
+                                            p
+                                        }
+                                        Err(e) => {
+                                            aborted_reason =
+                                                Some(ComputerBatchAbortReason::StepFailed);
+                                            failed_step = Some(step_idx);
+                                            error_message = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err((reason, detail, msg)) => {
+                                aborted_reason = Some(reason);
+                                abort_detail = detail;
+                                failed_step = Some(step_idx);
+                                error_message = Some(msg);
+                                break;
+                            }
+                        }
+                    };
+                    if plane == DesktopExecutionPlane::MicroLeaseTeleport {
+                        focus_stolen = true;
+                    }
+                    cached_nodes = None;
+                    let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, false);
+                    step_results.push(serde_json::json!({
+                        "index": step_idx,
+                        "action": "click",
+                        "ok": true,
+                        "plane": plane,
+                    }));
+                }
+                DesktopBatchStep::Fill {
+                    selector,
+                    intent,
+                    text,
+                    ..
+                } => {
+                    if self.backend.is_secure_input_enabled() {
+                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        failed_step = Some(step_idx);
+                        error_message = Some("SecureInputActive: keyboard/fill blocked".into());
+                        break;
+                    }
+                    match self.resolve_desktop_target(
+                        &mut sess,
+                        &mut cached_nodes,
+                        selector.as_deref(),
+                        intent.as_ref(),
+                    ) {
+                        Ok((node, used_fp)) => {
+                            let is_ax_node = node.selector.starts_with("ax:");
+                            let shadow_ok = is_ax_node
+                                && self
+                                    .backend
+                                    .ax_set_value(
+                                        sess.window.pid,
+                                        sess.window.window_id,
+                                        &node.selector,
+                                        &text,
+                                    )
+                                    .unwrap_or(false);
+                            let plane = if shadow_ok {
+                                DesktopExecutionPlane::ShadowAx
+                            } else {
+                                let (cx, cy) = node.rect.center();
+                                let p1 = self.backend.post_targeted_click(
+                                    sess.window.pid,
+                                    sess.window.bounds,
+                                    cx,
+                                    cy,
+                                    PreviewMouseButton::Left,
+                                    1,
+                                    allow_foreground,
+                                );
+                                let p2 = self.backend.post_targeted_text(
+                                    sess.window.pid,
+                                    &text,
+                                    allow_foreground,
+                                );
+                                match (p1, p2) {
+                                    (Ok(a), Ok(b)) => {
+                                        if a == DesktopExecutionPlane::MicroLeaseTeleport
+                                            || b == DesktopExecutionPlane::MicroLeaseTeleport
+                                        {
+                                            DesktopExecutionPlane::MicroLeaseTeleport
+                                        } else {
+                                            DesktopExecutionPlane::TargetedPid
+                                        }
+                                    }
+                                    (Err(e), _) | (_, Err(e)) => {
+                                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                        failed_step = Some(step_idx);
+                                        error_message = Some(e);
+                                        break;
+                                    }
+                                }
+                            };
+                            if plane == DesktopExecutionPlane::MicroLeaseTeleport {
+                                focus_stolen = true;
+                            }
+                            if let (Some(q), Some(fp)) = (intent.as_ref(), used_fp.clone()) {
+                                let sc = sess.scope_key();
+                                self.ui_memory.remember_intent(&sc, q, &node.selector, fp);
+                                let slot = format!("arg_{fill_slot_counter}");
+                                fill_slot_counter += 1;
+                                reflex_param_names.push(slot.clone());
+                                compiled_reflex_steps.push(ReflexStep::IntentAction {
+                                    action: "fill".into(),
+                                    intent: q.clone(),
+                                    param_slot: Some(slot),
+                                    fingerprint: used_fp,
+                                });
+                            }
+                            let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, true);
+                            step_results.push(serde_json::json!({
+                                "index": step_idx,
+                                "action": "fill",
+                                "ok": true,
+                                "plane": plane,
+                            }));
+                        }
+                        Err((reason, detail, msg)) => {
+                            aborted_reason = Some(reason);
+                            abort_detail = detail;
+                            failed_step = Some(step_idx);
+                            error_message = Some(msg);
+                            break;
+                        }
+                    }
+                }
+                DesktopBatchStep::Type {
+                    selector,
+                    intent,
+                    text,
+                    ..
+                } => {
+                    if self.backend.is_secure_input_enabled() {
+                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        failed_step = Some(step_idx);
+                        error_message = Some("SecureInputActive: keyboard input blocked".into());
+                        break;
+                    }
+                    if selector.is_some() || intent.is_some() {
+                        match self.resolve_desktop_target(
+                            &mut sess,
+                            &mut cached_nodes,
+                            selector.as_deref(),
+                            intent.as_ref(),
+                        ) {
+                            Ok((node, _)) => {
+                                let (cx, cy) = node.rect.center();
+                                match self.backend.post_targeted_click(
+                                    sess.window.pid,
+                                    sess.window.bounds,
+                                    cx,
+                                    cy,
+                                    PreviewMouseButton::Left,
+                                    1,
+                                    allow_foreground,
+                                ) {
+                                    Ok(DesktopExecutionPlane::MicroLeaseTeleport) => {
+                                        focus_stolen = true;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                        failed_step = Some(step_idx);
+                                        error_message = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err((reason, detail, msg)) => {
+                                aborted_reason = Some(reason);
+                                abort_detail = detail;
+                                failed_step = Some(step_idx);
+                                error_message = Some(msg);
+                                break;
+                            }
+                        }
+                    }
+                    match self
+                        .backend
+                        .post_targeted_text(sess.window.pid, &text, allow_foreground)
+                    {
+                        Ok(plane) => {
+                            if plane == DesktopExecutionPlane::MicroLeaseTeleport {
+                                focus_stolen = true;
+                            }
+                            let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, true);
+                            step_results.push(serde_json::json!({
+                                "index": step_idx,
+                                "action": "type",
+                                "ok": true,
+                                "plane": plane,
+                            }));
+                        }
+                        Err(e) => {
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(e);
+                            break;
+                        }
+                    }
+                }
+                DesktopBatchStep::Press {
+                    key,
+                    selector,
+                    intent,
+                    ..
+                } => {
+                    if self.backend.is_secure_input_enabled() {
+                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                        failed_step = Some(step_idx);
+                        error_message = Some("SecureInputActive: key press blocked".into());
+                        break;
+                    }
+                    if selector.is_some() || intent.is_some() {
+                        match self.resolve_desktop_target(
+                            &mut sess,
+                            &mut cached_nodes,
+                            selector.as_deref(),
+                            intent.as_ref(),
+                        ) {
+                            Ok((node, _)) => {
+                                let (cx, cy) = node.rect.center();
+                                match self.backend.post_targeted_click(
+                                    sess.window.pid,
+                                    sess.window.bounds,
+                                    cx,
+                                    cy,
+                                    PreviewMouseButton::Left,
+                                    1,
+                                    allow_foreground,
+                                ) {
+                                    Ok(DesktopExecutionPlane::MicroLeaseTeleport) => {
+                                        focus_stolen = true;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                                        failed_step = Some(step_idx);
+                                        error_message = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err((reason, detail, msg)) => {
+                                aborted_reason = Some(reason);
+                                abort_detail = detail;
+                                failed_step = Some(step_idx);
+                                error_message = Some(msg);
+                                break;
+                            }
+                        }
+                    }
+                    match self
+                        .backend
+                        .post_targeted_key(sess.window.pid, &key, allow_foreground)
+                    {
+                        Ok(plane) => {
+                            if plane == DesktopExecutionPlane::MicroLeaseTeleport {
+                                focus_stolen = true;
+                            }
+                            cached_nodes = None;
+                            let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, false);
+                            step_results.push(serde_json::json!({
+                                "index": step_idx,
+                                "action": "press",
+                                "ok": true,
+                                "plane": plane,
+                            }));
+                        }
+                        Err(e) => {
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(e);
+                            break;
+                        }
+                    }
+                }
+                DesktopBatchStep::Scroll {
+                    direction, amount, ..
+                } => {
+                    let dir = direction.unwrap_or(PreviewScrollDirection::Down);
+                    let amt = amount.unwrap_or(400);
+                    match self.backend.ax_scroll(
+                        sess.window.pid,
+                        sess.window.window_id,
+                        sess.window.bounds,
+                        dir,
+                        amt,
+                        allow_foreground,
+                    ) {
+                        Ok(plane) => {
+                            if plane == DesktopExecutionPlane::MicroLeaseTeleport {
+                                focus_stolen = true;
+                            }
+                            cached_nodes = None;
+                            let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, true);
+                            step_results.push(serde_json::json!({
+                                "index": step_idx,
+                                "action": "scroll",
+                                "ok": true,
+                                "plane": plane,
+                            }));
+                        }
+                        Err(e) => {
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(e);
+                            break;
+                        }
+                    }
+                }
+                DesktopBatchStep::Drag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    steps: drag_steps,
+                    ..
+                } => {
+                    match self.backend.post_drag(
+                        sess.window.pid,
+                        sess.window.bounds,
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                        drag_steps.unwrap_or(10).clamp(2, 30),
+                        allow_foreground,
+                    ) {
+                        Ok(plane) => {
+                            if plane == DesktopExecutionPlane::MicroLeaseTeleport {
+                                focus_stolen = true;
+                            }
+                            cached_nodes = None;
+                            let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, false);
+                            step_results.push(serde_json::json!({
+                                "index": step_idx,
+                                "action": "drag",
+                                "ok": true,
+                                "plane": plane,
+                            }));
+                        }
+                        Err(e) => {
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Breakthrough #4: Local `< 5 ms` postcondition (`expect`) + sheet/no-effect guards!
+            let post_paint_seq = sess.tile_grid.signal_paint_seq();
+            let visual_changed = post_paint_seq > pre_paint_seq;
+            if let Some(exp) = step_expect {
+                let mut exp_ok = true;
+                let mut exp_err = String::new();
+                if let Some(want_vis) = exp.visual_changed
+                    && visual_changed != want_vis
+                {
+                    exp_ok = false;
+                    exp_err = format!(
+                        "Postcondition failed: expected visual_changed={want_vis}, got {visual_changed}"
+                    );
+                }
+                if exp_ok && let Some(ref title_sub) = exp.title_contains {
+                    if let Ok(win) =
+                        self.backend
+                            .find_window(None, None, Some(sess.window.window_id))
+                    {
+                        sess.window = win;
+                    }
+                    if !sess
+                        .window
+                        .title
+                        .to_ascii_lowercase()
+                        .contains(&title_sub.to_ascii_lowercase())
+                    {
+                        exp_ok = false;
+                        exp_err = format!(
+                            "Postcondition failed: title '{}' missing '{}'",
+                            sess.window.title, title_sub
+                        );
+                    }
+                }
+                if exp_ok && (exp.sheet_opened.is_some() || exp.text_contains.is_some()) {
+                    let (nodes, has_sheet) = self
+                        .build_fused_nodes(&mut sess, false, exp.text_contains.is_some())
+                        .unwrap_or_default();
+                    if let Some(want_sheet) = exp.sheet_opened
+                        && has_sheet != want_sheet
+                    {
+                        exp_ok = false;
+                        exp_err = format!(
+                            "Postcondition failed: expected sheet_opened={want_sheet}, got {has_sheet}"
+                        );
+                    }
+                    if exp_ok
+                        && let Some(ref txt) = exp.text_contains
+                        && !text_matches(&nodes, &sess.text_map, txt)
+                    {
+                        exp_ok = false;
+                        exp_err = format!("Postcondition failed: text '{txt}' not observed");
+                    }
+                }
+                if !exp_ok {
+                    aborted_reason = Some(ComputerBatchAbortReason::AssertionFailed);
+                    failed_step = Some(step_idx);
+                    error_message = Some(exp_err);
+                    if let Some((cx, cy)) = last_clicked_point {
+                        let (lw, lh) = sess.logical_size();
+                        let local_box =
+                            ScreenRect::new(cx - 120, cy - 80, 240, 160).expand_clamped(0, lw, lh);
+                        abort_detail = Some(serde_json::json!({ "unionBbox": local_box }));
+                    }
+                    break;
+                }
+            }
+
+            if stop_on_sheet && !pre_sheet && sess.last_sheet_present && !queue.is_empty() {
+                aborted_reason = Some(ComputerBatchAbortReason::Dialog);
+                abort_detail = Some(serde_json::json!({ "sheetOpened": true }));
+                break;
+            }
+            if stop_on_app_switch
+                && !queue.is_empty()
+                && let Some(front) = self.backend.frontmost_bundle_id()
+                && focus_stolen
+                && !front.eq_ignore_ascii_case(&sess.window.bundle_id)
+                && pre_title == sess.window.title
+            {
+                aborted_reason = Some(ComputerBatchAbortReason::Navigation);
+                abort_detail = Some(serde_json::json!({ "frontmost": front }));
+                break;
+            }
+            if abort_on_no_effect
+                && !visual_changed
+                && !matches!(action_name, "fill" | "type")
+                && !queue.is_empty()
+            {
+                aborted_reason = Some(ComputerBatchAbortReason::NoEffect);
+                abort_detail = Some(serde_json::json!({ "stepIndex": step_idx }));
+                break;
+            }
+        }
+
+        // Breakthrough #5: Save verified flow as a zero-PII ProceduralReflex if requested!
+        let saved_reflex_id = if aborted_reason.is_none()
+            && let Some(rname) = save_reflex
+            && !compiled_reflex_steps.is_empty()
+        {
+            self.reflexes
+                .save_reflex(&sess.app_scope(), rname, compiled_reflex_steps)
+        } else {
+            None
+        };
+
+        // Final observation (semantic ax_delta + Net-Diff foveated crop + `visualUnchanged`).
+        let final_frame_ok = self.refresh_frame(&mut sess, false).is_ok();
+        let (lw, lh) = sess.logical_size();
+        let net_decision = sess.tile_grid.plan_net_foveated_crop(lw, lh);
+        let foveated_crop = if aborted_reason == Some(ComputerBatchAbortReason::AmbiguousTarget)
+            || aborted_reason == Some(ComputerBatchAbortReason::AssertionFailed)
+        {
+            abort_detail
+                .as_ref()
+                .and_then(|d| d.get("unionBbox"))
+                .and_then(|v| serde_json::from_value::<ScreenRect>(v.clone()).ok())
+                .filter(|r| !r.is_empty())
+        } else if observe.wants_foveated() && final_frame_ok {
+            match net_decision {
+                FoveatedDecision::Crop(r) => Some(r),
+                FoveatedDecision::Unchanged | FoveatedDecision::FullViewport => None,
+            }
+        } else {
+            None
+        };
+        let visual_unchanged = final_frame_ok
+            && sess.frame_w > 0
+            && sess.frame_h > 0
+            && observe.wants_foveated()
+            && foveated_crop.is_none()
+            && matches!(net_decision, FoveatedDecision::Unchanged);
+
+        let semantic_obs = if observe.wants_semantic() {
+            let delta = matches!(
+                observe,
+                ComputerObserveMode::Delta | ComputerObserveMode::Foveated
+            );
+            self.capture_fused_observation(&mut sess, true, true, delta)
+                .ok()
+        } else {
+            None
+        };
+
+        let mut payload = build_batch_result_json(BatchResultEnvelope {
+            steps: &step_results,
+            total: total_steps,
+            aborted_reason,
+            abort_detail: abort_detail.as_ref(),
+            failed_step,
+            error_message: error_message.as_deref(),
+            url: &sess.window.bundle_id,
+            title: &sess.window.title,
+            observe,
+            observe_data: semantic_obs.as_ref(),
+            observe_error: None,
+            changed_bbox: match net_decision {
+                FoveatedDecision::Crop(r) => Some(r),
+                _ => None,
+            },
+            foveated_crop,
+            visual_unchanged,
+            elapsed_ms: started_at.elapsed().as_millis() as u64,
+        });
+        payload["focusStolen"] = serde_json::json!(focus_stolen);
+        if observe.wants_foveated() || foveated_crop.is_some() {
+            payload["logicalWidth"] = serde_json::json!(lw);
+            payload["logicalHeight"] = serde_json::json!(lh);
+        }
+        if let Some(rid) = saved_reflex_id {
+            payload["savedReflex"] = serde_json::json!(rid);
+            if !reflex_param_names.is_empty() {
+                payload["reflexParams"] = serde_json::json!(reflex_param_names);
+            }
+        }
+
+        self.sessions.insert(session_id.to_string(), sess);
+        ok_event(request_id, payload)
+    }
+
+    fn handle_run_reflex(
+        &mut self,
+        request_id: String,
+        session_id: &str,
+        name: &str,
+        params: &HashMap<String, String>,
+        observe: ComputerObserveMode,
+    ) -> DesktopEngineEvent {
+        let Some(app_scope) = self.sessions.get(session_id).map(DesktopSession::app_scope) else {
+            return err_event(request_id, "Desktop session not found");
+        };
+        let Some(reflex) = self.reflexes.lookup(&app_scope, name).cloned() else {
+            return err_event(
+                request_id,
+                format!("No compiled reflex '{name}' for '{app_scope}'"),
+            );
+        };
+        let steps = match expand_reflex_steps(&reflex, params) {
+            Ok(s) => s,
+            Err(e) => return err_event(request_id, e),
+        };
+        let ev = self.handle_batch(
+            request_id,
+            session_id,
+            steps,
+            observe,
+            Some(&app_scope),
+            false,
+            true,
+            false,
+            false,
+            None,
+        );
+        let succeeded = matches!(
+            &ev,
+            DesktopEngineEvent::Result { ok: true, data: Some(d), .. }
+                if d.get("completed").and_then(|v| v.as_bool()).unwrap_or(false)
+        );
+        self.reflexes.record_outcome(&app_scope, name, succeeded);
+        ev
+    }
+
+    fn ensure_nodes(
+        &mut self,
+        sess: &mut DesktopSession,
+        cached: &mut Option<Vec<SemanticNode>>,
+        interactive_only: bool,
+        include_ocr: bool,
+    ) -> Result<Vec<SemanticNode>, String> {
+        if !include_ocr && let Some(nodes) = cached.as_ref() {
+            return Ok(nodes.clone());
+        }
+        let (nodes, _) = self.build_fused_nodes(sess, interactive_only, include_ocr)?;
+        *cached = Some(nodes.clone());
+        Ok(nodes)
+    }
+
+    fn resolve_desktop_target(
+        &mut self,
+        sess: &mut DesktopSession,
+        cached: &mut Option<Vec<SemanticNode>>,
+        selector: Option<&str>,
+        intent: Option<&IntentQuery>,
+    ) -> Result<TargetResolveOk, TargetResolveErr> {
+        let (lw, lh) = sess.logical_size();
+        // Fast path 1: check `UiMemory` remembered AX selector before even scanning if cache is cold!
+        let sc = sess.scope_key();
+        let mem_hint = intent.and_then(|q| self.ui_memory.lookup_intent(&sc, q).cloned());
+
+        let nodes = match self.ensure_nodes(sess, cached, true, false) {
+            Ok(n) => n,
+            Err(_) => self
+                .ensure_nodes(sess, cached, true, true)
+                .map_err(|e| (ComputerBatchAbortReason::StepFailed, None, e))?,
+        };
+
+        if let Some(sel) = selector {
+            if let Some(found) = nodes
+                .iter()
+                .find(|n| n.ref_id == sel || n.selector == sel)
+                .cloned()
+            {
+                return Ok((found, None));
+            }
+            return Err((
+                ComputerBatchAbortReason::StepFailed,
+                None,
+                format!("Desktop target '{sel}' not found"),
+            ));
+        }
+
+        let Some(query) = intent else {
+            return Err((
+                ComputerBatchAbortReason::StepFailed,
+                None,
+                "Missing selector or intent".into(),
+            ));
+        };
+
+        // Try direct resolution on current Fused Graph.
+        match resolve_intent(&nodes, query) {
+            IntentResolution::Resolved { candidate, .. } => {
+                let fp = LocatorFingerprint::from_node(&candidate.node, lw, lh);
+                return Ok((candidate.node, Some(fp)));
+            }
+            IntentResolution::Ambiguous {
+                candidates,
+                union_bbox,
+            } => {
+                return Err((
+                    ComputerBatchAbortReason::AmbiguousTarget,
+                    Some(serde_json::json!({
+                        "candidates": candidates,
+                        "unionBbox": union_bbox,
+                    })),
+                    format!(
+                        "Ambiguous desktop intent matched {} targets",
+                        candidates.len()
+                    ),
+                ));
+            }
+            IntentResolution::NotFound => {}
+        }
+
+        // Fast path 2: Self-heal via `UiMemory` structural `LocatorFingerprint`!
+        if let Some(ref remembered) = mem_hint
+            && let Some((healed, _score)) = heal_locator(&remembered.fingerprint, &nodes, lw, lh)
+        {
+            let fp = LocatorFingerprint::from_node(healed, lw, lh);
+            return Ok((healed.clone(), Some(fp)));
+        }
+
+        // Fast path 2b: Check learned `IconLandmark` by intent name (`< 0.5 ms` local band)!
+        if let Some(want_name) = query.name.as_deref().or(query.text.as_deref())
+            && let Some((lm, logical_rect)) = self.locate_icon_landmark(sess, want_name)
+        {
+            let (cx, cy) = logical_rect.center();
+            let icon_node = SemanticNode {
+                ref_id: format!("@icon:{}", lm.id),
+                role: lm.role,
+                tag: "icon".into(),
+                name: lm.label.clone(),
+                text: lm.label,
+                selector: format!("icon:{cx},{cy}"),
+                rect: logical_rect,
+                interactive: true,
+                disabled: false,
+                ancestor_text: String::new(),
+            };
+            let fp = LocatorFingerprint::from_node(&icon_node, lw, lh);
+            return Ok((icon_node, Some(fp)));
+        }
+
+        // Fast path 3: Trigger Dirty-Tile Apple Vision ANE OCR fallback for zero-AX custom views!
+        let ocr_nodes = self
+            .ensure_nodes(sess, cached, true, true)
+            .map_err(|e| (ComputerBatchAbortReason::StepFailed, None, e))?;
+        match resolve_intent(&ocr_nodes, query) {
+            IntentResolution::Resolved { candidate, .. } => {
+                let fp = LocatorFingerprint::from_node(&candidate.node, lw, lh);
+                Ok((candidate.node, Some(fp)))
+            }
+            IntentResolution::Ambiguous {
+                candidates,
+                union_bbox,
+            } => Err((
+                ComputerBatchAbortReason::AmbiguousTarget,
+                Some(serde_json::json!({
+                    "candidates": candidates,
+                    "unionBbox": union_bbox,
+                })),
+                format!(
+                    "Ambiguous desktop OCR intent matched {} targets",
+                    candidates.len()
+                ),
+            )),
+            IntentResolution::NotFound => Err((
+                ComputerBatchAbortReason::StepFailed,
+                None,
+                format!("Desktop intent target not found ({:?})", query.name),
+            )),
+        }
+    }
+
+    fn settle_step(
+        &mut self,
+        sess: &mut DesktopSession,
+        pre_paint_seq: u64,
+        has_more: bool,
+        is_fast_write: bool,
+    ) -> Result<(), String> {
+        let cfg = if is_fast_write && has_more {
+            CausalSettleConfig {
+                ack_window_ms: 0,
+                quiet_ms: 4,
+                max_ms: 80,
+                animation_cap_ms: 60,
+                navigation_max_ms: 200,
+            }
+        } else if has_more {
+            CausalSettleConfig {
+                ack_window_ms: 24,
+                quiet_ms: 16,
+                max_ms: 300,
+                animation_cap_ms: 160,
+                navigation_max_ms: 500,
+            }
+        } else {
+            CausalSettleConfig {
+                ack_window_ms: 32,
+                quiet_ms: 20,
+                max_ms: 400,
+                animation_cap_ms: 180,
+                navigation_max_ms: 600,
+            }
+        };
+        let mut machine = CausalSettleMachine::new(cfg, 0, 1_000, pre_paint_seq, 0);
+        let t0 = Instant::now();
+        loop {
+            let _ = self.refresh_frame(sess, false);
+            let now_ms = t0.elapsed().as_millis() as u64;
+            let dec = machine.tick(SettleSignals {
+                now_ms,
+                loading: false,
+                in_flight_requests: 0,
+                signal_paint_seq: sess.tile_grid.signal_paint_seq(),
+                raw_paint_seq: sess.tile_grid.raw_paint_seq(),
+                net_seq: 0,
+                navigated: false,
+                dialog_or_popup: false,
+            });
+            match dec {
+                SettleDecision::Settled(_) => return Ok(()),
+                SettleDecision::Pending { next_poll_ms } => {
+                    std::thread::sleep(Duration::from_millis(next_poll_ms.clamp(4, 16)));
+                }
+            }
+        }
+    }
+}
+
+fn union_opt_rect(a: Option<ScreenRect>, b: Option<ScreenRect>) -> Option<ScreenRect> {
+    match (a, b) {
+        (None, r) | (r, None) => r,
+        (Some(ra), Some(rb)) => {
+            if ra.is_empty() {
+                return Some(rb);
+            }
+            if rb.is_empty() {
+                return Some(ra);
+            }
+            let min_x = ra.x.min(rb.x);
+            let min_y = ra.y.min(rb.y);
+            let max_x = (ra.x + ra.width as i32).max(rb.x + rb.width as i32);
+            let max_y = (ra.y + ra.height as i32).max(rb.y + rb.height as i32);
+            Some(ScreenRect::new(
+                min_x,
+                min_y,
+                (max_x - min_x).max(0) as u32,
+                (max_y - min_y).max(0) as u32,
+            ))
+        }
+    }
+}
+
+fn expand_reflex_steps(
+    reflex: &ProceduralReflex,
+    params: &HashMap<String, String>,
+) -> Result<Vec<DesktopBatchStep>, String> {
+    let mut out = Vec::with_capacity(reflex.steps.len());
+    for step in &reflex.steps {
+        match step {
+            ReflexStep::MenuCommand { query } => out.push(DesktopBatchStep::Command {
+                command: query.command.clone(),
+                menu: query.menu.clone(),
+                shortcut: query.shortcut.clone(),
+                expect: None,
+            }),
+            ReflexStep::IntentAction {
+                action,
+                intent,
+                param_slot,
+                ..
+            } => match action.as_str() {
+                "click" => out.push(DesktopBatchStep::Click {
+                    selector: None,
+                    intent: Some(intent.clone()),
+                    icon: None,
+                    x: None,
+                    y: None,
+                    button: None,
+                    clicks: None,
+                    snap: None,
+                    expect: None,
+                }),
+                "fill" => {
+                    let val = match param_slot.as_deref() {
+                        Some(slot) => params.get(slot).cloned().ok_or_else(|| {
+                            format!("Reflex '{}' requires parameter '{slot}'", reflex.name)
+                        })?,
+                        None => String::new(),
+                    };
+                    out.push(DesktopBatchStep::Fill {
+                        selector: None,
+                        intent: Some(intent.clone()),
+                        text: val,
+                        expect: None,
+                    });
+                }
+                _ => {}
+            },
+            ReflexStep::IconClick { label, .. } => out.push(DesktopBatchStep::Click {
+                selector: None,
+                intent: None,
+                icon: Some(label.clone()),
+                x: None,
+                y: None,
+                button: None,
+                clicks: None,
+                snap: None,
+                expect: None,
+            }),
+            ReflexStep::Expect {
+                text_contains,
+                title_contains,
+                ..
+            } => out.push(DesktopBatchStep::Assert {
+                selector: None,
+                intent: None,
+                text: text_contains.clone(),
+                title_contains: title_contains.clone(),
+                absent: false,
+            }),
+        }
+    }
+    Ok(out)
+}
+
+fn format_node_line(n: &SemanticNode) -> String {
+    let mut s = format!("[{}] {} \"{}\"", n.ref_id, n.role, n.name);
+    if n.disabled {
+        s.push_str(" [disabled]");
+    }
+    if !n.text.is_empty() && n.text != n.name {
+        s.push_str(" = \"");
+        s.push_str(&n.text);
+        s.push('"');
+    }
+    s
+}
+
+fn build_semantic_map(nodes: &[SemanticNode]) -> HashMap<String, (String, String)> {
+    let mut map = HashMap::with_capacity(nodes.len());
+    for n in nodes.iter().take(DESKTOP_SNAPSHOT_MAX_NODES) {
+        let sig = format!("{}\0{}\0{}\0{}", n.role, n.name, n.text, n.disabled);
+        map.insert(n.ref_id.clone(), (sig, format_node_line(n)));
+    }
+    map
+}
+
+fn selector_matches(nodes: &[SemanticNode], selector: &str) -> bool {
+    let s = selector.trim();
+    !s.is_empty() && nodes.iter().any(|n| n.ref_id == s || n.selector == s)
+}
+
+fn text_matches(nodes: &[SemanticNode], text_map: &ScreenTextMap, needle: &str) -> bool {
+    let q = needle.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    text_map.contains_text(&q)
+        || nodes.iter().any(|n| {
+            n.name.to_ascii_lowercase().contains(&q)
+                || n.text.to_ascii_lowercase().contains(&q)
+                || n.ancestor_text.to_ascii_lowercase().contains(&q)
+        })
+}
+
+fn ok_event(request_id: String, data: serde_json::Value) -> DesktopEngineEvent {
+    DesktopEngineEvent::Result {
+        request_id,
+        ok: true,
+        data: Some(data),
+        error: None,
+    }
+}
+
+fn err_event(request_id: String, msg: impl Into<String>) -> DesktopEngineEvent {
+    DesktopEngineEvent::Result {
+        request_id,
+        ok: false,
+        data: None,
+        error: Some(msg.into()),
+    }
+}

@@ -16,8 +16,8 @@ use selt_computer::{
 };
 use selt_shared::permissions::{AgentPermissionMode, normalize_preview_origin_rule};
 use selt_shared::web_preview::{
-    MAX_OPEN_PREVIEWS, PREVIEW_PASTE_CHORD_ERROR, PreviewBatchStep, is_preview_paste_chord,
-    normalize_preview_url, sanitize_preview_multiline_text, validate_preview_batch_steps,
+    MAX_OPEN_PREVIEWS, PreviewBatchStep, normalize_preview_url, sanitize_preview_multiline_text,
+    validate_preview_batch_steps,
 };
 use serde_json::{Map, Value, json};
 
@@ -385,7 +385,7 @@ pub(crate) fn preview_input_schema() -> Value {
         },
         "key": {
             "type": "string",
-            "description": "Key name/chord for press (paste blocked)."
+            "description": "Key name/chord for press (e.g. Enter, Escape, Cmd+C, Cmd+V)."
         },
         "value": {
             "type": "string",
@@ -1102,9 +1102,6 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
         }
         "press" => {
             let key = required_bounded_string(obj, "key", MAX_KEY_CHARS)?;
-            if is_preview_paste_chord(&key) {
-                return Err(PREVIEW_PASTE_CHORD_ERROR.to_string());
-            }
             cmd.insert("key".into(), json!(key));
             insert_opt_str(
                 &mut cmd,
@@ -2100,10 +2097,9 @@ mod tests {
         assert_eq!(snap["urls"], false);
 
         assert!(parse_preview_request(&json!({ "action": "open", "selector": "a" })).is_err());
-        assert_eq!(
-            parse_preview_request(&json!({ "action": "press", "key": "Cmd+V" })).unwrap_err(),
-            PREVIEW_PASTE_CHORD_ERROR
-        );
+        let paste_cmd =
+            parse_preview_request(&json!({ "action": "press", "key": "Cmd+V" })).unwrap();
+        assert_eq!(paste_cmd["key"], "Cmd+V");
         assert!(parse_preview_request(&json!({ "action": "scroll" })).is_err());
         assert!(parse_preview_request(&json!({ "action": "wait" })).is_err());
     }
@@ -2902,7 +2898,7 @@ mod tests {
                 }),
                 &env
             )
-            .is_err()
+            .is_ok()
         );
         assert!(!is_host_assembled_preview_action("batch"));
         assert_eq!(
