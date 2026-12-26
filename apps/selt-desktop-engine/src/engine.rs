@@ -1000,6 +1000,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let _ = self.refresh_frame(&mut sess, false);
         sess.tile_grid.reset_accumulated_bbox();
 
+        let initial_window_id = sess.window.window_id;
         let mut known_pid_windows: HashSet<u32> = self
             .backend
             .list_windows()
@@ -1008,8 +1009,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             .filter(|w| w.pid == sess.window.pid)
             .map(|w| w.window_id)
             .collect();
-        known_pid_windows.insert(sess.window.window_id);
-        let mut window_rebound = false;
+        known_pid_windows.insert(initial_window_id);
 
         let mut queue: VecDeque<(usize, DesktopBatchStep)> =
             steps.into_iter().enumerate().collect();
@@ -1040,7 +1040,6 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             // Refresh window title/bounds and follow new/replacement windows opened mid-batch
             // (e.g. `Cmd+N` creating a new document or dismissing an Open dialog).
             if self.sync_or_rebind_window(&mut sess, &mut known_pid_windows, true) {
-                window_rebound = true;
                 cached_nodes = None;
             }
             if let Err(err) =
@@ -2099,9 +2098,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         };
 
         // Re-check for newly opened/replaced windows from the final step before capturing.
-        if self.sync_or_rebind_window(&mut sess, &mut known_pid_windows, true) {
-            window_rebound = true;
-        }
+        let _ = self.sync_or_rebind_window(&mut sess, &mut known_pid_windows, true);
 
         // Final observation (semantic ax_delta + Net-Diff foveated crop + `visualUnchanged`).
         let final_frame_ok = self.refresh_frame(&mut sess, false).is_ok();
@@ -2162,7 +2159,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             elapsed_ms: started_at.elapsed().as_millis() as u64,
         });
         payload["focusStolen"] = serde_json::json!(focus_stolen);
-        if window_rebound {
+        if sess.window.window_id != initial_window_id {
             payload["reboundWindow"] = serde_json::json!({
                 "windowId": sess.window.window_id,
                 "title": sess.window.title,
