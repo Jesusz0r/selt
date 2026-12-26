@@ -2066,6 +2066,408 @@ fn plan_board_post_skips_unchanged_broadcast_and_targets_working_peers() {
 }
 
 #[test]
+fn board_post_status_defaults_to_no_broadcast_and_skips_unrelated_handoff_family() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{
+        BoardSessionEntry, BoardSessionStatus, MAX_BOARD_NOTE_BODY_CHARS,
+    };
+    use selt_shared::session_inbox::drain_session_inbox;
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+
+    let data_dir = temp_dir("board-status-family-data");
+    let proj_dir = temp_dir("board-status-family-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+
+    let parent_tid = state.terminals.seed_demo_tab("agent", b"parent\r\n");
+    let other_parent_tid = state.terminals.seed_demo_tab("agent", b"other-parent\r\n");
+    let author_tid = state.terminals.seed_demo_tab("agent", b"author\r\n");
+    let sibling_tid = state.terminals.seed_demo_tab("agent", b"sibling\r\n");
+    let cousin_tid = state.terminals.seed_demo_tab("agent", b"cousin\r\n");
+    let top_tid = state.terminals.seed_demo_tab("agent", b"top\r\n");
+
+    for (tid, sid, title) in [
+        (&parent_tid, "sess-parent", "Parent"),
+        (&other_parent_tid, "sess-other-parent", "OtherParent"),
+        (&author_tid, "sess-author", "Author"),
+        (&sibling_tid, "sess-sibling", "Sibling"),
+        (&cousin_tid, "sess-cousin", "Cousin"),
+        (&top_tid, "sess-top", "Top"),
+    ] {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            t.project_key = proj_key.clone();
+            t.title = title.into();
+            t.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+    let set_parent = |state: &mut AppState, tid: &str, parent: &str| {
+        if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+            t.handoff_parent = Some(TerminalHandoffParent {
+                terminal_id: parent.to_string(),
+                session_id: None,
+                notify_on_settle: false,
+            });
+        }
+    };
+    set_parent(&mut state, &author_tid, &parent_tid);
+    set_parent(&mut state, &sibling_tid, &parent_tid);
+    set_parent(&mut state, &cousin_tid, &other_parent_tid);
+
+    for (tid, sid, title) in [
+        (&sibling_tid, "sess-sibling", "Sibling"),
+        (&cousin_tid, "sess-cousin", "Cousin"),
+        (&top_tid, "sess-top", "Top"),
+    ] {
+        state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+            terminal_id: tid.clone(),
+            project_key: proj_key.clone(),
+            session_id: Some(sid.into()),
+            title: title.into(),
+            parent_terminal_id: None,
+            task_text: None,
+            paths: Vec::new(),
+            status: BoardSessionStatus::Working,
+            waiting_on_tasks: Vec::new(),
+            messageable: true,
+        });
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // status + omitted broadcast defaults to no broadcast.
+    let status_post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "status:family",
+            "kind": "status",
+            "message": "author is working"
+        }),
+    );
+    assert!(status_post.ok, "{:?}", status_post.error);
+    assert!(
+        status_post.data.as_ref().unwrap()["notifiedTerminals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(drain_session_inbox(&events_dir, &sibling_tid, "test").is_empty());
+
+    // status + explicit broadcast:true still notifies the working sibling.
+    let loud_post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "status:loud",
+            "kind": "status",
+            "broadcast": true,
+            "message": "author is blocked-ish"
+        }),
+    );
+    assert!(loud_post.ok, "{:?}", loud_post.error);
+    assert_eq!(
+        drain_session_inbox(&events_dir, &sibling_tid, "test").len(),
+        1
+    );
+
+    // contract + omitted broadcast defaults to broadcast, but the unrelated
+    // cousin handoff family is excluded while sibling/top-level peers receive it.
+    let contract_post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "contract:family",
+            "kind": "contract",
+            "message": "schema v3"
+        }),
+    );
+    assert!(contract_post.ok, "{:?}", contract_post.error);
+    let notified = contract_post.data.as_ref().unwrap()["notifiedTerminals"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        notified
+            .iter()
+            .any(|t| t.as_str() == Some(sibling_tid.as_str())),
+        "sibling should be notified: {notified:?}"
+    );
+    assert!(
+        notified
+            .iter()
+            .any(|t| t.as_str() == Some(top_tid.as_str())),
+        "top-level peer should be notified: {notified:?}"
+    );
+    assert!(
+        !notified
+            .iter()
+            .any(|t| t.as_str() == Some(cousin_tid.as_str())),
+        "unrelated handoff family should be excluded: {notified:?}"
+    );
+    assert!(drain_session_inbox(&events_dir, &cousin_tid, "test").is_empty());
+
+    // 6,000-char contract note fits the raised 8,000 limit; +1 over rejects.
+    let big_post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "contract:big",
+            "kind": "contract",
+            "message": "x".repeat(6_000)
+        }),
+    );
+    assert!(big_post.ok, "{:?}", big_post.error);
+    let over_post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "terminalId": author_tid,
+            "topic": "contract:over",
+            "kind": "contract",
+            "message": "x".repeat(MAX_BOARD_NOTE_BODY_CHARS + 1)
+        }),
+    );
+    assert!(!over_post.ok);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn external_coordinator_hops_are_per_target_and_reset_on_plan_progress() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("ext-per-target-data");
+    let proj_dir = temp_dir("ext-per-target-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+
+    let ext_tid = state.terminals.seed_demo_tab("Claude", b"");
+    let mut targets = Vec::new();
+    for _ in 0..5 {
+        targets.push(state.terminals.seed_demo_tab("agent", b"worker\r\n"));
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == ext_tid) {
+        tab.project_key = proj_key.clone();
+        tab.hooks_installed = true;
+        tab.kind = TerminalTabKind::ExternalCli {
+            id: "claude".into(),
+            label: "Claude".into(),
+            program: "claude".into(),
+            session_id: Some("ext-sess".into()),
+        };
+    }
+    for (i, tid) in targets.iter().enumerate() {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.project_key = proj_key.clone();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some(format!("worker-sess-{i}")),
+                session_file: None,
+            };
+        }
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+    let send_to = |state: &mut AppState, target: &str, message: &str| {
+        send_cmd(
+            state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": ext_tid,
+                "targetTerminalId": target,
+                "message": message
+            }),
+        )
+    };
+
+    // One message to each of five distinct workers succeeds at hop 1.
+    for (i, target) in targets.iter().enumerate() {
+        let resp = send_to(&mut state, target, &format!("assignments {i}"));
+        assert!(resp.ok, "send to {target} failed: {:?}", resp.error);
+        assert_eq!(resp.data.unwrap()["hop"].as_u64(), Some(1));
+    }
+    assert!(
+        !state
+            .plan_board_ui
+            .external_no_progress_hops
+            .contains_key(&ext_tid),
+        "per-target sends must not overwrite the global floor"
+    );
+
+    // Repeated sends to the same worker still trip the guard on the 5th.
+    for i in 2..=4u64 {
+        let resp = send_to(&mut state, &targets[0], &format!("follow-up {i}"));
+        assert!(resp.ok, "follow-up {i} failed: {:?}", resp.error);
+        assert_eq!(resp.data.unwrap()["hop"].as_u64(), Some(i));
+    }
+    let overflow = send_to(&mut state, &targets[0], "follow-up overflow");
+    assert!(!overflow.ok);
+
+    // plan_task_add is orchestration progress and resets external hops.
+    let add_resp = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": ext_tid,
+            "tasks": [{ "text": "Resettable task" }]
+        }),
+    );
+    assert!(add_resp.ok, "{:?}", add_resp.error);
+    assert!(
+        state
+            .plan_board_ui
+            .external_no_progress_hops_by_target
+            .keys()
+            .all(|(tid, _)| tid != &ext_tid)
+    );
+    let after_add = send_to(&mut state, &targets[0], "after add");
+    assert!(after_add.ok, "{:?}", after_add.error);
+    assert_eq!(after_add.data.unwrap()["hop"].as_u64(), Some(1));
+
+    // Fill back up, then plan_task_complete(done) also resets.
+    for i in 2..=4u64 {
+        let resp = send_to(&mut state, &targets[0], &format!("refill {i}"));
+        assert!(resp.ok, "refill {i} failed: {:?}", resp.error);
+    }
+    let complete_resp = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": ext_tid,
+            "taskIndex": 0
+        }),
+    );
+    assert!(complete_resp.ok, "{:?}", complete_resp.error);
+    assert!(
+        state
+            .plan_board_ui
+            .external_no_progress_hops_by_target
+            .keys()
+            .all(|(tid, _)| tid != &ext_tid)
+    );
+    let after_complete = send_to(&mut state, &targets[0], "after complete");
+    assert!(after_complete.ok, "{:?}", after_complete.error);
+    assert_eq!(after_complete.data.unwrap()["hop"].as_u64(), Some(1));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn dispatch_roster_note_is_delivered_with_selt_from_title() {
+    use selt_shared::session_inbox::{append_session_inbox_message, drain_session_inbox};
+
+    let events_dir = temp_dir("dispatch-roster-events");
+    let msg = crate::plan_board_workers::dispatch_roster_inbox_message(
+        "Dispatched sibling workers in this batch:\n- **Worker B** (terminal=`term-2`)".to_string(),
+    );
+    assert_eq!(msg.from_title.as_deref(), Some("Selt"));
+    assert_eq!(msg.topic.as_deref(), Some("dispatch-roster"));
+    assert!(msg.from_terminal_id.is_none());
+    assert_eq!(msg.hop, 0);
+
+    // The delivered note (inbox round-trip) keeps the Selt sender title.
+    append_session_inbox_message(&events_dir, "term-1", &msg).unwrap();
+    let delivered = drain_session_inbox(&events_dir, "term-1", "test");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].from_title.as_deref(), Some("Selt"));
+    assert_eq!(delivered[0].topic.as_deref(), Some("dispatch-roster"));
+    assert!(delivered[0].from_terminal_id.is_none());
+    assert_eq!(delivered[0].hop, 0);
+    assert!(delivered[0].body.contains("term-2"));
+
+    let _ = fs::remove_dir_all(&events_dir);
+}
+
+#[test]
+fn external_inbox_hop_reset_only_clears_per_target_on_reset_messages() {
+    use selt_shared::session_inbox::{SessionInboxKind, SessionInboxMessage};
+
+    let data_dir = temp_dir("external-inbox-hop-reset-data");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let tid = "term-1";
+
+    // False-reset edge: global hops are 0 and a non-resetting TaskUnblocked is
+    // delivered; per-target hops must survive even though next_hops == 0.
+    state
+        .plan_board_ui
+        .external_no_progress_hops_by_target
+        .insert((tid.to_string(), "send:term-2".to_string()), 4);
+    let unblocked = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "task unblocked");
+    state.apply_external_inbox_hops(tid, std::slice::from_ref(&unblocked), false);
+    assert_eq!(
+        state
+            .plan_board_ui
+            .external_no_progress_hops_by_target
+            .get(&(tid.to_string(), "send:term-2".to_string())),
+        Some(&4),
+        "non-resetting TaskUnblocked at hops==0 must preserve per-target hops"
+    );
+    assert!(
+        !state
+            .plan_board_ui
+            .external_no_progress_hops
+            .contains_key(tid),
+        "global hops stay 0 (absent)"
+    );
+
+    // Missed-reset edge: [HumanBoardNote, AgentBoardNote] ends at hops == 1,
+    // but the human note resets, so per-target hops must clear.
+    let human = SessionInboxMessage::new(SessionInboxKind::BoardNote, "human note");
+    let mut agent = SessionInboxMessage::new(SessionInboxKind::BoardNote, "agent note");
+    agent.from_terminal_id = Some("term-9".to_string());
+    state.apply_external_inbox_hops(tid, &[human, agent], false);
+    assert_eq!(
+        state.plan_board_ui.external_no_progress_hops.get(tid),
+        Some(&1),
+        "reset followed by one agent board note lands at hops == 1"
+    );
+    assert!(
+        state
+            .plan_board_ui
+            .external_no_progress_hops_by_target
+            .keys()
+            .all(|(src, _)| src != tid),
+        "hop-resetting batch must clear per-target hops for {tid}"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
 fn new_note_input_focus_edit_command_and_blur_on_pane_switch() {
     use crate::app::RightPane;
 

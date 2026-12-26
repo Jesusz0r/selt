@@ -731,7 +731,7 @@ fn handle_cli_client(
 /// the arguments represent a legitimate GUI launch (empty args, `--project`, `--snap`,
 /// `--scene`, `--tree`, `--size`, or macOS LaunchServices `-psn_*`).
 pub const CLI_USAGE: &str = "Usage:\n  selt open <path[:line[:col]]> [--no-focus]\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions (list|read|search|send|close|spawn) ...\n  selt board (read|post|delete|task|dispatch) ...\n  selt claims (list|acquire|release) ...\n  selt inbox [--peek] [--json]\n  selt preview ...\n  selt verify [--wait] [--json]\n  selt attention\n  selt --help | --version";
-const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--expected-revision <n>] [--notify <tid>]... [--no-broadcast] [--json] (--stdin | <message...>)\n  selt board delete (--id <note-id> | --topic <t>) [--json]\n  selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--model <m>] [--replace] [--json] (--tasks-json <json> | --stdin | <text...>)\n  selt board task claim (--id <id> | --index <n> | --text <t>) [--json]\n  selt board task claim-next [--json]\n  selt board task wait --task-id <id>... [--reason <r>] [--json]\n  selt board task review (--id <id> | --index <n> | --text <t>) [--reviewer <tid>] [--json] [--stdin | <summary...>]\n  selt board task complete (--id <id> | --index <n> | --text <t>) [--outcome done|reopen|blocked] [--reason <r>] [--message <m>] [--json]\n  selt board task dispatch [--target <agent|claude|codex|grok|gemini|agy|muse>] [--id <id> | --index <n> | --text <t>] [--model <m>] [--effort <e>] [--focus] [--json]\n  selt board dispatch [same flags as 'selt board task dispatch']";
+const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--expected-revision <n>] [--notify <tid>]... [--broadcast | --no-broadcast] [--json] (--stdin | <message...>)\n  selt board delete (--id <note-id> | --topic <t>) [--json]\n  selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--model <m>] [--replace] [--json] (--tasks-json <json> | --stdin | <text...>)\n  selt board task claim (--id <id> | --index <n> | --text <t>) [--json]\n  selt board task claim-next [--json]\n  selt board task wait --task-id <id>... [--reason <r>] [--json]\n  selt board task review (--id <id> | --index <n> | --text <t>) [--reviewer <tid>] [--json] [--stdin | <summary...>]\n  selt board task complete (--id <id> | --index <n> | --text <t>) [--outcome done|reopen|blocked] [--reason <r>] [--message <m>] [--json]\n  selt board task dispatch [--target <agent|claude|codex|grok|gemini|agy|muse>] [--id <id> | --index <n> | --text <t>] [--model <m>] [--effort <e>] [--focus] [--json]\n  selt board dispatch [same flags as 'selt board task dispatch']";
 const CLAIMS_USAGE: &str = "Usage:\n  selt claims list [--json]\n  selt claims acquire [--reason <r>] [--json] <path>...\n  selt claims release [--json] [path...]";
 const INBOX_USAGE: &str = "Usage:\n  selt inbox [--peek] [--json]";
 const HANDOFF_USAGE: &str = "Usage:\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--provider <id>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions spawn [same flags] (--stdin | <prompt...>)";
@@ -835,7 +835,7 @@ fn parse_board_subcommand<F: FnOnce() -> Result<String, String>>(
             let mut kind: Option<&str> = None;
             let mut expected_revision: Option<u64> = None;
             let mut notify_terminals: Vec<String> = Vec::new();
-            let mut broadcast = true;
+            let mut broadcast: Option<bool> = None;
             let mut want_json = false;
             let mut use_stdin = false;
             let mut after_double_dash = false;
@@ -878,8 +878,12 @@ fn parse_board_subcommand<F: FnOnce() -> Result<String, String>>(
                         let v = take_non_empty_flag_value(args, &mut i, flag, inline, BOARD_USAGE)?;
                         notify_terminals.push(v.to_string());
                     }
+                    "--broadcast" if inline.is_none() => {
+                        broadcast = Some(true);
+                        i += 1;
+                    }
                     "--no-broadcast" if inline.is_none() => {
-                        broadcast = false;
+                        broadcast = Some(false);
                         i += 1;
                     }
                     "--json" if inline.is_none() => {
@@ -905,6 +909,8 @@ fn parse_board_subcommand<F: FnOnce() -> Result<String, String>>(
             let mut obj = serde_json::Map::new();
             obj.insert("type".into(), json!("plan_board_post"));
             obj.insert("topic".into(), json!(topic));
+            let broadcast =
+                broadcast.unwrap_or(!kind.is_some_and(|k| k.eq_ignore_ascii_case("status")));
             obj.insert("broadcast".into(), json!(broadcast));
             obj.insert("message".into(), json!(message));
             obj.insert("json".into(), json!(want_json));
@@ -3032,6 +3038,26 @@ mod tests {
         assert_eq!(bp_stdin["topic"], "general");
         assert_eq!(bp_stdin["broadcast"], true);
         assert_eq!(bp_stdin["message"], "line1\nline2");
+
+        // board post --kind status defaults to non-broadcast (host default),
+        // unless --broadcast is passed explicitly.
+        let bp_status =
+            parse_cli_subcommand(&s(&["board", "post", "--kind", "status", "status msg"]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(bp_status["kind"], "status");
+        assert_eq!(bp_status["broadcast"], false);
+        let bp_status_broadcast = parse_cli_subcommand(&s(&[
+            "board",
+            "post",
+            "--kind",
+            "status",
+            "--broadcast",
+            "status msg",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(bp_status_broadcast["broadcast"], true);
 
         // Reject --stdin combined with positional args.
         assert!(

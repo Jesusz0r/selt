@@ -110,6 +110,7 @@ struct RunPromptJob {
     prompt: String,
     images: Vec<Value>,
     completed_subagents: Vec<SessionInboxMessage>,
+    inbox_hop_messages: Vec<SessionInboxMessage>,
     no_progress_hops: u8,
     provider: ProviderId,
     model: String,
@@ -655,7 +656,11 @@ fn run_engine_actor(
                                     EngineEvent::SubagentCount(eng.active_subagent_count()),
                                 ));
                             }
-                            eng.set_no_progress_hops(job.no_progress_hops);
+                            if job.inbox_hop_messages.is_empty() {
+                                eng.set_no_progress_hops(job.no_progress_hops);
+                            } else {
+                                eng.apply_inbox_hops(&job.inbox_hop_messages);
+                            }
                             eng.run_prompt_with_images(&job.prompt, &job.images, None, &mut |ev| {
                                 let _ = bg_tx.send(BgWorkerMsg::EngineEvent(ev));
                             })
@@ -727,6 +732,7 @@ pub(super) fn submit_turn_to_actor(
             prompt: effective_prompt,
             images: image_blocks,
             completed_subagents: Vec::new(),
+            inbox_hop_messages: Vec::new(),
             no_progress_hops: 0,
             provider,
             model: app.model.clone(),
@@ -824,6 +830,7 @@ pub(super) fn submit_inbox_turn_to_actor(
             prompt,
             images: Vec::new(),
             completed_subagents,
+            inbox_hop_messages: raw_msgs,
             no_progress_hops,
             provider,
             model: app.model.clone(),

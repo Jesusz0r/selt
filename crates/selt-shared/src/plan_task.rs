@@ -1,6 +1,9 @@
 //! Shared Plan Board Markdown heading and task-list line parser
 //! (`v0.1.80:shared/plan-task.ts`).
 
+pub const MAX_BOARD_NOTE_TOPIC_CHARS: usize = 80;
+pub const MAX_BOARD_NOTE_BODY_CHARS: usize = 8_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanListEntry {
     pub body: String,

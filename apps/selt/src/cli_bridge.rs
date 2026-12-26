@@ -2022,6 +2022,7 @@ impl AppState {
         );
         let announced_paths: &[String] = if claims_ok { handoff_paths } else { &[] };
         if let Some(ptid) = source_tid {
+            self.set_external_no_progress_hops(ptid, 0);
             self.notify_existing_handoff_siblings(
                 target_project,
                 ptid,
@@ -2442,6 +2443,26 @@ mod tests {
                 .external_no_progress_hops
                 .contains_key(&ext_tid)
         );
+
+        // The Edit-hook reset must also clear per-target hops: the next send
+        // to the same target starts again at hop 1 instead of overflowing.
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "session_send",
+                "sourceTerminalId": ext_tid,
+                "targetTerminalId": agent_tid,
+                "message": "ping after edit reset",
+            }),
+            reply_tx: tx,
+        });
+        let resp = rx.recv().unwrap();
+        assert!(
+            resp.ok,
+            "send after edit reset should succeed: {:?}",
+            resp.error
+        );
+        assert_eq!(resp.data.unwrap()["hop"], 1);
 
         // Fill hops again, then reset via human BoardNote.
         state

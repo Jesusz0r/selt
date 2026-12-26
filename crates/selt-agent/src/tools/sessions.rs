@@ -10,6 +10,7 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use selt_shared::plan_task::{MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_NOTE_TOPIC_CHARS};
 use selt_shared::project_claims::{MAX_CLAIM_REASON_CHARS, normalize_claim_path};
 use selt_shared::session_inbox::{MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS};
 use selt_shared::session_meta::{
@@ -431,7 +432,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     },
                     "broadcast": {
                         "type": "boolean",
-                        "description": "Broadcast board_post note to active sibling sessions in this project (default true)."
+                        "description": "Broadcast board_post note to active sibling sessions in this project (default true, except kind=status defaults to false)."
                     },
                     "notify_on_done": {
                         "type": "boolean",
@@ -1028,8 +1029,6 @@ const LIVE_LIST_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const PLAN_BOARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const PLAN_BOARD_POST_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_BOARD_POST_CHARS: usize = 4_000;
-const MAX_BOARD_TOPIC_CHARS: usize = 80;
 
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -2322,9 +2321,9 @@ fn run_sessions_board_post(
             "error: sessions board_post message must not contain NUL bytes",
         );
     }
-    if message.chars().count() > MAX_BOARD_POST_CHARS {
+    if message.chars().count() > MAX_BOARD_NOTE_BODY_CHARS {
         return ToolExecResult::refused(format!(
-            "error: sessions board_post message exceeds {MAX_BOARD_POST_CHARS} chars"
+            "error: sessions board_post message exceeds {MAX_BOARD_NOTE_BODY_CHARS} chars"
         ));
     }
 
@@ -2338,9 +2337,9 @@ fn run_sessions_board_post(
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 None
-            } else if trimmed.chars().count() > MAX_BOARD_TOPIC_CHARS {
+            } else if trimmed.chars().count() > MAX_BOARD_NOTE_TOPIC_CHARS {
                 return ToolExecResult::refused(format!(
-                    "error: sessions board_post topic exceeds {MAX_BOARD_TOPIC_CHARS} chars"
+                    "error: sessions board_post topic exceeds {MAX_BOARD_NOTE_TOPIC_CHARS} chars"
                 ));
             } else {
                 Some(trimmed)
@@ -2348,11 +2347,6 @@ fn run_sessions_board_post(
         }
         None => None,
     };
-
-    let broadcast = input
-        .get("broadcast")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
 
     let kind = match input
         .get("kind")
@@ -2368,6 +2362,11 @@ fn run_sessions_board_post(
         }
         None => None,
     };
+
+    let broadcast = input
+        .get("broadcast")
+        .and_then(Value::as_bool)
+        .unwrap_or(kind != Some("status"));
 
     let notify_terminals = match input.get("notify_terminals") {
         None | Some(Value::Null) => Vec::new(),
@@ -3977,7 +3976,7 @@ mod tests {
             &ctx,
             &json!({
                 "action": "board_post",
-                "message": "x".repeat(MAX_BOARD_POST_CHARS + 1)
+                "message": "x".repeat(MAX_BOARD_NOTE_BODY_CHARS + 1)
             }),
             None,
             0,
@@ -4002,7 +4001,7 @@ mod tests {
             &json!({
                 "action": "board_post",
                 "message": "ok",
-                "topic": "t".repeat(MAX_BOARD_TOPIC_CHARS + 1)
+                "topic": "t".repeat(MAX_BOARD_NOTE_TOPIC_CHARS + 1)
             }),
             None,
             0,
@@ -4021,6 +4020,22 @@ mod tests {
         );
         assert!(hop_cap.is_error && !hop_cap.executed);
         assert!(hop_cap.content.contains("Loop guard:"));
+
+        // status kind with omitted broadcast defaults to non-broadcast, so it
+        // is not hop-capped (it proceeds to the missing-socket error instead).
+        let status_post = run_sessions_board_post(
+            &ctx,
+            &json!({ "action": "board_post", "message": "ok", "kind": "status" }),
+            None,
+            MAX_NO_PROGRESS_HOPS,
+            Some("term-1"),
+        );
+        assert!(status_post.is_error);
+        assert!(
+            status_post.content.contains("SELT_CLI_SOCK is unavailable"),
+            "status post should skip the hop guard, got: {}",
+            status_post.content
+        );
 
         // Missing socket error (even when sessions_root is None)
         let post_no_sock = run_sessions_with_options(

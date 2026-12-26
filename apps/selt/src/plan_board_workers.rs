@@ -60,6 +60,18 @@ struct DispatchPlanOutcome {
     fallback: Vec<(usize, PlanTask)>,
 }
 
+/// Build the `dispatch-roster` board note delivered to earlier sibling
+/// workers after a batch dispatch. System-authored, so it carries an
+/// explicit `Selt` title instead of rendering as an anonymous sender.
+pub(crate) fn dispatch_roster_inbox_message(body: String) -> SessionInboxMessage {
+    let mut msg = SessionInboxMessage::new(SessionInboxKind::BoardNote, body);
+    msg.topic = Some("dispatch-roster".to_string());
+    msg.from_title = Some("Selt".to_string());
+    msg.hop = 0;
+    msg.from_terminal_id = None;
+    msg
+}
+
 pub(crate) fn resolve_core_agent_binary() -> PathBuf {
     if let Some(env_bin) = std::env::var_os("SELT_CORE_BIN").filter(|v| !v.is_empty()) {
         return PathBuf::from(env_bin);
@@ -1371,10 +1383,7 @@ impl AppState {
                 .iter()
                 .map(|c| c.terminal_id.clone())
                 .collect();
-            let mut msg = SessionInboxMessage::new(SessionInboxKind::BoardNote, body);
-            msg.topic = Some("dispatch-roster".to_string());
-            msg.hop = 0;
-            msg.from_terminal_id = None;
+            let msg = dispatch_roster_inbox_message(body);
             let writes = targets.into_iter().map(|tid| (tid, msg.clone())).collect();
             self.dispatch_inbox_writes(
                 "selt-dispatch-roster",
@@ -1508,6 +1517,9 @@ impl AppState {
             false,
         ) {
             Ok(outcome) => {
+                if !outcome.spawned.is_empty() {
+                    self.set_external_no_progress_hops(&source_tid, 0);
+                }
                 if effective_focus && !outcome.spawned.is_empty() {
                     self.pending_focus_terminal = true;
                 }

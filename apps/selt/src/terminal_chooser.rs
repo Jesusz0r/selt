@@ -977,6 +977,10 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
             .remove(&msg.terminal_id);
         state
             .plan_board_ui
+            .external_no_progress_hops_by_target
+            .retain(|(tid, _), _| tid != &msg.terminal_id);
+        state
+            .plan_board_ui
             .recent_session_sends
             .retain(|(src, _, _, _)| src != &msg.terminal_id);
     }
@@ -1009,27 +1013,9 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
                 .extend(msg.undelivered_inbox.clone());
         }
         if !msg.delivered_inbox.is_empty() {
-            let cur_hops = state
-                .plan_board_ui
-                .external_no_progress_hops
-                .get(&msg.terminal_id)
-                .copied()
-                .unwrap_or(0);
-            let next_hops =
-                selt_shared::session_inbox::apply_inbox_batch_hop(cur_hops, &msg.delivered_inbox);
             // Update UI hops directly without pushing back into HookServer (HookServer
             // already recorded this transition atomically on the server thread).
-            if next_hops == 0 {
-                state
-                    .plan_board_ui
-                    .external_no_progress_hops
-                    .remove(&msg.terminal_id);
-            } else {
-                state
-                    .plan_board_ui
-                    .external_no_progress_hops
-                    .insert(msg.terminal_id.clone(), next_hops);
-            }
+            state.apply_external_inbox_hops(&msg.terminal_id, &msg.delivered_inbox, false);
         }
         changed = true;
     } else if let Some(on_disk) = msg.authoritative_on_disk {

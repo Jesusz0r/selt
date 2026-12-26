@@ -1368,8 +1368,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 on_event(EngineEvent::SubagentCount(
                     self.subagent_registry.active_runs().len(),
                 ));
+                let any_spawn_ok = batch_results.iter().any(|(_, res)| !res.is_error);
                 for (idx, res) in batch_results {
                     exec_results[idx] = Some(res);
+                }
+                if any_spawn_ok {
+                    self.reset_no_progress_hops();
                 }
             }
 
@@ -1381,13 +1385,29 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 exec_results[idx] = Some(res);
             }
 
+            // Same-turn orchestration reset: a successful handoff earlier in
+            // this turn must clear stale hops before later session sends run,
+            // even when the turn started at the hop cap.
+            if wave.iter().any(|entry| {
+                let (_, name, inp) = &tool_uses[entry.index];
+                exec_results[entry.index]
+                    .as_ref()
+                    .is_some_and(|res| orchestration_success_resets_hops(name, inp, res))
+            }) {
+                self.reset_no_progress_hops();
+            }
+
             for (idx, inp) in runnable_session_sends {
                 let target_key = sessions_hop_target_key(&inp);
-                let effective_hop = target_key
-                    .as_deref()
-                    .and_then(|k| self.no_progress_hops_by_target.get(k).copied())
-                    .unwrap_or(0)
-                    .max(self.no_progress_hops);
+                let effective_hop = match target_key.as_deref() {
+                    Some(k) => self
+                        .no_progress_hops_by_target
+                        .get(k)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(self.unattributed_no_progress_hops),
+                    None => self.unattributed_no_progress_hops,
+                };
                 let res =
                     crate::tools::sessions::run_sessions_with_hop(&tool_ctx, &inp, effective_hop);
                 if !res.is_error
@@ -1397,6 +1417,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         .saturating_add(1)
                         .min(selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS);
                     self.no_progress_hops_by_target.insert(key, next);
+                }
+                if orchestration_success_resets_hops("sessions", &inp, &res) {
+                    self.reset_no_progress_hops();
                 }
                 exec_results[idx] = Some(res);
             }
@@ -1424,6 +1447,33 @@ impl<T: ProviderTransport> AgentEngine<T> {
     }
 }
 
+/// Whether a successful tool result counts as orchestration progress that
+/// resets no-progress hops mid-turn (`handoff`, `plan_add`, or `plan_complete`
+/// with done/empty outcome), mirroring `record_tool_outcome_side_effects`.
+fn orchestration_success_resets_hops(name: &str, inp: &Value, res: &ToolExecResult) -> bool {
+    if res.is_error || !res.executed {
+        return false;
+    }
+    if name == "handoff" {
+        return true;
+    }
+    if name != "sessions" {
+        return false;
+    }
+    let action = inp.get("action").and_then(Value::as_str).map(str::trim);
+    if action == Some("plan_add") {
+        return true;
+    }
+    action == Some("plan_complete")
+        && match inp.get("outcome") {
+            None | Some(Value::Null) => true,
+            Some(v) => v.as_str().is_some_and(|s| {
+                let s = s.trim();
+                s.is_empty() || s == "done"
+            }),
+        }
+}
+
 /// Return a per-target hop-tracking key for inter-session `sessions` mutations that can
 /// notify another session. Scoping hops per destination allows an orchestrator to dispatch
 /// or review multiple distinct workers without tripping the loop guard while still stopping
@@ -1447,10 +1497,15 @@ fn sessions_hop_target_key(inp: &Value) -> Option<String> {
             Some(format!("send:{dest}"))
         }
         "board_post" => {
+            let kind_is_status = inp
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|k| k.eq_ignore_ascii_case("status"));
             let broadcast = inp
                 .get("broadcast")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(!kind_is_status);
             let has_targets = inp
                 .get("notify_terminals")
                 .and_then(Value::as_array)
@@ -1463,7 +1518,8 @@ fn sessions_hop_target_key(inp: &Value) -> Option<String> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("general");
+                .unwrap_or("general")
+                .to_ascii_lowercase();
             Some(format!("board:{topic}"))
         }
         "plan_submit_review" => inp
@@ -1480,7 +1536,28 @@ fn sessions_hop_target_key(inp: &Value) -> Option<String> {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty());
-            is_reopen.then(|| "plan_complete".to_string())
+            if !is_reopen {
+                return None;
+            }
+            let selector = inp
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| format!("plan_complete:{id}"))
+                .or_else(|| {
+                    inp.get("task_index")
+                        .and_then(Value::as_u64)
+                        .map(|idx| format!("plan_complete:#{idx}"))
+                })
+                .or_else(|| {
+                    inp.get("task_text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|text| format!("plan_complete:{text}"))
+                });
+            Some(selector.unwrap_or_else(|| "plan_complete".to_string()))
         }
         _ => None,
     }
@@ -2039,7 +2116,7 @@ mod tests {
         assert_eq!(
             sessions_hop_target_key(&json!({ "action": "board_post", "topic": "F8-api" }))
                 .as_deref(),
-            Some("board:F8-api")
+            Some("board:f8-api")
         );
         assert_eq!(
             sessions_hop_target_key(&json!({
@@ -2057,5 +2134,27 @@ mod tests {
             .as_deref(),
             Some("review:term-9")
         );
+        // Reopen hops are scoped per task selector so reopening several
+        // distinct workers' tasks in one review pass does not collide.
+        for (inp, expected) in [
+            (
+                json!({ "action": "plan_complete", "outcome": "reopen", "message": "again", "task_id": "t-1" }),
+                Some("plan_complete:t-1"),
+            ),
+            (
+                json!({ "action": "plan_complete", "outcome": "reopen", "message": "again", "task_index": 2 }),
+                Some("plan_complete:#2"),
+            ),
+            (
+                json!({ "action": "plan_complete", "outcome": "reopen", "message": "again", "task_text": "fix it" }),
+                Some("plan_complete:fix it"),
+            ),
+            (
+                json!({ "action": "plan_complete", "outcome": "reopen", "message": "again" }),
+                Some("plan_complete"),
+            ),
+        ] {
+            assert_eq!(sessions_hop_target_key(&inp).as_deref(), expected, "{inp}");
+        }
     }
 }

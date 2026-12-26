@@ -366,6 +366,31 @@ pub(crate) fn execute_spawn_subagent_batch(
         .collect()
 }
 
+/// Reconcile runs once and, when `run_id` has finished, return the refused
+/// result produced by `finished_message_error`.
+fn reconciled_finished_error(
+    events_dir: &Path,
+    tid: &str,
+    run_id: &str,
+    registry: &mut SubagentRegistry,
+) -> Option<ToolExecResult> {
+    reconcile_subagent_runs(events_dir, tid, registry);
+    let run = registry.get(run_id)?;
+    if run.state == SubagentRunState::Active {
+        return None;
+    }
+    Some(ToolExecResult::refused(format!(
+        "error: {}",
+        crate::subagents::finished_message_error(run)
+    )))
+}
+
+fn settling_error(run_id: &str) -> ToolExecResult {
+    ToolExecResult::refused(format!(
+        "error: subagent run {run_id} is settling and can no longer accept messages; its final result will be delivered automatically before your turn finishes. If follow-up work is needed after delivery, call spawn_subagent(resume=\"{run_id}\", task=\"...\")."
+    ))
+}
+
 pub(crate) fn execute_message_subagent(
     config: &AgentConfig,
     registry: &mut SubagentRegistry,
@@ -402,16 +427,32 @@ pub(crate) fn execute_message_subagent(
         events_dir,
         subagent_settling_file_name(tid, run_id).as_deref(),
     ) {
-        return ToolExecResult::refused(format!("error: subagent run {run_id} is settling"));
+        if let Some(err) = reconciled_finished_error(events_dir, tid, run_id, registry) {
+            return err;
+        }
+        return settling_error(run_id);
     }
     if let Ok(Some(res)) = read_subagent_result_file(events_dir, tid, run_id) {
-        reconcile_subagent_runs(events_dir, tid, registry);
+        if let Some(err) = reconciled_finished_error(events_dir, tid, run_id, registry) {
+            return err;
+        }
+        // Reachable only if the result file was concurrently consumed before
+        // `reconcile_subagent_runs` (in `reconciled_finished_error`) could
+        // settle the run; format the result file we just read directly.
         return ToolExecResult::refused(format!(
-            "error: subagent run {run_id} is already {}",
-            res.outcome.as_str()
+            "error: {}",
+            crate::subagents::format_finished_message_error(
+                run_id,
+                res.outcome.as_str(),
+                Some(res.result.as_str()),
+                res.error.as_deref()
+            )
         ));
     }
     if !subagent_marker_exists(events_dir, subagent_live_file_name(tid, run_id).as_deref()) {
+        if let Some(err) = reconciled_finished_error(events_dir, tid, run_id, registry) {
+            return err;
+        }
         return ToolExecResult::refused(format!("error: subagent run {run_id} is not live"));
     }
 
@@ -427,8 +468,10 @@ pub(crate) fn execute_message_subagent(
         Ok(Some(_))
     ) {
         rewind_subagent_inbox_message(events_dir, tid, run_id, seq);
-        reconcile_subagent_runs(events_dir, tid, registry);
-        return ToolExecResult::refused(format!("error: subagent run {run_id} is settling"));
+        if let Some(err) = reconciled_finished_error(events_dir, tid, run_id, registry) {
+            return err;
+        }
+        return settling_error(run_id);
     }
     if let Err(e) = registry.record_message(run_id, &clean) {
         rewind_subagent_inbox_message(events_dir, tid, run_id, seq);

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use selt_shared::session_inbox::{
-    MAX_SESSION_INBOX_MSGS, SessionInboxKind, SessionInboxMessage, apply_inbox_batch_hop,
-    format_inbox_messages_for_prompt,
+    MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_MSGS, SessionInboxKind, SessionInboxMessage,
+    apply_inbox_batch_hop, format_inbox_messages_for_prompt, is_hop_reset_inbox_message,
 };
 use serde_json::{Value, json};
 
@@ -278,6 +278,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) last_mailbox_hash: Option<String>,
     pub(crate) no_progress_hops: u8,
     pub(crate) no_progress_hops_by_target: BTreeMap<String, u8>,
+    pub(crate) unattributed_no_progress_hops: u8,
     child_inbox_seq: u64,
     pending_delegated_integration_check: bool,
     awaiting_more_handoff_siblings: bool,
@@ -384,6 +385,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             last_mailbox_hash: None,
             no_progress_hops: 0,
             no_progress_hops_by_target: BTreeMap::new(),
+            unattributed_no_progress_hops: 0,
             child_inbox_seq: 0,
             pending_delegated_integration_check: false,
             awaiting_more_handoff_siblings: false,
@@ -475,6 +477,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
     pub fn set_no_progress_hops(&mut self, hops: u8) {
         self.no_progress_hops = hops;
+        self.unattributed_no_progress_hops = hops;
         if hops == 0 {
             self.no_progress_hops_by_target.clear();
         }
@@ -482,7 +485,80 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
     pub(crate) fn reset_no_progress_hops(&mut self) {
         self.no_progress_hops = 0;
+        self.unattributed_no_progress_hops = 0;
         self.no_progress_hops_by_target.clear();
+    }
+
+    /// Apply a drained inbox batch to the global, per-target, and unattributed
+    /// hop counters so one peer's hop cannot poison unrelated targets.
+    pub fn apply_inbox_hops(&mut self, msgs: &[SessionInboxMessage]) {
+        self.no_progress_hops = apply_inbox_batch_hop(self.no_progress_hops, msgs);
+        let mut seen_board_topics: BTreeSet<String> = BTreeSet::new();
+        for msg in msgs {
+            if is_hop_reset_inbox_message(msg) {
+                self.no_progress_hops_by_target.clear();
+                self.unattributed_no_progress_hops = 0;
+                seen_board_topics.clear();
+                continue;
+            }
+            match msg.kind {
+                SessionInboxKind::SessionMessage => {
+                    let hop = msg.hop.min(MAX_NO_PROGRESS_HOPS);
+                    let mut attributed = false;
+                    if let Some(tid) = msg
+                        .from_terminal_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let entry = self
+                            .no_progress_hops_by_target
+                            .entry(format!("send:{tid}"))
+                            .or_insert(0);
+                        *entry = (*entry).max(hop);
+                        attributed = true;
+                    }
+                    if let Some(sid) = msg
+                        .from_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let entry = self
+                            .no_progress_hops_by_target
+                            .entry(format!("send:{sid}"))
+                            .or_insert(0);
+                        *entry = (*entry).max(hop);
+                        attributed = true;
+                    }
+                    if !attributed {
+                        self.unattributed_no_progress_hops =
+                            self.unattributed_no_progress_hops.max(hop);
+                    }
+                }
+                SessionInboxKind::BoardNote if msg.from_terminal_id.is_some() => {
+                    let topic = msg
+                        .topic
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("general")
+                        .to_ascii_lowercase();
+                    if seen_board_topics.insert(topic.clone()) {
+                        let key = format!("board:{topic}");
+                        let next = self
+                            .no_progress_hops_by_target
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                            .min(MAX_NO_PROGRESS_HOPS);
+                        self.no_progress_hops_by_target.insert(key, next);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn no_progress_hops(&self) -> u8 {
@@ -699,6 +775,23 @@ impl<T: ProviderTransport> AgentEngine<T> {
         if !record.is_error && matches!(name, "edit" | "edit_file" | "write_file" | "patch") {
             self.reset_no_progress_hops();
         }
+        if !record.is_error && name == "handoff" {
+            self.reset_no_progress_hops();
+        }
+        if !record.is_error && name == "sessions" {
+            let action = input.get("action").and_then(Value::as_str).map(str::trim);
+            let plan_complete_done = action == Some("plan_complete")
+                && match input.get("outcome") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v.as_str().is_some_and(|s| {
+                        let s = s.trim();
+                        s.is_empty() || s == "done"
+                    }),
+                };
+            if action == Some("plan_add") || plan_complete_done {
+                self.reset_no_progress_hops();
+            }
+        }
         if !record.is_error
             && (name == "handoff"
                 || (name == "sessions"
@@ -717,7 +810,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             return Ok(false);
         }
         let _ = self.reconcile_completed_subagent_inbox_messages(&msgs);
-        self.no_progress_hops = apply_inbox_batch_hop(self.no_progress_hops, &msgs);
+        self.apply_inbox_hops(&msgs);
         let mut text = format_inbox_messages_for_prompt(&msgs);
         if text.len() > MAX_MID_TURN_INBOX_TEXT_BYTES {
             let mut cut = MAX_MID_TURN_INBOX_TEXT_BYTES
@@ -2554,6 +2647,133 @@ mod tests {
             &mut bash_refused,
         );
         assert!(!engine.pending_delegated_integration_check);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_inbox_hops_scopes_session_message_to_its_sender() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-hop-scope-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let transport = ScriptedTransport::new(vec![]);
+        let mut engine = make_engine(
+            &root,
+            None,
+            Some("term-1".into()),
+            Arc::new(AtomicBool::new(false)),
+            transport,
+        );
+
+        let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "ping");
+        msg.from_terminal_id = Some("term-2".to_string());
+        msg.hop = 3;
+        engine.apply_inbox_hops(std::slice::from_ref(&msg));
+
+        assert_eq!(engine.no_progress_hops(), 3);
+        assert_eq!(
+            engine
+                .no_progress_hops_by_target
+                .get("send:term-2")
+                .copied(),
+            Some(3)
+        );
+        assert!(
+            !engine
+                .no_progress_hops_by_target
+                .contains_key("send:term-3")
+        );
+        assert_eq!(engine.unattributed_no_progress_hops, 0);
+
+        // A human board note clears per-target attribution as well as globals.
+        let human = SessionInboxMessage::new(SessionInboxKind::BoardNote, "continue");
+        engine.apply_inbox_hops(std::slice::from_ref(&human));
+        assert_eq!(engine.no_progress_hops(), 0);
+        assert!(engine.no_progress_hops_by_target.is_empty());
+        assert_eq!(engine.unattributed_no_progress_hops, 0);
+
+        // Agent board notes are scoped to their topic, not to send targets.
+        let mut board = SessionInboxMessage::new(SessionInboxKind::BoardNote, "note");
+        board.topic = Some("api-contract".to_string());
+        board.from_terminal_id = Some("term-9".to_string());
+        engine.apply_inbox_hops(std::slice::from_ref(&board));
+        assert_eq!(
+            engine
+                .no_progress_hops_by_target
+                .get("board:api-contract")
+                .copied(),
+            Some(1)
+        );
+        assert!(
+            !engine
+                .no_progress_hops_by_target
+                .contains_key("send:term-9")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orchestration_tool_success_resets_no_progress_hops() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-engine-hop-reset-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let transport = ScriptedTransport::new(vec![]);
+        let mut engine = make_engine(
+            &root,
+            None,
+            Some("term-1".into()),
+            Arc::new(AtomicBool::new(false)),
+            transport,
+        );
+        let ok = ToolOutcomeRecord {
+            tool_name: "sessions".to_string(),
+            is_error: false,
+            exit_code: None,
+        };
+        let mut outcomes = Vec::new();
+        let mut bash_refused = false;
+
+        for (name, input) in [
+            ("handoff", json!({ "prompt": "work" })),
+            ("sessions", json!({ "action": "plan_add", "tasks": [] })),
+            ("sessions", json!({ "action": "plan_complete" })),
+            (
+                "sessions",
+                json!({ "action": "plan_complete", "outcome": "  " }),
+            ),
+            (
+                "sessions",
+                json!({ "action": "plan_complete", "outcome": "done" }),
+            ),
+        ] {
+            engine.set_no_progress_hops(4);
+            assert_eq!(engine.unattributed_no_progress_hops, 4);
+            engine.record_tool_outcome_side_effects(
+                name,
+                &input,
+                &ok,
+                &mut outcomes,
+                &mut bash_refused,
+            );
+            assert_eq!(engine.no_progress_hops(), 0, "{name} {input}");
+            assert_eq!(engine.unattributed_no_progress_hops, 0, "{name} {input}");
+        }
+
+        // Reopen does not count as completed orchestration progress.
+        engine.set_no_progress_hops(4);
+        engine.record_tool_outcome_side_effects(
+            "sessions",
+            &json!({ "action": "plan_complete", "outcome": "reopen", "message": "again" }),
+            &ok,
+            &mut outcomes,
+            &mut bash_refused,
+        );
+        assert_eq!(engine.no_progress_hops(), 4);
 
         let _ = std::fs::remove_dir_all(&root);
     }

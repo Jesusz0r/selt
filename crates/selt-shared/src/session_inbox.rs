@@ -474,24 +474,48 @@ pub fn is_exempt_inbox_message(msg: &SessionInboxMessage) -> bool {
             ))
 }
 
+/// Returns `true` for a message that resets the recipient's no-progress hop
+/// counter: a human `BoardNote` (`hop == 0`, no sender terminal), or a
+/// `HandoffCompleted`/`SubagentCompleted` carrying non-empty `touched_paths`
+/// (a delegated edit is progress). `SessionMessage` and `TaskUnblocked`
+/// never reset hops on their own.
+pub fn is_hop_reset_inbox_message(msg: &SessionInboxMessage) -> bool {
+    match msg.kind {
+        SessionInboxKind::BoardNote => msg.hop == 0 && msg.from_terminal_id.is_none(),
+        SessionInboxKind::HandoffCompleted | SessionInboxKind::SubagentCompleted => {
+            !msg.touched_paths.is_empty()
+        }
+        SessionInboxKind::SessionMessage | SessionInboxKind::TaskUnblocked => false,
+    }
+}
+
 /// Apply an ordered batch of inbox messages to the caller's no-progress hop counter.
 ///
 /// - Human `BoardNote` (`hop == 0`, `from_terminal_id.is_none()`) resets hops to `0`.
 /// - `SessionMessage` takes `hops.max(msg.hop)`, capped at `MAX_NO_PROGRESS_HOPS`.
-/// - Agent `BoardNote` (`from_terminal_id.is_some()`) increments hops by 1, capped at `MAX_NO_PROGRESS_HOPS`.
-/// - `HandoffCompleted`, `SubagentCompleted`, and `TaskUnblocked` leave hops unchanged.
+/// - Agent `BoardNote` (`from_terminal_id.is_some()`) increments hops by 1 per
+///   batch (not per note), capped at `MAX_NO_PROGRESS_HOPS`, until a reset.
+/// - `HandoffCompleted`/`SubagentCompleted` with non-empty `touched_paths`
+///   reset hops to `0`; with empty `touched_paths` they leave hops unchanged.
+/// - `TaskUnblocked` leaves hops unchanged.
 pub fn apply_inbox_batch_hop(current_hops: u8, msgs: &[SessionInboxMessage]) -> u8 {
     let mut hops = current_hops;
+    let mut counted_agent_board_note = false;
     for msg in msgs {
+        if is_hop_reset_inbox_message(msg) {
+            hops = 0;
+            counted_agent_board_note = false;
+            continue;
+        }
         match msg.kind {
-            SessionInboxKind::BoardNote if msg.hop == 0 && msg.from_terminal_id.is_none() => {
-                hops = 0;
-            }
             SessionInboxKind::SessionMessage => {
                 hops = hops.max(msg.hop).min(MAX_NO_PROGRESS_HOPS);
             }
             SessionInboxKind::BoardNote if msg.from_terminal_id.is_some() => {
-                hops = hops.saturating_add(1).min(MAX_NO_PROGRESS_HOPS);
+                if !counted_agent_board_note {
+                    hops = hops.saturating_add(1).min(MAX_NO_PROGRESS_HOPS);
+                    counted_agent_board_note = true;
+                }
             }
             SessionInboxKind::BoardNote
             | SessionInboxKind::HandoffCompleted
@@ -500,6 +524,110 @@ pub fn apply_inbox_batch_hop(current_hops: u8, msgs: &[SessionInboxMessage]) -> 
         }
     }
     hops
+}
+
+/// Coalesce redundant `BoardNote`s in one drained batch before prompt formatting.
+///
+/// - For a named topic (not `"general"` and not `"peer-roster"`, case-insensitive),
+///   only one note is kept: the latest occurrence, unless the final value is a
+///   contiguous trailing run of identical bodies and an earlier note in that
+///   trailing run carries a non-empty `from_session_id` the latest lacks, in
+///   which case that richer trailing duplicate wins. A revert to an earlier
+///   body after a different body therefore keeps the latest (reverted) body.
+/// - For `"general"` and `"peer-roster"`, identical `(topic_lowercase,
+///   body.trim())` notes are deduplicated, keeping the latest occurrence (or
+///   the latest one with a non-empty `from_session_id`).
+/// - All other message kinds are kept untouched in FIFO order, and kept
+///   messages preserve their relative order.
+pub fn coalesce_inbox_messages_for_prompt(
+    msgs: &[SessionInboxMessage],
+) -> Vec<&SessionInboxMessage> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn has_session_id(msg: &SessionInboxMessage) -> bool {
+        msg.from_session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+    fn topic_key(msg: &SessionInboxMessage) -> String {
+        normalized_topic(msg)
+            .unwrap_or("general")
+            .to_ascii_lowercase()
+    }
+    fn is_unscoped_topic(key: &str) -> bool {
+        key == "general" || key == "peer-roster"
+    }
+
+    let mut dropped: BTreeSet<usize> = BTreeSet::new();
+
+    // BoardNote indices grouped by (already lowercased) topic.
+    let mut by_topic: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, msg) in msgs.iter().enumerate() {
+        if msg.kind == SessionInboxKind::BoardNote {
+            by_topic.entry(topic_key(msg)).or_default().push(idx);
+        }
+    }
+
+    for (key, indices) in &by_topic {
+        let winner = if is_unscoped_topic(key) {
+            // Deduplicate identical (topic, body) notes within this topic.
+            let mut by_body: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for &idx in indices {
+                by_body
+                    .entry(msgs[idx].body.trim().to_string())
+                    .or_default()
+                    .push(idx);
+            }
+            for group in by_body.values() {
+                let group_winner = group
+                    .iter()
+                    .rev()
+                    .find(|&&idx| has_session_id(&msgs[idx]))
+                    .copied()
+                    .or_else(|| group.last().copied())
+                    .unwrap_or(0);
+                for &idx in group {
+                    if idx != group_winner {
+                        dropped.insert(idx);
+                    }
+                }
+            }
+            continue;
+        } else {
+            // Named topic: latest occurrence wins, with one exception — a
+            // richer duplicate inside the contiguous trailing run of the
+            // final body (strictly after any different body) beats a
+            // session-id-less latest note.
+            let last_idx = indices.last().copied().unwrap_or(0);
+            let final_body = msgs[last_idx].body.trim();
+            let trailing_start = indices
+                .iter()
+                .rposition(|&idx| msgs[idx].body.trim() != final_body)
+                .map_or(0, |pos| pos + 1);
+            let trailing = &indices[trailing_start..];
+            if has_session_id(&msgs[last_idx]) {
+                last_idx
+            } else {
+                trailing
+                    .iter()
+                    .rev()
+                    .find(|&&idx| idx != last_idx && has_session_id(&msgs[idx]))
+                    .copied()
+                    .unwrap_or(last_idx)
+            }
+        };
+        for &idx in indices {
+            if idx != winner {
+                dropped.insert(idx);
+            }
+        }
+    }
+
+    msgs.iter()
+        .enumerate()
+        .filter(|(idx, _)| !dropped.contains(idx))
+        .map(|(_, msg)| msg)
+        .collect()
 }
 
 /// Concise header label for an expandable incoming session-message card in the TUI.
@@ -752,8 +880,9 @@ pub fn format_inbox_messages_for_prompt_with_style(
     msgs: &[SessionInboxMessage],
     style: InboxPromptFooterStyle,
 ) -> String {
-    let mut sections = Vec::with_capacity(msgs.len());
-    for msg in msgs {
+    let coalesced = coalesce_inbox_messages_for_prompt(msgs);
+    let mut sections = Vec::with_capacity(coalesced.len());
+    for msg in coalesced {
         let title = msg.from_title.as_deref().unwrap_or("untitled");
         let sid = msg.from_session_id.as_deref().unwrap_or("unknown");
         let tid = msg.from_terminal_id.as_deref().unwrap_or("unknown");
@@ -1195,6 +1324,111 @@ mod tests {
             SessionInboxMessage::new(SessionInboxKind::BoardNote, "agent note 2");
         agent_board_2.from_terminal_id = Some("term-3".to_string());
         assert_eq!(apply_inbox_batch_hop(0, &[dm_2, agent_board_2]), 3);
+    }
+
+    #[test]
+    fn apply_inbox_batch_hop_coalesces_agent_board_notes_and_resets_on_delegated_edits() {
+        let agent_notes: Vec<SessionInboxMessage> = (0..4)
+            .map(|i| {
+                let mut msg =
+                    SessionInboxMessage::new(SessionInboxKind::BoardNote, format!("note {i}"));
+                msg.from_terminal_id = Some(format!("term-{}", i + 2));
+                msg.hop = 1;
+                msg
+            })
+            .collect();
+        assert_eq!(apply_inbox_batch_hop(0, &agent_notes), 1);
+
+        for kind in [
+            SessionInboxKind::HandoffCompleted,
+            SessionInboxKind::SubagentCompleted,
+        ] {
+            let mut with_edits = SessionInboxMessage::new(kind.clone(), "done");
+            with_edits.touched_paths = vec!["src/lib.rs".to_string()];
+            assert_eq!(
+                apply_inbox_batch_hop(3, std::slice::from_ref(&with_edits)),
+                0
+            );
+            let without_edits = SessionInboxMessage::new(kind, "done");
+            assert_eq!(
+                apply_inbox_batch_hop(3, std::slice::from_ref(&without_edits)),
+                3
+            );
+        }
+
+        // A delegated-edit reset re-arms the once-per-batch agent-note increment.
+        let mut edited = SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, "done");
+        edited.touched_paths = vec!["src/lib.rs".to_string()];
+        let mut agent_note = SessionInboxMessage::new(SessionInboxKind::BoardNote, "note");
+        agent_note.from_terminal_id = Some("term-2".to_string());
+        assert_eq!(
+            apply_inbox_batch_hop(3, &[agent_note.clone(), edited, agent_note]),
+            1
+        );
+    }
+
+    #[test]
+    fn coalesce_keeps_latest_named_topic_and_dedupes_identical_notes() {
+        let mut first = SessionInboxMessage::new(SessionInboxKind::BoardNote, "v1");
+        first.topic = Some("api-contract".to_string());
+        first.from_terminal_id = Some("term-2".to_string());
+        let mut dm = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "dm body");
+        dm.from_terminal_id = Some("term-2".to_string());
+        let mut latest = SessionInboxMessage::new(SessionInboxKind::BoardNote, "v2");
+        latest.topic = Some("API-Contract".to_string());
+        latest.from_terminal_id = Some("term-3".to_string());
+        let mut dup_no_sid = SessionInboxMessage::new(SessionInboxKind::BoardNote, "same");
+        dup_no_sid.topic = Some("general".to_string());
+        let mut dup_with_sid = SessionInboxMessage::new(SessionInboxKind::BoardNote, " same ");
+        dup_with_sid.topic = Some("General".to_string());
+        dup_with_sid.from_session_id = Some("sess-9".to_string());
+        let mut roster_a = SessionInboxMessage::new(SessionInboxKind::BoardNote, "roster a");
+        roster_a.topic = Some("peer-roster".to_string());
+        let mut roster_b = SessionInboxMessage::new(SessionInboxKind::BoardNote, "roster b");
+        roster_b.topic = Some("peer-roster".to_string());
+
+        let msgs = [
+            first,
+            dm.clone(),
+            latest.clone(),
+            dup_no_sid,
+            dup_with_sid.clone(),
+            roster_a,
+            roster_b,
+        ];
+        let kept = coalesce_inbox_messages_for_prompt(&msgs);
+        let bodies: Vec<&str> = kept.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            vec!["dm body", "v2", " same ", "roster a", "roster b"]
+        );
+        assert!(kept.iter().any(|m| m.id == dm.id));
+        assert!(kept.iter().any(|m| m.id == latest.id));
+        assert!(kept.iter().any(|m| m.id == dup_with_sid.id));
+
+        let prompt = format_inbox_messages_for_prompt(&msgs);
+        assert!(!prompt.contains("\nv1\n"));
+        assert!(prompt.contains("v2"));
+        assert_eq!(prompt.matches("roster a").count(), 1);
+        assert_eq!(prompt.matches("roster b").count(), 1);
+        assert!(prompt.contains("dm body"));
+    }
+
+    #[test]
+    fn coalesce_keeps_latest_body_when_topic_reverts_to_earlier_value() {
+        let mut first = SessionInboxMessage::new(SessionInboxKind::BoardNote, "v1");
+        first.topic = Some("api".to_string());
+        first.from_session_id = Some("s1".to_string());
+        let mut middle = SessionInboxMessage::new(SessionInboxKind::BoardNote, "v2");
+        middle.topic = Some("api".to_string());
+        let mut reverted = SessionInboxMessage::new(SessionInboxKind::BoardNote, "v1");
+        reverted.topic = Some("API".to_string());
+
+        let msgs = [first, middle, reverted.clone()];
+        let kept = coalesce_inbox_messages_for_prompt(&msgs);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].body, "v1");
+        assert_eq!(kept[0].id, reverted.id);
     }
 
     #[test]

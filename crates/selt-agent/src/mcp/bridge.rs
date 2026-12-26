@@ -151,7 +151,7 @@ fn tool_definitions() -> Value {
                         "topic": { "type": "string", "description": "Note topic (default: 'general')." },
                         "kind": { "type": "string", "enum": ["contract", "decision", "status", "blocker"], "description": "Optional note kind." },
                         "message": { "type": "string", "description": "Note body text." },
-                        "broadcast": { "type": "boolean", "description": "Whether to notify active peers (default: true). Pass false for passive status notes." },
+                        "broadcast": { "type": "boolean", "description": "Whether to notify active peers (default: true, except kind=status defaults to false). Pass false for passive status notes." },
                         "expected_revision": { "type": "integer", "minimum": 0, "description": "Optional optimistic concurrency revision check (CAS)." },
                         "notify_terminals": { "type": "array", "items": { "type": "string" }, "description": "Optional list of specific terminal IDs to notify instead of broadcasting to all peers." }
                     },
@@ -592,12 +592,14 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
                 return Err("board_post requires non-empty 'message'".to_string());
             };
             let topic = parse_opt_string(args, "topic")?.unwrap_or("general");
-            let broadcast = parse_opt_bool(args, "broadcast")?.unwrap_or(true);
+            let kind_arg = parse_opt_string(args, "kind")?;
+            let broadcast = parse_opt_bool(args, "broadcast")?
+                .unwrap_or(!kind_arg.is_some_and(|k| k.eq_ignore_ascii_case("status")));
             cmd.insert("type".into(), json!("plan_board_post"));
             cmd.insert("topic".into(), json!(topic));
             cmd.insert("message".into(), json!(message));
             cmd.insert("broadcast".into(), json!(broadcast));
-            if let Some(kind) = parse_opt_string(args, "kind")? {
+            if let Some(kind) = kind_arg {
                 cmd.insert("kind".into(), json!(kind));
             }
             if let Some(rev) = parse_opt_u64(args, "expected_revision")? {

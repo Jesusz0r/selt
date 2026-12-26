@@ -13,8 +13,8 @@ use selt_runtime::activity::ActivityStatus;
 use selt_runtime::plan_board::BoardSessionStatus;
 use selt_shared::session_inbox::{
     InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, SessionInboxMessage,
-    append_session_inbox_message, apply_inbox_batch_hop, count_unread_session_inbox,
-    drain_session_inbox, format_inbox_messages_for_prompt_with_style, is_exempt_inbox_message,
+    append_session_inbox_message, count_unread_session_inbox, drain_session_inbox,
+    format_inbox_messages_for_prompt_with_style, is_exempt_inbox_message,
 };
 use selt_terminal::state::TerminalTabKind;
 
@@ -570,12 +570,6 @@ impl AppState {
             return false;
         }
         let exempt_only = self.external_tab_exempt_only(tid);
-        let cur_hops = self
-            .plan_board_ui
-            .external_no_progress_hops
-            .get(tid)
-            .copied()
-            .unwrap_or(0);
         let (msgs, deferred): (Vec<_>, Vec<_>) = if exempt_only {
             all_msgs.into_iter().partition(is_exempt_inbox_message)
         } else {
@@ -602,8 +596,7 @@ impl AppState {
                 .splice(0..0, msgs);
             return false;
         }
-        let next_hops = apply_inbox_batch_hop(cur_hops, &msgs);
-        self.set_external_no_progress_hops(tid, next_hops);
+        self.apply_external_inbox_hops(tid, &msgs, true);
         self.plan_board_ui.external_pending_submits.insert(
             tid.to_string(),
             PendingExternalSubmit {

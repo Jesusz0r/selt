@@ -30,7 +30,7 @@ use selt_shared::session_inbox::{
     InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS, SessionInboxKind,
     SessionInboxMessage, append_session_inbox_message, apply_inbox_batch_hop,
     count_unread_session_inbox, drain_session_inbox, format_inbox_messages_for_prompt_with_style,
-    has_pending_session_inbox, peek_session_inbox,
+    has_pending_session_inbox, is_hop_reset_inbox_message, peek_session_inbox,
 };
 use selt_shared::session_meta::read_last_assistant_message_from_bundle;
 use selt_shared::subagent_wire::{
@@ -174,11 +174,54 @@ impl AppState {
             })
     }
 
+    /// Apply a delivered external inbox batch to the terminal's hop counters.
+    ///
+    /// Per-target hops are cleared only when the batch actually contains a
+    /// hop-resetting message (`is_hop_reset_inbox_message`) — not whenever the
+    /// resulting global counter happens to be `0` (a non-resetting batch
+    /// delivered at `cur_hops == 0` must preserve per-target entries), and
+    /// not only when the batch ends at `0` (a reset followed by an agent
+    /// board note in the same batch ends at `1` but must still clear).
+    pub(crate) fn apply_external_inbox_hops(
+        &mut self,
+        terminal_id: &str,
+        msgs: &[SessionInboxMessage],
+        sync_hook_server: bool,
+    ) {
+        let cur_hops = self
+            .plan_board_ui
+            .external_no_progress_hops
+            .get(terminal_id)
+            .copied()
+            .unwrap_or(0);
+        let next_hops = apply_inbox_batch_hop(cur_hops, msgs);
+        if msgs.iter().any(is_hop_reset_inbox_message) {
+            self.plan_board_ui
+                .external_no_progress_hops_by_target
+                .retain(|(tid, _), _| tid.as_str() != terminal_id);
+        }
+        if next_hops == 0 {
+            self.plan_board_ui
+                .external_no_progress_hops
+                .remove(terminal_id);
+        } else {
+            self.plan_board_ui
+                .external_no_progress_hops
+                .insert(terminal_id.to_string(), next_hops.min(MAX_NO_PROGRESS_HOPS));
+        }
+        if sync_hook_server && let Some(srv) = &self.hook_server {
+            srv.set_terminal_hops(terminal_id, next_hops);
+        }
+    }
+
     pub(crate) fn set_external_no_progress_hops(&mut self, terminal_id: &str, hops: u8) {
         if hops == 0 {
             self.plan_board_ui
                 .external_no_progress_hops
                 .remove(terminal_id);
+            self.plan_board_ui
+                .external_no_progress_hops_by_target
+                .retain(|(tid, _), _| tid != terminal_id);
         } else {
             self.plan_board_ui
                 .external_no_progress_hops
@@ -187,6 +230,57 @@ impl AppState {
         if let Some(srv) = &self.hook_server {
             srv.set_terminal_hops(terminal_id, hops);
         }
+    }
+
+    /// Next outbound hop for one `(source, target_key)`, floored by the
+    /// global incoming hop counter for the source terminal. Single canonical
+    /// computation behind `check_external_target_hop` and
+    /// `enforce_external_hop_limit`.
+    fn external_target_next_hop(&self, source_tid: &str, target_key: &str) -> u8 {
+        let current = self
+            .plan_board_ui
+            .external_no_progress_hops_by_target
+            .get(&(source_tid.to_string(), target_key.to_string()))
+            .copied()
+            .unwrap_or(0)
+            .max(
+                self.plan_board_ui
+                    .external_no_progress_hops
+                    .get(source_tid)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        current.saturating_add(1)
+    }
+
+    pub(crate) fn check_external_target_hop(
+        &self,
+        source_tid: &str,
+        target_key: &str,
+    ) -> Result<u8, String> {
+        let next_hop = self.external_target_next_hop(source_tid, target_key);
+        if next_hop > MAX_NO_PROGRESS_HOPS {
+            return Err(format!(
+                "External CLI hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); edit a file or wait for user input before sending more messages"
+            ));
+        }
+        Ok(next_hop)
+    }
+
+    /// Record a successful outbound hop for one target without overwriting
+    /// the global incoming floor in `external_no_progress_hops`.
+    pub(crate) fn record_external_target_hop(
+        &mut self,
+        source_tid: &str,
+        target_key: &str,
+        next_hop: u8,
+    ) {
+        self.plan_board_ui
+            .external_no_progress_hops_by_target
+            .insert(
+                (source_tid.to_string(), target_key.to_string()),
+                next_hop.min(MAX_NO_PROGRESS_HOPS),
+            );
     }
 
     pub(crate) fn reset_external_hops_on_terminal_enter(&mut self, ev: &rune::KeyEvent) {
@@ -463,21 +557,17 @@ impl AppState {
         }
 
         if source_is_external && let Some(ref stid) = source_tid {
-            let current = self
-                .plan_board_ui
-                .external_no_progress_hops
-                .get(stid)
-                .copied()
-                .unwrap_or(0);
-            let next_hop = current.saturating_add(1);
-            if next_hop > MAX_NO_PROGRESS_HOPS {
-                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                    "External CLI message hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); edit a file or wait for user input before sending more messages"
-                )));
-                return;
+            let target_key = format!("send:{target_tid}");
+            match self.check_external_target_hop(stid, &target_key) {
+                Ok(next_hop) => {
+                    hop = hop.max(next_hop);
+                    self.record_external_target_hop(stid, &target_key, hop);
+                }
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
             }
-            hop = hop.max(next_hop);
-            self.set_external_no_progress_hops(stid, hop);
         }
 
         let (arm_parent, disarm_parent_tid, rollback_waiter_tid) = if notify_on_done
@@ -1663,17 +1753,24 @@ impl AppState {
             && !broadcast_suppressed
             && let Some(events_dir) = self.terminals.events_dir().cloned()
         {
-            let author_parent_tid = if is_human_post {
+            let author_parent_tid: Option<String> = if is_human_post {
                 None
             } else {
-                author_terminal_id.and_then(|atid| {
-                    self.terminals
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == atid)
-                        .and_then(|t| t.handoff_parent.as_ref().map(|p| p.terminal_id.as_str()))
-                })
+                author_terminal_id
+                    .and_then(|atid| self.session_parent_terminal_id(atid, project_key))
             };
+            let author_has_children = !is_human_post
+                && author_terminal_id.is_some_and(|atid| {
+                    self.terminals.tabs.iter().any(|t| {
+                        t.project_key == project_key
+                            && t.exited_code.is_none()
+                            && !t.session_ending
+                            && self
+                                .session_parent_terminal_id(&t.id, project_key)
+                                .as_deref()
+                                == Some(atid)
+                    })
+                });
             let target_tabs: Vec<(String, String)> = self
                 .terminals
                 .tabs
@@ -1693,6 +1790,15 @@ impl AppState {
                     }
                     if is_human_post {
                         true
+                    } else if let Some(target_parent_tid) =
+                        self.session_parent_terminal_id(&t.id, project_key)
+                        && Some(target_parent_tid.as_str()) != author_terminal_id
+                        && author_parent_tid.as_deref() != Some(target_parent_tid.as_str())
+                        && author_parent_tid.as_deref() != Some(t.id.as_str())
+                        && (author_parent_tid.is_some() || author_has_children)
+                    {
+                        // Unrelated handoff family: do not cross-talk.
+                        false
                     } else {
                         let is_working = self.is_terminal_busy(&t.id)
                             || self.plan_board_ui.board_sessions.iter().any(|s| {
@@ -1704,11 +1810,11 @@ impl AppState {
                             });
                         let is_related = if let Some(atid) = author_terminal_id {
                             let target_parent_tid =
-                                t.handoff_parent.as_ref().map(|p| p.terminal_id.as_str());
+                                self.session_parent_terminal_id(&t.id, project_key);
                             let is_sibling = author_parent_tid.is_some()
                                 && target_parent_tid == author_parent_tid;
-                            let is_parent = author_parent_tid == Some(t.id.as_str());
-                            let is_child = target_parent_tid == Some(atid);
+                            let is_parent = author_parent_tid.as_deref() == Some(t.id.as_str());
+                            let is_child = target_parent_tid.as_deref() == Some(atid);
                             is_sibling || is_parent || is_child
                         } else {
                             false
@@ -1747,8 +1853,10 @@ impl AppState {
                         &note_summary,
                     ));
                 }
-                let mut msg =
-                    SessionInboxMessage::new(SessionInboxKind::BoardNote, stored.body.clone());
+                let mut msg = SessionInboxMessage::new(
+                    SessionInboxKind::BoardNote,
+                    bound_inbox_body(stored.body.clone()),
+                );
                 msg.topic = Some(stored.topic.clone());
                 msg.from_terminal_id = stored.author_terminal_id.clone();
                 msg.from_session_id = stored.author_session_id.clone();
@@ -1906,7 +2014,7 @@ impl AppState {
         let broadcast = cmd
             .get("broadcast")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(kind != Some(BoardNoteKind::Status));
         let notify_terminals: Option<Vec<String>> = cmd
             .get("notifyTerminals")
             .filter(|v| !v.is_null())
@@ -1992,35 +2100,72 @@ impl AppState {
             .map(|(pk, _, _, _)| pk.clone())
             .or(explicit_project)
             .unwrap_or_else(|| self.active_project_key());
-        let source_title = source_tab_info
+        let tab_title = source_tab_info
             .as_ref()
             .map(|(_, title, _, _)| title.clone());
-        let source_sid = source_sid.or_else(|| {
-            source_tab_info
-                .as_ref()
-                .and_then(|(_, _, sid, _)| sid.clone())
+        let board_title_and_sid: (Option<String>, Option<String>) = source_tid
+            .as_deref()
+            .and_then(|stid| {
+                self.plan_board_ui
+                    .board_sessions
+                    .iter()
+                    .find(|s| s.terminal_id == stid && s.project_key == source_project)
+            })
+            .map(|entry| {
+                let title = entry.title.trim().to_string();
+                let title = (!title.is_empty()).then_some(title);
+                let sid = entry
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                (title, sid)
+            })
+            .unwrap_or_default();
+        let title_is_generic = tab_title.as_deref().is_none_or(|t| {
+            let t = t.trim();
+            t.is_empty() || t == "Agent" || Some(t) == source_tid.as_deref()
         });
+        let source_title = if title_is_generic {
+            board_title_and_sid.0.or(tab_title)
+        } else {
+            tab_title
+        }
+        .filter(|t| !t.trim().is_empty());
+        let source_sid = source_sid
+            .or_else(|| {
+                source_tab_info.as_ref().and_then(|(_, _, sid, _)| {
+                    sid.as_ref().filter(|s| !s.trim().is_empty()).cloned()
+                })
+            })
+            .or(board_title_and_sid.1);
         let source_is_external = source_tab_info
             .as_ref()
             .is_some_and(|(_, _, _, is_ext)| *is_ext);
+        let board_target_key = format!(
+            "board:{}",
+            topic.unwrap_or("general").trim().to_ascii_lowercase()
+        );
         if source_is_external
             && will_notify
             && let Some(ref stid) = source_tid
         {
-            let current = self
-                .plan_board_ui
-                .external_no_progress_hops
-                .get(stid)
-                .copied()
-                .unwrap_or(0);
-            let next_hop = current.saturating_add(1);
-            if next_hop > MAX_NO_PROGRESS_HOPS {
-                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                    "External CLI broadcast hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); edit a file, wait for user input, or pass --no-broadcast"
-                )));
-                return;
+            match self.enforce_external_hop_limit(
+                stid,
+                &board_target_key,
+                hop,
+                "broadcast",
+                "edit a file, wait for user input, or pass --no-broadcast",
+            ) {
+                Ok((_, next_hop)) => {
+                    hop = next_hop;
+                }
+                Err(err) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                    return;
+                }
             }
-            hop = hop.max(next_hop);
         }
 
         match self.post_plan_board_note_for_project_with_targets(
@@ -2043,7 +2188,7 @@ impl AppState {
                     && !notified.is_empty()
                     && let Some(ref stid) = source_tid
                 {
-                    self.set_external_no_progress_hops(stid, hop);
+                    self.record_external_target_hop(stid, &board_target_key, hop);
                 }
                 let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
                     format!(
@@ -2208,8 +2353,10 @@ impl AppState {
     fn enforce_external_hop_limit(
         &self,
         source_tid: &str,
+        target_key: &str,
         hop: u8,
         action_label: &str,
+        hint: &str,
     ) -> Result<(bool, u8), String> {
         let is_external = self
             .terminals
@@ -2220,16 +2367,10 @@ impl AppState {
         if !is_external {
             return Ok((false, hop));
         }
-        let current = self
-            .plan_board_ui
-            .external_no_progress_hops
-            .get(source_tid)
-            .copied()
-            .unwrap_or(0);
-        let next_hop = current.saturating_add(1);
+        let next_hop = self.external_target_next_hop(source_tid, target_key);
         if next_hop > MAX_NO_PROGRESS_HOPS {
             return Err(format!(
-                "External CLI {action_label} hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); edit a file or wait for user input"
+                "External CLI {action_label} hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); {hint}"
             ));
         }
         Ok((true, hop.max(next_hop)))
@@ -2307,7 +2448,7 @@ impl AppState {
 
     pub(crate) fn handle_cli_plan_task_add(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
-        let (_source_tid, _source_sid, source_project, _source_title) =
+        let (source_tid, _source_sid, source_project, _source_title) =
             match self.resolve_plan_task_caller(cmd, "plan_task_add") {
                 Ok(v) => v,
                 Err(err) => {
@@ -2447,6 +2588,9 @@ impl AppState {
                 return;
             }
         };
+        if !added_indices.is_empty() {
+            self.set_external_no_progress_hops(&source_tid, 0);
+        }
         if source_project == self.active_project_key() {
             self.sync_plan_scheduler();
         }
@@ -2963,8 +3107,15 @@ impl AppState {
         let will_notify = reviewer_info.is_some()
             && !self.is_collab_paused(&source_project)
             && self.terminals.events_dir().is_some();
+        let review_target_key = format!("review:{}", reviewer_tid.as_deref().unwrap_or("unknown"));
         let (source_is_external, hop) = if will_notify {
-            match self.enforce_external_hop_limit(&source_tid, hop, "review notification") {
+            match self.enforce_external_hop_limit(
+                &source_tid,
+                &review_target_key,
+                hop,
+                "review notification",
+                "edit a file or wait for user input",
+            ) {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = pending.reply_tx.send(CliControlResponse::err(err));
@@ -3035,7 +3186,7 @@ impl AppState {
                 vec![(rtid, msg)],
             );
             if source_is_external {
-                self.set_external_no_progress_hops(&source_tid, hop);
+                self.record_external_target_hop(&source_tid, &review_target_key, hop);
             }
             notified_reviewer = true;
         }
@@ -3130,8 +3281,20 @@ impl AppState {
                                 && tab_can_receive_inbox(t)
                         })
                 });
+        let reopen_target_key = self
+            .tasks_for_project(&source_project)
+            .get(idx)
+            .and_then(|t| t.owner_terminal_id.as_deref())
+            .map(|owner_tid| format!("reopen:{owner_tid}"))
+            .unwrap_or_else(|| "plan_complete".to_string());
         let (source_is_external, hop) = if will_notify_owner {
-            match self.enforce_external_hop_limit(&source_tid, hop, "reopen notification") {
+            match self.enforce_external_hop_limit(
+                &source_tid,
+                &reopen_target_key,
+                hop,
+                "reopen notification",
+                "edit a file or wait for user input",
+            ) {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = pending.reply_tx.send(CliControlResponse::err(err));
@@ -3168,6 +3331,7 @@ impl AppState {
         let mut unblocked_terminals: Vec<String> = Vec::new();
         match outcome {
             PlanTaskCompleteOutcome::Done => {
+                self.set_external_no_progress_hops(&source_tid, 0);
                 if !task_snapshot.paths.is_empty()
                     && let Some(ref owner_tid) = task_snapshot.owner_terminal_id
                 {
@@ -3285,7 +3449,7 @@ impl AppState {
                         vec![(owner_tid_owned, msg)],
                     );
                     if source_is_external {
-                        self.set_external_no_progress_hops(&source_tid, hop);
+                        self.record_external_target_hop(&source_tid, &reopen_target_key, hop);
                     }
                     notified_owner = true;
                 }
@@ -3491,14 +3655,7 @@ impl AppState {
                         .insert(res.terminal_id.clone(), next);
                 }
                 if !res.messages.is_empty() {
-                    let cur_hops = self
-                        .plan_board_ui
-                        .external_no_progress_hops
-                        .get(&res.terminal_id)
-                        .copied()
-                        .unwrap_or(0);
-                    let next_hops = apply_inbox_batch_hop(cur_hops, &res.messages);
-                    self.set_external_no_progress_hops(&res.terminal_id, next_hops);
+                    self.apply_external_inbox_hops(&res.terminal_id, &res.messages, true);
                 }
             } else {
                 self.plan_board_ui

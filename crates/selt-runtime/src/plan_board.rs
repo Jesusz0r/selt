@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use selt_shared::plan_task::plan_list_entries;
+pub use selt_shared::plan_task::{MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_NOTE_TOPIC_CHARS};
 use selt_shared::subagent_wire::subagent_paths_overlap;
 use serde::{Deserialize, Serialize};
 
@@ -1378,8 +1379,6 @@ pub fn format_dispatch_briefing(
 
 pub const MAX_BOARD_NOTES: usize = 64;
 pub const MAX_BOARD_NOTES_TOTAL_BYTES: usize = 128 * 1024;
-pub const MAX_BOARD_NOTE_TOPIC_CHARS: usize = 80;
-pub const MAX_BOARD_NOTE_BODY_CHARS: usize = 4_000;
 pub const MAX_BOARD_SESSION_PATHS: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

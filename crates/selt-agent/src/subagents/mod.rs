@@ -775,28 +775,35 @@ impl SubagentRegistry {
     }
 }
 
-fn finished_message_error(run: &SubagentRun) -> String {
+pub(crate) fn format_finished_message_error(
+    run_id: &str,
+    outcome: &str,
+    result: Option<&str>,
+    error: Option<&str>,
+) -> String {
     const FINISHED_EXCERPT_CHARS: usize = 1_200;
-    let outcome = format!("subagent run {} is already {}", run.id, run.state.as_str());
-    if let Some(excerpt) = run
-        .result
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let guidance = format!(
+        "\nDo not call message_subagent again on this finished run. To continue with follow-up work in the same subagent context, call spawn_subagent(resume=\"{run_id}\", task=\"...\")."
+    );
+    let label = format!("subagent run {run_id} is already {outcome}");
+    if let Some(excerpt) = result.map(str::trim).filter(|s| !s.is_empty()) {
         let short: String = excerpt.chars().take(FINISHED_EXCERPT_CHARS).collect();
-        return format!("{outcome} with result: {short}");
+        return format!("{label} with result: {short}{guidance}");
     }
-    if let Some(err) = run
-        .error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
         let short: String = err.chars().take(FINISHED_EXCERPT_CHARS).collect();
-        return format!("{outcome} with error: {short}");
+        return format!("{label} with error: {short}{guidance}");
     }
-    format!("{outcome} with an empty result")
+    format!("{label} with an empty result{guidance}")
+}
+
+pub(crate) fn finished_message_error(run: &SubagentRun) -> String {
+    format_finished_message_error(
+        &run.id,
+        run.state.as_str(),
+        run.result.as_deref(),
+        run.error.as_deref(),
+    )
 }
 
 pub fn reconcile_subagent_runs(
@@ -1009,5 +1016,40 @@ mod tests {
         big.result = Some("é".repeat(MAX_SUBAGENT_BRIEF_CHARS * 2));
         let bounded = format_resumed_subagent_brief("Continue", &big);
         assert!(bounded.chars().count() <= MAX_SUBAGENT_BRIEF_CHARS);
+    }
+
+    #[test]
+    fn finished_message_error_includes_result_and_resume_guidance() {
+        let parent = sample_parent();
+        let mut reg = SubagentRegistry::new();
+        let run = reg
+            .spawn_with_defaults(
+                base_req(None, None),
+                &parent,
+                &DelegatedDefaults::default(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let settled = reg
+            .settle_run(&run.id, "final answer", SubagentOutcome::Settled, None)
+            .unwrap();
+        let err = finished_message_error(&settled);
+        assert!(
+            err.contains("is already settled with result: final answer"),
+            "{err}"
+        );
+        assert!(err.contains("Do not call message_subagent again"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "spawn_subagent(resume=\"{}\", task=\"...\")",
+                run.id
+            )),
+            "{err}"
+        );
+        let validate_err = reg.validate_message(&run.id, "hello").unwrap_err();
+        assert!(
+            validate_err.contains("spawn_subagent(resume="),
+            "{validate_err}"
+        );
     }
 }
