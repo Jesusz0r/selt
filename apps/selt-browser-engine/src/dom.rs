@@ -24,6 +24,8 @@ pub(crate) struct DomElement {
     pub(crate) hidden: bool,
     pub(crate) disabled: bool,
     pub(crate) onclick: Option<String>,
+    pub(crate) classes: Vec<String>,
+    pub(crate) attrs: Vec<(String, String)>,
     pub(crate) rect: WebPreviewRect,
 }
 
@@ -128,6 +130,201 @@ pub(crate) struct DomDocument {
     pub(crate) prev_mode: Option<(bool, bool, bool)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextMatchKind {
+    Contains,
+    Exact,
+    ExactCaseFirst,
+}
+
+#[derive(Clone, Debug)]
+struct PlaywrightTextSelector {
+    base: String,
+    target: String,
+    kind: TextMatchKind,
+}
+
+fn unquote_selector_arg(arg: &str) -> (&str, bool) {
+    let trimmed = arg.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        (&trimmed[1..trimmed.len() - 1], true)
+    } else {
+        (trimmed, false)
+    }
+}
+
+/// Parses Playwright-style text selectors: `text=...`, `<base>:has-text(...)`,
+/// `<base>:text-is(...)`, and `<base>:text(...)` (base may be empty).
+fn parse_playwright_text_selector(sel: &str) -> Option<PlaywrightTextSelector> {
+    let s = sel.trim();
+    if s.ends_with(')') {
+        for (needle, kind) in [
+            (":has-text(", TextMatchKind::Contains),
+            (":text-is(", TextMatchKind::ExactCaseFirst),
+            (":text(", TextMatchKind::Contains),
+        ] {
+            if let Some(pos) = s.rfind(needle) {
+                let arg = &s[pos + needle.len()..s.len() - 1];
+                let (target, _quoted) = unquote_selector_arg(arg);
+                if target.trim().is_empty() {
+                    return None;
+                }
+                return Some(PlaywrightTextSelector {
+                    base: s[..pos].to_string(),
+                    target: target.trim().to_string(),
+                    kind,
+                });
+            }
+        }
+    }
+    if s.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text"))
+    {
+        let rest = s[4..].trim_start();
+        if let Some(arg) = rest.strip_prefix('=') {
+            let (target, quoted) = unquote_selector_arg(arg);
+            if target.trim().is_empty() {
+                return None;
+            }
+            return Some(PlaywrightTextSelector {
+                base: String::new(),
+                target: target.trim().to_string(),
+                kind: if quoted {
+                    TextMatchKind::Exact
+                } else {
+                    TextMatchKind::Contains
+                },
+            });
+        }
+    }
+    None
+}
+
+fn element_attr_value<'a>(el: &'a DomElement, name: &str) -> Option<&'a str> {
+    let lower = name.to_ascii_lowercase();
+    if el.is_secret() && lower == "value" {
+        return None;
+    }
+    if lower == "id"
+        && let Some(id) = el.dom_id.as_deref()
+    {
+        return Some(id);
+    }
+    el.attrs
+        .iter()
+        .find(|(n, _)| n == &lower)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Matches an element against a simple compound base selector (tag / `*` / `#id` /
+/// `.class` / `[attr]` / `[attr=value]` / `:nth-of-type(n)`), taking the last compound
+/// after any descendant/child combinators.
+fn element_matches_base(el: &DomElement, idx: usize, base: &str) -> bool {
+    let trimmed = base.trim();
+    let mut last_start = 0usize;
+    let mut in_bracket = false;
+    let mut quote: Option<char> = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' if in_bracket => quote = Some(ch),
+            '[' => in_bracket = true,
+            ']' => in_bracket = false,
+            '>' | '+' | '~' if !in_bracket => last_start = idx + ch.len_utf8(),
+            c if c.is_whitespace() && !in_bracket => last_start = idx + ch.len_utf8(),
+            _ => {}
+        }
+    }
+    let effective = trimmed[last_start..].trim();
+    if effective.is_empty() || effective == "*" {
+        return true;
+    }
+    let bytes = effective.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'*') {
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'*')
+        {
+            i += 1;
+        }
+        let tag = &effective[start..i];
+        if tag != "*" && !el.tag.eq_ignore_ascii_case(tag) {
+            return false;
+        }
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' | b'.' => {
+                let is_id = bytes[i] == b'#';
+                i += 1;
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                if start == i {
+                    return false;
+                }
+                let name = &effective[start..i];
+                if is_id {
+                    if el.dom_id.as_deref() != Some(name) {
+                        return false;
+                    }
+                } else if !el.classes.iter().any(|c| c == name) {
+                    return false;
+                }
+            }
+            b'[' => {
+                let Some(rel_end) = effective[i..].find(']') else {
+                    return false;
+                };
+                let inside = effective[i + 1..i + rel_end].trim();
+                i += rel_end + 1;
+                if let Some((name_raw, value_raw)) = inside.split_once('=') {
+                    let name = name_raw.trim().to_ascii_lowercase();
+                    let (value, _quoted) = unquote_selector_arg(value_raw.trim());
+                    if element_attr_value(el, &name) != Some(value) {
+                        return false;
+                    }
+                } else if element_attr_value(el, &inside.to_ascii_lowercase()).is_none() {
+                    return false;
+                }
+            }
+            b':' => {
+                let rest = &effective[i..];
+                if let Some(after) = rest.strip_prefix(":nth-of-type(") {
+                    let Some(rel_end) = after.find(')') else {
+                        return false;
+                    };
+                    let Ok(n) = after[..rel_end].trim().parse::<usize>() else {
+                        return false;
+                    };
+                    if idx + 1 != n {
+                        return false;
+                    }
+                    i += ":nth-of-type(".len() + rel_end + 1;
+                } else {
+                    // Unsupported pseudo-class: match on the compound parsed so far.
+                    break;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 impl DomDocument {
     pub(crate) fn empty(title: &str) -> Self {
         Self {
@@ -208,6 +405,11 @@ impl DomDocument {
                 continue;
             }
 
+            let hidden = has_flag_attr(attrs_raw, "hidden")
+                || extract_attr(attrs_raw, "aria-hidden")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                || extract_attr(attrs_raw, "style")
+                    .is_some_and(|s| s.contains("display:none") || s.contains("display: none"));
             let mut options = Vec::new();
             let mut selected_option_value = None;
             let inner_text = if self_closing || matches!(tag_name.as_str(), "input") {
@@ -216,13 +418,23 @@ impl DomDocument {
                 let close_pat = format!("</{tag_name}>");
                 if let Some(close_rel) = html[pos..].to_ascii_lowercase().find(&close_pat) {
                     let raw_inner = &html[pos..pos + close_rel];
-                    pos += close_rel + close_pat.len();
+                    // Peek (do not consume) for wrapper containers so nested elements
+                    // like `<div><button>Save</button></div>` parse as their own
+                    // elements and text selectors can prefer the interactive descendant.
+                    // Leaf/select/textarea content stays consumed as before.
+                    if !matches!(tag_name.as_str(), "div" | "span") || hidden {
+                        pos += close_rel + close_pat.len();
+                    }
                     if tag_name == "select" {
                         let (opts, selected) = extract_select_options(raw_inner);
                         options = opts;
                         selected_option_value = selected;
                     }
-                    strip_inner_tags(raw_inner)
+                    if matches!(tag_name.as_str(), "div" | "span") {
+                        strip_inner_tags(&strip_textarea_bodies(raw_inner))
+                    } else {
+                        strip_inner_tags(raw_inner)
+                    }
                 } else {
                     String::new()
                 }
@@ -245,11 +457,6 @@ impl DomDocument {
             let href = extract_attr(attrs_raw, "href");
             let input_type = extract_attr(attrs_raw, "type").unwrap_or_default();
             let sensitive = is_secret_element_attrs(&tag_name, attrs_raw);
-            let hidden = has_flag_attr(attrs_raw, "hidden")
-                || extract_attr(attrs_raw, "aria-hidden")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-                || extract_attr(attrs_raw, "style")
-                    .is_some_and(|s| s.contains("display:none") || s.contains("display: none"));
             let disabled = has_flag_attr(attrs_raw, "disabled")
                 || extract_attr(attrs_raw, "aria-disabled")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -282,6 +489,20 @@ impl DomDocument {
                 hidden,
                 disabled,
                 onclick,
+                classes: extract_attr(attrs_raw, "class")
+                    .map(|c| c.split_whitespace().map(str::to_string).collect())
+                    .unwrap_or_default(),
+                attrs: parse_attr_spans(attrs_raw)
+                    .into_iter()
+                    .map(|span| {
+                        let name = attrs_raw[span.name_start..span.name_end].to_ascii_lowercase();
+                        let value = span
+                            .value_span
+                            .map(|(a, b)| attrs_raw[a..b].to_string())
+                            .unwrap_or_default();
+                        (name, value)
+                    })
+                    .collect(),
                 rect: WebPreviewRect::default(),
             });
         }
@@ -438,6 +659,56 @@ impl DomDocument {
         }
     }
 
+    fn resolve_playwright_text_selector(&self, parsed: &PlaywrightTextSelector) -> Option<usize> {
+        let target_trim = parsed.target.trim();
+        let target_lower = target_trim.to_ascii_lowercase();
+        let mut best: Option<(u8, u8, u64, usize)> = None;
+        for (idx, el) in self.elements.iter().enumerate() {
+            if el.hidden || !element_matches_base(el, idx, &parsed.base) {
+                continue;
+            }
+            // `display_label` redacts secret inputs, so password values never match.
+            let sources: Vec<String> = [el.text.clone(), el.display_label()]
+                .iter()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect();
+            let rank = match parsed.kind {
+                TextMatchKind::Contains => sources
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(&target_lower))
+                    .then_some(0u8),
+                TextMatchKind::Exact => sources
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase() == target_lower)
+                    .then_some(0u8),
+                TextMatchKind::ExactCaseFirst => {
+                    if sources.iter().any(|t| t == target_trim) {
+                        Some(0u8)
+                    } else if sources
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase() == target_lower)
+                    {
+                        Some(1u8)
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(rank) = rank else { continue };
+            let area = el.rect.area();
+            let key = (
+                rank,
+                u8::from(!el.is_interactive()),
+                if area == 0 { u64::MAX } else { area },
+                idx,
+            );
+            if best.is_none_or(|current| key < current) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, _, _, idx)| idx)
+    }
+
     pub(crate) fn resolve_selector(&self, selector: &str) -> Option<usize> {
         let sel = selector.trim();
         if sel.starts_with('@') {
@@ -447,6 +718,9 @@ impl DomDocument {
                 .find(|(ref_id, _)| ref_id == sel)
                 .map(|(_, idx)| *idx)
                 .filter(|&idx| idx < self.elements.len());
+        }
+        if let Some(parsed) = parse_playwright_text_selector(sel) {
+            return self.resolve_playwright_text_selector(&parsed);
         }
         if let Some(id) = sel.strip_prefix('#') {
             return self
@@ -1318,6 +1592,33 @@ fn redact_password_values_in_html(html: &str) -> String {
     out
 }
 
+/// Removes every `<textarea ...>...</textarea>` element (including its body) so a
+/// wrapper `div`/`span` peek never copies secret textarea contents into its text.
+fn strip_textarea_bodies(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while let Some(rel) = find_ascii_case_insensitive(&raw[pos..], b"<textarea") {
+        let start = pos + rel;
+        out.push_str(&raw[pos..start]);
+        let Some(gt_rel) = raw[start..].find('>') else {
+            pos = raw.len();
+            break;
+        };
+        let body_start = start + gt_rel + 1;
+        match find_ascii_case_insensitive(&raw[body_start..], b"</textarea>") {
+            Some(close_rel) => pos = body_start + close_rel + "</textarea>".len(),
+            None => {
+                pos = raw.len();
+                break;
+            }
+        }
+    }
+    if pos < raw.len() {
+        out.push_str(&raw[pos..]);
+    }
+    out
+}
+
 fn strip_inner_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_tag = false;
@@ -1648,5 +1949,181 @@ mod tests {
             },
         );
         assert_eq!(ok_res.data.unwrap()["value"], "public note");
+    }
+
+    #[test]
+    fn playwright_text_selectors_resolve_and_prefer_interactive() {
+        let html = concat!(
+            "<div id=\"wrap\">Save</div>",
+            "<button id=\"save-btn\">Save</button>",
+            "<button>Sign in now</button>",
+            "<a href=\"/settings\">Settings</a>",
+            "<span class=\"cta primary\">Continue</span>",
+            "<p>Exact match only</p>",
+        );
+        let doc = DomDocument::from_html(html, 800);
+        let tag_of = |sel: &str| {
+            doc.resolve_selector(sel)
+                .map(|idx| doc.elements[idx].tag.clone())
+        };
+
+        // :has-text substring, base tag filter.
+        assert_eq!(
+            tag_of("button:has-text(\"Sign in\")").as_deref(),
+            Some("button")
+        );
+        assert_eq!(
+            tag_of("button:has-text(Sign in)").as_deref(),
+            Some("button")
+        );
+        // :text-is exact (quoted), preferring the interactive <a>.
+        assert_eq!(tag_of("a:text-is('Settings')").as_deref(), Some("a"));
+        // Bare :text with empty base; interactive <button> beats the <div> wrapper.
+        assert_eq!(tag_of(":text(\"Save\")").as_deref(), Some("button"));
+        assert_eq!(tag_of("button:has-text('Save')").as_deref(), Some("button"));
+        // text= unquoted substring / quoted exact.
+        assert_eq!(tag_of("text=Continue").as_deref(), Some("span"));
+        assert_eq!(tag_of("text=\"Exact match only\"").as_deref(), Some("p"));
+        // Quoted text= is exact: "Exact" must not substring-match <p>.
+        assert_eq!(tag_of("text=\"match\""), None);
+        assert_eq!(tag_of("text=match").as_deref(), Some("p"));
+        // Class / id bases compose with text pseudos.
+        assert_eq!(tag_of(".cta:text(\"Continue\")").as_deref(), Some("span"));
+        assert_eq!(
+            tag_of("#save-btn:has-text(\"Save\")").as_deref(),
+            Some("button")
+        );
+        assert_eq!(
+            tag_of("[id=save-btn]:has-text(\"Save\")").as_deref(),
+            Some("button")
+        );
+        // Non-matches resolve to None (tag mismatch, wrong text).
+        assert_eq!(tag_of("div:has-text(\"Sign in\")"), None);
+        assert_eq!(tag_of("button:has-text(\"Missing\")"), None);
+        assert_eq!(tag_of("text=Nope"), None);
+    }
+
+    #[test]
+    fn nested_wrapper_prefers_interactive_descendant() {
+        let doc = DomDocument::from_html("<div><button>Save</button></div>", 800);
+        let tag_of = |sel: &str| {
+            doc.resolve_selector(sel)
+                .map(|idx| doc.elements[idx].tag.clone())
+        };
+        // The nested <button> is its own element; bare text selectors pick it,
+        // not the wrapping <div> that merely contains its text.
+        assert_eq!(tag_of(":text(\"Save\")").as_deref(), Some("button"));
+        assert_eq!(
+            tag_of("button:has-text(\"Save\")").as_deref(),
+            Some("button")
+        );
+        assert_eq!(tag_of("text=Save").as_deref(), Some("button"));
+        // An explicit div base still resolves to the wrapper itself.
+        assert_eq!(tag_of("div:has-text(\"Save\")").as_deref(), Some("div"));
+
+        // Span wrappers behave the same.
+        let doc2 = DomDocument::from_html("<span><a href=\"/go\">Go</a></span>", 800);
+        let idx = doc2.resolve_selector(":text(\"Go\")").unwrap();
+        assert_eq!(doc2.elements[idx].tag, "a");
+    }
+
+    #[test]
+    fn playwright_text_selectors_never_match_secret_values() {
+        let doc = DomDocument::from_html(
+            "<input type=\"password\" id=\"pw\" value=\"hunter2secret\" />\
+             <label>Password</label>",
+            800,
+        );
+        // The password value is redacted from every text source.
+        assert_eq!(doc.resolve_selector("text=hunter2secret"), None);
+        assert_eq!(doc.resolve_selector(":has-text(\"hunter2\")"), None);
+    }
+
+    #[test]
+    fn nth_of_type_and_quoted_attr_after_pseudo_resolve_without_double_offset() {
+        let doc = DomDocument::from_html(
+            "<button class=\"primary\">Save</button><button>Other</button>",
+            800,
+        );
+        assert_eq!(
+            doc.resolve_selector("button:nth-of-type(1).primary:has-text(\"Save\")")
+                .map(|idx| doc.elements[idx].tag.as_str()),
+            Some("button")
+        );
+        // The class after :nth-of-type still gates matching (no overshoot skip).
+        assert_eq!(
+            doc.resolve_selector("button:nth-of-type(1).missing:has-text(\"Save\")"),
+            None
+        );
+
+        // Multibyte attribute value after :nth-of-type(1) must not panic or misalign.
+        let doc = DomDocument::from_html(
+            "<button data-label=\"café ☕\">Save</button><button>Other</button>",
+            800,
+        );
+        assert_eq!(
+            doc.resolve_selector(
+                "button:nth-of-type(1)[data-label=\"café ☕\"]:has-text(\"Save\")"
+            )
+            .map(|idx| doc.elements[idx].tag.as_str()),
+            Some("button")
+        );
+
+        // Combinator splitting must not split inside quoted attribute values.
+        let doc = DomDocument::from_html(
+            "<button data-label=\"Sign in\">Go</button><button>Go</button>",
+            800,
+        );
+        let idx = doc
+            .resolve_selector("button[data-label=\"Sign in\"]:has-text(\"Go\")")
+            .unwrap();
+        assert_eq!(
+            doc.elements[idx]
+                .attrs
+                .iter()
+                .find(|(n, _)| n == "data-label"),
+            Some(&("data-label".to_string(), "Sign in".to_string()))
+        );
+        assert!(
+            doc.resolve_selector("div > button[data-label=\"Sign in\"]:has-text(\"Go\")")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn secret_textarea_and_password_value_never_match_text_or_attr_selectors() {
+        let doc = DomDocument::from_html(
+            "<div><textarea name=\"api_key\">sk-live-secret123</textarea></div>\
+             <input type=\"password\" value=\"hunter2\" placeholder=\"Password\" />\
+             <input type=\"text\" value=\"hello\" placeholder=\"Name\" />",
+            800,
+        );
+        assert_eq!(doc.resolve_selector("text=sk-live-secret123"), None);
+        assert_eq!(
+            doc.resolve_selector("div:has-text(\"sk-live-secret123\")"),
+            None
+        );
+        assert_eq!(
+            doc.resolve_selector(":has-text(\"sk-live-secret123\")"),
+            None
+        );
+        // Secret `value` attributes are not probeable via [value=...] bases.
+        assert_eq!(doc.resolve_selector("input[value=\"hunter2\"]"), None);
+        assert_eq!(
+            doc.resolve_selector("input[value=\"hunter2\"]:has-text(\"Password\")"),
+            None
+        );
+        // Non-secret value attributes still match (positive control).
+        assert!(
+            doc.resolve_selector("input[value=\"hello\"]:has-text(\"hello\")")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn hidden_wrapper_hides_children_from_text_selectors() {
+        let doc = DomDocument::from_html("<div hidden><button>Save</button></div>", 800);
+        assert_eq!(doc.resolve_selector("button:has-text(\"Save\")"), None);
+        assert_eq!(doc.resolve_selector("text=Save"), None);
     }
 }

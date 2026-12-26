@@ -163,7 +163,7 @@ function elementLabel(el) {
   if (labelledBy) {
     const parts = labelledBy.trim().split(/\s+/).map(id => {
       const ref = doc.getElementById(id);
-      return ref ? normText(ref.innerText || ref.textContent || '', 120) : '';
+      return ref ? normText(redactedText(ref) || '', 120) : '';
     }).filter(Boolean);
     if (parts.length > 0) return normText(parts.join(' '), 200);
   }
@@ -179,14 +179,14 @@ function elementLabel(el) {
       try {
         const lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
         if (lbl) {
-          const lt = normText(lbl.innerText || lbl.textContent || '', 200);
+          const lt = normText(redactedText(lbl) || '', 200);
           if (lt && (tag === 'select' || isCheckable || isSecretInput(el) || !el.value)) return lt;
         }
       } catch (_) {}
     }
     const wrap = el.closest ? el.closest('label') : null;
     if (wrap && (tag === 'select' || isCheckable || isSecretInput(el) || !el.value)) {
-      const wt = normText(wrap.innerText || wrap.textContent || '', 200);
+      const wt = normText(redactedText(wrap) || '', 200);
       if (wt) return wt;
     }
     if (isCheckable) return '';
@@ -203,7 +203,7 @@ function elementLabel(el) {
     const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
     if (opt) return normText(opt.textContent || opt.value || '', 200);
   }
-  const direct = normText(el.innerText || el.textContent || el.title || '', 200);
+  const direct = normText(redactedText(el) || el.title || '', 200);
   if (direct) return direct;
   const img = el.querySelector ? el.querySelector('img[alt]') : null;
   if (img) return normText(img.getAttribute('alt') || '', 200);
@@ -430,6 +430,63 @@ function resolveElementWithError(sel) {
     if (!isDeepConnected(el)) return { el: null, error: 'Stale ref: ' + s + ' (element detached — run snapshot again)' };
     return { el, error: null };
   }
+  const pwPseudos = [[':has-text(', 'contains'], [':text-is(', 'exactFirst'], [':text(', 'contains']];
+  let pw = null;
+  for (const [needle, kind] of pwPseudos) {
+    const idx = s.lastIndexOf(needle);
+    if (idx >= 0 && s.endsWith(')')) {
+      let arg = s.slice(idx + needle.length, s.length - 1).trim();
+      if (arg.length >= 2 && ((arg.charAt(0) === '"' && arg.charAt(arg.length - 1) === '"') || (arg.charAt(0) === "'" && arg.charAt(arg.length - 1) === "'"))) {
+        arg = arg.slice(1, -1);
+      }
+      if (arg.trim()) pw = { base: s.slice(0, idx), text: arg, kind };
+      break;
+    }
+  }
+  if (!pw && /^text\s*=/i.test(s)) {
+    let arg = s.replace(/^text\s*=/i, '').trim();
+    let kind = 'contains';
+    if (arg.length >= 2 && ((arg.charAt(0) === '"' && arg.charAt(arg.length - 1) === '"') || (arg.charAt(0) === "'" && arg.charAt(arg.length - 1) === "'"))) {
+      arg = arg.slice(1, -1);
+      kind = 'exact';
+    }
+    if (arg.trim()) pw = { base: '', text: arg, kind };
+  }
+  if (pw) {
+    const baseSel = pw.base && pw.base.trim() ? pw.base.trim() : '*';
+    let cands = [];
+    try { cands = deepQueryAll(document, baseSel); } catch (_) { cands = []; }
+    const targetTrim = pw.text.trim();
+    const targetLower = targetTrim.toLowerCase();
+    const sourcesOf = (el) => {
+      if (isSecretInput(el)) return [normText(elementLabel(el) || '', 500)];
+      return [normText(redactedText(el) || '', 500), normText(elementLabel(el) || '', 500)];
+    };
+    const matchRank = (el) => {
+      const srcs = sourcesOf(el);
+      if (pw.kind === 'contains') return srcs.some(t => t.toLowerCase().includes(targetLower)) ? 0 : -1;
+      if (pw.kind === 'exact') return srcs.some(t => t.toLowerCase() === targetLower) ? 0 : -1;
+      if (srcs.some(t => t === targetTrim)) return 0;
+      return srcs.some(t => t.toLowerCase() === targetLower) ? 1 : -1;
+    };
+    let best = null;
+    let bestRank = 0;
+    let bestInter = 0;
+    let bestArea = 0;
+    for (const el of cands) {
+      if (!isVisible(el)) continue;
+      const rank = matchRank(el);
+      if (rank < 0) continue;
+      const inter = isInteractive(el) ? 0 : 1;
+      const r = el.getBoundingClientRect();
+      const area = (r.width <= 0 || r.height <= 0) ? Number.MAX_SAFE_INTEGER : Math.max(0, r.width) * Math.max(0, r.height);
+      if (!best || rank < bestRank || (rank === bestRank && (inter < bestInter || (inter === bestInter && area < bestArea)))) {
+        best = el; bestRank = rank; bestInter = inter; bestArea = area;
+      }
+    }
+    if (best) return { el: best, error: null };
+    return { el: null, error: 'Element not found: ' + s };
+  }
   const fast = deepQueryFirst(s);
   if (fast) return { el: fast, error: null };
   const lower = s.toLowerCase();
@@ -550,22 +607,43 @@ return _store;
 /// Tiny ~470-byte binding header injected into per-action scripts instead of recompiling helpers.
 const JS_HELPERS_BIND: &str = "const { _Map, _WeakMap, _defineProperty, _getOwnPropDesc, getRefEntry, getOrInitRefState, redactedElementValue, normText, isEditable, isSecretInput, isVisible, isInteractive, isDisabled, defaultRole, ariaStates, elementLabel, ancestorLabel, collectRoots, deepQueryAll, deepQueryFirst, frameContentOffset, isDeepConnected, scrollIntoViewDeep, deepElementFromPoint, isHitTarget, deepRectObj, cloneWithRedactedSecrets, redactedOuterHtml, redactedText, resolveElementWithError, setNativeValue, scrollGeometry, cssSelectorFor } = __SELT_REF_STORE__.H;";
 
+/// Builds the `expected_origin` guard JS. Exact match always passes; a `.localhost`
+/// root host (e.g. `docklyx.localhost`) additionally passes same-scheme/same-port
+/// subdomains at an exact dot boundary with valid DNS-label prefixes — mirroring
+/// `selt_computer::is_same_localhost_subdomain_origin`. Bare `localhost` and public
+/// domains stay exact-only.
+pub(crate) fn build_origin_guard_js(expected_origin: Option<&str>) -> Result<String, String> {
+    let Some(origin) = expected_origin else {
+        return Ok(String::new());
+    };
+    let normalized =
+        preview_url_origin(origin).ok_or_else(|| format!("Invalid expected_origin: {origin}"))?;
+    let orig_json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+    let prefix_json =
+        serde_json::to_string(PREVIEW_ORIGIN_MISMATCH_PREFIX).map_err(|e| e.to_string())?;
+    let exact = format!(
+        "if (location.origin !== {orig_json}) return {{ ok: false, error: {prefix_json} + 'expected ' + {orig_json} + ', got ' + location.origin }};\n"
+    );
+    let Some((scheme, host, port_opt)) = selt_computer::parse_localhost_root_origin(&normalized)
+    else {
+        return Ok(exact);
+    };
+    let port = port_opt.map(|p| p.to_string()).unwrap_or_default();
+    let proto_json = serde_json::to_string(&format!("{scheme}:")).map_err(|e| e.to_string())?;
+    let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
+    let dot_host = format!(".{host}");
+    let dot_host_json = serde_json::to_string(&dot_host).map_err(|e| e.to_string())?;
+    let dot_host_len = dot_host.len();
+    Ok(format!(
+        "if (!(location.origin === {orig_json} || (location.origin !== 'null' && location.hostname.length <= 253 && location.protocol === {proto_json} && location.port === {port_json} && location.hostname.length > {dot_host_len} && location.hostname.endsWith({dot_host_json}) && /^[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?)*$/i.test(location.hostname.slice(0, location.hostname.length - {dot_host_len}))))) return {{ ok: false, error: {prefix_json} + 'expected ' + {orig_json} + ', got ' + location.origin }};\n"
+    ))
+}
+
 pub(crate) fn build_dom_action_js(
     action: &PreviewDomAction,
     expected_origin: Option<&str>,
 ) -> Result<String, String> {
-    let origin_guard = if let Some(origin) = expected_origin {
-        let normalized = preview_url_origin(origin)
-            .ok_or_else(|| format!("Invalid expected_origin: {origin}"))?;
-        let orig_json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
-        let prefix_json =
-            serde_json::to_string(PREVIEW_ORIGIN_MISMATCH_PREFIX).map_err(|e| e.to_string())?;
-        format!(
-            "if (location.origin !== {orig_json}) return {{ ok: false, error: {prefix_json} + 'expected ' + {orig_json} + ', got ' + location.origin }};\n"
-        )
-    } else {
-        String::new()
-    };
+    let origin_guard = build_origin_guard_js(expected_origin)?;
 
     let body = match action {
         PreviewDomAction::Snapshot {
@@ -1246,18 +1324,7 @@ pub(crate) fn build_semantic_probe_js(
     probe_text: Option<&str>,
     expected_origin: Option<&str>,
 ) -> Result<String, String> {
-    let origin_guard = if let Some(origin) = expected_origin {
-        let normalized = preview_url_origin(origin)
-            .ok_or_else(|| format!("Invalid expected_origin: {origin}"))?;
-        let orig_json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
-        let prefix_json =
-            serde_json::to_string(PREVIEW_ORIGIN_MISMATCH_PREFIX).map_err(|e| e.to_string())?;
-        format!(
-            "if (location.origin !== {orig_json}) return {{ ok: false, error: {prefix_json} + 'expected ' + {orig_json} + ', got ' + location.origin }};\n"
-        )
-    } else {
-        String::new()
-    };
+    let origin_guard = build_origin_guard_js(expected_origin)?;
     let probe_sel_json = serde_json::to_string(&probe_selector).map_err(|e| e.to_string())?;
     let probe_text_json = serde_json::to_string(&probe_text).map_err(|e| e.to_string())?;
     let body = format!(
@@ -1455,5 +1522,41 @@ mod tests {
         assert!(js.contains("textMatched"));
         assert!(js.contains("shouldSeedBaseline"));
         assert!(js.contains("const skipRefs = false;"));
+    }
+
+    #[test]
+    fn origin_guard_loosens_only_same_root_localhost_subdomains() {
+        let guard = build_origin_guard_js(Some("http://docklyx.localhost:3000")).unwrap();
+        assert!(guard.contains("location.origin === \"http://docklyx.localhost:3000\""));
+        assert!(guard.contains("location.protocol === \"http:\""));
+        assert!(guard.contains("location.port === \"3000\""));
+        assert!(guard.contains("location.hostname.endsWith(\".docklyx.localhost\")"));
+        assert!(guard.contains("location.origin !== 'null'"));
+        assert!(guard.contains("location.hostname.length <= 253"));
+        assert!(guard.contains("{0,61}"));
+        assert!(!guard.contains("location.origin !== \"http://docklyx.localhost:3000\""));
+
+        // Bare localhost and public domains stay exact-only.
+        for origin in ["http://localhost:3000", "https://example.com"] {
+            let guard = build_origin_guard_js(Some(origin)).unwrap();
+            assert!(
+                guard.contains(&format!("location.origin !== \"{origin}\"")),
+                "{origin}: {guard}"
+            );
+            assert!(!guard.contains("endsWith"), "{origin}: {guard}");
+        }
+        assert!(build_origin_guard_js(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ref_store_resolves_playwright_text_selectors() {
+        assert!(REF_STORE_INIT_JS.contains(":has-text("));
+        assert!(REF_STORE_INIT_JS.contains(":text-is("));
+        assert!(REF_STORE_INIT_JS.contains("exactFirst"));
+        assert!(REF_STORE_INIT_JS.contains("/^text\\s*=/i"));
+        // Secret inputs only ever match against their redacted label.
+        assert!(
+            REF_STORE_INIT_JS.contains("if (isSecretInput(el)) return [normText(elementLabel(el)")
+        );
     }
 }

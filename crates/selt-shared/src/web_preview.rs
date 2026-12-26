@@ -288,7 +288,7 @@ pub struct PreviewSnapshotRef {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum PreviewBatchStep {
     Click {
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
@@ -304,14 +304,14 @@ pub enum PreviewBatchStep {
         snap: Option<bool>,
     },
     Fill {
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
         text: String,
     },
     Type {
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
@@ -319,13 +319,13 @@ pub enum PreviewBatchStep {
     },
     Press {
         key: String,
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
     },
     SelectOption {
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
@@ -335,7 +335,7 @@ pub enum PreviewBatchStep {
         label: Option<String>,
     },
     Hover {
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
@@ -349,7 +349,7 @@ pub enum PreviewBatchStep {
         direction: Option<PreviewScrollDirection>,
         #[serde(default)]
         amount: Option<i32>,
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
     },
     Drag {
@@ -363,7 +363,7 @@ pub enum PreviewBatchStep {
     Wait {
         #[serde(default)]
         ms: Option<u64>,
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         text: Option<String>,
@@ -377,7 +377,7 @@ pub enum PreviewBatchStep {
     /// Declarative reactive branch: if `selector` or `intent` exists on the page, execute `then`
     /// steps (depth 1, max 4 steps); otherwise skip cleanly without aborting the batch.
     IfPresent {
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
@@ -386,7 +386,7 @@ pub enum PreviewBatchStep {
     /// Declarative scroll loop: scrolls `direction` (default `down`) up to `max_scrolls` (1..=12,
     /// default 8) until `selector`, `intent`, or `text` becomes present in the live DOM.
     ScrollUntil {
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
@@ -403,7 +403,7 @@ pub enum PreviewBatchStep {
     },
     /// Deterministic assertion inside the sidecar; aborts with `assertion_failed` if violated.
     Assert {
-        #[serde(default)]
+        #[serde(default, alias = "ref")]
         selector: Option<String>,
         #[serde(default)]
         intent: Option<IntentQuery>,
@@ -2835,5 +2835,41 @@ mod tests {
         assert!(selt_computer::DEFAULT_BATCH_BUDGET_MS < batch_dom.ipc_timeout_ms());
         assert!(batch_dom.ipc_timeout_ms() < batch_req.cli_timeout_ms());
         assert!(batch_req.cli_timeout_ms() < batch_req.agent_timeout_ms());
+    }
+
+    #[test]
+    fn batch_step_ref_alias_deserializes_as_selector() {
+        let steps: Vec<PreviewBatchStep> = serde_json::from_value(serde_json::json!([
+            { "action": "click", "ref": "@e3" },
+            { "action": "fill", "ref": "@e4", "text": "hi" },
+            { "action": "wait", "ref": "@e5" },
+            { "action": "scroll", "ref": "@e6" },
+            { "action": "assert", "ref": "@e7", "text": "OK" },
+        ]))
+        .unwrap();
+        assert!(validate_preview_batch_steps(&steps).is_ok());
+        match &steps[0] {
+            PreviewBatchStep::Click { selector, .. } => {
+                assert_eq!(selector.as_deref(), Some("@e3"));
+            }
+            other => panic!("expected click, got {other:?}"),
+        }
+        match &steps[1] {
+            PreviewBatchStep::Fill { selector, text, .. } => {
+                assert_eq!(selector.as_deref(), Some("@e4"));
+                assert_eq!(text, "hi");
+            }
+            other => panic!("expected fill, got {other:?}"),
+        }
+        // Serializing back emits canonical `selector`, never the alias.
+        let v = serde_json::to_value(&steps[0]).unwrap();
+        assert_eq!(v["selector"], "@e3");
+        assert!(v.get("ref").is_none());
+
+        // Both spellings at once fail closed (duplicate field via alias).
+        let both = serde_json::from_value::<Vec<PreviewBatchStep>>(serde_json::json!([
+            { "action": "click", "selector": "#a", "ref": "@e1" }
+        ]));
+        assert!(both.is_err(), "selector+ref must be rejected: {both:?}");
     }
 }

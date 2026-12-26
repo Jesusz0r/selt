@@ -1792,13 +1792,19 @@ impl WebPreviewManager {
         };
         let cur = selt_shared::permissions::normalize_preview_origin_rule(&session.state.url);
         let exp = selt_shared::permissions::normalize_preview_origin_rule(exp_raw);
-        if cur.is_none() || cur != exp {
+        if exp.is_none() {
             return Err(format!(
                 "Preview origin mismatch: expected {}, got {}",
-                exp.as_deref().unwrap_or(exp_raw),
+                exp_raw,
                 cur.as_deref().unwrap_or(&session.state.url)
             ));
         }
+        selt_computer::verify_origin_match(cur.as_deref(), exp.as_deref()).map_err(|e| {
+            let detail = e
+                .strip_prefix(selt_computer::PREVIEW_ORIGIN_MISMATCH_PREFIX)
+                .unwrap_or(&e);
+            format!("Preview origin mismatch: {detail}")
+        })?;
         Ok(())
     }
 
@@ -5986,6 +5992,46 @@ mod unit_tests {
         assert!(!mgr.has_active_agent_rpc_for(&pid));
         mgr.cancel_agent_rpc(enc_id);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_session_expected_origin_allows_localhost_subdomain_only() {
+        let dir = std::env::temp_dir().join(format!("selt-mgr-origin-{}", uuid::Uuid::new_v4()));
+        let mut mgr = WebPreviewManager::new(Some(dir.clone()));
+        let mut sess = make_session("p1", "proj");
+        sess.state.url = "http://tenant.docklyx.localhost:3000/".to_string();
+        mgr.sessions.push(sess);
+        assert!(
+            mgr.check_session_expected_origin("p1", Some("http://docklyx.localhost:3000"))
+                .is_ok()
+        );
+
+        {
+            let sess = mgr
+                .sessions
+                .iter_mut()
+                .find(|s| s.state.preview_id == "p1")
+                .unwrap();
+            sess.state.url = "http://evil.localhost:3000/".to_string();
+        }
+        let err = mgr
+            .check_session_expected_origin("p1", Some("http://localhost:3000"))
+            .unwrap_err();
+        assert!(err.starts_with("Preview origin mismatch: "), "{err}");
+
+        {
+            let sess = mgr
+                .sessions
+                .iter_mut()
+                .find(|s| s.state.preview_id == "p1")
+                .unwrap();
+            sess.state.url = "https://sub.example.com/".to_string();
+        }
+        let err = mgr
+            .check_session_expected_origin("p1", Some("https://example.com"))
+            .unwrap_err();
+        assert!(err.starts_with("Preview origin mismatch: "), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

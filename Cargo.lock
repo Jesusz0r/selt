@@ -3675,6 +3675,7 @@ name = "selt-desktop-engine"
 version = "0.3.36"
 dependencies = [
  "cc",
+ "png",
  "selt-computer",
  "selt-shared",
  "serde",

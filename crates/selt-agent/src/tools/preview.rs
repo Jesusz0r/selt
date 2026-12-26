@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -114,6 +114,7 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
         "screenshot" => Some(&[
             "action",
             "selector",
+            "ref",
             "rect",
             "format",
             "full_scale",
@@ -123,6 +124,7 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
         "hover" => Some(&[
             "action",
             "selector",
+            "ref",
             "x",
             "y",
             "preview_id",
@@ -131,6 +133,7 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
         "click" => Some(&[
             "action",
             "selector",
+            "ref",
             "x",
             "y",
             "button",
@@ -168,6 +171,7 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
             "compact",
             "urls",
             "selector",
+            "ref",
             "delta_since_last",
             "preview_id",
             "expected_origin",
@@ -175,15 +179,24 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
         "fill" | "type" => Some(&[
             "action",
             "selector",
+            "ref",
             "text",
             "preview_id",
             "expected_origin",
         ]),
-        "press" => Some(&["action", "key", "selector", "preview_id", "expected_origin"]),
+        "press" => Some(&[
+            "action",
+            "key",
+            "selector",
+            "ref",
+            "preview_id",
+            "expected_origin",
+        ]),
         "wait" => Some(&[
             "action",
             "ms",
             "selector",
+            "ref",
             "text",
             "timeout_ms",
             "state",
@@ -194,6 +207,7 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
         "select_option" => Some(&[
             "action",
             "selector",
+            "ref",
             "value",
             "label",
             "preview_id",
@@ -203,6 +217,7 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
             "action",
             "property",
             "selector",
+            "ref",
             "preview_id",
             "expected_origin",
         ]),
@@ -211,6 +226,7 @@ fn allowed_keys_for(action: &str) -> Option<&'static [&'static str]> {
             "direction",
             "amount",
             "selector",
+            "ref",
             "preview_id",
             "expected_origin",
         ]),
@@ -301,6 +317,19 @@ fn required_bounded_string(
         .ok_or_else(|| format!("{key} is required for action"))
 }
 
+/// Reads `selector` or its snapshot alias `ref`; specifying both is an error.
+fn optional_selector_or_ref(
+    obj: &Map<String, Value>,
+    action: &str,
+) -> Result<Option<String>, String> {
+    let selector = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+    let ref_alias = optional_bounded_string(obj, "ref", MAX_SELECTOR_CHARS)?;
+    if selector.is_some() && ref_alias.is_some() {
+        return Err(format!("{action} cannot specify both selector and ref"));
+    }
+    Ok(selector.or(ref_alias))
+}
+
 fn optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -378,6 +407,10 @@ pub(crate) fn preview_input_schema() -> Value {
         "selector": {
             "type": "string",
             "description": "CSS selector or snapshot @ref."
+        },
+        "ref": {
+            "type": "string",
+            "description": "Alias for selector (e.g. '@e12' from snapshot)."
         },
         "text": {
             "type": "string",
@@ -673,7 +706,7 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
             cmd.insert("viewport".into(), json!(vp));
         }
         "screenshot" => {
-            let selector = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let selector = optional_selector_or_ref(obj, action)?;
             let has_rect = if let Some(rect_val) = obj.get("rect").filter(|v| !v.is_null()) {
                 if selector.is_some() {
                     return Err("screenshot cannot specify both selector and rect".to_string());
@@ -742,14 +775,10 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
             if delta_since_last {
                 cmd.insert("deltaSinceLast".into(), json!(true));
             }
-            insert_opt_str(
-                &mut cmd,
-                "selector",
-                optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
-            );
+            insert_opt_str(&mut cmd, "selector", optional_selector_or_ref(obj, action)?);
         }
         "hover" => {
-            let sel = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let sel = optional_selector_or_ref(obj, action)?;
             let x = optional_int(obj, "x", 0, 4096)?;
             let y = optional_int(obj, "y", 0, 4096)?;
             if sel.is_some() && (x.is_some() || y.is_some()) {
@@ -768,7 +797,7 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
             }
         }
         "click" => {
-            let sel = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let sel = optional_selector_or_ref(obj, action)?;
             let x = optional_int(obj, "x", 0, 4096)?;
             let y = optional_int(obj, "y", 0, 4096)?;
             if sel.is_some() && (x.is_some() || y.is_some()) {
@@ -1095,7 +1124,8 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
             }
         }
         "fill" | "type" => {
-            let sel = required_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let sel = optional_selector_or_ref(obj, action)?
+                .ok_or_else(|| "selector is required for action".to_string())?;
             let text = required_input_text(obj, "text", MAX_TEXT_CHARS, action == "fill")?;
             cmd.insert("selector".into(), json!(sel));
             cmd.insert("text".into(), json!(text));
@@ -1103,16 +1133,12 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
         "press" => {
             let key = required_bounded_string(obj, "key", MAX_KEY_CHARS)?;
             cmd.insert("key".into(), json!(key));
-            insert_opt_str(
-                &mut cmd,
-                "selector",
-                optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
-            );
+            insert_opt_str(&mut cmd, "selector", optional_selector_or_ref(obj, action)?);
         }
         "wait" => {
             let ms = optional_int(obj, "ms", 1, MAX_WAIT_MS as i64)?;
             let timeout_ms = optional_int(obj, "timeout_ms", 1, MAX_WAIT_MS as i64)?;
-            let selector = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let selector = optional_selector_or_ref(obj, action)?;
             let text = optional_bounded_string(obj, "text", MAX_TEXT_CHARS)?;
             let url_contains = optional_bounded_string(obj, "url_contains", MAX_SELECTOR_CHARS)?;
             let state =
@@ -1142,7 +1168,8 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
             insert_opt_str(&mut cmd, "urlContains", url_contains);
         }
         "select_option" => {
-            let sel = required_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let sel = optional_selector_or_ref(obj, action)?
+                .ok_or_else(|| "selector is required for action".to_string())?;
             let value = optional_input_text(obj, "value", MAX_TEXT_CHARS, true)?;
             let label = optional_bounded_string(obj, "label", MAX_TEXT_CHARS)?;
             if value.is_none() && label.is_none() {
@@ -1159,11 +1186,7 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
                 .filter(|p| GET_PROPERTIES.contains(p))
                 .ok_or_else(|| format!("property must be one of: {}", GET_PROPERTIES.join(", ")))?;
             cmd.insert("property".into(), json!(prop));
-            insert_opt_str(
-                &mut cmd,
-                "selector",
-                optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?,
-            );
+            insert_opt_str(&mut cmd, "selector", optional_selector_or_ref(obj, action)?);
         }
         "scroll" => {
             let direction = match obj.get("direction") {
@@ -1177,7 +1200,7 @@ pub(crate) fn parse_preview_request_with_env<F: Fn(&str) -> Option<String>>(
                 ),
             };
             let amount = optional_int(obj, "amount", 1, MAX_SCROLL_AMOUNT)?;
-            let selector = optional_bounded_string(obj, "selector", MAX_SELECTOR_CHARS)?;
+            let selector = optional_selector_or_ref(obj, action)?;
             if direction.is_none() && selector.is_none() {
                 return Err("scroll requires direction or selector".to_string());
             }
@@ -1581,6 +1604,33 @@ pub(crate) struct EncodedScreenshot {
     pub data_base64: String,
 }
 
+/// Read, bound-check, base64-encode, and unconditionally unlink a temporary screenshot
+/// file. The unlink guard is created BEFORE checking cancel so the temp file is never
+/// leaked, even on cancel/error paths. Shared by `preview` and `desktop` tools.
+pub(crate) fn read_and_unlink_temp_screenshot(
+    path: &Path,
+    media_type: &str,
+    cancel: Option<&AtomicBool>,
+    tool_label: &str,
+) -> Result<EncodedScreenshot, String> {
+    let _screenshot_guard = TempFileGuard(Some(path.to_path_buf()));
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(format!("error: {tool_label} cancelled"));
+    }
+    match read_bounded_screenshot(path) {
+        Ok(bytes) if bytes.len() > MAX_SCREENSHOT_BYTES => Err(format!(
+            "error: screenshot exceeds the {} MiB limit",
+            MAX_SCREENSHOT_BYTES / (1024 * 1024)
+        )),
+        Ok(bytes) if bytes.is_empty() => Err("error: screenshot file was empty".to_string()),
+        Ok(bytes) => Ok(EncodedScreenshot {
+            media_type: media_type.to_string(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        }),
+        Err(e) => Err(format!("error: failed to read screenshot file: {e}")),
+    }
+}
+
 /// Read, bound-check, base64-encode, and unconditionally unlink the temporary screenshot file
 /// returned by `WebPreviewManager` for `action == "screenshot"`.
 pub(crate) fn read_and_unlink_screenshot(
@@ -1593,12 +1643,10 @@ pub(crate) fn read_and_unlink_screenshot(
         .and_then(|d| d.get("imagePath"))
         .and_then(Value::as_str)
         .map(PathBuf::from);
-    // Create the unlink guard BEFORE checking cancel so the temp file is never leaked.
-    let _screenshot_guard = TempFileGuard(screenshot_path.clone());
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err("error: preview cancelled".to_string());
-    }
     let Some(img_path) = screenshot_path.as_deref() else {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("error: preview cancelled".to_string());
+        }
         return Ok(None);
     };
     let media_type = resp
@@ -1606,20 +1654,8 @@ pub(crate) fn read_and_unlink_screenshot(
         .as_ref()
         .and_then(|d| d.get("mediaType"))
         .and_then(Value::as_str)
-        .unwrap_or("image/png")
-        .to_string();
-    match read_bounded_screenshot(img_path) {
-        Ok(bytes) if bytes.len() > MAX_SCREENSHOT_BYTES => Err(format!(
-            "error: screenshot exceeds the {} MiB limit; retry with format=\"jpeg\" or a smaller selector",
-            MAX_SCREENSHOT_BYTES / (1024 * 1024)
-        )),
-        Ok(bytes) if bytes.is_empty() => Err("error: screenshot file was empty".to_string()),
-        Ok(bytes) => Ok(Some(EncodedScreenshot {
-            media_type,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-        })),
-        Err(e) => Err(format!("error: failed to read screenshot file: {e}")),
-    }
+        .unwrap_or("image/png");
+    read_and_unlink_temp_screenshot(img_path, media_type, cancel, "preview").map(Some)
 }
 
 /// Unlink any temporary `imagePath` attached to a response without reading it
@@ -2113,6 +2149,80 @@ mod tests {
 
         let big = "a".repeat(PREVIEW_OUTPUT_BYTES + 200);
         assert!(bound_preview_output(&big).len() <= PREVIEW_OUTPUT_BYTES + 40);
+    }
+
+    #[test]
+    fn parse_preview_request_accepts_ref_as_selector_alias() {
+        // Standalone actions: `ref` canonicalizes to `selector` in the wire command.
+        let click = parse_preview_request(&json!({ "action": "click", "ref": "@e12" })).unwrap();
+        assert_eq!(click["selector"], "@e12");
+        assert!(click.get("ref").is_none());
+
+        let fill = parse_preview_request(&json!({
+            "action": "fill", "ref": "@e3", "text": "a@b.com"
+        }))
+        .unwrap();
+        assert_eq!(fill["selector"], "@e3");
+
+        let shot = parse_preview_request(&json!({ "action": "screenshot", "ref": "@e9" })).unwrap();
+        assert_eq!(shot["selector"], "@e9");
+
+        for cmd in [
+            json!({ "action": "hover", "ref": "@e1" }),
+            json!({ "action": "type", "ref": "@e1", "text": "x" }),
+            json!({ "action": "press", "key": "Enter", "ref": "@e1" }),
+            json!({ "action": "wait", "ref": "@e1" }),
+            json!({ "action": "get", "property": "text", "ref": "@e1" }),
+            json!({ "action": "scroll", "ref": "@e1" }),
+            json!({ "action": "snapshot", "ref": "@e1" }),
+            json!({ "action": "select_option", "ref": "@e1", "value": "us" }),
+        ] {
+            let parsed = parse_preview_request(&cmd).unwrap();
+            assert_eq!(parsed["selector"], "@e1", "{cmd}");
+            assert!(parsed.get("ref").is_none(), "{cmd}");
+        }
+
+        // Both spellings at once fail closed.
+        let err = parse_preview_request(&json!({
+            "action": "click", "selector": "#btn", "ref": "@e12"
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("cannot specify both selector and ref"),
+            "{err}"
+        );
+        assert!(
+            parse_preview_request(&json!({
+                "action": "fill", "selector": "#q", "ref": "@e3", "text": "x"
+            }))
+            .is_err()
+        );
+
+        // Batch steps accept `ref` via the serde alias and normalize to `selector`.
+        let batch = parse_preview_request(&json!({
+            "action": "batch",
+            "steps": [
+                { "action": "click", "ref": "@e3" },
+                { "action": "fill", "ref": "@e4", "text": "hi" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(batch["steps"][0]["selector"], "@e3");
+        assert!(batch["steps"][0].get("ref").is_none());
+        assert_eq!(batch["steps"][1]["selector"], "@e4");
+
+        // Batch step with both spellings is rejected by serde (duplicate field).
+        assert!(
+            parse_preview_request(&json!({
+                "action": "batch",
+                "steps": [{ "action": "click", "selector": "#a", "ref": "@e1" }]
+            }))
+            .is_err()
+        );
+
+        // Schema advertises the alias.
+        let schema = preview_input_schema();
+        assert_eq!(schema["properties"]["ref"]["type"], "string");
     }
 
     #[test]

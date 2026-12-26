@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 selt-computer = { path = "../../crates/selt-computer" }
 selt-shared = { path = "../../crates/selt-shared" }
+png = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

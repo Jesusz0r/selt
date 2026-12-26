@@ -257,6 +257,107 @@ pub fn batch_result_is_hard_error(data: &serde_json::Value) -> bool {
         .is_some_and(ComputerBatchAbortReason::is_hard_error)
 }
 
+fn parse_origin_parts(origin: &str) -> Option<(String, String, Option<u16>)> {
+    let (scheme, rest) = origin.trim().split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    let authority = match rest.find(['/', '?', '#']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return None;
+    }
+    let scheme = scheme.to_ascii_lowercase();
+    let (host_raw, mut port) = if let Some((host_part, port_part)) = authority.rsplit_once(':') {
+        if port_part.is_empty() || !port_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let parsed: u16 = port_part.parse().ok()?;
+        (host_part, Some(parsed))
+    } else {
+        (authority, None)
+    };
+    if matches!(
+        (scheme.as_str(), port),
+        ("http", Some(80)) | ("https", Some(443))
+    ) {
+        port = None;
+    }
+    let host = host_raw
+        .strip_suffix('.')
+        .unwrap_or(host_raw)
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_dns_host(host: &str) -> bool {
+    !host.is_empty() && host.len() <= 253 && host.split('.').all(is_valid_dns_label)
+}
+
+/// Parses `origin` and returns `(scheme, host, port)` when the host is a valid
+/// `.localhost` root host (non-empty label before `.localhost`, valid DNS host).
+pub fn parse_localhost_root_origin(origin: &str) -> Option<(String, String, Option<u16>)> {
+    let (scheme, host, port) = parse_origin_parts(origin)?;
+    if host.len() <= ".localhost".len() || !host.ends_with(".localhost") {
+        return None;
+    }
+    if !is_valid_dns_host(&host) {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+/// Returns `true` iff `live` is a same-root-host `.localhost` subdomain of `expected`:
+/// identical scheme and port, `expected` host ends with `.localhost` with a non-empty
+/// root label before it (bare `localhost` never matches), `live` host ends with
+/// `.<expected_host>` at an exact dot boundary, and the subdomain prefix consists of
+/// valid DNS labels. Public domains never match (`sub.example.com` vs `example.com` fails).
+pub fn is_same_localhost_subdomain_origin(live: &str, expected: &str) -> bool {
+    let Some((live_scheme, live_host, live_port)) = parse_origin_parts(live) else {
+        return false;
+    };
+    let Some((exp_scheme, exp_host, exp_port)) = parse_origin_parts(expected) else {
+        return false;
+    };
+    if live_scheme != exp_scheme || live_port != exp_port {
+        return false;
+    }
+    if exp_host.len() <= ".localhost".len() || !exp_host.ends_with(".localhost") {
+        return false;
+    }
+    if !is_valid_dns_host(&exp_host) || !is_valid_dns_host(&live_host) {
+        return false;
+    }
+    let suffix = format!(".{exp_host}");
+    let Some(prefix) = live_host.strip_suffix(&suffix) else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.split('.').all(is_valid_dns_label)
+}
+
 /// Canonical origin guard comparing a caller-supplied `expected_origin` against a normalized
 /// live origin string. Returns `Err` prefixed with `PREVIEW_ORIGIN_MISMATCH_PREFIX` on mismatch.
 pub fn verify_origin_match(
@@ -267,6 +368,16 @@ pub fn verify_origin_match(
         return Ok(());
     };
     if live_origin == Some(expected) {
+        return Ok(());
+    }
+    if live_origin
+        .and_then(parse_origin_parts)
+        .zip(parse_origin_parts(expected))
+        .is_some_and(|(live_parts, exp_parts)| live_parts == exp_parts)
+    {
+        return Ok(());
+    }
+    if live_origin.is_some_and(|live| is_same_localhost_subdomain_origin(live, expected)) {
         return Ok(());
     }
     Err(format!(
@@ -332,5 +443,69 @@ mod tests {
         let err = verify_origin_match(Some("https://evil.example"), Some("http://localhost:3000"))
             .unwrap_err();
         assert!(err.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX));
+    }
+
+    #[test]
+    fn verify_origin_match_rejects_unparseable_origins() {
+        assert!(
+            verify_origin_match(Some("file:///etc/passwd"), Some("http://[::1]:3000")).is_err()
+        );
+        assert!(verify_origin_match(Some("null"), Some("http://[::1]:3000")).is_err());
+        assert!(verify_origin_match(Some("http://[::1]:3000"), Some("http://[::1]:3000")).is_ok());
+    }
+
+    #[test]
+    fn localhost_subdomain_origin_allows_same_root_only() {
+        let expected = "http://docklyx.localhost:3000";
+        for live in [
+            "http://tenant.docklyx.localhost:3000",
+            "http://a.b.docklyx.localhost:3000",
+            "http://docklyx.localhost:3000",
+        ] {
+            assert!(
+                is_same_localhost_subdomain_origin(live, expected) || live == expected,
+                "should allow {live}"
+            );
+            assert!(
+                verify_origin_match(Some(live), Some(expected)).is_ok(),
+                "{live}"
+            );
+        }
+        for (live, exp) in [
+            // Suffix spoof: no dot boundary before expected host.
+            ("http://notdocklyx.localhost:3000", expected),
+            ("http://other.localhost:3000", expected),
+            // Bare localhost expected never matches a subdomain.
+            ("http://evil.localhost:3000", "http://localhost:3000"),
+            ("http://tenant.localhost:3000", "http://localhost:3000"),
+            // Port / scheme mismatch.
+            ("http://tenant.docklyx.localhost:4000", expected),
+            ("https://tenant.docklyx.localhost:3000", expected),
+            ("http://tenant.docklyx.localhost", expected),
+            // Public domains never loosen.
+            ("https://sub.example.com", "https://example.com"),
+            ("https://example.com.evil.com", "https://example.com"),
+            // Invalid DNS-label prefixes.
+            ("http://-bad.docklyx.localhost:3000", expected),
+            ("http://bad-.docklyx.localhost:3000", expected),
+            ("http://a..docklyx.localhost:3000", expected),
+            ("http://.docklyx.localhost:3000", expected),
+        ] {
+            assert!(
+                !is_same_localhost_subdomain_origin(live, exp),
+                "should reject {live} vs {exp}"
+            );
+            let err = verify_origin_match(Some(live), Some(exp)).unwrap_err();
+            assert!(err.starts_with(PREVIEW_ORIGIN_MISMATCH_PREFIX), "{live}");
+        }
+        // No-port localhost roots still match subdomains on the same (absent) port.
+        assert!(!is_same_localhost_subdomain_origin(
+            "https://app.localhost",
+            "https://web.localhost"
+        ));
+        assert!(is_same_localhost_subdomain_origin(
+            "https://tenant.web.localhost",
+            "https://web.localhost"
+        ));
     }
 }

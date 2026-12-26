@@ -554,6 +554,11 @@ mod tests {
         }));
         assert_eq!(b2["completed"], true);
         assert_eq!(b2["focusStolen"], false);
+        for payload in [&b1, &b2] {
+            if let Some(path) = payload.get("imagePath").and_then(|v| v.as_str()) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
 
         // 4. Breakthrough #5: Replay compiled ProceduralReflex in 1 call!
         let replay = unwrap_ok(engine.handle_command(DesktopEngineCommand::RunReflex {
@@ -565,6 +570,77 @@ mod tests {
         }));
         assert_eq!(replay["completed"], true);
         assert_eq!(replay["completedSteps"], 2);
+    }
+
+    fn assert_png_file(path: &str) -> Vec<u8> {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "expected PNG header, got {:?}",
+            &bytes[..bytes.len().min(8)]
+        );
+        bytes
+    }
+
+    #[test]
+    fn screenshot_and_batch_observe_return_real_png_files() {
+        let mut engine = DesktopEngine::new(MockDesktopBackend::new());
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "r1".into(),
+            session_id: "s1".into(),
+            app: Some("SeltStudioFixture".into()),
+            bundle_id: None,
+            window_id: None,
+        }));
+
+        // Standalone screenshot returns a real PNG temp file.
+        let shot = unwrap_ok(engine.handle_command(DesktopEngineCommand::Screenshot {
+            request_id: "r2".into(),
+            session_id: "s1".into(),
+            rect: None,
+        }));
+        assert_eq!(shot["mediaType"], "image/png");
+        assert_eq!(shot["imageWidth"], 1280);
+        assert_eq!(shot["imageHeight"], 800);
+        let shot_path = shot["imagePath"].as_str().unwrap().to_string();
+        let _ = assert_png_file(&shot_path);
+        std::fs::remove_file(&shot_path).unwrap();
+
+        // Cropped screenshot honors the logical rect.
+        let crop = unwrap_ok(engine.handle_command(DesktopEngineCommand::Screenshot {
+            request_id: "r3".into(),
+            session_id: "s1".into(),
+            rect: Some(ScreenRect::new(40, 80, 260, 32)),
+        }));
+        assert_eq!(crop["imageWidth"], 260);
+        assert_eq!(crop["imageHeight"], 32);
+        let crop_path = crop["imagePath"].as_str().unwrap().to_string();
+        let _ = assert_png_file(&crop_path);
+        std::fs::remove_file(&crop_path).unwrap();
+
+        // Batch observe=screenshot attaches a full-frame PNG.
+        let batch = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "r4".into(),
+            session_id: "s1".into(),
+            steps: vec![DesktopBatchStep::Wait {
+                ms: Some(1),
+                text_contains: None,
+                title_contains: None,
+                visual_stable_ms: None,
+                timeout_ms: None,
+            }],
+            observe: ComputerObserveMode::Screenshot,
+            expected_bundle_id: None,
+            allow_foreground: false,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(batch["mediaType"], "image/png");
+        let batch_path = batch["imagePath"].as_str().unwrap().to_string();
+        let _ = assert_png_file(&batch_path);
+        std::fs::remove_file(&batch_path).unwrap();
     }
 
     struct RegressionBackend {

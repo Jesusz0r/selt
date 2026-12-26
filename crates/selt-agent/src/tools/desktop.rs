@@ -30,6 +30,7 @@ use crate::tool_dispatch::{SchemaType, ToolSchema};
 use crate::tools::browser::is_executable_file;
 #[cfg(target_os = "macos")]
 use crate::tools::browser::resolve_binary;
+use crate::tools::preview::{EncodedScreenshot, read_and_unlink_temp_screenshot};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult, is_stripped_child_env_key};
 
 pub const DESKTOP_TOOL_NAME: &str = "desktop";
@@ -786,6 +787,66 @@ fn truncate_utf8_bytes(s: String, max_bytes: usize) -> String {
     format!("{}\n…(truncated)", &s[..end])
 }
 
+/// Strips `imagePath` from a desktop-engine payload and consumes the temp PNG via the
+/// shared preview helper, which unlinks the file (guard created before the cancel check)
+/// even on cancel/error paths. Returns the encoded image for `ToolExecResult.images`.
+fn attach_desktop_screenshot(
+    payload: &mut Value,
+    cancel: &AtomicBool,
+) -> Result<Option<EncodedScreenshot>, String> {
+    let Some(obj) = payload.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(path_val) = obj.remove("imagePath") else {
+        return Ok(None);
+    };
+    let Some(path_str) = path_val.as_str() else {
+        return Ok(None);
+    };
+    let media_type = obj
+        .get("mediaType")
+        .and_then(Value::as_str)
+        .unwrap_or("image/png");
+    read_and_unlink_temp_screenshot(Path::new(path_str), media_type, Some(cancel), "desktop")
+        .map(Some)
+}
+
+fn push_screenshot_image(result: &mut ToolExecResult, shot: EncodedScreenshot) {
+    result.images.push(json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": shot.media_type,
+            "data": shot.data_base64,
+        }
+    }));
+}
+
+/// Builds the tool result for a successful engine payload: consumes any attached temp
+/// screenshot PNG (always unlinked + stripped from text), preserves hard batch aborts
+/// as errors, and attaches the screenshot image even on hard-error payloads.
+fn desktop_result_from_payload(
+    mut payload: Value,
+    is_close: bool,
+    cancel: &AtomicBool,
+) -> ToolExecResult {
+    let screenshot = match attach_desktop_screenshot(&mut payload, cancel) {
+        Ok(shot) => shot,
+        Err(e) => return ToolExecResult::err(e),
+    };
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let bounded = truncate_utf8_bytes(text, DESKTOP_OUTPUT_BYTES);
+    let mut result = if !is_close && batch_result_is_hard_error(&payload) {
+        ToolExecResult::err(bounded)
+    } else {
+        ToolExecResult::ok(bounded)
+    };
+    if let Some(shot) = screenshot {
+        push_screenshot_image(&mut result, shot);
+    }
+    result
+}
+
 /// Executes a parsed `DesktopToolRequest` against a persistent `selt-desktop-engine` sidecar.
 pub fn run_desktop_with_binary(
     bin: &Path,
@@ -847,21 +908,24 @@ pub fn run_desktop_with_binary(
             } else {
                 data.unwrap_or_else(|| json!({ "ok": true }))
             };
-            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-            let bounded = truncate_utf8_bytes(text, DESKTOP_OUTPUT_BYTES);
-            if !is_close && batch_result_is_hard_error(&payload) {
-                ToolExecResult::err(bounded)
-            } else {
-                ToolExecResult::ok(bounded)
-            }
+            desktop_result_from_payload(payload, is_close, cancel)
         }
         Ok((false, data, error)) => {
             let msg = error.unwrap_or_else(|| "desktop action failed".to_string());
+            let mut screenshot = None;
             let out = match data {
-                Some(d) => json!({ "error": msg, "data": d }).to_string(),
+                Some(mut d) => {
+                    // Consume (and always unlink) any temp screenshot before building text.
+                    screenshot = attach_desktop_screenshot(&mut d, cancel).ok().flatten();
+                    json!({ "error": msg, "data": d }).to_string()
+                }
                 None => format!("error: {msg}"),
             };
-            ToolExecResult::err(truncate_utf8_bytes(out, DESKTOP_OUTPUT_BYTES))
+            let mut result = ToolExecResult::err(truncate_utf8_bytes(out, DESKTOP_OUTPUT_BYTES));
+            if let Some(shot) = screenshot.take() {
+                push_screenshot_image(&mut result, shot);
+            }
+            result
         }
         Err(e) => ToolExecResult::err(format!("error: {e}")),
     }
@@ -897,4 +961,87 @@ pub fn run_desktop(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     run_desktop_with_binary(&bin, mock, req, &ctx.cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_temp_png(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "selt-desktop-consume-{tag}-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+        path
+    }
+
+    #[test]
+    fn screenshot_payload_attaches_image_strips_path_and_unlinks() {
+        let path = write_temp_png("ok");
+        let payload = json!({
+            "logicalWidth": 800,
+            "imagePath": path.to_string_lossy().into_owned(),
+            "mediaType": "image/png",
+            "imageWidth": 800,
+            "imageHeight": 600,
+        });
+        let cancel = AtomicBool::new(false);
+        let result = desktop_result_from_payload(payload, false, &cancel);
+        assert!(!result.is_error);
+        assert!(!result.content.contains("imagePath"), "{}", result.content);
+        assert!(!result.content.contains("selt-desktop-consume-ok"));
+        assert_eq!(result.images.len(), 1);
+        assert_eq!(result.images[0]["type"], "image");
+        assert_eq!(result.images[0]["source"]["type"], "base64");
+        assert_eq!(result.images[0]["source"]["media_type"], "image/png");
+        let data_b64 = result.images[0]["source"]["data"].as_str().unwrap();
+        assert!(!data_b64.is_empty());
+        assert!(!path.exists(), "temp PNG must be unlinked");
+    }
+
+    #[test]
+    fn screenshot_payload_unlinks_even_when_cancelled() {
+        let path = write_temp_png("cancel");
+        let payload = json!({
+            "imagePath": path.to_string_lossy().into_owned(),
+            "mediaType": "image/png",
+        });
+        let cancel = AtomicBool::new(true);
+        let result = desktop_result_from_payload(payload, false, &cancel);
+        assert!(result.is_error);
+        assert!(result.images.is_empty());
+        assert!(!path.exists(), "temp PNG must be unlinked even on cancel");
+    }
+
+    #[test]
+    fn hard_error_batch_payload_still_attaches_screenshot() {
+        let path = write_temp_png("hard");
+        let payload = json!({
+            "completed": false,
+            "aborted": true,
+            "abortReason": "step_failed",
+            "imagePath": path.to_string_lossy().into_owned(),
+            "mediaType": "image/png",
+        });
+        let cancel = AtomicBool::new(false);
+        let result = desktop_result_from_payload(payload, false, &cancel);
+        assert!(result.is_error, "hard abort must stay an error");
+        assert_eq!(result.images.len(), 1, "foveated screenshot must attach");
+        assert!(!result.content.contains("imagePath"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn payload_without_screenshot_is_unchanged() {
+        let cancel = AtomicBool::new(false);
+        let result = desktop_result_from_payload(json!({ "windows": [] }), false, &cancel);
+        assert!(!result.is_error);
+        assert!(result.images.is_empty());
+        assert_eq!(result.content, "{\"windows\":[]}");
+    }
 }

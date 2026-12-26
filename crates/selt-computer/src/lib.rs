@@ -39,7 +39,8 @@ pub use protocol::{
     DEFAULT_DOM_TIMEOUT_MS, DEFAULT_SETTLE_ANIMATION_CAP_MS, DEFAULT_SETTLE_MAX_MS,
     DEFAULT_SETTLE_NAVIGATION_MAX_MS, DEFAULT_SETTLE_QUIET_MS, FOVEATED_MAX_AREA_PCT,
     MAX_COMPUTER_BATCH_STEPS, PREVIEW_ORIGIN_MISMATCH_PREFIX, ScreenRect,
-    batch_result_is_hard_error, verify_origin_match,
+    batch_result_is_hard_error, is_same_localhost_subdomain_origin, parse_localhost_root_origin,
+    verify_origin_match,
 };
 pub use reflex::{ProceduralReflex, ReflexStep, ReflexStore};
 pub use settle::{

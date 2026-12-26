@@ -28,6 +28,167 @@ use selt_shared::web_preview::{
 use crate::backend::DesktopBackend;
 
 const MAX_DESKTOP_BATCH_BUDGET_MS: u64 = 20_000;
+/// Maximum edge (px) for non-`full_scale` screenshot PNGs; Retina frames downscale to fit.
+const SCREENSHOT_PNG_MAX_DIM: u32 = 1568;
+static SCREENSHOT_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Encodes an RGBA8 crop (logical coordinates scaled to pixels) as a PNG temp file with
+/// `0o600` permissions on Unix. Downscales bilinearly to `SCREENSHOT_PNG_MAX_DIM` unless
+/// `full_scale`. The caller owns unlinking the returned path after consumption.
+fn encode_rgba_crop_to_temp_png(
+    rgba: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+    crop_logical: Option<ScreenRect>,
+    full_scale: bool,
+) -> Result<(std::path::PathBuf, u32, u32), String> {
+    if frame_w == 0 || frame_h == 0 {
+        return Err("desktop screenshot frame is empty".to_string());
+    }
+    let expected_len = (frame_w as usize)
+        .checked_mul(frame_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "desktop screenshot frame dimensions overflow".to_string())?;
+    if rgba.len() < expected_len {
+        return Err("desktop screenshot frame buffer is truncated".to_string());
+    }
+    let sx = if logical_w > 0 {
+        f64::from(frame_w) / f64::from(logical_w)
+    } else {
+        1.0
+    };
+    let sy = if logical_h > 0 {
+        f64::from(frame_h) / f64::from(logical_h)
+    } else {
+        1.0
+    };
+    let (crop_x, crop_y, crop_w, crop_h) = match crop_logical.filter(|r| !r.is_empty()) {
+        Some(r) => {
+            let x0 = (f64::from(r.x) * sx).round().clamp(0.0, f64::from(frame_w)) as u32;
+            let y0 = (f64::from(r.y) * sy).round().clamp(0.0, f64::from(frame_h)) as u32;
+            let x1 = ((f64::from(r.x) + f64::from(r.width)) * sx)
+                .round()
+                .clamp(0.0, f64::from(frame_w)) as u32;
+            let y1 = ((f64::from(r.y) + f64::from(r.height)) * sy)
+                .round()
+                .clamp(0.0, f64::from(frame_h)) as u32;
+            if x1 <= x0 || y1 <= y0 {
+                return Err("desktop screenshot crop is outside the frame".to_string());
+            }
+            (x0, y0, x1 - x0, y1 - y0)
+        }
+        None => (0, 0, frame_w, frame_h),
+    };
+
+    let max_dim = crop_w.max(crop_h);
+    let (out_w, out_h) = if !full_scale && max_dim > SCREENSHOT_PNG_MAX_DIM {
+        let scale = f64::from(SCREENSHOT_PNG_MAX_DIM) / f64::from(max_dim);
+        (
+            ((f64::from(crop_w) * scale).round() as u32).max(1),
+            ((f64::from(crop_h) * scale).round() as u32).max(1),
+        )
+    } else {
+        (crop_w, crop_h)
+    };
+
+    let row_bytes = frame_w as usize * 4;
+    let mut out_rgba: Vec<u8> = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+    if (out_w, out_h) == (crop_w, crop_h) {
+        for row in 0..crop_h {
+            let start = ((crop_y + row) as usize) * row_bytes + (crop_x as usize) * 4;
+            out_rgba.extend_from_slice(&rgba[start..start + (crop_w as usize) * 4]);
+        }
+    } else {
+        // Bilinear resample of the crop into the capped output size.
+        for dy in 0..out_h {
+            let src_y = ((f64::from(dy) + 0.5) * f64::from(crop_h) / f64::from(out_h) - 0.5)
+                .clamp(0.0, f64::from(crop_h.saturating_sub(1)));
+            let y0 = src_y.floor() as u32;
+            let y1 = (y0 + 1).min(crop_h - 1);
+            let fy = (src_y - f64::from(y0)) as f32;
+            for dx in 0..out_w {
+                let src_x = ((f64::from(dx) + 0.5) * f64::from(crop_w) / f64::from(out_w) - 0.5)
+                    .clamp(0.0, f64::from(crop_w.saturating_sub(1)));
+                let x0 = src_x.floor() as u32;
+                let x1 = (x0 + 1).min(crop_w - 1);
+                let fx = (src_x - f64::from(x0)) as f32;
+                let px = |cx: u32, cy: u32| -> [f32; 4] {
+                    let idx = (((crop_y + cy) as usize) * row_bytes) + ((crop_x + cx) as usize) * 4;
+                    let mut v = [0f32; 4];
+                    for (i, slot) in v.iter_mut().enumerate() {
+                        *slot = f32::from(rgba[idx + i]);
+                    }
+                    v
+                };
+                let (p00, p10, p01, p11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+                for c in 0..4 {
+                    let top = p00[c] + (p10[c] - p00[c]) * fx;
+                    let bottom = p01[c] + (p11[c] - p01[c]) * fx;
+                    let val = (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8;
+                    out_rgba.push(val);
+                }
+            }
+        }
+    }
+
+    let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+    for _ in 0..16 {
+        let seq = SCREENSHOT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = std::env::temp_dir().join(format!(
+            "selt-desktop-shot-{}-{seq}.png",
+            std::process::id()
+        ));
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        match open_opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create desktop screenshot temp file: {e}"
+                ));
+            }
+        }
+    }
+    let (path, file) =
+        created.ok_or_else(|| "failed to allocate desktop screenshot temp file".to_string())?;
+    let mut writer = std::io::BufWriter::new(file);
+    let encode_res = (|| -> Result<(), String> {
+        use std::io::Write as _;
+        let mut encoder = png::Encoder::new(&mut writer, out_w, out_h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut png_writer = encoder
+            .write_header()
+            .map_err(|e| format!("failed to encode desktop screenshot PNG: {e}"))?;
+        png_writer
+            .write_image_data(&out_rgba)
+            .map_err(|e| format!("failed to encode desktop screenshot PNG: {e}"))?;
+        png_writer
+            .finish()
+            .map_err(|e| format!("failed to encode desktop screenshot PNG: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("failed to encode desktop screenshot PNG: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = encode_res {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok((path, out_w, out_h))
+}
 
 struct DesktopSession {
     window: DesktopWindowInfo,
@@ -344,20 +505,49 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let (lw, lh) = sess.logical_size();
         let (fw, fh) = (sess.frame_w, sess.frame_h);
         let paint_seq = sess.tile_grid.signal_paint_seq();
+        let full_scale = rect.is_some();
         let crop = rect.unwrap_or_else(|| ScreenRect::new(0, 0, lw, lh));
+        let encoded_res: Result<Option<(std::path::PathBuf, u32, u32)>, String> = if cap_res.is_ok()
+        {
+            if sess.latest_rgba.is_empty() || fw == 0 || fh == 0 {
+                Err("desktop screenshot frame is empty".to_string())
+            } else {
+                encode_rgba_crop_to_temp_png(
+                    &sess.latest_rgba,
+                    fw,
+                    fh,
+                    lw,
+                    lh,
+                    Some(crop),
+                    full_scale,
+                )
+                .map(Some)
+            }
+        } else {
+            Ok(None)
+        };
         self.sessions.insert(session_id.to_string(), sess);
         match cap_res {
-            Ok(()) => ok_event(
-                request_id,
-                serde_json::json!({
-                    "logicalWidth": lw,
-                    "logicalHeight": lh,
-                    "pixelWidth": fw,
-                    "pixelHeight": fh,
-                    "rect": crop,
-                    "paintSeq": paint_seq,
-                }),
-            ),
+            Ok(()) => match encoded_res {
+                Ok(encoded) => {
+                    let mut obj = serde_json::json!({
+                        "logicalWidth": lw,
+                        "logicalHeight": lh,
+                        "pixelWidth": fw,
+                        "pixelHeight": fh,
+                        "rect": crop,
+                        "paintSeq": paint_seq,
+                    });
+                    if let Some((path, enc_w, enc_h)) = encoded {
+                        obj["imagePath"] = serde_json::json!(path.to_string_lossy().into_owned());
+                        obj["mediaType"] = serde_json::json!("image/png");
+                        obj["imageWidth"] = serde_json::json!(enc_w);
+                        obj["imageHeight"] = serde_json::json!(enc_h);
+                    }
+                    ok_event(request_id, obj)
+                }
+                Err(e) => err_event(request_id, e),
+            },
             Err(e) => err_event(request_id, e),
         }
     }
@@ -1839,6 +2029,50 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 payload["reflexParams"] = serde_json::json!(reflex_param_names);
             }
         }
+        let wants_ambiguous_crop = matches!(
+            aborted_reason,
+            Some(
+                ComputerBatchAbortReason::AmbiguousTarget
+                    | ComputerBatchAbortReason::AssertionFailed
+            )
+        ) && foveated_crop.is_some();
+        if ((observe.wants_screenshot() && !visual_unchanged) || wants_ambiguous_crop)
+            && final_frame_ok
+            && !sess.latest_rgba.is_empty()
+            && sess.frame_w > 0
+            && sess.frame_h > 0
+        {
+            let (crop_opt, full_scale) =
+                if (observe.wants_foveated() || wants_ambiguous_crop) && foveated_crop.is_some() {
+                    (foveated_crop, true)
+                } else {
+                    (None, false)
+                };
+            // Ambiguous/assertion crops encode even when observe does not want a
+            // full screenshot; a plain screenshot request uses the full frame.
+            if crop_opt.is_some() || observe.wants_screenshot() {
+                match encode_rgba_crop_to_temp_png(
+                    &sess.latest_rgba,
+                    sess.frame_w,
+                    sess.frame_h,
+                    lw,
+                    lh,
+                    crop_opt,
+                    full_scale,
+                ) {
+                    Ok((path, enc_w, enc_h)) => {
+                        payload["imagePath"] =
+                            serde_json::json!(path.to_string_lossy().into_owned());
+                        payload["mediaType"] = serde_json::json!("image/png");
+                        payload["imageWidth"] = serde_json::json!(enc_w);
+                        payload["imageHeight"] = serde_json::json!(enc_h);
+                    }
+                    Err(e) => {
+                        payload["screenshotError"] = serde_json::json!(e);
+                    }
+                }
+            }
+        }
 
         self.sessions.insert(session_id.to_string(), sess);
         ok_event(request_id, payload)
@@ -2237,5 +2471,83 @@ fn err_event(request_id: String, msg: impl Into<String>) -> DesktopEngineEvent {
         ok: false,
         data: None,
         error: Some(msg.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid_rgba(w: u32, h: u32) -> Vec<u8> {
+        vec![200u8; (w * h * 4) as usize]
+    }
+
+    fn png_ihdr_dims(path: &std::path::Path) -> (u32, u32) {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG signature");
+        assert_eq!(&bytes[12..16], b"IHDR");
+        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        (w, h)
+    }
+
+    #[test]
+    fn encode_crop_respects_retina_scale_and_writes_png() {
+        // 2x Retina: 8x6 px frame for a 4x3 logical window; crop (1,1,2,1) logical -> 4x2 px.
+        let rgba = solid_rgba(8, 6);
+        let (path, w, h) = encode_rgba_crop_to_temp_png(
+            &rgba,
+            8,
+            6,
+            4,
+            3,
+            Some(ScreenRect::new(1, 1, 2, 1)),
+            true,
+        )
+        .unwrap();
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(png_ihdr_dims(&path), (4, 2));
+        std::fs::remove_file(&path).unwrap();
+
+        // No crop -> full frame.
+        let (path, w, h) = encode_rgba_crop_to_temp_png(&rgba, 8, 6, 4, 3, None, false).unwrap();
+        assert_eq!((w, h), (8, 6));
+        assert_eq!(png_ihdr_dims(&path), (8, 6));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn encode_downscales_to_max_dim_unless_full_scale() {
+        let rgba = solid_rgba(2000, 40);
+        let (path, w, h) =
+            encode_rgba_crop_to_temp_png(&rgba, 2000, 40, 2000, 40, None, false).unwrap();
+        assert_eq!(w, SCREENSHOT_PNG_MAX_DIM);
+        assert_eq!(h, 31);
+        assert_eq!(png_ihdr_dims(&path), (w, h));
+        std::fs::remove_file(&path).unwrap();
+
+        let (path, w, h) =
+            encode_rgba_crop_to_temp_png(&rgba, 2000, 40, 2000, 40, None, true).unwrap();
+        assert_eq!((w, h), (2000, 40));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn encode_rejects_empty_and_truncated_frames() {
+        assert!(encode_rgba_crop_to_temp_png(&[], 0, 0, 0, 0, None, false).is_err());
+        assert!(encode_rgba_crop_to_temp_png(&[0u8; 4], 2, 2, 2, 2, None, false).is_err());
+        let rgba = solid_rgba(4, 4);
+        assert!(
+            encode_rgba_crop_to_temp_png(
+                &rgba,
+                4,
+                4,
+                4,
+                4,
+                Some(ScreenRect::new(100, 100, 10, 10)),
+                true,
+            )
+            .is_err()
+        );
     }
 }
