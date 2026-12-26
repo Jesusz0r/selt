@@ -506,17 +506,85 @@ pub fn run_read_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     res
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadFileTarget<'a> {
+    pub path: &'a str,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+impl ReadFileTarget<'_> {
+    pub(crate) fn format_compact(&self) -> String {
+        match (self.start_line, self.end_line, self.offset) {
+            (Some(s), Some(e), _) => format!("{}:{s}-{e}", self.path),
+            (Some(s), None, _) => format!("{}:{s}-", self.path),
+            (None, Some(e), _) => format!("{}:1-{e}", self.path),
+            (None, None, Some(off)) => format!("{}@{off}", self.path),
+            (None, None, None) => self.path.to_string(),
+        }
+    }
+}
+
+/// Extract ordered `read_files` targets from `paths` (whole files) and `files` (per-file ranges).
+pub(crate) fn extract_read_files_targets(input: &Value) -> Vec<ReadFileTarget<'_>> {
+    let mut out = Vec::new();
+    if let Some(paths) = input.get("paths").and_then(Value::as_array) {
+        for item in paths {
+            if let Some(path) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(ReadFileTarget {
+                    path,
+                    start_line: None,
+                    end_line: None,
+                    offset: None,
+                });
+            }
+        }
+    }
+    if let Some(files) = input.get("files").and_then(Value::as_array) {
+        for item in files {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(path) = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            out.push(ReadFileTarget {
+                path,
+                start_line: obj
+                    .get("start_line")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                end_line: obj
+                    .get("end_line")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                offset: obj
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+            });
+        }
+    }
+    out
+}
+
+/// Extract ordered raw path strings from a `read_files` input (`paths` and `files`).
+pub(crate) fn extract_read_files_paths(input: &Value) -> Vec<&str> {
+    extract_read_files_targets(input)
+        .into_iter()
+        .map(|t| t.path)
+        .collect()
+}
+
 pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
-    let Some(paths) = input.get("paths").and_then(Value::as_array) else {
-        return ToolExecResult::err("error: read_files.paths is required");
-    };
-    let requested_paths: Vec<&str> = paths
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if requested_paths.is_empty() {
+    let targets = extract_read_files_targets(input);
+    if targets.is_empty() {
         return ToolExecResult::err("error: read_files.paths is required");
     }
 
@@ -525,27 +593,38 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
     enum BatchEntry<'a> {
         Error(&'a str, String, bool),
-        Ready(&'a str, PathBuf),
+        Ready(ReadFileTarget<'a>, PathBuf),
     }
 
-    let mut entries: Vec<(usize, BatchEntry<'_>)> = Vec::with_capacity(requested_paths.len());
-    let mut seen_canons: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for (idx, &p) in requested_paths.iter().enumerate() {
-        let canon = match resolve_read_path_with_root(ctx, &root, p) {
+    let mut entries: Vec<(usize, BatchEntry<'_>)> = Vec::with_capacity(targets.len());
+    type ReadDedupKey = (PathBuf, Option<usize>, Option<usize>, Option<usize>);
+    let mut seen_reads: std::collections::HashSet<ReadDedupKey> = std::collections::HashSet::new();
+    let mut secret_gate_cache: std::collections::HashMap<PathBuf, Result<(), String>> =
+        std::collections::HashMap::new();
+    for (idx, target) in targets.iter().copied().enumerate() {
+        let canon = match resolve_read_path_with_root(ctx, &root, target.path) {
             Ok(c) => c,
             Err(err) => {
-                entries.push((idx, BatchEntry::Error(p, err, false)));
+                entries.push((idx, BatchEntry::Error(target.path, err, false)));
                 continue;
             }
         };
-        if !seen_canons.insert(canon.clone()) {
+        if !seen_reads.insert((
+            canon.clone(),
+            target.start_line,
+            target.end_line,
+            target.offset,
+        )) {
             continue;
         }
-        if let Err(err) = gate_secret_read(ctx, &root, &canon) {
-            entries.push((idx, BatchEntry::Error(p, err, true)));
+        let gate_res = secret_gate_cache
+            .entry(canon.clone())
+            .or_insert_with(|| gate_secret_read(ctx, &root, &canon));
+        if let Err(err) = gate_res {
+            entries.push((idx, BatchEntry::Error(target.path, err.clone(), true)));
             continue;
         }
-        entries.push((idx, BatchEntry::Ready(p, canon)));
+        entries.push((idx, BatchEntry::Ready(target, canon)));
     }
 
     // Read ready files concurrently with a bounded worker pool (avoids spawning 20 threads).
@@ -571,10 +650,16 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                             let Some(&entry_idx) = ready_ref.get(pos) else {
                                 break;
                             };
-                            if let (_, BatchEntry::Ready(p, canon)) = &entries_ref[entry_idx] {
+                            if let (_, BatchEntry::Ready(target, canon)) = &entries_ref[entry_idx] {
                                 local.push((
                                     entry_idx,
-                                    read_bounded_text(p, canon, None, None, None),
+                                    read_bounded_text(
+                                        target.path,
+                                        canon,
+                                        target.start_line,
+                                        target.end_line,
+                                        target.offset,
+                                    ),
                                 ));
                             }
                         }
@@ -593,9 +678,15 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             }
         }
     } else if let Some(&entry_idx) = ready_indices.first()
-        && let (_, BatchEntry::Ready(p, canon)) = &entries[entry_idx]
+        && let (_, BatchEntry::Ready(target, canon)) = &entries[entry_idx]
     {
-        read_results[entry_idx] = Some(read_bounded_text(p, canon, None, None, None));
+        read_results[entry_idx] = Some(read_bounded_text(
+            target.path,
+            canon,
+            target.start_line,
+            target.end_line,
+            target.offset,
+        ));
     }
 
     let mut sections = Vec::with_capacity(entries.len());
@@ -611,7 +702,8 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 }
                 sections.push(format!("=== {p} ===\n{err}"));
             }
-            BatchEntry::Ready(p, canon) => {
+            BatchEntry::Ready(target, canon) => {
+                let p = target.path;
                 let body = match body_opt {
                     Some(Ok(b)) => b,
                     Some(Err(err)) => {
@@ -625,7 +717,11 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 };
                 let sec = format!("=== {p} ===\n{body}");
                 if total_bytes + sec.len() > READ_FILES_BATCH_CAP_BYTES {
-                    let omitted = requested_paths[idx..].join(", ");
+                    let omitted = targets[idx..]
+                        .iter()
+                        .map(ReadFileTarget::format_compact)
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     sections.push(format!(
                         "...[omitted due to batch cap — read with read_file: {omitted}]"
                     ));
@@ -634,7 +730,11 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 any_ok = true;
                 total_bytes += sec.len();
                 sections.push(sec);
-                if !body.contains("...[truncated at") {
+                if target.start_line.is_none()
+                    && target.end_line.is_none()
+                    && target.offset.is_none()
+                    && !body.contains("...[truncated at")
+                {
                     mark_instruction_file_seen(ctx.current_session_id.as_deref(), &root, &canon);
                 }
                 read_targets.push(canon);
@@ -654,7 +754,8 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         ToolExecResult::err(combined)
     };
     res.secret_approval_refused = any_refused;
-    res.repro = Some(format!("read_files {}", requested_paths.join(" ")));
+    let repro_items: Vec<String> = targets.iter().map(ReadFileTarget::format_compact).collect();
+    res.repro = Some(format!("read_files {}", repro_items.join(" ")));
     res
 }
 
@@ -1499,6 +1600,125 @@ mod tests {
                 .contains("...[omitted due to batch cap — read with read_file:")
         );
         assert!(capped.content.contains("big/b6.txt"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_files_supports_per_file_line_ranges_multi_slices_and_mixed_inputs() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("selt-rfs-ranges-{}-{ns}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lines_a: String = (1..=30).map(|i| format!("a_line_{i}\n")).collect();
+        let lines_b: String = (1..=20).map(|i| format!("b_line_{i}\n")).collect();
+        fs::write(dir.join("a.txt"), lines_a).unwrap();
+        fs::write(dir.join("b.txt"), lines_b).unwrap();
+        fs::write(dir.join("whole.txt"), "whole_body\n").unwrap();
+        fs::write(dir.join(".env"), "SECRET_1=a\nSECRET_2=b\nSECRET_3=c\n").unwrap();
+
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: std::collections::BTreeSet::new(),
+            protected_paths: std::collections::BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+
+        // Multiple line ranges of the same file + another ranged file + whole file in `paths`.
+        let res = run_read_files(
+            &ctx,
+            &serde_json::json!({
+                "paths": ["whole.txt"],
+                "files": [
+                    { "path": "a.txt", "start_line": 2, "end_line": 4 },
+                    { "path": "a.txt", "start_line": 2, "end_line": 4 },
+                    { "path": "a.txt", "start_line": 25, "end_line": 27 },
+                    { "path": "b.txt", "start_line": 10, "end_line": 12 }
+                ]
+            }),
+        );
+        assert!(!res.is_error, "unexpected error: {}", res.content);
+        assert!(res.content.contains("whole_body"));
+        assert_eq!(res.content.matches("a_line_2\n").count(), 1);
+        assert!(res.content.contains("a_line_4\n"));
+        assert!(!res.content.contains("a_line_5\n"));
+        assert!(res.content.contains("a_line_25\n"));
+        assert!(res.content.contains("a_line_27\n"));
+        assert!(res.content.contains("b_line_10\n"));
+        assert!(res.content.contains("b_line_12\n"));
+        assert!(!res.content.contains("b_line_13\n"));
+        assert_eq!(
+            res.repro.as_deref(),
+            Some("read_files whole.txt a.txt:2-4 a.txt:2-4 a.txt:25-27 b.txt:10-12")
+        );
+
+        // Combining offset with start_line returns a section error without crashing the batch.
+        let mixed_err = run_read_files(
+            &ctx,
+            &serde_json::json!({
+                "files": [
+                    { "path": "a.txt", "start_line": 1, "offset": 5 },
+                    { "path": "b.txt", "start_line": 1, "end_line": 2 }
+                ]
+            }),
+        );
+        assert!(!mixed_err.is_error);
+        assert!(
+            mixed_err
+                .content
+                .contains("cannot combine offset with start_line/end_line")
+        );
+        assert!(mixed_err.content.contains("b_line_1"));
+
+        // Secret gate caches approval per canonical file so two ranges prompt only once.
+        let prompts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompts_clone = prompts.clone();
+        let ask_ctx = ToolContext {
+            cwd: dir.clone(),
+            allow_paths: std::collections::BTreeSet::new(),
+            protected_paths: std::collections::BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Ask,
+            permission_rules: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approve_bash: Some(std::sync::Arc::new(move |_, _| {
+                prompts_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            })),
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+        let secret_res = run_read_files(
+            &ask_ctx,
+            &serde_json::json!({
+                "files": [
+                    { "path": ".env", "start_line": 1, "end_line": 1 },
+                    { "path": ".env", "start_line": 3, "end_line": 3 }
+                ]
+            }),
+        );
+        assert!(!secret_res.is_error);
+        assert!(secret_res.content.contains("SECRET_1=a"));
+        assert!(secret_res.content.contains("SECRET_3=c"));
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

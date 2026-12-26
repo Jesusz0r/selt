@@ -301,6 +301,26 @@ pub fn validate_builtin_input(name: &str, input: &Value, schema: &ToolSchema) ->
             err = Some("patch requires exactly one of operations or unified_diff".to_string());
         }
     }
+    if err.is_none()
+        && name == "read_files"
+        && let Some(obj) = input.as_object()
+    {
+        let paths_len = obj
+            .get("paths")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let files_len = obj
+            .get("files")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if paths_len + files_len == 0 {
+            err = Some("read_files requires paths or files".to_string());
+        } else if paths_len + files_len > 20 {
+            err = Some(
+                "read_files accepts at most 20 total entries across paths and files".to_string(),
+            );
+        }
+    }
     err.map(|e| format!("error: invalid tool arguments: {e}. Use the declared tool schema; nothing was executed."))
 }
 
@@ -903,5 +923,47 @@ mod tests {
         let float_waves = plan_tool_waves(&float_calls).unwrap();
         assert_eq!(float_waves.len(), 1);
         assert_eq!(float_waves[0][1].duplicate_of, Some(0));
+    }
+
+    #[test]
+    fn validate_read_files_accepts_paths_or_files_and_enforces_combined_cap() {
+        let def = crate::tools::builtin_tool_definitions()
+            .into_iter()
+            .find(|d| d.name == "read_files")
+            .expect("read_files def");
+
+        assert!(validate_builtin_input("read_files", &json!({}), &def.schema).is_some());
+        assert!(
+            validate_builtin_input("read_files", &json!({ "paths": ["a.rs"] }), &def.schema)
+                .is_none()
+        );
+        assert!(
+            validate_builtin_input(
+                "read_files",
+                &json!({ "files": [{ "path": "a.rs", "start_line": 10, "end_line": 40 }] }),
+                &def.schema,
+            )
+            .is_none()
+        );
+        assert!(
+            validate_builtin_input(
+                "read_files",
+                &json!({ "files": [{ "path": "a.rs", "start_line": 0 }] }),
+                &def.schema,
+            )
+            .is_some()
+        );
+        let eleven_paths: Vec<String> = (0..11).map(|i| format!("p{i}.rs")).collect();
+        let ten_files: Vec<Value> = (0..10)
+            .map(|i| json!({ "path": format!("f{i}.rs") }))
+            .collect();
+        assert!(
+            validate_builtin_input(
+                "read_files",
+                &json!({ "paths": eleven_paths, "files": ten_files }),
+                &def.schema,
+            )
+            .is_some()
+        );
     }
 }

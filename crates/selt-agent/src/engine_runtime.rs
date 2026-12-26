@@ -437,15 +437,9 @@ impl StreamingReadExecutor {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .is_some_and(crate::permissions::is_secret_credential_read_path),
-                "read_files" => input
-                    .get("paths")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .any(crate::permissions::is_secret_credential_read_path)
-                    }),
+                "read_files" => crate::tools::fs_tools::extract_read_files_paths(&input)
+                    .into_iter()
+                    .any(crate::permissions::is_secret_credential_read_path),
                 _ => false,
             };
             if touches_secret {

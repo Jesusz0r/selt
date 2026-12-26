@@ -131,17 +131,14 @@ fn repro_command_for_call(name: &str, input: Option<&Value>) -> Option<String> {
             Some(cmd)
         }
         "read_files" => {
-            let paths: Vec<&str> = obj
-                .get("paths")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
+            let items: Vec<String> = crate::tools::fs_tools::extract_read_files_targets(input?)
+                .into_iter()
+                .map(|t| t.format_compact())
                 .collect();
-            if paths.is_empty() {
+            if items.is_empty() {
                 None
             } else {
-                Some(format!("read_files {}", paths.join(" ")))
+                Some(format!("read_files {}", items.join(" ")))
             }
         }
         "grep" => {

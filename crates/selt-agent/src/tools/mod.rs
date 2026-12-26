@@ -194,33 +194,68 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "read_files",
             wire_definition: json!({
                 "name": "read_files",
-                "description": "Read 1-20 files or list dirs in one batch call (prefer over multiple read_file calls or shell cat/ls when reading several whole files).",
+                "description": "Read 1-20 files, line ranges, or list dirs in one batch call (prefer over multiple read_file calls or shell cat/head/tail/sed/ls). Use `paths` for whole files/dirs or `files` for per-file `{path, start_line?, end_line?, offset?}` slices (supports multiple ranges of the same file).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["paths"],
                     "properties": {
                         "paths": {
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 20,
                             "items": { "type": "string", "minLength": 1 }
+                        },
+                        "files": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 20,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["path"],
+                                "properties": {
+                                    "path": { "type": "string", "minLength": 1 },
+                                    "start_line": { "type": "integer", "minimum": 1 },
+                                    "end_line": { "type": "integer", "minimum": 1 },
+                                    "offset": { "type": "integer", "minimum": 0 }
+                                }
+                            }
                         }
                     }
                 }
             }),
             schema: obj_schema(
-                vec!["paths"],
-                vec![(
-                    "paths",
-                    ToolSchema {
-                        kind: SchemaType::Array,
-                        min_items: Some(1),
-                        max_items: Some(20),
-                        items: Some(Box::new(str_prop(Some(1)))),
-                        ..Default::default()
-                    },
-                )],
+                vec![],
+                vec![
+                    (
+                        "paths",
+                        ToolSchema {
+                            kind: SchemaType::Array,
+                            min_items: Some(1),
+                            max_items: Some(20),
+                            items: Some(Box::new(str_prop(Some(1)))),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "files",
+                        ToolSchema {
+                            kind: SchemaType::Array,
+                            min_items: Some(1),
+                            max_items: Some(20),
+                            items: Some(Box::new(obj_schema(
+                                vec!["path"],
+                                vec![
+                                    ("path", str_prop(Some(1))),
+                                    ("start_line", int_prop(Some(1.0), None)),
+                                    ("end_line", int_prop(Some(1.0), None)),
+                                    ("offset", int_prop(Some(0.0), None)),
+                                ],
+                            ))),
+                            ..Default::default()
+                        },
+                    ),
+                ],
             ),
         },
         BuiltinToolDef {
@@ -491,17 +526,12 @@ pub(crate) fn tool_input_path_hint(input: &Value) -> Option<String> {
     {
         return Some(p.to_string());
     }
-    if let Some(arr) = input.get("paths").and_then(Value::as_array) {
-        let paths: Vec<&str> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        return match paths.as_slice() {
-            [] => None,
+    let batch_paths = fs_tools::extract_read_files_paths(input);
+    if !batch_paths.is_empty() {
+        return match batch_paths.as_slice() {
             [only] => Some((*only).to_string()),
             [first, rest @ ..] => Some(format!("{first} (+{} more)", rest.len())),
+            [] => None,
         };
     }
     if let Some(ops) = input.get("operations").and_then(Value::as_array) {
@@ -598,6 +628,16 @@ mod tests {
             tool_input_path_hint(&json!({ "paths": ["src/a.rs", "src/b.rs", "src/c.rs"] }))
                 .as_deref(),
             Some("src/a.rs (+2 more)")
+        );
+        assert_eq!(
+            tool_input_path_hint(&json!({
+                "files": [
+                    { "path": "src/a.rs", "start_line": 1, "end_line": 20 },
+                    { "path": "src/b.rs", "start_line": 50 }
+                ]
+            }))
+            .as_deref(),
+            Some("src/a.rs (+1 more)")
         );
         assert_eq!(tool_input_path_hint(&json!({ "paths": [] })), None);
         assert_eq!(tool_input_path_hint(&json!({ "command": "ls" })), None);

@@ -245,12 +245,8 @@ pub fn extract_file_inventory(messages: &[ReplayMessage]) -> FileInventory {
                     }
                 }
                 "read_files" => {
-                    if let Some(paths) = input.get("paths").and_then(Value::as_array) {
-                        for p in paths {
-                            if let Some(s) = p.as_str() {
-                                read_set.insert(s.to_string());
-                            }
-                        }
+                    for p in crate::tools::fs_tools::extract_read_files_paths(input) {
+                        read_set.insert(p.to_string());
                     }
                 }
                 "edit" | "edit_file" | "write_file" => {
