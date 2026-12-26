@@ -318,6 +318,10 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     )
     .with_preferences_path(selt_agent::prefs::default_preferences_path());
 
+    if let Some(cat) = selt_agent::rates::load_default_cached_rate_catalog() {
+        engine.set_rate_catalog(Arc::new(cat));
+    }
+
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();
     }
@@ -712,6 +716,9 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
         selt_agent::prefs::resolve_project_key_for_cwd(Path::new(&task.cwd), false),
     )
     .with_preferences_path(selt_agent::prefs::default_preferences_path());
+    if let Some(cat) = selt_agent::rates::load_default_cached_rate_catalog() {
+        engine.set_rate_catalog(Arc::new(cat));
+    }
     if env::var("SELT_CORE_RESUME").as_deref() == Ok("1") {
         let _ = engine.replay_existing();
     }

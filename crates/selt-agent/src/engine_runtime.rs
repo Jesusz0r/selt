@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use serde_json::{Value, json};
@@ -63,6 +64,13 @@ pub struct TurnConfigUpdate {
     pub permission_rules: ProjectPermissionRules,
     pub plan_mode: bool,
     pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ToolBatchOutcome {
+    pub results: Vec<Option<ToolExecResult>>,
+    pub durations_ms: Vec<Option<u64>>,
+    pub steered: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +331,8 @@ fn emit_tool_completion_preview(
     });
 }
 
+type PrefetchedToolHandle = std::thread::JoinHandle<(ToolExecResult, u64)>;
+
 /// Speculative executor that starts pure read-only built-in tool calls as soon as their
 /// `tool_use` JSON arguments complete during SSE streaming (`StreamDelta::ToolCallReady`).
 ///
@@ -343,7 +353,7 @@ pub(crate) struct StreamingReadExecutor {
     /// Pure local read tools start verified (`true`); `bash` starts `false` until its
     /// `ToolCallReady` confirms it is read-only and allowed without prompting.
     ordered_calls: Vec<(String, bool)>,
-    inflight: BTreeMap<String, (String, Value, std::thread::JoinHandle<ToolExecResult>)>,
+    inflight: BTreeMap<String, (String, Value, PrefetchedToolHandle)>,
 }
 
 impl StreamingReadExecutor {
@@ -475,7 +485,9 @@ impl StreamingReadExecutor {
         let tool_name = name.clone();
         let tool_input = input.clone();
         let handle = std::thread::spawn(move || {
-            crate::tools::execute_builtin_tool(&ctx, &tool_name, &tool_input)
+            let started = Instant::now();
+            let res = crate::tools::execute_builtin_tool(&ctx, &tool_name, &tool_input);
+            (res, started.elapsed().as_millis() as u64)
         });
         self.inflight.insert(id, (name, input, handle));
     }
@@ -504,7 +516,7 @@ impl StreamingReadExecutor {
         call_id: &str,
         name: &str,
         input: &Value,
-    ) -> Option<std::thread::JoinHandle<ToolExecResult>> {
+    ) -> Option<PrefetchedToolHandle> {
         let (pref_name, pref_input, handle) = self.inflight.remove(call_id)?;
         if pref_name == name && pref_input == *input {
             Some(handle)
@@ -885,6 +897,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
         usage: &ResponseUsage,
         cost: Option<TraceCostResult>,
         tools: Vec<TraceToolOutcome>,
+        model_duration_ms: Option<u64>,
+        duration_ms: Option<u64>,
     ) {
         self.trace_turn_seq += 1;
         let rec = TraceRecord {
@@ -904,6 +918,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             cache_write_tokens: usage.cache_write_tokens.unwrap_or(0),
             cost,
             tools,
+            duration_ms,
+            model_duration_ms,
         };
         let _ = self.trace_writer.write_turn(&rec);
     }
@@ -917,7 +933,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         schema_by_name: &BTreeMap<String, ToolSchema>,
         mut streaming_exec: Option<&mut StreamingReadExecutor>,
         on_event: &mut dyn FnMut(EngineEvent),
-    ) -> (Vec<Option<ToolExecResult>>, Vec<String>) {
+    ) -> ToolBatchOutcome {
         let mut exec_results: Vec<Option<ToolExecResult>> = if truncated_turn {
             tool_uses
                 .iter()
@@ -930,6 +946,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         } else {
             vec![None; tool_uses.len()]
         };
+        let mut tool_durations_ms: Vec<Option<u64>> = vec![None; tool_uses.len()];
         let (mut tool_ctx, subagent_claims_ctx) = if let Some(exec) = streaming_exec.as_deref() {
             self.sync_live_permission_mode();
             let mut ctx = (*exec.tool_ctx).clone();
@@ -970,6 +987,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     if entry.reuse_result {
                         if let Some(prev) = &exec_results[orig_idx] {
                             exec_results[entry.index] = Some(prev.clone());
+                            if tool_durations_ms[orig_idx].is_some() {
+                                tool_durations_ms[entry.index] = Some(0);
+                            }
                         } else {
                             deferred_reuses.push((entry.index, orig_idx));
                         }
@@ -1285,9 +1305,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
             if runnable_builtins.len() > 1 {
                 let batch = run_builtin_batch(&tool_ctx, &runnable_builtins);
-                for (idx, res) in batch {
+                for (idx, res, duration_ms) in batch {
                     emit_tool_completion_preview(on_event, &tool_uses[idx], &res);
                     exec_results[idx] = Some(res);
+                    tool_durations_ms[idx] = Some(duration_ms);
                 }
             } else if let Some((idx, name, inp)) = runnable_builtins.into_iter().next() {
                 let call_id = tool_uses[idx].0.clone();
@@ -1298,22 +1319,25 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         output: preview.to_string(),
                     });
                 };
+                let started = Instant::now();
                 let res = execute_builtin_tool_with_progress(
                     &tool_ctx,
                     &name,
                     &inp,
                     Some(&mut progress_cb),
                 );
+                let duration_ms = started.elapsed().as_millis() as u64;
                 if res.is_error && matches!(name.as_str(), "preview" | "browser" | "desktop") {
                     ui_halted = true;
                 }
                 emit_tool_completion_preview(on_event, &tool_uses[idx], &res);
                 exec_results[idx] = Some(res);
+                tool_durations_ms[idx] = Some(duration_ms);
             }
             for (idx, name, inp, handle) in prefetched_handles {
-                let mut res = handle
+                let (mut res, mut duration_ms) = handle
                     .join()
-                    .unwrap_or_else(|_| ToolExecResult::err("error: worker panicked"));
+                    .unwrap_or_else(|_| (ToolExecResult::err("error: worker panicked"), 0));
                 // Speculative execution ran with `approve_bash: None`; if any credential read
                 // (e.g. via symlink inside `read_file`, `read_files`, or `symbols`) was
                 // auto-refused while an interactive approval hook is present, re-run with
@@ -1325,10 +1349,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
                             Some(&tool_ctx.cwd),
                         );
                     }
+                    let started = Instant::now();
                     res = execute_builtin_tool_with_progress(&tool_ctx, &name, &inp, None);
+                    duration_ms = started.elapsed().as_millis() as u64;
                 }
                 emit_tool_completion_preview(on_event, &tool_uses[idx], &res);
                 exec_results[idx] = Some(res);
+                tool_durations_ms[idx] = Some(duration_ms);
             }
             if wave_idx == 0
                 && let Some(exec) = streaming_exec.as_deref_mut()
@@ -1344,7 +1371,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
 
             if !runnable_mcp.is_empty() {
-                for (idx, res) in self.mcp_session.call_batch(&runnable_mcp) {
+                for (idx, res, duration_ms) in self.mcp_session.call_batch(&runnable_mcp) {
+                    tool_durations_ms[idx] = Some(duration_ms);
                     exec_results[idx] = Some(ToolExecResult {
                         content: res.content,
                         images: Vec::new(),
@@ -1359,17 +1387,22 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
 
             if !runnable_spawns.is_empty() {
+                let started = Instant::now();
                 let batch_results = execute_spawn_subagent_batch(
                     &self.config,
                     &mut self.subagent_registry,
                     &runnable_spawns,
                     self.preferences_path.as_deref(),
                 );
+                let batch_duration_ms = started.elapsed().as_millis() as u64;
                 on_event(EngineEvent::SubagentCount(
                     self.subagent_registry.active_runs().len(),
                 ));
                 let any_spawn_ok = batch_results.iter().any(|(_, res)| !res.is_error);
                 for (idx, res) in batch_results {
+                    if res.executed {
+                        tool_durations_ms[idx] = Some(batch_duration_ms);
+                    }
                     exec_results[idx] = Some(res);
                 }
                 if any_spawn_ok {
@@ -1378,10 +1411,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
 
             for (idx, inp) in runnable_messages {
+                let started = Instant::now();
                 let res = execute_message_subagent(&self.config, &mut self.subagent_registry, &inp);
+                let duration_ms = started.elapsed().as_millis() as u64;
                 on_event(EngineEvent::SubagentCount(
                     self.subagent_registry.active_runs().len(),
                 ));
+                if res.executed {
+                    tool_durations_ms[idx] = Some(duration_ms);
+                }
                 exec_results[idx] = Some(res);
             }
 
@@ -1408,8 +1446,10 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         .max(self.unattributed_no_progress_hops),
                     None => self.unattributed_no_progress_hops,
                 };
+                let started = Instant::now();
                 let res =
                     crate::tools::sessions::run_sessions_with_hop(&tool_ctx, &inp, effective_hop);
+                let duration_ms = started.elapsed().as_millis() as u64;
                 if !res.is_error
                     && let Some(key) = target_key
                 {
@@ -1422,11 +1462,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     self.reset_no_progress_hops();
                 }
                 exec_results[idx] = Some(res);
+                tool_durations_ms[idx] = Some(duration_ms);
             }
 
             for (dup_idx, orig_idx) in deferred_reuses {
                 if let Some(prev) = &exec_results[orig_idx] {
                     exec_results[dup_idx] = Some(prev.clone());
+                    if tool_durations_ms[orig_idx].is_some() {
+                        tool_durations_ms[dup_idx] = Some(0);
+                    }
                 }
             }
 
@@ -1443,7 +1487,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 ));
             }
         }
-        (exec_results, steered_now)
+        ToolBatchOutcome {
+            results: exec_results,
+            durations_ms: tool_durations_ms,
+            steered: steered_now,
+        }
     }
 }
 
@@ -2049,7 +2097,7 @@ mod tests {
         let h1 = exec
             .take_prefetched("c1", "read_file", &json!({ "path": "a.txt" }))
             .expect("c1 prefetched");
-        assert!(h1.join().unwrap().content.contains("hello-a"));
+        assert!(h1.join().unwrap().0.content.contains("hello-a"));
         assert!(
             exec.take_prefetched("c1_dup", "read_file", &json!({ "path": "a.txt" }))
                 .is_none(),
@@ -2058,7 +2106,7 @@ mod tests {
         let h2 = exec
             .take_prefetched("c2", "bash", &json!({ "command": "cat b.txt" }))
             .expect("read-only bash prefetched");
-        assert!(h2.join().unwrap().content.contains("hello-b"));
+        assert!(h2.join().unwrap().0.content.contains("hello-b"));
         assert!(
             exec.take_prefetched(
                 "c3",

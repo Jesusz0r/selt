@@ -712,13 +712,15 @@ pub fn stream_turn_with_overflow_recovery<T: crate::protocol::client::ProviderTr
 pub fn run_builtin_batch(
     tool_ctx: &crate::tools::ToolContext,
     batch: &[(usize, String, Value)],
-) -> Vec<(usize, crate::tools::ToolExecResult)> {
+) -> Vec<(usize, crate::tools::ToolExecResult, u64)> {
     if batch.is_empty() {
         return Vec::new();
     }
     if batch.len() == 1 {
         let (idx, ref name, ref inp) = batch[0];
-        return vec![(idx, crate::tools::execute_builtin_tool(tool_ctx, name, inp))];
+        let started = std::time::Instant::now();
+        let res = crate::tools::execute_builtin_tool(tool_ctx, name, inp);
+        return vec![(idx, res, started.elapsed().as_millis() as u64)];
     }
     std::thread::scope(|scope| {
         let handles: Vec<(usize, _)> = batch
@@ -726,18 +728,24 @@ pub fn run_builtin_batch(
             .map(|(idx, name, inp)| {
                 let idx_copy = *idx;
                 let name_ref = name.as_str();
-                let h = scope
-                    .spawn(move || crate::tools::execute_builtin_tool(tool_ctx, name_ref, inp));
+                let h = scope.spawn(move || {
+                    let started = std::time::Instant::now();
+                    let res = crate::tools::execute_builtin_tool(tool_ctx, name_ref, inp);
+                    (res, started.elapsed().as_millis() as u64)
+                });
                 (idx_copy, h)
             })
             .collect();
         handles
             .into_iter()
             .map(|(idx_copy, h)| {
-                let res = h.join().unwrap_or_else(|_| {
-                    crate::tools::ToolExecResult::err("error: worker panicked")
+                let (res, duration_ms) = h.join().unwrap_or_else(|_| {
+                    (
+                        crate::tools::ToolExecResult::err("error: worker panicked"),
+                        0,
+                    )
                 });
-                (idx_copy, res)
+                (idx_copy, res, duration_ms)
             })
             .collect()
     })

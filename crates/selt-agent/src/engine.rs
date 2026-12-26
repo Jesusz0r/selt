@@ -1257,6 +1257,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 cache_identity: cache_identity.as_ref(),
                 cancel: &self.config.cancel,
             };
+            let model_started = Instant::now();
             let response = stream_turn_with_overflow_recovery(
                 &stream_ctx,
                 &mut compact_ctx,
@@ -1269,6 +1270,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 miss_ctx.post_revision = true;
             }
             let turn_elapsed_ms = turn_started.elapsed().as_millis() as u64;
+            let model_elapsed_ms = model_started.elapsed().as_millis() as u64;
             if let Some((s_in, s_out)) = summary_usage {
                 self.usage_tracker.record_summary(s_in, s_out);
             }
@@ -1363,6 +1365,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &response.usage,
                     Some(turn_cost),
                     Vec::new(),
+                    Some(model_elapsed_ms),
+                    Some(turn_started.elapsed().as_millis() as u64),
                 );
                 if superseded {
                     continue;
@@ -1465,6 +1469,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         &response.usage,
                         Some(turn_cost),
                         Vec::new(),
+                        Some(model_elapsed_ms),
+                        Some(turn_started.elapsed().as_millis() as u64),
                     );
                     retry_recovery_at = self
                         .history
@@ -1522,6 +1528,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                             &response.usage,
                             Some(turn_cost),
                             Vec::new(),
+                            Some(model_elapsed_ms),
+                            Some(turn_started.elapsed().as_millis() as u64),
                         );
                         continue;
                     }
@@ -1589,6 +1597,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     &response.usage,
                     Some(turn_cost),
                     Vec::new(),
+                    Some(model_elapsed_ms),
+                    Some(turn_started.elapsed().as_millis() as u64),
                 );
                 if self.config.plan_mode && !final_text.trim().is_empty() {
                     self.config.sidecar.emit_plan(&final_text);
@@ -1648,7 +1658,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 let parallel_ro_bash = self.config.permission_mode != AgentPermissionMode::Ask;
                 plan_tool_waves_with_options(&dispatch_calls, &read_only_mcp, parallel_ro_bash)?
             };
-            let (mut exec_results, steered_now) = self.execute_tool_waves(
+            let tool_batch = self.execute_tool_waves(
                 &tool_uses,
                 &waves,
                 truncated_turn,
@@ -1656,6 +1666,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 (!truncated_turn).then_some(&mut streaming_exec),
                 on_event,
             );
+            let mut exec_results = tool_batch.results;
+            let steered_now = tool_batch.steered;
+            let tool_durations_ms = tool_batch.durations_ms;
 
             let meter = format_turn_meter_full(
                 turns,
@@ -1841,6 +1854,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     .chars()
                     .take(512)
                     .collect(),
+                    duration_ms: tool_durations_ms[idx],
                 })
                 .collect();
             self.record_turn_trace(
@@ -1852,6 +1866,8 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 &response.usage,
                 Some(turn_cost),
                 trace_tools,
+                Some(model_elapsed_ms),
+                Some(turn_started.elapsed().as_millis() as u64),
             );
 
             let has_steering = !steered_now.is_empty() || !self.steering.is_empty();

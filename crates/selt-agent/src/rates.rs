@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use ureq::Agent;
 use crate::providers::{ProviderId, ProviderProtocol, SUPPORTED_PROVIDERS, provider_protocol};
 
 pub const RATE_CATALOG_URL: &str = "https://models.dev/api.json";
+pub const RATE_CATALOG_CACHE_FILE: &str = "rate-catalog-v1.json";
 const RATE_CATALOG_BODY_CAP_BYTES: usize = 16 * 1024 * 1024;
 const ONE_MILLION: f64 = 1_000_000.0;
 
@@ -80,7 +82,8 @@ pub struct TraceCostResult {
     pub components: RateValues,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RateCatalog {
     pub rates: BTreeMap<String, RateSnapshot>,
     pub contexts: BTreeMap<String, u32>,
@@ -107,10 +110,10 @@ fn catalog_provider_id(provider: ProviderId) -> &'static str {
     }
 }
 
-fn context_catalog_provider_id(provider: ProviderId) -> &'static str {
+fn fallback_rate_catalog_provider_id(provider: ProviderId) -> Option<&'static str> {
     match provider {
-        ProviderId::OpenCodeGo | ProviderId::OpenCodeZen => "opencode",
-        other => catalog_provider_id(other),
+        ProviderId::OpenCodeGo => Some("opencode"),
+        _ => None,
     }
 }
 
@@ -129,6 +132,84 @@ fn finite_nonneg(val: Option<&Value>) -> Option<f64> {
     (n.is_finite() && n >= 0.0).then_some(n)
 }
 
+fn insert_provider_model_rates(
+    out: &mut RateCatalog,
+    provider: ProviderId,
+    models_obj: &serde_json::Map<String, Value>,
+    version: Option<&str>,
+    looked_up_at: &str,
+    overwrite: bool,
+) {
+    for (model, entry) in models_obj {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if let Some(ctx) = obj
+            .get("limit")
+            .and_then(|l| l.get("context"))
+            .and_then(Value::as_u64)
+            .and_then(|c| u32::try_from(c).ok())
+            .filter(|&c| c > 0 && c <= 10_000_000)
+        {
+            let ctx_key = context_catalog_key(provider, model);
+            if overwrite {
+                out.contexts.insert(ctx_key, ctx);
+            } else {
+                out.contexts.entry(ctx_key).or_insert(ctx);
+            }
+        }
+        if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_bool) {
+            let ctx_key = context_catalog_key(provider, model);
+            if overwrite {
+                out.reasoning.insert(ctx_key, reasoning);
+            } else {
+                out.reasoning.entry(ctx_key).or_insert(reasoning);
+            }
+        }
+        let Some(cost) = obj.get("cost").and_then(Value::as_object) else {
+            continue;
+        };
+        let input = finite_nonneg(cost.get("input"));
+        let output = finite_nonneg(cost.get("output"));
+        let cache_read = finite_nonneg(cost.get("cache_read"));
+        let cache_write = finite_nonneg(cost.get("cache_write"));
+        if input.is_none() && output.is_none() {
+            continue;
+        }
+        let proto = protocol_str(provider_protocol(provider, model, None)).to_string();
+        for role in [RateRole::Main, RateRole::Summary] {
+            let snapshot = RateSnapshot {
+                scope: RateScope {
+                    provider: provider.as_str().to_string(),
+                    protocol: proto.clone(),
+                    model: model.clone(),
+                    route: "direct".to_string(),
+                    role,
+                },
+                source: "models.dev".to_string(),
+                version: version.map(ToString::to_string),
+                looked_up_at: looked_up_at.to_string(),
+                cache_write_ttl_class: cache_write.map(|_| "ephemeral_5m".to_string()),
+                reasoning_billing: Some("included_in_output".to_string()),
+                rates: RateValues {
+                    input,
+                    cache_read,
+                    cache_write,
+                    output,
+                    reasoning: output,
+                    storage: None,
+                },
+            };
+            let key = catalog_key(provider, model, role);
+            if overwrite {
+                out.rates.insert(key, snapshot);
+            } else {
+                out.rates.entry(key).or_insert(snapshot);
+            }
+        }
+    }
+}
+
 /// Normalize a parsed `models.dev/api.json` payload into rates, context windows, and reasoning flags.
 pub fn parse_models_dev_catalog(db: &Value, looked_up_at: &str) -> RateCatalog {
     let Some(root) = db.as_object() else {
@@ -142,95 +223,34 @@ pub fn parse_models_dev_catalog(db: &Value, looked_up_at: &str) -> RateCatalog {
 
     let mut out = RateCatalog::default();
     for provider in SUPPORTED_PROVIDERS {
-        let context_models = root
-            .get(context_catalog_provider_id(provider))
-            .and_then(|c| c.get("models"))
-            .and_then(Value::as_object);
-        let rate_models = root
+        if let Some(models_obj) = root
             .get(catalog_provider_id(provider))
             .and_then(|c| c.get("models"))
-            .and_then(Value::as_object);
-        if let Some(ctx_obj) = context_models {
-            for (model, entry) in ctx_obj {
-                let Some(obj) = entry.as_object() else {
-                    continue;
-                };
-                if let Some(ctx) = obj
-                    .get("limit")
-                    .and_then(|l| l.get("context"))
-                    .and_then(Value::as_u64)
-                    .and_then(|c| u32::try_from(c).ok())
-                    .filter(|&c| c > 0 && c <= 10_000_000)
-                {
-                    out.contexts
-                        .insert(context_catalog_key(provider, model), ctx);
-                }
-                if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_bool) {
-                    out.reasoning
-                        .insert(context_catalog_key(provider, model), reasoning);
-                }
-            }
+            .and_then(Value::as_object)
+        {
+            insert_provider_model_rates(
+                &mut out,
+                provider,
+                models_obj,
+                version.as_deref(),
+                looked_up_at,
+                true,
+            );
         }
-        let Some(models_obj) = rate_models else {
-            continue;
-        };
-        for (model, entry) in models_obj {
-            let Some(obj) = entry.as_object() else {
-                continue;
-            };
-            if let Some(ctx) = obj
-                .get("limit")
-                .and_then(|l| l.get("context"))
-                .and_then(Value::as_u64)
-                .and_then(|c| u32::try_from(c).ok())
-                .filter(|&c| c > 0 && c <= 10_000_000)
-            {
-                out.contexts
-                    .entry(context_catalog_key(provider, model))
-                    .or_insert(ctx);
-            }
-            if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_bool) {
-                out.reasoning
-                    .entry(context_catalog_key(provider, model))
-                    .or_insert(reasoning);
-            }
-            let Some(cost) = obj.get("cost").and_then(Value::as_object) else {
-                continue;
-            };
-            let input = finite_nonneg(cost.get("input"));
-            let output = finite_nonneg(cost.get("output"));
-            let cache_read = finite_nonneg(cost.get("cache_read"));
-            let cache_write = finite_nonneg(cost.get("cache_write"));
-            if input.is_none() && output.is_none() {
-                continue;
-            }
-            let proto = protocol_str(provider_protocol(provider, model, None)).to_string();
-            for role in [RateRole::Main, RateRole::Summary] {
-                let snapshot = RateSnapshot {
-                    scope: RateScope {
-                        provider: provider.as_str().to_string(),
-                        protocol: proto.clone(),
-                        model: model.clone(),
-                        route: "direct".to_string(),
-                        role,
-                    },
-                    source: "models.dev".to_string(),
-                    version: version.clone(),
-                    looked_up_at: looked_up_at.to_string(),
-                    cache_write_ttl_class: cache_write.map(|_| "ephemeral_5m".to_string()),
-                    reasoning_billing: Some("included_in_output".to_string()),
-                    rates: RateValues {
-                        input,
-                        cache_read,
-                        cache_write,
-                        output,
-                        reasoning: output,
-                        storage: None,
-                    },
-                };
-                out.rates
-                    .insert(catalog_key(provider, model, role), snapshot);
-            }
+        if let Some(fallback_id) = fallback_rate_catalog_provider_id(provider)
+            && let Some(models_obj) = root
+                .get(fallback_id)
+                .and_then(|c| c.get("models"))
+                .and_then(Value::as_object)
+        {
+            insert_provider_model_rates(
+                &mut out,
+                provider,
+                models_obj,
+                version.as_deref(),
+                looked_up_at,
+                false,
+            );
         }
     }
     out
@@ -268,6 +288,55 @@ pub fn fetch_models_dev_catalog(
     }
     let val: Value = serde_json::from_slice(&buf).map_err(|e| format!("models.dev JSON: {e}"))?;
     Ok(parse_models_dev_catalog(&val, looked_up_at))
+}
+
+pub fn default_rate_catalog_cache_path() -> Option<PathBuf> {
+    crate::auth::default_auth_path()
+        .and_then(|p| p.parent().map(|d| d.join(RATE_CATALOG_CACHE_FILE)))
+}
+
+pub fn load_cached_rate_catalog(path: &Path) -> Option<RateCatalog> {
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink()
+        || !lmeta.is_file()
+        || lmeta.len() > RATE_CATALOG_BODY_CAP_BYTES as u64
+    {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take((RATE_CATALOG_BODY_CAP_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > RATE_CATALOG_BODY_CAP_BYTES {
+        return None;
+    }
+    let cat: RateCatalog = serde_json::from_slice(&buf).ok()?;
+    (!cat.rates.is_empty() || !cat.contexts.is_empty()).then_some(cat)
+}
+
+pub fn load_default_cached_rate_catalog() -> Option<RateCatalog> {
+    default_rate_catalog_cache_path().and_then(|p| load_cached_rate_catalog(&p))
+}
+
+pub fn save_cached_rate_catalog(path: &Path, catalog: &RateCatalog) -> Result<(), String> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("refusing to overwrite symlink rate catalog cache".to_string());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create rate catalog cache dir: {e}"))?;
+    }
+    let bytes =
+        serde_json::to_vec(catalog).map_err(|e| format!("serialize rate catalog cache: {e}"))?;
+    selt_shared::durable_write::atomic_write_no_sync(path, &bytes)
+        .map_err(|e| format!("write rate catalog cache: {e}"))
 }
 
 fn price_tokens(tokens: u64, rate_per_million: Option<f64>) -> Option<f64> {
@@ -443,5 +512,186 @@ mod tests {
             .expect("OpenCodeZen should resolve rates from opencode catalog entry");
         assert_eq!(snap.rates.input, Some(2.0));
         assert_eq!(snap.rates.output, Some(8.0));
+    }
+
+    #[test]
+    fn opencode_go_falls_back_to_opencode_rates() {
+        // `opencode-go` absent entirely.
+        let fixture = json!({
+            "version": "2026-12",
+            "opencode": {
+                "models": {
+                    "deepseek-v4": {
+                        "limit": { "context": 128000 },
+                        "cost": { "input": 0.5, "output": 1.5 }
+                    }
+                }
+            }
+        });
+        let catalog = parse_models_dev_catalog(&fixture, "2026-12-17T00:00:00Z");
+        let snap = catalog
+            .rates
+            .get(&catalog_key(
+                ProviderId::OpenCodeGo,
+                "deepseek-v4",
+                RateRole::Main,
+            ))
+            .expect("OpenCodeGo should resolve rates from opencode fallback");
+        assert_eq!(snap.rates.input, Some(0.5));
+        assert_eq!(snap.rates.output, Some(1.5));
+
+        // `opencode-go` present but lacking `cost` on the model.
+        let fixture = json!({
+            "version": "2026-12",
+            "opencode-go": {
+                "models": {
+                    "deepseek-v4": { "limit": { "context": 128000 } }
+                }
+            },
+            "opencode": {
+                "models": {
+                    "deepseek-v4": {
+                        "cost": { "input": 0.5, "output": 1.5 }
+                    }
+                }
+            }
+        });
+        let catalog = parse_models_dev_catalog(&fixture, "2026-12-17T00:00:00Z");
+        let snap = catalog
+            .rates
+            .get(&catalog_key(
+                ProviderId::OpenCodeGo,
+                "deepseek-v4",
+                RateRole::Main,
+            ))
+            .expect("OpenCodeGo should fall back when opencode-go lacks cost");
+        assert_eq!(snap.rates.input, Some(0.5));
+    }
+
+    #[test]
+    fn opencode_go_prefers_its_own_rates_over_fallback() {
+        let fixture = json!({
+            "version": "2026-12",
+            "opencode-go": {
+                "models": {
+                    "deepseek-v4": {
+                        "cost": { "input": 9.0, "output": 9.0 }
+                    }
+                }
+            },
+            "opencode": {
+                "models": {
+                    "deepseek-v4": {
+                        "cost": { "input": 0.5, "output": 1.5 }
+                    }
+                }
+            }
+        });
+        let catalog = parse_models_dev_catalog(&fixture, "2026-12-17T00:00:00Z");
+        let snap = catalog
+            .rates
+            .get(&catalog_key(
+                ProviderId::OpenCodeGo,
+                "deepseek-v4",
+                RateRole::Main,
+            ))
+            .expect("OpenCodeGo should resolve its own rates");
+        assert_eq!(snap.rates.input, Some(9.0));
+        assert_eq!(snap.rates.output, Some(9.0));
+        // Unknown models still fail closed.
+        assert!(
+            catalog
+                .rates
+                .get(&catalog_key(
+                    ProviderId::OpenCodeGo,
+                    "no-such-model",
+                    RateRole::Main
+                ))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn opencode_go_primary_context_and_reasoning_win_over_fallback() {
+        let fixture = json!({
+            "version": "2026-12",
+            "opencode-go": {
+                "models": {
+                    "deepseek-v4": {
+                        "limit": { "context": 256000 },
+                        "reasoning": true
+                    }
+                }
+            },
+            "opencode": {
+                "models": {
+                    "deepseek-v4": {
+                        "limit": { "context": 128000 },
+                        "reasoning": false,
+                        "cost": { "input": 0.5, "output": 1.5 }
+                    }
+                }
+            }
+        });
+        let catalog = parse_models_dev_catalog(&fixture, "2026-12-17T00:00:00Z");
+        assert_eq!(
+            catalog
+                .contexts
+                .get(&context_catalog_key(ProviderId::OpenCodeGo, "deepseek-v4"))
+                .copied(),
+            Some(256_000)
+        );
+        assert_eq!(
+            catalog
+                .reasoning
+                .get(&context_catalog_key(ProviderId::OpenCodeGo, "deepseek-v4"))
+                .copied(),
+            Some(true)
+        );
+        let snap = catalog
+            .rates
+            .get(&catalog_key(
+                ProviderId::OpenCodeGo,
+                "deepseek-v4",
+                RateRole::Main,
+            ))
+            .expect("OpenCodeGo should fall back to opencode rates when primary lacks cost");
+        assert_eq!(snap.rates.input, Some(0.5));
+        assert_eq!(snap.rates.output, Some(1.5));
+    }
+
+    #[test]
+    fn cached_rate_catalog_round_trips_and_rejects_bad_files() {
+        let dir = std::env::temp_dir().join(format!("selt-rates-cache-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("nested").join(RATE_CATALOG_CACHE_FILE);
+        assert_eq!(load_cached_rate_catalog(&path), None);
+
+        let fixture = json!({
+            "version": "2026-12",
+            "anthropic": {
+                "models": {
+                    "claude-sonnet-4-6": {
+                        "reasoning": true,
+                        "limit": { "context": 200000 },
+                        "cost": { "input": 3.0, "output": 15.0 }
+                    }
+                }
+            }
+        });
+        let catalog = parse_models_dev_catalog(&fixture, "2026-12-15T00:00:00Z");
+        save_cached_rate_catalog(&path, &catalog).unwrap();
+        assert_eq!(load_cached_rate_catalog(&path), Some(catalog));
+
+        // Corrupt JSON -> None.
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(load_cached_rate_catalog(&path), None);
+
+        // Oversized file -> None.
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len((RATE_CATALOG_BODY_CAP_BYTES + 1) as u64).unwrap();
+        drop(f);
+        assert_eq!(load_cached_rate_catalog(&path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

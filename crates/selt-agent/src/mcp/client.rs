@@ -674,11 +674,15 @@ impl McpSession {
     /// Execute a wave of 2+ read-only MCP calls concurrently (HTTP servers run in parallel over
     /// keep-alive connections; distinct stdio servers run in parallel while calls to the same
     /// stdio server serialize safely on its per-server mutex).
-    pub fn call_batch(&self, calls: &[(usize, String, Value)]) -> Vec<(usize, McpCallResult)> {
+    pub fn call_batch(&self, calls: &[(usize, String, Value)]) -> Vec<(usize, McpCallResult, u64)> {
         if calls.len() <= 1 {
             return calls
                 .iter()
-                .map(|(idx, name, args)| (*idx, self.call(name, args)))
+                .map(|(idx, name, args)| {
+                    let started = Instant::now();
+                    let res = self.call(name, args);
+                    (*idx, res, started.elapsed().as_millis() as u64)
+                })
                 .collect();
         }
         std::thread::scope(|scope| {
@@ -687,18 +691,30 @@ impl McpSession {
                 .map(|(idx, name, args)| {
                     let idx = *idx;
                     let name = name.as_str();
-                    (idx, scope.spawn(move || self.call(name, args)))
+                    (
+                        idx,
+                        scope.spawn(move || {
+                            let started = Instant::now();
+                            let res = self.call(name, args);
+                            (res, started.elapsed().as_millis() as u64)
+                        }),
+                    )
                 })
                 .collect();
             handles
                 .into_iter()
                 .map(|(idx, h)| {
-                    let res = h.join().unwrap_or_else(|_| McpCallResult {
-                        content: "error: MCP worker panicked".to_string(),
-                        is_error: true,
-                        truncated: false,
+                    let (res, duration_ms) = h.join().unwrap_or_else(|_| {
+                        (
+                            McpCallResult {
+                                content: "error: MCP worker panicked".to_string(),
+                                is_error: true,
+                                truncated: false,
+                            },
+                            0,
+                        )
                     });
-                    (idx, res)
+                    (idx, res, duration_ms)
                 })
                 .collect()
         })

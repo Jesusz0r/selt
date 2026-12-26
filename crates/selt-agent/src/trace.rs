@@ -25,6 +25,8 @@ pub struct TraceToolOutcome {
     pub ok: bool,
     pub exit_code: Option<i32>,
     pub output_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +48,10 @@ pub struct TraceRecord {
     pub cache_write_tokens: u64,
     pub cost: Option<TraceCostResult>,
     pub tools: Vec<TraceToolOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +62,8 @@ pub struct TraceManifestEntry {
     pub model: String,
     pub settled: bool,
     pub disposition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +166,7 @@ impl TraceWriter {
                         model: rec.model,
                         settled: rec.settled,
                         disposition: rec.disposition,
+                        duration_ms: rec.duration_ms,
                     });
                 }
             }
@@ -206,6 +215,7 @@ impl TraceWriter {
             model: normalized.model.clone(),
             settled: normalized.settled,
             disposition: normalized.disposition.clone(),
+            duration_ms: normalized.duration_ms,
         });
         manifest.entries.sort_by_key(|e| e.turn);
 
@@ -256,6 +266,8 @@ mod tests {
             cache_write_tokens: 0,
             cost: None,
             tools: Vec::new(),
+            duration_ms: None,
+            model_duration_ms: None,
         }
     }
 
@@ -300,5 +312,72 @@ mod tests {
         assert_eq!(turns, vec![2, 3]);
         assert!(!dir.join("turn-0001.json").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durations_serialize_to_turn_manifest_and_index() {
+        let dir = std::env::temp_dir().join(format!("selt-trace-dur-{}", Uuid::new_v4()));
+        let mut writer = TraceWriter::new(dir.clone(), 4);
+        let mut rec = sample_record(1, "hi".into());
+        rec.duration_ms = Some(1_234);
+        rec.model_duration_ms = Some(1_000);
+        rec.tools = vec![TraceToolOutcome {
+            name: "read_file".into(),
+            ok: true,
+            exit_code: None,
+            output_preview: "done".into(),
+            duration_ms: Some(42),
+        }];
+        writer.write_turn(&rec).unwrap();
+
+        let turn_raw = fs::read_to_string(dir.join("turn-0001.json")).unwrap();
+        let turn_json: serde_json::Value = serde_json::from_str(&turn_raw).unwrap();
+        assert_eq!(turn_json["durationMs"], 1_234);
+        assert_eq!(turn_json["modelDurationMs"], 1_000);
+        assert_eq!(turn_json["tools"][0]["durationMs"], 42);
+
+        let manifest_raw = fs::read_to_string(dir.join(MANIFEST_FILE)).unwrap();
+        let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest_json["entries"][0]["durationMs"], 1_234);
+        let manifest = TraceWriter::load_manifest(&dir).unwrap().unwrap();
+        assert_eq!(manifest.entries[0].duration_ms, Some(1_234));
+
+        let index_raw = fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+        let index_json: serde_json::Value = serde_json::from_str(&index_raw).unwrap();
+        assert_eq!(index_json["entries"][0]["durationMs"], 1_234);
+
+        let saved: TraceRecord = serde_json::from_str(&turn_raw).unwrap();
+        assert_eq!(saved.duration_ms, Some(1_234));
+        assert_eq!(saved.model_duration_ms, Some(1_000));
+        assert_eq!(saved.tools[0].duration_ms, Some(42));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_trace_json_without_durations_deserializes_as_none() {
+        let legacy_record = r#"{
+            "schemaVersion": 2, "turn": 7, "sessionId": "s", "provider": "anthropic",
+            "model": "m", "settled": true, "disposition": "settled", "finishReason": null,
+            "promptPreview": "p", "responsePreview": "r", "inputTokens": 1,
+            "outputTokens": 2, "cacheReadTokens": 0, "cacheWriteTokens": 0, "cost": null,
+            "tools": [{"name": "read_file", "ok": true, "exitCode": null, "outputPreview": "x"}]
+        }"#;
+        let rec: TraceRecord = serde_json::from_str(legacy_record).unwrap();
+        assert_eq!(rec.duration_ms, None);
+        assert_eq!(rec.model_duration_ms, None);
+        assert_eq!(rec.tools[0].duration_ms, None);
+
+        let legacy_entry = r#"{
+            "turn": 7, "file": "turn-0007.json", "model": "m", "settled": true,
+            "disposition": "settled"
+        }"#;
+        let entry: TraceManifestEntry = serde_json::from_str(legacy_entry).unwrap();
+        assert_eq!(entry.duration_ms, None);
+
+        // Round-trip with `None` omits the fields entirely.
+        let serialized = serde_json::to_string(&rec).unwrap();
+        assert!(!serialized.contains("durationMs"));
+        assert!(!serialized.contains("modelDurationMs"));
     }
 }

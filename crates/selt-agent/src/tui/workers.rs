@@ -32,7 +32,10 @@ use crate::mcp::oauth::authenticate_mcp_server;
 use crate::models::EffortLevel;
 use crate::protocol::client::UreqProviderClient;
 use crate::providers::{HeaderOptions, LoginMode, ProviderId, ProviderProtocol, provider_headers};
-use crate::rates::{RateCatalog, fetch_models_dev_catalog};
+use crate::rates::{
+    RateCatalog, default_rate_catalog_cache_path, fetch_models_dev_catalog,
+    load_cached_rate_catalog, save_cached_rate_catalog,
+};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
 use crate::tui::InteractiveLaunchOpts;
@@ -888,8 +891,19 @@ pub(super) fn spawn_file_index_scan(cwd: &Path, bg_tx: &BgSender) {
 pub(super) fn spawn_rate_catalog_fetch(bg_tx: &BgSender) {
     let tx = bg_tx.clone();
     std::thread::spawn(move || {
-        if let Ok(cat) = fetch_models_dev_catalog(Duration::from_secs(5), "runtime") {
-            let _ = tx.send(BgWorkerMsg::RatesLoaded(Arc::new(cat)));
+        let cache_path = default_rate_catalog_cache_path();
+        if let Some(path) = cache_path.as_deref()
+            && let Some(cached) = load_cached_rate_catalog(path)
+        {
+            let _ = tx.send(BgWorkerMsg::RatesLoaded(Arc::new(cached)));
+        }
+        if let Ok(fresh) = fetch_models_dev_catalog(Duration::from_secs(5), "runtime")
+            && (!fresh.rates.is_empty() || !fresh.contexts.is_empty())
+        {
+            if let Some(path) = cache_path.as_deref() {
+                let _ = save_cached_rate_catalog(path, &fresh);
+            }
+            let _ = tx.send(BgWorkerMsg::RatesLoaded(Arc::new(fresh)));
         }
     });
 }
