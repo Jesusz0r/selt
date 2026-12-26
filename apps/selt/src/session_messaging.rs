@@ -281,29 +281,35 @@ impl AppState {
         let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
             .map(canonicalize_project_key);
 
-        let source_tab_info = source_tid.as_deref().and_then(|stid| {
-            self.terminals.tabs.iter().find(|t| t.id == stid).map(|t| {
-                let sid = match &t.kind {
-                    TerminalTabKind::Agent { session_id, .. }
-                    | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
-                    TerminalTabKind::Shell { .. } => None,
-                };
-                let is_external = matches!(t.kind, TerminalTabKind::ExternalCli { .. });
-                (
-                    t.project_key.clone(),
-                    t.title.clone(),
-                    tab_can_receive_inbox(t),
-                    sid,
-                    is_external,
-                )
-            })
-        });
-        if source_tid.is_some() && source_tab_info.is_none() && explicit_project.is_none() {
-            let _ = pending
-                .reply_tx
-                .send(CliControlResponse::err("Source terminal not found"));
-            return;
-        }
+        let source_tab_info = if let Some(stid) = source_tid.as_deref() {
+            let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == stid) else {
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::err("Source terminal not found"));
+                return;
+            };
+            if tab.exited_code.is_some() || tab.session_ending {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Source terminal has already exited",
+                ));
+                return;
+            }
+            let sid = match &tab.kind {
+                TerminalTabKind::Agent { session_id, .. }
+                | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+                TerminalTabKind::Shell { .. } => None,
+            };
+            let is_external = matches!(tab.kind, TerminalTabKind::ExternalCli { .. });
+            Some((
+                tab.project_key.clone(),
+                tab.title.clone(),
+                tab_can_receive_inbox(tab),
+                sid,
+                is_external,
+            ))
+        } else {
+            None
+        };
         let source_project = source_tab_info
             .as_ref()
             .map(|(pk, _, _, _, _)| pk.clone())
@@ -359,7 +365,7 @@ impl AppState {
             return;
         };
 
-        let (target_tid, target_sid, target_title) = {
+        let (target_tid, target_sid, target_title, target_hooks_seen) = {
             let target = &self.terminals.tabs[target_idx];
             if target.project_key != source_project {
                 let _ = pending.reply_tx.send(CliControlResponse::err(
@@ -401,7 +407,14 @@ impl AppState {
                 let _ = pending.reply_tx.send(CliControlResponse::err(err));
                 return;
             }
-            (target.id.clone(), target_sid, target.title.clone())
+            let target_hooks_seen = matches!(target.kind, TerminalTabKind::ExternalCli { .. })
+                .then_some(target.hooks_seen);
+            (
+                target.id.clone(),
+                target_sid,
+                target.title.clone(),
+                target_hooks_seen,
+            )
         };
 
         let Some(events_dir) = self.terminals.events_dir().cloned() else {
@@ -518,7 +531,13 @@ impl AppState {
         msg.from_title = source_title;
         msg.hop = hop;
 
-        let ok_msg_text = format!("Sent message to {target_title} ({target_tid})");
+        let ok_msg_text = if target_hooks_seen == Some(false) {
+            format!(
+                "Queued message to {target_title} ({target_tid}) — note: external CLI has not reported any hooks yet (ensure hooks are trusted/active or have it run 'selt inbox')"
+            )
+        } else {
+            format!("Sent message to {target_title} ({target_tid})")
+        };
         if let Some(wake) = self.bg_wake.clone() {
             self.arm_collab_grace(&source_project);
             let reply_tx = pending.reply_tx;
@@ -536,19 +555,17 @@ impl AppState {
                                     added: 1,
                                     enqueued_at: Instant::now(),
                                 });
-                                (
-                                    true,
-                                    CliControlResponse::ok_msg(
-                                        ok_msg_text,
-                                        Some(json!({
-                                            "targetTerminalId": target_tid,
-                                            "targetSessionId": target_sid,
-                                            "messageId": msg_id,
-                                            "hop": hop,
-                                            "notifyOnDone": arm_parent,
-                                        })),
-                                    ),
-                                )
+                                let mut payload = json!({
+                                    "targetTerminalId": target_tid,
+                                    "targetSessionId": target_sid,
+                                    "messageId": msg_id,
+                                    "hop": hop,
+                                    "notifyOnDone": arm_parent,
+                                });
+                                if let Some(seen) = target_hooks_seen {
+                                    payload["hooksSeen"] = json!(seen);
+                                }
+                                (true, CliControlResponse::ok_msg(ok_msg_text, Some(payload)))
                             }
                             Err(err) => (false, CliControlResponse::err(err)),
                         };
@@ -578,16 +595,17 @@ impl AppState {
                             .push_back((src, dst, fp, now));
                     }
                     self.record_peer_exchange(peer_exchange);
-                    CliControlResponse::ok_msg(
-                        ok_msg_text,
-                        Some(json!({
-                            "targetTerminalId": target_tid,
-                            "targetSessionId": target_sid,
-                            "messageId": msg_id,
-                            "hop": hop,
-                            "notifyOnDone": arm_parent,
-                        })),
-                    )
+                    let mut payload = json!({
+                        "targetTerminalId": target_tid,
+                        "targetSessionId": target_sid,
+                        "messageId": msg_id,
+                        "hop": hop,
+                        "notifyOnDone": arm_parent,
+                    });
+                    if let Some(seen) = target_hooks_seen {
+                        payload["hooksSeen"] = json!(seen);
+                    }
+                    CliControlResponse::ok_msg(ok_msg_text, Some(payload))
                 }
                 Err(err) => {
                     if let Some(dtid) = disarm_parent_tid {
@@ -644,19 +662,23 @@ impl AppState {
             .map(canonicalize_project_key);
         let force = cmd.get("force").and_then(Value::as_bool).unwrap_or(false);
 
-        let source_tab_project = source_tid.as_deref().and_then(|stid| {
-            self.terminals
-                .tabs
-                .iter()
-                .find(|t| t.id == stid)
-                .map(|t| t.project_key.clone())
-        });
-        if source_tid.is_some() && source_tab_project.is_none() && explicit_project.is_none() {
-            let _ = pending
-                .reply_tx
-                .send(CliControlResponse::err("Source terminal not found"));
-            return;
-        }
+        let source_tab_project = if let Some(stid) = source_tid.as_deref() {
+            let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == stid) else {
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::err("Source terminal not found"));
+                return;
+            };
+            if tab.exited_code.is_some() || tab.session_ending {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Source terminal has already exited",
+                ));
+                return;
+            }
+            Some(tab.project_key.clone())
+        } else {
+            None
+        };
         let source_project = source_tab_project
             .or(explicit_project)
             .unwrap_or_else(|| self.active_project_key());
@@ -1195,6 +1217,8 @@ impl AppState {
                     TerminalTabKind::Shell { .. } => ("shell", None, None),
                 };
                 let messageable = tab_can_receive_inbox(tab);
+                let hooks_seen = matches!(tab.kind, TerminalTabKind::ExternalCli { .. })
+                    .then_some(tab.hooks_seen);
                 let is_self = source_tid.as_deref() == Some(tab.id.as_str());
                 let busy = self.is_terminal_busy(&tab.id);
                 let parent_terminal_id = tab.handoff_parent.as_ref().map(|p| p.terminal_id.clone());
@@ -1205,6 +1229,7 @@ impl AppState {
                     "kind": kind,
                     "cli": cli_id,
                     "messageable": messageable,
+                    "hooksSeen": hooks_seen,
                     "isSelf": is_self,
                     "busy": busy,
                     "exited": tab.exited_code.is_some(),
@@ -1939,23 +1964,29 @@ impl AppState {
             .map(ToString::to_string);
         let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
             .map(canonicalize_project_key);
-        let source_tab_info = source_tid.as_deref().and_then(|stid| {
-            self.terminals.tabs.iter().find(|t| t.id == stid).map(|t| {
-                let sid = match &t.kind {
-                    TerminalTabKind::Agent { session_id, .. }
-                    | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
-                    TerminalTabKind::Shell { .. } => None,
-                };
-                let is_external = matches!(t.kind, TerminalTabKind::ExternalCli { .. });
-                (t.project_key.clone(), t.title.clone(), sid, is_external)
-            })
-        });
-        if source_tid.is_some() && source_tab_info.is_none() && explicit_project.is_none() {
-            let _ = pending
-                .reply_tx
-                .send(CliControlResponse::err("Source terminal not found"));
-            return;
-        }
+        let source_tab_info = if let Some(stid) = source_tid.as_deref() {
+            let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == stid) else {
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::err("Source terminal not found"));
+                return;
+            };
+            if tab.exited_code.is_some() || tab.session_ending {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Source terminal has already exited",
+                ));
+                return;
+            }
+            let sid = match &tab.kind {
+                TerminalTabKind::Agent { session_id, .. }
+                | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+                TerminalTabKind::Shell { .. } => None,
+            };
+            let is_external = matches!(tab.kind, TerminalTabKind::ExternalCli { .. });
+            Some((tab.project_key.clone(), tab.title.clone(), sid, is_external))
+        } else {
+            None
+        };
         let source_project = source_tab_info
             .as_ref()
             .map(|(pk, _, _, _)| pk.clone())
@@ -2074,19 +2105,23 @@ impl AppState {
         }
         let explicit_project = first_non_empty_trimmed(cmd, &["projectKey", "project_key"])
             .map(canonicalize_project_key);
-        let source_tab_project = source_tid.and_then(|stid| {
-            self.terminals
-                .tabs
-                .iter()
-                .find(|t| t.id == stid)
-                .map(|t| t.project_key.clone())
-        });
-        if source_tid.is_some() && source_tab_project.is_none() && explicit_project.is_none() {
-            let _ = pending
-                .reply_tx
-                .send(CliControlResponse::err("Source terminal not found"));
-            return;
-        }
+        let source_tab_project = if let Some(stid) = source_tid {
+            let Some(tab) = self.terminals.tabs.iter().find(|t| t.id == stid) else {
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::err("Source terminal not found"));
+                return;
+            };
+            if tab.exited_code.is_some() || tab.session_ending {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "Source terminal has already exited",
+                ));
+                return;
+            }
+            Some(tab.project_key.clone())
+        } else {
+            None
+        };
         let source_project = source_tab_project
             .or(explicit_project)
             .unwrap_or_else(|| self.active_project_key());

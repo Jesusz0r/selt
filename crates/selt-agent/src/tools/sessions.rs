@@ -1679,44 +1679,77 @@ fn run_sessions_with_options(
             let disk_sids: BTreeSet<String> =
                 discovered.iter().map(|s| s.session_id.clone()).collect();
 
+            let env_tid = non_empty_env("SELT_TERMINAL_ID");
             let mut items: Vec<Value> = Vec::new();
             let mut unseen_live_count = 0usize;
             for entry in &live_entries {
-                let Some(sid) = entry
+                let kind = entry.get("kind").and_then(Value::as_str);
+                if kind == Some("shell") {
+                    continue;
+                }
+                let sid = entry
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+                    .filter(|s| !s.is_empty());
+                if let Some(s) = sid
+                    && disk_sids.contains(s)
+                {
                     continue;
-                };
-                if disk_sids.contains(sid) {
+                }
+                let tid = entry
+                    .get("terminalId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                // Include live external CLI tabs even before they report a session_id so
+                // selt-agent can discover and address them by terminal_id immediately.
+                if sid.is_none() && tid.is_none() {
                     continue;
                 }
                 unseen_live_count += 1;
                 if items.len() >= limit {
                     continue;
                 }
-                let is_current = ctx
-                    .current_session_id
-                    .as_deref()
-                    .is_some_and(|cur| cur == sid);
+                let is_current = entry
+                    .get("isSelf")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || sid.is_some_and(|s| ctx.current_session_id.as_deref() == Some(s))
+                    || tid.is_some_and(|t| env_tid.as_deref() == Some(t));
                 let mut item = json!({
                     "session_id": sid,
                     "name": entry.get("title").and_then(Value::as_str),
                     "is_current": is_current,
                     "live": true,
-                    "terminal_id": entry.get("terminalId").and_then(Value::as_str),
+                    "terminal_id": tid,
                     "busy": entry.get("busy").and_then(Value::as_bool),
                     "handoff_parent_terminal_id": entry
                         .get("parentTerminalId")
                         .or_else(|| entry.get("handoffParentTerminalId"))
                         .and_then(Value::as_str),
                 });
-                if let Some(obj) = item.as_object_mut()
-                    && let Some(m) = entry.get("model").and_then(Value::as_str)
-                {
-                    obj.insert("model".into(), json!(m));
+                if let Some(obj) = item.as_object_mut() {
+                    if let Some(k) = kind {
+                        obj.insert("kind".into(), json!(k));
+                    }
+                    if let Some(cli) = entry.get("cli").and_then(Value::as_str) {
+                        obj.insert("cli".into(), json!(cli));
+                    }
+                    if let Some(msgable) = entry.get("messageable").and_then(Value::as_bool) {
+                        obj.insert("messageable".into(), json!(msgable));
+                    }
+                    if let Some(seen) = entry.get("hooksSeen").and_then(Value::as_bool) {
+                        obj.insert("hooks_seen".into(), json!(seen));
+                    }
+                    if let Some(exited) = entry.get("exited").and_then(Value::as_bool)
+                        && exited
+                    {
+                        obj.insert("exited".into(), json!(true));
+                    }
+                    if let Some(m) = entry.get("model").and_then(Value::as_str) {
+                        obj.insert("model".into(), json!(m));
+                    }
                 }
                 items.push(item);
             }
@@ -1776,6 +1809,23 @@ fn run_sessions_with_options(
                     }
                     if let Some(busy) = live.get("busy").and_then(Value::as_bool) {
                         obj.insert("busy".into(), json!(busy));
+                    }
+                    if let Some(k) = live.get("kind").and_then(Value::as_str) {
+                        obj.insert("kind".into(), json!(k));
+                    }
+                    if let Some(cli) = live.get("cli").and_then(Value::as_str) {
+                        obj.insert("cli".into(), json!(cli));
+                    }
+                    if let Some(msgable) = live.get("messageable").and_then(Value::as_bool) {
+                        obj.insert("messageable".into(), json!(msgable));
+                    }
+                    if let Some(seen) = live.get("hooksSeen").and_then(Value::as_bool) {
+                        obj.insert("hooks_seen".into(), json!(seen));
+                    }
+                    if let Some(exited) = live.get("exited").and_then(Value::as_bool)
+                        && exited
+                    {
+                        obj.insert("exited".into(), json!(true));
                     }
                     if let Some(parent_tid) = live
                         .get("parentTerminalId")
@@ -3791,12 +3841,35 @@ mod tests {
                             "sessionId": "core-fresh",
                             "terminalId": "term-5",
                             "title": "Fresh tab",
+                            "kind": "agent",
+                            "messageable": true,
                             "busy": true,
                             "parentTerminalId": "term-1"
                         },
                         {
+                            "sessionId": null,
+                            "terminalId": "term-9",
+                            "title": "Codex · Handoff",
+                            "kind": "external_cli",
+                            "cli": "codex",
+                            "messageable": true,
+                            "hooksSeen": false,
+                            "busy": false,
+                            "parentTerminalId": "term-1"
+                        },
+                        {
+                            "sessionId": null,
+                            "terminalId": "term-10",
+                            "title": "zsh",
+                            "kind": "shell",
+                            "messageable": false,
+                            "busy": false
+                        },
+                        {
                             "sessionId": "core-disk",
                             "terminalId": "term-2",
+                            "kind": "agent",
+                            "messageable": true,
                             "busy": false,
                             "parentTerminalId": "term-1"
                         }
@@ -3821,18 +3894,28 @@ mod tests {
         assert_eq!(req2["command"]["type"], "session_list_live");
 
         let parsed: Value = serde_json::from_str(&listed.content).unwrap();
-        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["total"], 3);
         let arr = parsed["sessions"].as_array().unwrap();
         assert_eq!(arr[0]["session_id"], "core-fresh");
         assert_eq!(arr[0]["live"], true);
         assert_eq!(arr[0]["terminal_id"], "term-5");
+        assert_eq!(arr[0]["kind"], "agent");
+        assert_eq!(arr[0]["messageable"], true);
         assert_eq!(arr[0]["busy"], true);
         assert_eq!(arr[0]["handoff_parent_terminal_id"], "term-1");
-        assert_eq!(arr[1]["session_id"], "core-disk");
-        assert_eq!(arr[1]["live"], true);
-        assert_eq!(arr[1]["terminal_id"], "term-2");
-        assert_eq!(arr[1]["busy"], false);
-        assert_eq!(arr[1]["handoff_parent_terminal_id"], "term-1");
+        // Live external CLI without a sessionId yet is still listed with full metadata (shells excluded).
+        assert!(arr[1]["session_id"].is_null());
+        assert_eq!(arr[1]["terminal_id"], "term-9");
+        assert_eq!(arr[1]["kind"], "external_cli");
+        assert_eq!(arr[1]["cli"], "codex");
+        assert_eq!(arr[1]["messageable"], true);
+        assert_eq!(arr[1]["hooks_seen"], false);
+        assert_eq!(arr[2]["session_id"], "core-disk");
+        assert_eq!(arr[2]["live"], true);
+        assert_eq!(arr[2]["terminal_id"], "term-2");
+        assert_eq!(arr[2]["kind"], "agent");
+        assert_eq!(arr[2]["busy"], false);
+        assert_eq!(arr[2]["handoff_parent_terminal_id"], "term-1");
 
         let _ = fs::remove_dir_all(&root);
     }

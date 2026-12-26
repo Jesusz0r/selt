@@ -917,6 +917,16 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         is_subagent_event || matches!(event_name, Some("SubagentStart" | "SubagentStop"));
 
     let mut changed = false;
+    if let Some(tab) = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == msg.terminal_id && t.generation == msg.generation)
+        && !tab.hooks_seen
+    {
+        tab.hooks_seen = true;
+        changed = true;
+    }
     if !skip_session_metadata
         && let Some(sess_id) = hook_session_id(cli, &payload)
         && let Some(tab) = state

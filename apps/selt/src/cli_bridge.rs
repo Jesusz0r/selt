@@ -2276,14 +2276,16 @@ mod tests {
         assert_eq!(agent_entry["messageable"], true);
         assert_eq!(agent_entry["isSelf"], false);
 
-        // Unknown sourceTerminalId fails cleanly.
+        // Unknown sourceTerminalId fails cleanly EVEN when projectKey is also supplied
+        // (prevents closed/zombie external CLI processes from mutating board or sending mail).
         let (tx, rx) = mpsc::channel();
         state.handle_cli_command(PendingCliCommand {
             command: json!({
                 "type": "session_send",
                 "sourceTerminalId": "term-missing",
+                "projectKey": proj,
                 "targetTerminalId": agent_tid,
-                "message": "hello",
+                "message": "hello from zombie",
             }),
             reply_tx: tx,
         });
@@ -2291,6 +2293,63 @@ mod tests {
             rx.recv().unwrap().error.as_deref(),
             Some("Source terminal not found")
         );
+
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "plan_board_post",
+                "sourceTerminalId": "term-missing",
+                "projectKey": proj,
+                "topic": "zombie-note",
+                "message": "stale post",
+            }),
+            reply_tx: tx,
+        });
+        assert_eq!(
+            rx.recv().unwrap().error.as_deref(),
+            Some("Source terminal not found")
+        );
+
+        // Sending to an external CLI with hooks installed but not yet seen succeeds with hooksSeen=false note,
+        // then flips to hooksSeen=true once any hook arrives.
+        {
+            let ext_tab = state
+                .terminals
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == ext_tid)
+                .unwrap();
+            ext_tab.hooks_installed = true;
+            ext_tab.hooks_seen = false;
+        }
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "session_send",
+                "sourceTerminalId": agent_tid,
+                "targetTerminalId": ext_tid,
+                "message": "ping before first hook",
+            }),
+            reply_tx: tx,
+        });
+        let pre_hook_resp = rx.recv().unwrap();
+        assert!(pre_hook_resp.ok);
+        assert_eq!(pre_hook_resp.data.unwrap()["hooksSeen"], false);
+        assert!(
+            pre_hook_resp
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("has not reported any hooks yet"))
+        );
+        {
+            let ext_tab = state
+                .terminals
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == ext_tid)
+                .unwrap();
+            ext_tab.hooks_installed = false;
+        }
 
         // Targeting an external CLI without hooks installed returns the accurate error.
         let (tx, rx) = mpsc::channel();
@@ -2368,6 +2427,15 @@ mod tests {
             stop_continued: false,
         };
         crate::terminal_chooser::apply_external_hook_message(&mut state, &hook_msg);
+        assert!(
+            state
+                .terminals
+                .tabs
+                .iter()
+                .find(|t| t.id == ext_tid)
+                .unwrap()
+                .hooks_seen
+        );
         assert!(
             !state
                 .plan_board_ui

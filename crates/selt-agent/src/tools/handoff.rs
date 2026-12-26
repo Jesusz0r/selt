@@ -426,18 +426,51 @@ fn run_handoff_with_target(
         );
     };
 
-    let effective_prompt = if req.target == "agent"
-        && let Some(ref sid) = ctx.current_session_id
-        && !req.prompt.contains(sid)
+    let env_tid = std::env::var("SELT_TERMINAL_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let effective_prompt = if req.target == "agent" {
+        if let Some(ref sid) = ctx.current_session_id
+            && !req.prompt.contains(sid)
+        {
+            if req.notify_parent {
+                format!(
+                    "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\"|\"send\", session_id=\"{sid}\") to coordinate with the parent, or sessions(action=\"board_read\"|\"board_post\") to share contracts/notes with sibling sessions on the Plan Board. Your final response will automatically be reported back to session {sid} when you finish.]",
+                    req.prompt
+                )
+            } else {
+                format!(
+                    "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\", session_id=\"{sid}\") for earlier context, sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") to message it, or sessions(action=\"board_read\"|\"board_post\") to share contracts/notes with sibling sessions on the Plan Board.]",
+                    req.prompt
+                )
+            }
+        } else {
+            req.prompt.clone()
+        }
+    } else if let Some(ref parent_ref) = env_tid.as_ref().or(ctx.current_session_id.as_ref())
+        && !req.prompt.contains(parent_ref.as_str())
     {
+        let target_flag = if let Some(ref tid) = env_tid {
+            format!("--terminal {tid}")
+        } else {
+            format!("--session {parent_ref}")
+        };
+        let parent_desc = match (&env_tid, &ctx.current_session_id) {
+            (Some(tid), Some(sid)) => format!("terminal {tid} (session {sid})"),
+            (Some(tid), None) => format!("terminal {tid}"),
+            (None, Some(sid)) => format!("session {sid}"),
+            (None, None) => unreachable!(),
+        };
         if req.notify_parent {
             format!(
-                "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\"|\"send\", session_id=\"{sid}\") to coordinate with the parent, or sessions(action=\"board_read\"|\"board_post\") to share contracts/notes with sibling sessions on the Plan Board. Your final response will automatically be reported back to session {sid} when you finish.]",
+                "{}\n\n[Handoff from Selt {parent_desc} — coordinate via Selt MCP tools (`sessions_read`/`sessions_send`/`board_read`/`board_post`) or CLI (`selt sessions send {target_flag} \"...\"`, `selt board read|post`). Your final response will automatically be reported back when you finish.]",
                 req.prompt
             )
         } else {
             format!(
-                "{}\n\n[Handoff from session {sid} — use sessions(action=\"read\", session_id=\"{sid}\") for earlier context, sessions(action=\"send\", session_id=\"{sid}\", message=\"...\") to message it, or sessions(action=\"board_read\"|\"board_post\") to share contracts/notes with sibling sessions on the Plan Board.]",
+                "{}\n\n[Handoff from Selt {parent_desc} — coordinate via Selt MCP tools (`sessions_read`/`sessions_send`/`board_read`/`board_post`) or CLI (`selt sessions send {target_flag} \"...\"`, `selt board read|post`).]",
                 req.prompt
             )
         }
@@ -472,10 +505,7 @@ fn run_handoff_with_target(
         if let Some(sid) = &ctx.current_session_id {
             obj.insert("sourceSessionId".into(), json!(sid));
         }
-        if let Some(tid) = std::env::var("SELT_TERMINAL_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-        {
+        if let Some(tid) = env_tid {
             obj.insert("terminalId".into(), json!(tid));
         }
         if let Some(pkey) = std::env::var("SELT_PROJECT_KEY")
@@ -897,5 +927,72 @@ mod tests {
             received["command"]["paths"],
             json!(["src/api.rs", "src/models"])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_to_external_cli_appends_parent_coordination_footer() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::path::PathBuf::from(format!("/tmp/selt-ho-ext-{short_id}.sock"));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let envelope: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = json!({
+                "ok": true,
+                "exitCode": 0,
+                "message": "Handed off to Claude (term-12)"
+            });
+            writeln!(stream, "{resp}").unwrap();
+            let _ = stream.flush();
+            envelope
+        });
+
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir(),
+            allow_paths: BTreeSet::new(),
+            protected_paths: BTreeSet::new(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: Some("core-origin-77".into()),
+            provider: Some(ProviderId::Anthropic),
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+        let target = CliDiscoveryTarget {
+            socket_path: sock_path.clone(),
+            token: "tok-ext".into(),
+        };
+        let res = run_handoff_with_target(
+            &ctx,
+            &json!({
+                "target": "claude",
+                "prompt": "Audit the external CLI bridge",
+                "notify_parent": true
+            }),
+            Some(target),
+        );
+        assert!(!res.is_error, "handoff failed: {}", res.content);
+        let received = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let sent_prompt = received["command"]["prompt"].as_str().unwrap();
+        assert!(sent_prompt.contains("core-origin-77"));
+        assert!(sent_prompt.contains("selt sessions send"));
+        assert!(sent_prompt.contains("automatically be reported back"));
     }
 }
