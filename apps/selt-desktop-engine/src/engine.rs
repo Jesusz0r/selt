@@ -208,11 +208,45 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         bundle_id: Option<String>,
         window_id: Option<u32>,
     ) -> DesktopEngineEvent {
+        if let Err(e) = check_desktop_app_allowed(
+            bundle_id.as_deref().unwrap_or(""),
+            app.as_deref().unwrap_or(""),
+        ) {
+            return err_event(request_id, e);
+        }
         let window = match self
             .backend
             .find_window(app.as_deref(), bundle_id.as_deref(), window_id)
         {
             Ok(w) => w,
+            Err(first_err) if window_id.is_none() && (app.is_some() || bundle_id.is_some()) => {
+                match self
+                    .backend
+                    .launch_or_activate_app(app.as_deref(), bundle_id.as_deref())
+                {
+                    Ok(true) => {
+                        let mut found = None;
+                        for attempt in 0..16 {
+                            if attempt > 0 {
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                            if let Ok(w) =
+                                self.backend
+                                    .find_window(app.as_deref(), bundle_id.as_deref(), None)
+                            {
+                                found = Some(w);
+                                break;
+                            }
+                        }
+                        match found {
+                            Some(w) => w,
+                            None => return err_event(request_id, first_err),
+                        }
+                    }
+                    Ok(false) => return err_event(request_id, first_err),
+                    Err(e) => return err_event(request_id, e),
+                }
+            }
             Err(e) => return err_event(request_id, e),
         };
         if let Err(e) = check_desktop_app_allowed(&window.bundle_id, &window.app_name) {
@@ -335,21 +369,49 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         sess: &mut DesktopSession,
         run_dirty_ocr: bool,
     ) -> Result<(), String> {
-        let (fw, fh, rgba) = self.backend.capture_window_rgba(sess.window.window_id)?;
-        let now_ms = sess.created_at.elapsed().as_millis() as u64;
-        let summary = sess.tile_grid.update_rgba(fw, fh, &rgba, &[], now_ms);
-        sess.frame_w = fw;
-        sess.frame_h = fh;
-        sess.latest_rgba = rgba;
-        if summary.full_reset && fw > 0 && fh > 0 {
-            sess.ocr_dirty_bbox = Some(ScreenRect::new(0, 0, fw, fh));
-        } else if let Some(b) = summary.signal_changed_bbox {
-            sess.ocr_dirty_bbox = union_opt_rect(sess.ocr_dirty_bbox, Some(b));
+        let cap = match self.backend.capture_window_rgba(sess.window.window_id) {
+            Ok(frame) => Ok(frame),
+            Err(_) if run_dirty_ocr => {
+                // Retry once after a brief pause in case the window just appeared/activated.
+                std::thread::sleep(Duration::from_millis(80));
+                self.backend.capture_window_rgba(sess.window.window_id)
+            }
+            Err(err) => Err(err),
+        };
+        let mut full_reset = false;
+        match cap {
+            Ok((fw, fh, rgba)) => {
+                let now_ms = sess.created_at.elapsed().as_millis() as u64;
+                let summary = sess.tile_grid.update_rgba(fw, fh, &rgba, &[], now_ms);
+                sess.frame_w = fw;
+                sess.frame_h = fh;
+                sess.latest_rgba = rgba;
+                full_reset = summary.full_reset;
+                if summary.full_reset && fw > 0 && fh > 0 {
+                    sess.ocr_dirty_bbox = Some(ScreenRect::new(0, 0, fw, fh));
+                } else if let Some(b) = summary.signal_changed_bbox {
+                    sess.ocr_dirty_bbox = union_opt_rect(sess.ocr_dirty_bbox, Some(b));
+                }
+            }
+            Err(err) => {
+                // If we already hold a valid frame and caller requested OCR, fall through to run
+                // OCR over the cached pixels rather than returning an empty snapshot.
+                if !run_dirty_ocr
+                    || sess.latest_rgba.is_empty()
+                    || sess.frame_w == 0
+                    || sess.frame_h == 0
+                {
+                    return Err(err);
+                }
+            }
         }
 
+        let (fw, fh) = (sess.frame_w, sess.frame_h);
         if run_dirty_ocr && fw > 0 && fh > 0 {
             let (lw, lh) = sess.logical_size();
-            let crop_px = if sess.last_ocr_frame_seq == 0 || summary.full_reset {
+            let needs_full_ocr =
+                sess.last_ocr_frame_seq == 0 || full_reset || sess.text_map.spans().is_empty();
+            let crop_px = if needs_full_ocr {
                 sess.ocr_dirty_bbox = None;
                 Some(ScreenRect::new(0, 0, fw, fh))
             } else {
@@ -359,22 +421,23 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             };
             if let Some(crop) = crop_px
                 && !crop.is_empty()
-            {
-                if let Ok(spans) =
+                && let Ok(spans) =
                     self.backend
                         .ocr_rgba_region(&sess.latest_rgba, fw, fh, crop, lw, lh)
-                {
-                    let sx = (fw as f64 / lw as f64).max(0.01);
-                    let sy = (fh as f64 / lh as f64).max(0.01);
-                    let dirty_logical = ScreenRect::new(
-                        (f64::from(crop.x) / sx).floor() as i32,
-                        (f64::from(crop.y) / sy).floor() as i32,
-                        (f64::from(crop.width) / sx).ceil() as u32,
-                        (f64::from(crop.height) / sy).ceil() as u32,
-                    );
-                    sess.text_map.patch_dirty_region(dirty_logical, spans);
+            {
+                let got_spans = !spans.is_empty();
+                let sx = (fw as f64 / lw as f64).max(0.01);
+                let sy = (fh as f64 / lh as f64).max(0.01);
+                let dirty_logical = ScreenRect::new(
+                    (f64::from(crop.x) / sx).floor() as i32,
+                    (f64::from(crop.y) / sy).floor() as i32,
+                    (f64::from(crop.width) / sx).ceil() as u32,
+                    (f64::from(crop.height) / sy).ceil() as u32,
+                );
+                sess.text_map.patch_dirty_region(dirty_logical, spans);
+                if got_spans || !sess.text_map.spans().is_empty() {
+                    sess.last_ocr_frame_seq = sess.tile_grid.raw_paint_seq();
                 }
-                sess.last_ocr_frame_seq = sess.tile_grid.raw_paint_seq();
             }
         }
         Ok(())
@@ -568,6 +631,17 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         }))
     }
 
+    fn secure_input_error(&self, kind: &str) -> String {
+        match self.backend.secure_input_holder() {
+            Some(holder) => format!(
+                "SecureInputActive: {kind} blocked (held by {holder}; close any password prompt or disable Secure Keyboard Entry in that app)"
+            ),
+            None => format!(
+                "SecureInputActive: {kind} blocked (a macOS app currently holds Secure Keyboard Entry)"
+            ),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_batch(
         &mut self,
@@ -626,6 +700,10 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let mut failed_step: Option<usize> = None;
         let mut error_message: Option<String> = None;
         let mut focus_stolen = false;
+        let initial_frontmost = self.backend.frontmost_bundle_id();
+        let mut saw_target_frontmost = initial_frontmost
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(&sess.window.bundle_id));
         let mut compiled_reflex_steps: Vec<ReflexStep> = Vec::new();
         let mut fill_slot_counter: usize = 0;
         let mut reflex_param_names: Vec<String> = Vec::new();
@@ -1259,7 +1337,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     if self.backend.is_secure_input_enabled() {
                         aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
                         failed_step = Some(step_idx);
-                        error_message = Some("SecureInputActive: keyboard/fill blocked".into());
+                        error_message = Some(self.secure_input_error("keyboard/fill"));
                         break;
                     }
                     match self.resolve_desktop_target(
@@ -1358,7 +1436,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     if self.backend.is_secure_input_enabled() {
                         aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
                         failed_step = Some(step_idx);
-                        error_message = Some("SecureInputActive: keyboard input blocked".into());
+                        error_message = Some(self.secure_input_error("keyboard input"));
                         break;
                     }
                     if selector.is_some() || intent.is_some() {
@@ -1433,7 +1511,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     if self.backend.is_secure_input_enabled() {
                         aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
                         failed_step = Some(step_idx);
-                        error_message = Some("SecureInputActive: key press blocked".into());
+                        error_message = Some(self.secure_input_error("key press"));
                         break;
                     }
                     if selector.is_some() || intent.is_some() {
@@ -1648,16 +1726,27 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 abort_detail = Some(serde_json::json!({ "sheetOpened": true }));
                 break;
             }
-            if stop_on_app_switch
-                && !queue.is_empty()
-                && let Some(front) = self.backend.frontmost_bundle_id()
-                && focus_stolen
-                && !front.eq_ignore_ascii_case(&sess.window.bundle_id)
-                && pre_title == sess.window.title
-            {
-                aborted_reason = Some(ComputerBatchAbortReason::Navigation);
-                abort_detail = Some(serde_json::json!({ "frontmost": front }));
-                break;
+            if let Some(front) = self.backend.frontmost_bundle_id() {
+                if front.eq_ignore_ascii_case(&sess.window.bundle_id) {
+                    saw_target_frontmost = true;
+                } else if stop_on_app_switch
+                    && !queue.is_empty()
+                    && focus_stolen
+                    && pre_title == sess.window.title
+                {
+                    // Ignore the pre-batch host app (e.g. Selt) if target focus hasn't settled yet;
+                    // abort immediately if focus leaves the target after activation or jumps to a
+                    // different third-party application.
+                    let is_pre_batch_host = !saw_target_frontmost
+                        && initial_frontmost
+                            .as_deref()
+                            .is_some_and(|init| init.eq_ignore_ascii_case(&front));
+                    if !is_pre_batch_host {
+                        aborted_reason = Some(ComputerBatchAbortReason::Navigation);
+                        abort_detail = Some(serde_json::json!({ "frontmost": front }));
+                        break;
+                    }
+                }
             }
             if abort_on_no_effect
                 && !visual_changed

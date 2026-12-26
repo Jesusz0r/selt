@@ -9,8 +9,10 @@
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Vision/Vision.h>
+#include <libproc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +48,98 @@ int selt_mac_is_secure_input_enabled(void) {
     return IsSecureEventInputEnabled() ? 1 : 0;
 }
 
+char *selt_mac_secure_input_holder(void) {
+    @autoreleasepool {
+        io_registry_entry_t root = IORegistryGetRootEntry(MACH_PORT_NULL);
+        if (!root) return NULL;
+        CFTypeRef usersRef = IORegistryEntryCreateCFProperty(
+            root,
+            CFSTR("IOConsoleUsers"),
+            kCFAllocatorDefault,
+            0
+        );
+        IOObjectRelease(root);
+        if (!usersRef) return NULL;
+        id usersObj = (__bridge_transfer id)usersRef;
+        if (![usersObj isKindOfClass:[NSArray class]]) return NULL;
+
+        for (id entry in (NSArray *)usersObj) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSNumber *pidNum = ((NSDictionary *)entry)[@"kCGSSessionSecureInputPID"];
+            if (![pidNum isKindOfClass:[NSNumber class]] || pidNum.intValue <= 0) continue;
+            pid_t holderPid = (pid_t)pidNum.intValue;
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:holderPid];
+            if (app) {
+                NSString *name = app.localizedName ?: @"unknown";
+                NSString *bid = app.bundleIdentifier;
+                NSString *desc = (bid && bid.length > 0)
+                    ? [NSString stringWithFormat:@"%@ (%@, pid %d)", name, bid, (int)holderPid]
+                    : [NSString stringWithFormat:@"%@ (pid %d)", name, (int)holderPid];
+                return copy_nsstring_cstr(desc);
+            }
+            char nameBuf[256] = {0};
+            if (proc_name(holderPid, nameBuf, (uint32_t)sizeof(nameBuf)) > 0 && nameBuf[0] != '\0') {
+                NSString *desc = [NSString stringWithFormat:@"%s (pid %d)", nameBuf, (int)holderPid];
+                return copy_nsstring_cstr(desc);
+            }
+            return copy_nsstring_cstr([NSString stringWithFormat:@"pid %d", (int)holderPid]);
+        }
+        return NULL;
+    }
+}
+
+int selt_mac_launch_or_activate_app(const char *app_name, const char *bundle_id) {
+    @autoreleasepool {
+        NSString *bid = (bundle_id && bundle_id[0] != '\0') ? [NSString stringWithUTF8String:bundle_id] : nil;
+        NSString *name = (app_name && app_name[0] != '\0') ? [NSString stringWithUTF8String:app_name] : nil;
+        if (!bid && !name) return 0;
+
+        NSRunningApplication *running = nil;
+        if (bid) {
+            NSArray<NSRunningApplication *> *matches = [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
+            running = matches.firstObject;
+        }
+        if (!running && name) {
+            for (NSRunningApplication *cand in [[NSWorkspace sharedWorkspace] runningApplications]) {
+                if (cand.localizedName && [cand.localizedName caseInsensitiveCompare:name] == NSOrderedSame) {
+                    running = cand;
+                    break;
+                }
+            }
+        }
+        if (running && !running.isTerminated) {
+            [running unhide];
+            [running activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
+            return 1;
+        }
+
+        NSURL *appUrl = nil;
+        if (bid) {
+            appUrl = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bid];
+        }
+        if (!appUrl && name) {
+            NSString *appPath = [[NSWorkspace sharedWorkspace] fullPathForApplication:name];
+            if (appPath && appPath.length > 0) {
+                appUrl = [NSURL fileURLWithPath:appPath];
+            }
+        }
+        if (!appUrl) return 0;
+
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        __block BOOL opened = NO;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:appUrl
+                                              configuration:cfg
+                                          completionHandler:^(NSRunningApplication *app, NSError *err) {
+            if (app && !err) opened = YES;
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+        return opened ? 1 : 0;
+    }
+}
+
 char *selt_mac_frontmost_bundle_id(void) {
     @autoreleasepool {
         NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
@@ -55,8 +149,9 @@ char *selt_mac_frontmost_bundle_id(void) {
 
 char *selt_mac_list_windows_json(void) {
     @autoreleasepool {
+        // Use OptionAll so windows on inactive macOS Spaces remain discoverable and attachable.
         CFArrayRef list = CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
             kCGNullWindowID
         );
         if (!list) return copy_json_cstr(@[]);
@@ -68,6 +163,8 @@ char *selt_mac_list_windows_json(void) {
         for (NSDictionary *info in windows) {
             NSNumber *layer = info[(id)kCGWindowLayer];
             if (layer && layer.intValue != 0) continue;
+            NSNumber *alphaNum = info[(id)kCGWindowAlpha];
+            if (alphaNum && alphaNum.doubleValue <= 0.01) continue;
             NSNumber *wid = info[(id)kCGWindowNumber];
             NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
             if (!wid || !pidNum) continue;
@@ -82,10 +179,16 @@ char *selt_mac_list_windows_json(void) {
                 app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pidNum.intValue];
                 if (app) appCache[pidNum] = app;
             }
+            BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+            // Skip off-screen background/accessory daemons while preserving regular GUI apps across all Spaces.
+            if (!onScreen && (!app || app.activationPolicy != NSApplicationActivationPolicyRegular)) {
+                continue;
+            }
             NSString *bundleId = app.bundleIdentifier ?: @"";
+            if (!onScreen && bundleId.length == 0) continue;
             NSString *appName = info[(id)kCGWindowOwnerName] ?: (app.localizedName ?: @"");
             NSString *title = info[(id)kCGWindowName] ?: @"";
-            BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+            BOOL isMinimized = (app && app.isHidden && !onScreen);
 
             [out addObject:@{
                 @"windowId": wid,
@@ -101,7 +204,7 @@ char *selt_mac_list_windows_json(void) {
                 },
                 @"scaleFactor": @(mainScale),
                 @"isOnScreen": @(onScreen),
-                @"isMinimized": @(NO),
+                @"isMinimized": @(isMinimized),
             }];
         }
         return copy_json_cstr(out);
@@ -607,8 +710,19 @@ uint8_t *selt_mac_capture_window_rgba(uint32_t window_id, uint32_t *out_w, uint3
                 }
                 SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
                 SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-                cfg.width = (size_t)fmax(1.0, target.frame.size.width);
-                cfg.height = (size_t)fmax(1.0, target.frame.size.height);
+                CGFloat scale = [NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 2.0;
+                if (scale < 1.0) scale = 1.0;
+                if (scale > 2.0) scale = 2.0;
+                double rawW = fmax(1.0, target.frame.size.width * scale);
+                double rawH = fmax(1.0, target.frame.size.height * scale);
+                double maxDim = fmax(rawW, rawH);
+                if (maxDim > 3840.0) {
+                    double ratio = 3840.0 / maxDim;
+                    rawW = fmax(1.0, rawW * ratio);
+                    rawH = fmax(1.0, rawH * ratio);
+                }
+                cfg.width = (size_t)llround(rawW);
+                cfg.height = (size_t)llround(rawH);
                 cfg.showsCursor = NO;
                 [SCScreenshotManager captureImageWithFilter:filter
                                               configuration:cfg
@@ -755,8 +869,12 @@ char *selt_mac_ocr_rgba_region_json(
                 }];
             }
         }];
-        req.recognitionLevel = VNRequestTextRecognitionLevelFast;
-        req.usesLanguageCorrection = NO;
+        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        req.usesLanguageCorrection = YES;
+        if (@available(macOS 13.0, *)) {
+            req.automaticallyDetectsLanguage = YES;
+        }
+        req.recognitionLanguages = @[@"en-US", @"es-ES"];
 
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
         NSError *performErr = nil;
@@ -770,6 +888,23 @@ char *selt_mac_ocr_rgba_region_json(
 // -----------------------------------------------------------------------------
 // Breakthrough #3: Plane 2 (`CGEventPostToPid`) + Plane 3 (`MicroLeaseTeleport`)
 // -----------------------------------------------------------------------------
+
+static void activate_pid_if_needed(int32_t pid) {
+    @autoreleasepool {
+        if (pid <= 0) return;
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (front && front.processIdentifier == (pid_t)pid) return;
+        NSRunningApplication *target = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        if (!target || target.isTerminated) return;
+        [target unhide];
+        [target activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
+        for (int i = 0; i < 10; i++) {
+            usleep(15000);
+            NSRunningApplication *nowFront = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            if (nowFront && nowFront.processIdentifier == (pid_t)pid) break;
+        }
+    }
+}
 
 int selt_mac_post_click(
     int32_t pid,
@@ -803,6 +938,7 @@ int selt_mac_post_click(
         }
 
         // Plane 3: Sub-40ms Micro-Lease Cursor Teleport with 250ms user-idle courtesy wait.
+        activate_pid_if_needed(pid);
         for (int wait_i = 0; wait_i < 8; wait_i++) {
             CFTimeInterval idle = CGEventSourceSecondsSinceLastEventType(
                 kCGEventSourceStateHIDSystemState,
@@ -848,6 +984,9 @@ int selt_mac_post_text(int32_t pid, const char *utf8_text, int allow_foreground)
         [text getCharacters:buf range:NSMakeRange(0, len)];
 
         // Send in 16-char chunks so CGEventKeyboardSetUnicodeString never truncates.
+        if (allow_foreground) {
+            activate_pid_if_needed(pid);
+        }
         for (NSUInteger off = 0; off < len; off += 16) {
             NSUInteger chunk = (len - off > 16) ? 16 : (len - off);
             CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
@@ -884,6 +1023,7 @@ int selt_mac_post_key(int32_t pid, uint16_t keycode, uint64_t flags, int allow_f
         CGEventSetFlags(up, (CGEventFlags)flags);
     }
     if (allow_foreground) {
+        activate_pid_if_needed(pid);
         CGEventPost(kCGHIDEventTap, down);
         CGEventPost(kCGHIDEventTap, up);
     } else {
@@ -900,6 +1040,7 @@ int selt_mac_post_scroll(int32_t pid, int32_t screen_x, int32_t screen_y, int32_
     if (!ev) return 0;
     CGEventSetLocation(ev, CGPointMake(screen_x, screen_y));
     if (allow_foreground) {
+        activate_pid_if_needed(pid);
         CGEventPost(kCGHIDEventTap, ev);
     } else {
         CGEventPostToPid((pid_t)pid, ev);
@@ -917,6 +1058,9 @@ int selt_mac_post_drag(
     uint8_t steps,
     int allow_foreground
 ) {
+    if (allow_foreground) {
+        activate_pid_if_needed(pid);
+    }
     CGEventRef curEv = CGEventCreate(NULL);
     CGPoint savedPos = curEv ? CGEventGetLocation(curEv) : CGPointMake(from_x, from_y);
     if (curEv) CFRelease(curEv);

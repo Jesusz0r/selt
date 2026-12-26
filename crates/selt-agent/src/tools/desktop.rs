@@ -217,11 +217,11 @@ pub(crate) fn desktop_input_schema() -> Value {
         },
         "app": {
             "type": "string",
-            "description": "Application display name to attach (attach)."
+            "description": "Application display name to attach; launches or activates the app if no window is open (attach)."
         },
         "bundle_id": {
             "type": "string",
-            "description": "macOS bundle identifier to attach (attach)."
+            "description": "macOS bundle identifier to attach; launches or activates the app if no window is open (attach)."
         },
         "window_id": {
             "type": "integer",
@@ -250,7 +250,7 @@ pub(crate) fn desktop_input_schema() -> Value {
             "type": "array",
             "minItems": 1,
             "maxItems": MAX_COMPUTER_BATCH_STEPS,
-            "description": "Compiled DesktopBatch steps (command, click, fill, type, press, scroll, drag, wait, if_present, scroll_until, assert, learn_icon) with optional local `expect` postconditions.",
+            "description": "Compiled DesktopBatch steps (command, click, fill, type [selector/intent optional to type at current focus], press, scroll, drag, wait, if_present, scroll_until, assert, learn_icon) with optional local `expect` postconditions.",
             "items": {
                 "type": "object",
                 "required": ["action"]

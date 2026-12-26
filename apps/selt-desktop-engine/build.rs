@@ -17,6 +17,7 @@ fn main() {
             "CoreMedia",
             "CoreVideo",
             "Foundation",
+            "IOKit",
             "ScreenCaptureKit",
             "Vision",
         ] {

@@ -32,9 +32,9 @@ pub trait DesktopBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        windows
+        let mut candidates: Vec<DesktopWindowInfo> = windows
             .into_iter()
-            .find(|w| {
+            .filter(|w| {
                 let bid_ok = bid_q
                     .as_ref()
                     .is_none_or(|q| w.bundle_id.to_ascii_lowercase() == *q);
@@ -43,14 +43,38 @@ pub trait DesktopBackend {
                     let ti = w.title.to_ascii_lowercase();
                     an == *q || an.contains(q.as_str()) || ti.contains(q.as_str())
                 });
-                bid_ok && app_ok && !w.is_minimized
+                bid_ok && app_ok
             })
-            .ok_or_else(|| {
-                format!("No matching visible desktop window (app={app:?}, bundle_id={bundle_id:?})")
-            })
+            .collect();
+        // Prefer real content windows over thin auxiliary strips/overlays (e.g. Chrome's
+        // 41px fullscreen toolbar window): non-minimized, >= 120x120, titled, on-screen, largest area.
+        candidates.sort_by_key(|w| {
+            let area = u64::from(w.bounds.width).saturating_mul(u64::from(w.bounds.height));
+            let substantial = w.bounds.width >= 120 && w.bounds.height >= 120;
+            let titled = !w.title.trim().is_empty();
+            (!w.is_minimized, substantial, titled, w.is_on_screen, area)
+        });
+        candidates.pop().ok_or_else(|| {
+            format!("No matching visible desktop window (app={app:?}, bundle_id={bundle_id:?})")
+        })
+    }
+
+    /// Launches or activates an application when `attach` finds no open window.
+    /// Returns `Ok(true)` if an app was launched or activated and callers should retry `find_window`.
+    fn launch_or_activate_app(
+        &mut self,
+        _app: Option<&str>,
+        _bundle_id: Option<&str>,
+    ) -> Result<bool, String> {
+        Ok(false)
     }
 
     fn is_secure_input_enabled(&self) -> bool;
+
+    /// Best-effort diagnostic identifying which OS process currently holds Secure Event Input.
+    fn secure_input_holder(&self) -> Option<String> {
+        None
+    }
 
     fn frontmost_bundle_id(&self) -> Option<String>;
 

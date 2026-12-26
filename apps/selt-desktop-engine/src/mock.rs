@@ -566,4 +566,403 @@ mod tests {
         assert_eq!(replay["completed"], true);
         assert_eq!(replay["completedSteps"], 2);
     }
+
+    struct RegressionBackend {
+        windows: Vec<DesktopWindowInfo>,
+        frontmost: String,
+        frontmost_after_key: Option<String>,
+        secure_input: bool,
+        secure_holder: Option<String>,
+        fail_captures_remaining: usize,
+        typed_texts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl RegressionBackend {
+        fn new(windows: Vec<DesktopWindowInfo>) -> Self {
+            Self {
+                windows,
+                frontmost: "com.selt.app".into(),
+                frontmost_after_key: None,
+                secure_input: false,
+                secure_holder: None,
+                fail_captures_remaining: 0,
+                typed_texts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl DesktopBackend for RegressionBackend {
+        fn backend_name(&self) -> &'static str {
+            "regression-mock"
+        }
+
+        fn list_windows(&mut self) -> Result<Vec<DesktopWindowInfo>, String> {
+            Ok(self.windows.clone())
+        }
+
+        fn launch_or_activate_app(
+            &mut self,
+            app: Option<&str>,
+            bundle_id: Option<&str>,
+        ) -> Result<bool, String> {
+            self.windows.push(DesktopWindowInfo {
+                window_id: 777,
+                pid: 7777,
+                bundle_id: bundle_id.unwrap_or("com.google.Chrome").into(),
+                app_name: app.unwrap_or("Google Chrome").into(),
+                title: "Google".into(),
+                bounds: ScreenRect::new(0, 33, 1470, 801),
+                scale_factor: 2.0,
+                is_on_screen: true,
+                is_minimized: false,
+            });
+            Ok(true)
+        }
+
+        fn is_secure_input_enabled(&self) -> bool {
+            self.secure_input
+        }
+
+        fn secure_input_holder(&self) -> Option<String> {
+            self.secure_holder.clone()
+        }
+
+        fn frontmost_bundle_id(&self) -> Option<String> {
+            Some(self.frontmost.clone())
+        }
+
+        fn extract_menu_graph(&mut self, _pid: i32, bundle_id: &str) -> Result<MenuGraph, String> {
+            Ok(MenuGraph {
+                app_scope: bundle_id.to_string(),
+                commands: Vec::new(),
+            })
+        }
+
+        fn invoke_menu_command(&mut self, _pid: i32, _ax_index_path: &[u16]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn scan_ax_nodes(
+            &mut self,
+            _pid: i32,
+            _window_id: u32,
+            _window_bounds: ScreenRect,
+            _interactive_only: bool,
+            _timeout_ms: u64,
+        ) -> Result<(Vec<SemanticNode>, bool), String> {
+            Ok((Vec::new(), false))
+        }
+
+        fn ax_press(
+            &mut self,
+            _pid: i32,
+            _window_id: u32,
+            _ax_selector: &str,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn ax_set_value(
+            &mut self,
+            _pid: i32,
+            _window_id: u32,
+            _ax_selector: &str,
+            _value: &str,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn ax_scroll(
+            &mut self,
+            _pid: i32,
+            _window_id: u32,
+            _window_bounds: ScreenRect,
+            _direction: PreviewScrollDirection,
+            _amount: i32,
+            _allow_foreground: bool,
+        ) -> Result<DesktopExecutionPlane, String> {
+            Ok(DesktopExecutionPlane::TargetedPid)
+        }
+
+        fn capture_window_rgba(&mut self, _window_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
+            if self.fail_captures_remaining > 0 {
+                self.fail_captures_remaining -= 1;
+                return Err("transient capture failure".into());
+            }
+            Ok((64, 64, vec![200u8; 64 * 64 * 4]))
+        }
+
+        fn ocr_rgba_region(
+            &mut self,
+            _rgba: &[u8],
+            _frame_w: u32,
+            _frame_h: u32,
+            _crop_rect_px: ScreenRect,
+            _logical_w: u32,
+            _logical_h: u32,
+        ) -> Result<Vec<OcrTextSpan>, String> {
+            Ok(vec![OcrTextSpan {
+                text: "Uso".into(),
+                rect: ScreenRect::new(10, 10, 40, 20),
+                confidence: 0.95,
+            }])
+        }
+
+        fn post_targeted_click(
+            &mut self,
+            _pid: i32,
+            _window_bounds: ScreenRect,
+            _x: i32,
+            _y: i32,
+            _button: PreviewMouseButton,
+            _clicks: u32,
+            _allow_foreground: bool,
+        ) -> Result<DesktopExecutionPlane, String> {
+            Ok(DesktopExecutionPlane::MicroLeaseTeleport)
+        }
+
+        fn post_targeted_key(
+            &mut self,
+            _pid: i32,
+            _key: &str,
+            _allow_foreground: bool,
+        ) -> Result<DesktopExecutionPlane, String> {
+            if let Some(next) = self.frontmost_after_key.take() {
+                self.frontmost = next;
+            }
+            Ok(DesktopExecutionPlane::MicroLeaseTeleport)
+        }
+
+        fn post_targeted_text(
+            &mut self,
+            _pid: i32,
+            text: &str,
+            _allow_foreground: bool,
+        ) -> Result<DesktopExecutionPlane, String> {
+            self.typed_texts.lock().unwrap().push(text.to_string());
+            Ok(DesktopExecutionPlane::MicroLeaseTeleport)
+        }
+
+        fn post_drag(
+            &mut self,
+            _pid: i32,
+            _window_bounds: ScreenRect,
+            _from_x: i32,
+            _from_y: i32,
+            _to_x: i32,
+            _to_y: i32,
+            _steps: u8,
+            _allow_foreground: bool,
+        ) -> Result<DesktopExecutionPlane, String> {
+            Ok(DesktopExecutionPlane::MicroLeaseTeleport)
+        }
+    }
+
+    #[test]
+    fn find_window_prefers_main_titled_window_over_thin_chrome_strips() {
+        let mut backend = RegressionBackend::new(vec![
+            DesktopWindowInfo {
+                window_id: 20962,
+                pid: 41616,
+                bundle_id: "com.google.Chrome".into(),
+                app_name: "Google Chrome".into(),
+                title: String::new(),
+                bounds: ScreenRect::new(0, 33, 1470, 41),
+                scale_factor: 2.0,
+                is_on_screen: true,
+                is_minimized: false,
+            },
+            DesktopWindowInfo {
+                window_id: 20961,
+                pid: 41616,
+                bundle_id: "com.google.Chrome".into(),
+                app_name: "Google Chrome".into(),
+                title: String::new(),
+                bounds: ScreenRect::new(0, 74, 1470, 81),
+                scale_factor: 2.0,
+                is_on_screen: true,
+                is_minimized: false,
+            },
+            DesktopWindowInfo {
+                window_id: 20960,
+                pid: 41616,
+                bundle_id: "com.google.Chrome".into(),
+                app_name: "Google Chrome".into(),
+                title: "Google".into(),
+                bounds: ScreenRect::new(0, 155, 1470, 801),
+                scale_factor: 2.0,
+                is_on_screen: false,
+                is_minimized: false,
+            },
+        ]);
+        let win = backend
+            .find_window(Some("Google Chrome"), None, None)
+            .unwrap();
+        assert_eq!(win.window_id, 20960);
+        assert_eq!(win.title, "Google");
+    }
+
+    #[test]
+    fn attach_launches_app_and_batch_allows_focused_type_and_guards_real_app_switch() {
+        let backend = RegressionBackend::new(Vec::new());
+        let typed = backend.typed_texts.clone();
+        let mut engine = DesktopEngine::new(backend);
+        let att = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "chrome".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: Some("com.google.Chrome".into()),
+            window_id: None,
+        }));
+        assert_eq!(att["window"]["windowId"], 777);
+
+        let batch = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "chrome".into(),
+            steps: vec![
+                DesktopBatchStep::Press {
+                    key: "Cmd+L".into(),
+                    selector: None,
+                    intent: None,
+                    expect: None,
+                },
+                DesktopBatchStep::Type {
+                    selector: None,
+                    intent: None,
+                    text: "https://www.google.com".into(),
+                    expect: None,
+                },
+                DesktopBatchStep::Press {
+                    key: "Enter".into(),
+                    selector: None,
+                    intent: None,
+                    expect: None,
+                },
+            ],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: true,
+            stop_on_sheet: true,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(batch["completed"], true);
+        assert_eq!(batch["completedSteps"], 3);
+        assert_eq!(*typed.lock().unwrap(), vec!["https://www.google.com"]);
+
+        // Genuine mid-batch switch to an unrelated third-party app still aborts cleanly.
+        let mut switch_backend = RegressionBackend::new(vec![DesktopWindowInfo {
+            window_id: 777,
+            pid: 7777,
+            bundle_id: "com.google.Chrome".into(),
+            app_name: "Google Chrome".into(),
+            title: "Google".into(),
+            bounds: ScreenRect::new(0, 33, 1470, 801),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        }]);
+        switch_backend.frontmost = "com.google.Chrome".into();
+        switch_backend.frontmost_after_key = Some("com.apple.Safari".into());
+        let mut switch_engine = DesktopEngine::new(switch_backend);
+        let _ = unwrap_ok(switch_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a2".into(),
+            session_id: "chrome".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: None,
+        }));
+        let aborted = unwrap_ok(switch_engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b2".into(),
+            session_id: "chrome".into(),
+            steps: vec![
+                DesktopBatchStep::Press {
+                    key: "Cmd+L".into(),
+                    selector: None,
+                    intent: None,
+                    expect: None,
+                },
+                DesktopBatchStep::Press {
+                    key: "Enter".into(),
+                    selector: None,
+                    intent: None,
+                    expect: None,
+                },
+            ],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: true,
+            stop_on_sheet: true,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(aborted["aborted"], true);
+        assert_eq!(aborted["abortReason"], "navigation");
+        assert_eq!(aborted["abortDetail"]["frontmost"], "com.apple.Safari");
+    }
+
+    #[test]
+    fn snapshot_auto_ocr_fallback_recovers_from_transient_capture_and_reports_secure_input_holder()
+    {
+        let mut backend = RegressionBackend::new(vec![DesktopWindowInfo {
+            window_id: 25541,
+            pid: 59767,
+            bundle_id: "com.openai.codex".into(),
+            app_name: "ChatGPT".into(),
+            title: "Configuración".into(),
+            bounds: ScreenRect::new(0, 34, 1470, 835),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        }]);
+        // Fail both attach warm-up capture and first snapshot capture so retry inside refresh_frame runs.
+        backend.fail_captures_remaining = 2;
+        backend.secure_input = true;
+        backend.secure_holder = Some("Terminal (com.apple.Terminal, pid 1234)".into());
+
+        let mut engine = DesktopEngine::new(backend);
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "gpt".into(),
+            app: Some("ChatGPT".into()),
+            bundle_id: None,
+            window_id: None,
+        }));
+
+        // First snapshot with defaults (`interactive: true, compact: true`) automatically falls back to OCR.
+        let snap = unwrap_ok(engine.handle_command(DesktopEngineCommand::Snapshot {
+            request_id: "s1".into(),
+            session_id: "gpt".into(),
+            interactive: true,
+            compact: true,
+            delta_since_last: false,
+        }));
+        assert_eq!(snap["total"], 1);
+        assert!(snap["snapshot"].as_str().unwrap().contains("Uso"));
+
+        // SecureInputActive error reports the exact holding process.
+        let batch = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "gpt".into(),
+            steps: vec![DesktopBatchStep::Type {
+                selector: None,
+                intent: None,
+                text: "Uso".into(),
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: true,
+            stop_on_sheet: true,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(batch["aborted"], true);
+        let err = batch["error"].as_str().unwrap();
+        assert!(err.contains("SecureInputActive"));
+        assert!(err.contains("Terminal (com.apple.Terminal, pid 1234)"));
+    }
 }

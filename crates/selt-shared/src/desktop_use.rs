@@ -455,8 +455,26 @@ fn validate_desktop_steps_inner(steps: &[DesktopBatchStep], nested: bool) -> Res
                 intent,
                 text,
                 ..
+            } => {
+                if text.contains("{{secret:") {
+                    return Err(format!(
+                        "Step {idx}: vaulted {{{{secret:...}}}} handles are forbidden in desktop batches"
+                    ));
+                }
+                let has_sel = selector
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if has_sel && intent.is_some() {
+                    return Err(format!(
+                        "Step {idx}: specify either selector or intent, not both"
+                    ));
+                }
+                if !has_sel && intent.is_none() {
+                    return Err(format!("Step {idx}: fill requires selector or intent"));
+                }
             }
-            | DesktopBatchStep::Type {
+            DesktopBatchStep::Type {
                 selector,
                 intent,
                 text,
@@ -475,9 +493,6 @@ fn validate_desktop_steps_inner(steps: &[DesktopBatchStep], nested: bool) -> Res
                     return Err(format!(
                         "Step {idx}: specify either selector or intent, not both"
                     ));
-                }
-                if !has_sel && intent.is_none() {
-                    return Err(format!("Step {idx}: requires selector or intent"));
                 }
             }
             DesktopBatchStep::Press { key, .. } => {
@@ -622,5 +637,39 @@ mod tests {
             }],
         }];
         assert!(validate_desktop_batch_steps(&nested).is_err());
+
+        // `type` without selector/intent is valid (types into currently focused input, e.g. after Cmd+L).
+        let focused_type = vec![
+            DesktopBatchStep::Press {
+                key: "Cmd+L".into(),
+                selector: None,
+                intent: None,
+                expect: None,
+            },
+            DesktopBatchStep::Type {
+                selector: None,
+                intent: None,
+                text: "https://www.google.com".into(),
+                expect: None,
+            },
+        ];
+        assert!(validate_desktop_batch_steps(&focused_type).is_ok());
+
+        // `fill` still requires selector or intent, and `type` still forbids vaulted secrets.
+        let bare_fill = vec![DesktopBatchStep::Fill {
+            selector: None,
+            intent: None,
+            text: "hello".into(),
+            expect: None,
+        }];
+        assert!(validate_desktop_batch_steps(&bare_fill).is_err());
+
+        let secret_type = vec![DesktopBatchStep::Type {
+            selector: None,
+            intent: None,
+            text: "{{secret:api_key}}".into(),
+            expect: None,
+        }];
+        assert!(validate_desktop_batch_steps(&secret_type).is_err());
     }
 }

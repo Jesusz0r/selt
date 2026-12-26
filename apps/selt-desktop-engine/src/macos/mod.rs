@@ -12,6 +12,8 @@ unsafe extern "C" {
     fn selt_mac_free(ptr: *mut c_void);
     fn selt_mac_is_ax_trusted() -> c_int;
     fn selt_mac_is_secure_input_enabled() -> c_int;
+    fn selt_mac_secure_input_holder() -> *mut c_char;
+    fn selt_mac_launch_or_activate_app(app_name: *const c_char, bundle_id: *const c_char) -> c_int;
     fn selt_mac_frontmost_bundle_id() -> *mut c_char;
     fn selt_mac_list_windows_json() -> *mut c_char;
     fn selt_mac_extract_menu_graph_json(pid: i32, bundle_id: *const c_char) -> *mut c_char;
@@ -89,74 +91,139 @@ fn plane_from_code(code: c_int) -> Result<DesktopExecutionPlane, String> {
     }
 }
 
-/// Parses a human key chord (`"Enter"`, `"Escape"`, `"Cmd+S"`, `"Shift+Tab"`) into macOS `(keycode, CGEventFlags)`.
+/// Parses a human key chord (`"Enter"`, `"Escape"`, `"Cmd+S"`, `"Shift+Tab"`, `":"`, `"."`,
+/// `"Cmd++"`) into macOS `(keycode, CGEventFlags)` using Carbon US ANSI virtual keycodes.
 fn parse_macos_key_chord(spec: &str) -> Option<(u16, u64)> {
     const FLAG_SHIFT: u64 = 0x0002_0000;
     const FLAG_CTRL: u64 = 0x0004_0000;
     const FLAG_ALT: u64 = 0x0008_0000;
     const FLAG_CMD: u64 = 0x0010_0000;
 
-    let mut flags = 0u64;
-    let mut main_key = "";
-    for raw in spec.split('+') {
-        let part = raw.trim();
-        match part.to_ascii_lowercase().as_str() {
-            "shift" => flags |= FLAG_SHIFT,
-            "ctrl" | "control" => flags |= FLAG_CTRL,
-            "alt" | "option" => flags |= FLAG_ALT,
-            "cmd" | "command" | "meta" | "super" => flags |= FLAG_CMD,
-            _ => main_key = part,
-        }
+    let trimmed = if spec == " " { " " } else { spec.trim() };
+    if trimmed.is_empty() {
+        return None;
     }
-    let keycode = match main_key.to_ascii_lowercase().as_str() {
-        "enter" | "return" => 36,
-        "tab" => 48,
-        "space" => 49,
-        "backspace" | "delete" => 51,
-        "escape" | "esc" => 53,
-        "left" | "arrowleft" => 123,
-        "right" | "arrowright" => 124,
-        "down" | "arrowdown" => 125,
-        "up" | "arrowup" => 126,
-        "a" => 0,
-        "s" => 1,
-        "d" => 2,
-        "f" => 3,
-        "h" => 4,
-        "g" => 5,
-        "z" => 6,
-        "x" => 7,
-        "c" => 8,
-        "v" => 9,
-        "b" => 11,
-        "q" => 12,
-        "w" => 13,
-        "e" => 14,
-        "r" => 15,
-        "y" => 16,
-        "t" => 17,
-        "1" => 18,
-        "2" => 19,
-        "3" => 20,
-        "4" => 21,
-        "6" => 22,
-        "5" => 23,
-        "9" => 25,
-        "7" => 26,
-        "8" => 28,
-        "0" => 29,
-        "o" => 31,
-        "u" => 32,
-        "i" => 34,
-        "p" => 35,
-        "l" => 37,
-        "j" => 38,
-        "k" => 40,
-        "n" => 45,
-        "m" => 46,
+
+    let mut flags = 0u64;
+    let mut rest = trimmed;
+    // Strip modifier prefixes separated by `+`, keeping literal `+` intact as the final key
+    // (e.g. `"+"` or `"Cmd++"`).
+    while let Some(pos) = rest.find('+') {
+        let prefix = rest[..pos].trim();
+        let next_flag = match prefix.to_ascii_lowercase().as_str() {
+            "shift" => FLAG_SHIFT,
+            "ctrl" | "control" => FLAG_CTRL,
+            "alt" | "option" => FLAG_ALT,
+            "cmd" | "command" | "meta" | "super" => FLAG_CMD,
+            _ => break,
+        };
+        let tail = &rest[pos + 1..];
+        if tail.is_empty() {
+            break;
+        }
+        flags |= next_flag;
+        rest = if tail == " " { " " } else { tail.trim() };
+    }
+
+    let (keycode, extra_flags) = match rest.to_ascii_lowercase().as_str() {
+        "enter" | "return" => (36, 0),
+        "tab" => (48, 0),
+        "space" | " " => (49, 0),
+        "backspace" | "delete" => (51, 0),
+        "escape" | "esc" => (53, 0),
+        "forwarddelete" | "del" => (117, 0),
+        "home" => (115, 0),
+        "end" => (119, 0),
+        "pageup" => (116, 0),
+        "pagedown" => (121, 0),
+        "left" | "arrowleft" => (123, 0),
+        "right" | "arrowright" => (124, 0),
+        "down" | "arrowdown" => (125, 0),
+        "up" | "arrowup" => (126, 0),
+        "f1" => (122, 0),
+        "f2" => (120, 0),
+        "f3" => (99, 0),
+        "f4" => (118, 0),
+        "f5" => (96, 0),
+        "f6" => (97, 0),
+        "f7" => (98, 0),
+        "f8" => (100, 0),
+        "f9" => (101, 0),
+        "f10" => (109, 0),
+        "f11" => (103, 0),
+        "f12" => (111, 0),
+        "a" => (0, 0),
+        "s" => (1, 0),
+        "d" => (2, 0),
+        "f" => (3, 0),
+        "h" => (4, 0),
+        "g" => (5, 0),
+        "z" => (6, 0),
+        "x" => (7, 0),
+        "c" => (8, 0),
+        "v" => (9, 0),
+        "b" => (11, 0),
+        "q" => (12, 0),
+        "w" => (13, 0),
+        "e" => (14, 0),
+        "r" => (15, 0),
+        "y" => (16, 0),
+        "t" => (17, 0),
+        "1" => (18, 0),
+        "2" => (19, 0),
+        "3" => (20, 0),
+        "4" => (21, 0),
+        "6" => (22, 0),
+        "5" => (23, 0),
+        "=" | "equal" | "equals" => (24, 0),
+        "9" => (25, 0),
+        "7" => (26, 0),
+        "-" | "minus" | "hyphen" => (27, 0),
+        "8" => (28, 0),
+        "0" => (29, 0),
+        "]" | "rightbracket" => (30, 0),
+        "o" => (31, 0),
+        "u" => (32, 0),
+        "[" | "leftbracket" => (33, 0),
+        "i" => (34, 0),
+        "p" => (35, 0),
+        "l" => (37, 0),
+        "j" => (38, 0),
+        "'" | "quote" | "apostrophe" => (39, 0),
+        "k" => (40, 0),
+        ";" | "semicolon" => (41, 0),
+        "\\" | "backslash" => (42, 0),
+        "," | "comma" => (43, 0),
+        "/" | "slash" => (44, 0),
+        "n" => (45, 0),
+        "m" => (46, 0),
+        "." | "period" | "dot" => (47, 0),
+        "`" | "grave" | "backquote" => (50, 0),
+        // Shifted ANSI symbols
+        "!" | "exclam" => (18, FLAG_SHIFT),
+        "@" | "at" => (19, FLAG_SHIFT),
+        "#" | "hash" => (20, FLAG_SHIFT),
+        "$" | "dollar" => (21, FLAG_SHIFT),
+        "^" | "caret" => (22, FLAG_SHIFT),
+        "%" | "percent" => (23, FLAG_SHIFT),
+        "+" | "plus" => (24, FLAG_SHIFT),
+        "(" | "leftparen" => (25, FLAG_SHIFT),
+        "&" | "ampersand" => (26, FLAG_SHIFT),
+        "_" | "underscore" => (27, FLAG_SHIFT),
+        "*" | "asterisk" => (28, FLAG_SHIFT),
+        ")" | "rightparen" => (29, FLAG_SHIFT),
+        "}" | "rightbrace" => (30, FLAG_SHIFT),
+        "{" | "leftbrace" => (33, FLAG_SHIFT),
+        "\"" | "doublequote" => (39, FLAG_SHIFT),
+        ":" | "colon" => (41, FLAG_SHIFT),
+        "|" | "pipe" => (42, FLAG_SHIFT),
+        "<" | "less" => (43, FLAG_SHIFT),
+        "?" | "question" => (44, FLAG_SHIFT),
+        ">" | "greater" => (47, FLAG_SHIFT),
+        "~" | "tilde" => (50, FLAG_SHIFT),
         _ => return None,
     };
-    Some((keycode, flags))
+    Some((keycode, flags | extra_flags))
 }
 
 pub struct MacosDesktopBackend;
@@ -198,8 +265,34 @@ impl DesktopBackend for MacosDesktopBackend {
         serde_json::from_str(&json).map_err(|e| format!("Invalid window list JSON: {e}"))
     }
 
+    fn launch_or_activate_app(
+        &mut self,
+        app: Option<&str>,
+        bundle_id: Option<&str>,
+    ) -> Result<bool, String> {
+        let c_app = app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| "Invalid app name".to_string())?;
+        let c_bid = bundle_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| "Invalid bundle_id".to_string())?;
+        let app_ptr = c_app.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let bid_ptr = c_bid.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        Ok(unsafe { selt_mac_launch_or_activate_app(app_ptr, bid_ptr) != 0 })
+    }
+
     fn is_secure_input_enabled(&self) -> bool {
         unsafe { selt_mac_is_secure_input_enabled() != 0 }
+    }
+
+    fn secure_input_holder(&self) -> Option<String> {
+        take_c_string(unsafe { selt_mac_secure_input_holder() })
     }
 
     fn frontmost_bundle_id(&self) -> Option<String> {
@@ -443,5 +536,35 @@ impl DesktopBackend for MacosDesktopBackend {
             )
         };
         plane_from_code(code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_macos_key_chord;
+
+    #[test]
+    fn parses_punctuation_symbols_and_chords() {
+        const SHIFT: u64 = 0x0002_0000;
+        const CMD: u64 = 0x0010_0000;
+
+        assert_eq!(parse_macos_key_chord("Cmd+L"), Some((37, CMD)));
+        assert_eq!(parse_macos_key_chord("."), Some((47, 0)));
+        assert_eq!(parse_macos_key_chord("period"), Some((47, 0)));
+        assert_eq!(parse_macos_key_chord(":"), Some((41, SHIFT)));
+        assert_eq!(parse_macos_key_chord("colon"), Some((41, SHIFT)));
+        assert_eq!(parse_macos_key_chord("/"), Some((44, 0)));
+        assert_eq!(parse_macos_key_chord("-"), Some((27, 0)));
+        assert_eq!(parse_macos_key_chord("_"), Some((27, SHIFT)));
+        assert_eq!(parse_macos_key_chord("+"), Some((24, SHIFT)));
+        assert_eq!(parse_macos_key_chord("Cmd++"), Some((24, CMD | SHIFT)));
+        assert_eq!(
+            parse_macos_key_chord("Cmd+Shift+."),
+            Some((47, CMD | SHIFT))
+        );
+        assert_eq!(parse_macos_key_chord("F5"), Some((96, 0)));
+        assert_eq!(parse_macos_key_chord("Home"), Some((115, 0)));
+        assert_eq!(parse_macos_key_chord(" "), Some((49, 0)));
+        assert_eq!(parse_macos_key_chord(""), None);
     }
 }
