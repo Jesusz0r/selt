@@ -125,6 +125,15 @@ fn parse_macos_key_chord(spec: &str) -> Option<(u16, u64)> {
         rest = if tail == " " { " " } else { tail.trim() };
     }
 
+    // Bare single uppercase ASCII letters (with no explicit modifiers) imply Shift, while
+    // chords like "Cmd+C" or "Cmd+L" keep their conventional unshifted key meaning.
+    let implicit_shift = if flags == 0 && rest.len() == 1 && rest.as_bytes()[0].is_ascii_uppercase()
+    {
+        FLAG_SHIFT
+    } else {
+        0
+    };
+
     let (keycode, extra_flags) = match rest.to_ascii_lowercase().as_str() {
         "enter" | "return" => (36, 0),
         "tab" => (48, 0),
@@ -223,7 +232,7 @@ fn parse_macos_key_chord(spec: &str) -> Option<(u16, u64)> {
         "~" | "tilde" => (50, FLAG_SHIFT),
         _ => return None,
     };
-    Some((keycode, flags | extra_flags))
+    Some((keycode, flags | extra_flags | implicit_shift))
 }
 
 pub struct MacosDesktopBackend;
@@ -350,11 +359,11 @@ impl DesktopBackend for MacosDesktopBackend {
             .get("hasSheet")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let nodes: Vec<SemanticNode> = val
-            .get("nodes")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        let nodes: Vec<SemanticNode> = match val.get("nodes") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("Invalid AX nodes JSON: {e}"))?,
+            None => Vec::new(),
+        };
         Ok((nodes, has_sheet))
     }
 
@@ -549,6 +558,10 @@ mod tests {
         const CMD: u64 = 0x0010_0000;
 
         assert_eq!(parse_macos_key_chord("Cmd+L"), Some((37, CMD)));
+        assert_eq!(parse_macos_key_chord("Cmd+C"), Some((8, CMD)));
+        assert_eq!(parse_macos_key_chord("D"), Some((2, SHIFT)));
+        assert_eq!(parse_macos_key_chord("d"), Some((2, 0)));
+        assert_eq!(parse_macos_key_chord("Shift+D"), Some((2, SHIFT)));
         assert_eq!(parse_macos_key_chord("."), Some((47, 0)));
         assert_eq!(parse_macos_key_chord("period"), Some((47, 0)));
         assert_eq!(parse_macos_key_chord(":"), Some((41, SHIFT)));

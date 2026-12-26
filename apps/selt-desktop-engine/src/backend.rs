@@ -5,6 +5,27 @@ use selt_computer::{MenuGraph, OcrTextSpan, ScreenRect, SemanticNode};
 use selt_shared::desktop_use::{DesktopExecutionPlane, DesktopWindowInfo};
 use selt_shared::web_preview::{PreviewMouseButton, PreviewScrollDirection};
 
+fn normalize_app_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Prefer real content windows over thin auxiliary strips/overlays (e.g. Chrome's
+/// 41px fullscreen toolbar window): non-minimized, >= 120x120, titled, on-screen, largest area.
+pub(crate) fn select_best_window(
+    mut candidates: Vec<DesktopWindowInfo>,
+) -> Option<DesktopWindowInfo> {
+    candidates.sort_by_key(|w| {
+        let area = u64::from(w.bounds.width).saturating_mul(u64::from(w.bounds.height));
+        let substantial = w.bounds.width >= 120 && w.bounds.height >= 120;
+        let titled = !w.title.trim().is_empty();
+        (!w.is_minimized, substantial, titled, w.is_on_screen, area)
+    });
+    candidates.pop()
+}
+
 /// Backend interface isolating all OS-specific calls behind a clean, testable trait.
 pub trait DesktopBackend {
     fn backend_name(&self) -> &'static str;
@@ -32,7 +53,8 @@ pub trait DesktopBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        let mut candidates: Vec<DesktopWindowInfo> = windows
+        let app_norm = app_q.as_deref().map(normalize_app_token);
+        let candidates: Vec<DesktopWindowInfo> = windows
             .into_iter()
             .filter(|w| {
                 let bid_ok = bid_q
@@ -41,20 +63,26 @@ pub trait DesktopBackend {
                 let app_ok = app_q.as_ref().is_none_or(|q| {
                     let an = w.app_name.to_ascii_lowercase();
                     let ti = w.title.to_ascii_lowercase();
-                    an == *q || an.contains(q.as_str()) || ti.contains(q.as_str())
+                    if an == *q || an.contains(q.as_str()) || ti.contains(q.as_str()) {
+                        return true;
+                    }
+                    // Localized macOS display names (e.g. "Calculadora" / "Editor de Texto") still
+                    // carry stable English bundle identifiers (`com.apple.calculator`,
+                    // `com.apple.TextEdit`). Match the normalized last dot-segment so
+                    // `attach(app="Calculator")` or `attach(app="TextEdit")` works in any locale.
+                    if let Some(ref norm_q) = app_norm
+                        && norm_q.len() >= 3
+                        && let Some(last_seg) = w.bundle_id.rsplit('.').next()
+                        && normalize_app_token(last_seg) == *norm_q
+                    {
+                        return true;
+                    }
+                    false
                 });
                 bid_ok && app_ok
             })
             .collect();
-        // Prefer real content windows over thin auxiliary strips/overlays (e.g. Chrome's
-        // 41px fullscreen toolbar window): non-minimized, >= 120x120, titled, on-screen, largest area.
-        candidates.sort_by_key(|w| {
-            let area = u64::from(w.bounds.width).saturating_mul(u64::from(w.bounds.height));
-            let substantial = w.bounds.width >= 120 && w.bounds.height >= 120;
-            let titled = !w.title.trim().is_empty();
-            (!w.is_minimized, substantial, titled, w.is_on_screen, area)
-        });
-        candidates.pop().ok_or_else(|| {
+        select_best_window(candidates).ok_or_else(|| {
             format!("No matching visible desktop window (app={app:?}, bundle_id={bundle_id:?})")
         })
     }

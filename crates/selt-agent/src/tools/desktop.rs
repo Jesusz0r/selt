@@ -251,7 +251,7 @@ pub(crate) fn desktop_input_schema() -> Value {
             "type": "array",
             "minItems": 1,
             "maxItems": MAX_COMPUTER_BATCH_STEPS,
-            "description": "Compiled DesktopBatch steps (command, click, fill, type [selector/intent optional to type at current focus], press, scroll, drag, wait, if_present, scroll_until, assert, learn_icon) with optional local `expect` postconditions.",
+            "description": "Compiled DesktopBatch steps (command, click, fill, type [selector/intent optional to type at current focus], press, scroll, drag, wait, if_present, scroll_until, assert, learn_icon) with optional local `expect` postconditions. All x/y coordinates are window-relative logical points (0..logicalWidth, 0..logicalHeight), NOT Retina imageWidth/imageHeight pixels.",
             "items": {
                 "type": "object",
                 "required": ["action"]

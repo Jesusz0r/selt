@@ -128,6 +128,7 @@ pub(crate) struct DomDocument {
     pub(crate) next_ref_id: usize,
     pub(crate) prev_semantics: Option<HashMap<String, (String, String)>>,
     pub(crate) prev_mode: Option<(bool, bool, bool)>,
+    pub(crate) focused_idx: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +338,7 @@ impl DomDocument {
             next_ref_id: 1,
             prev_semantics: None,
             prev_mode: None,
+            focused_idx: None,
         }
     }
 
@@ -525,6 +527,7 @@ impl DomDocument {
             next_ref_id: 1,
             prev_semantics: None,
             prev_mode: None,
+            focused_idx: None,
         };
         doc.relayout(viewport_width);
         doc
@@ -769,6 +772,7 @@ impl DomDocument {
                         "Element is not interactive: {selector}"
                     ));
                 }
+                self.focused_idx = Some(idx);
                 let href = self.elements[idx].href.clone();
                 let onclick = self.elements[idx].onclick.clone();
                 let tag = self.elements[idx].tag.clone();
@@ -812,6 +816,7 @@ impl DomDocument {
                 let mut logs = Vec::new();
                 let mut nav_target = None;
                 if let Some(idx) = hit_idx {
+                    self.focused_idx = Some(idx);
                     if let Some(code) = self.elements[idx].onclick.clone() {
                         logs.extend(extract_script_logs(&format!("<script>{code}</script>")));
                     }
@@ -862,24 +867,47 @@ impl DomDocument {
                 if self.elements[idx].disabled {
                     return DomActionOutcome::err(format!("Element is disabled: {selector}"));
                 }
+                self.focused_idx = Some(idx);
                 self.elements[idx].value = text;
                 DomActionOutcome::ok(serde_json::json!({ "filled": selector }), true)
             }
             PreviewDomAction::Type { selector, text } => {
-                let Some(idx) = self.resolve_selector(&selector) else {
-                    return DomActionOutcome::err(format!("Element not found: {selector}"));
+                let (idx, target_label) = match selector {
+                    Some(sel) => {
+                        let Some(idx) = self.resolve_selector(&sel) else {
+                            return DomActionOutcome::err(format!("Element not found: {sel}"));
+                        };
+                        if self.elements[idx].disabled {
+                            return DomActionOutcome::err(format!("Element is disabled: {sel}"));
+                        }
+                        (idx, sel)
+                    }
+                    None => {
+                        let Some(idx) = self.focused_idx.filter(|&i| i < self.elements.len())
+                        else {
+                            return DomActionOutcome::err(
+                                "No focused element to type into (provide selector/intent or focus an input first)"
+                                    .to_string(),
+                            );
+                        };
+                        if self.elements[idx].disabled {
+                            return DomActionOutcome::err(
+                                "Focused element is disabled".to_string(),
+                            );
+                        }
+                        (idx, "<focused>".to_string())
+                    }
                 };
-                if self.elements[idx].disabled {
-                    return DomActionOutcome::err(format!("Element is disabled: {selector}"));
-                }
+                self.focused_idx = Some(idx);
                 self.elements[idx].value.push_str(&text);
-                DomActionOutcome::ok(serde_json::json!({ "typed": selector }), true)
+                DomActionOutcome::ok(serde_json::json!({ "typed": target_label }), true)
             }
             PreviewDomAction::Press { key, selector } => {
-                if let Some(sel) = &selector
-                    && self.resolve_selector(sel).is_none()
-                {
-                    return DomActionOutcome::err(format!("Element not found: {sel}"));
+                if let Some(sel) = &selector {
+                    let Some(idx) = self.resolve_selector(sel) else {
+                        return DomActionOutcome::err(format!("Element not found: {sel}"));
+                    };
+                    self.focused_idx = Some(idx);
                 }
                 DomActionOutcome::ok(serde_json::json!({ "pressed": key }), false)
             }
@@ -1004,8 +1032,15 @@ impl DomDocument {
                         el.value.clone()
                     }
                 };
-                let truncated = truncate_utf8_bytes(&value, PREVIEW_GET_MAX_BYTES);
-                DomActionOutcome::ok(serde_json::json!({ "value": truncated }), false)
+                let total_bytes = value.len();
+                let was_truncated = total_bytes > PREVIEW_GET_MAX_BYTES;
+                let clamped = truncate_utf8_bytes(&value, PREVIEW_GET_MAX_BYTES);
+                let mut payload = serde_json::json!({ "value": clamped });
+                if was_truncated {
+                    payload["truncated"] = serde_json::Value::Bool(true);
+                    payload["totalBytes"] = serde_json::json!(total_bytes);
+                }
+                DomActionOutcome::ok(payload, false)
             }
             PreviewDomAction::Scroll {
                 direction,
@@ -2125,5 +2160,65 @@ mod tests {
         let doc = DomDocument::from_html("<div hidden><button>Save</button></div>", 800);
         assert_eq!(doc.resolve_selector("button:has-text(\"Save\")"), None);
         assert_eq!(doc.resolve_selector("text=Save"), None);
+    }
+
+    #[test]
+    fn type_without_selector_types_into_focused_input_and_get_marks_truncation() {
+        let mut doc = DomDocument::from_html(
+            "<input id=\"q\" type=\"text\" value=\"\" /><p>body</p>",
+            800,
+        );
+        let mut scroll_y = 0;
+
+        // Without focus, typing with selector: None fails closed.
+        let unfocus = doc.run_action(
+            "https://example.com/",
+            &mut scroll_y,
+            PreviewDomAction::Type {
+                selector: None,
+                text: "Changelog".into(),
+            },
+        );
+        assert!(!unfocus.ok);
+
+        // Click focuses #q, then selectorless Type appends into it.
+        let clicked = doc.run_action(
+            "https://example.com/",
+            &mut scroll_y,
+            PreviewDomAction::Click {
+                selector: "#q".into(),
+                button: selt_shared::web_preview::PreviewMouseButton::Left,
+                clicks: 1,
+            },
+        );
+        assert!(clicked.ok);
+
+        let typed = doc.run_action(
+            "https://example.com/",
+            &mut scroll_y,
+            PreviewDomAction::Type {
+                selector: None,
+                text: "Changelog".into(),
+            },
+        );
+        assert!(typed.ok);
+        let q_idx = doc.resolve_selector("#q").unwrap();
+        assert_eq!(doc.elements[q_idx].value, "Changelog");
+
+        // Oversized get(html) marks `truncated: true` + `totalBytes`.
+        let big = format!("<div>{}</div>", "x".repeat(PREVIEW_GET_MAX_BYTES + 128));
+        let mut big_doc = DomDocument::from_html(&big, 800);
+        let got = big_doc.run_action(
+            "https://example.com/",
+            &mut scroll_y,
+            PreviewDomAction::Get {
+                property: PreviewGetProperty::Html,
+                selector: None,
+            },
+        );
+        assert!(got.ok);
+        let data = got.data.unwrap();
+        assert_eq!(data["truncated"], true);
+        assert!(data["totalBytes"].as_u64().unwrap() > PREVIEW_GET_MAX_BYTES as u64);
     }
 }

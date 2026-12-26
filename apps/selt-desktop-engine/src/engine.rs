@@ -5,7 +5,7 @@
 //! 4. Compiled `DesktopBatch` with local `expect` postconditions, `Wait`, `IfPresent`, `ScrollUntil`, `Assert`.
 //! 5. `ProceduralReflex` compilation & self-healing replay + `UiMemory` + Net-Diff `foveated` / `visualUnchanged`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use selt_computer::{
@@ -25,7 +25,7 @@ use selt_shared::web_preview::{
     BatchResultEnvelope, PreviewMouseButton, PreviewScrollDirection, build_batch_result_json,
 };
 
-use crate::backend::DesktopBackend;
+use crate::backend::{DesktopBackend, select_best_window};
 
 const MAX_DESKTOP_BATCH_BUDGET_MS: u64 = 20_000;
 /// Maximum edge (px) for non-`full_scale` screenshot PNGs; Retina frames downscale to fit.
@@ -221,6 +221,19 @@ impl DesktopSession {
         }
     }
 
+    fn rebind_window(&mut self, window: DesktopWindowInfo) {
+        self.window = window;
+        self.tile_grid = TileGrid::new();
+        self.text_map = ScreenTextMap::new();
+        self.latest_rgba.clear();
+        self.frame_w = 0;
+        self.frame_h = 0;
+        self.prev_semantics.clear();
+        self.last_sheet_present = false;
+        self.last_ocr_frame_seq = 0;
+        self.ocr_dirty_bbox = None;
+    }
+
     fn logical_size(&self) -> (u32, u32) {
         (
             self.window.bounds.width.max(1),
@@ -375,43 +388,59 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         ) {
             return err_event(request_id, e);
         }
-        let window = match self
-            .backend
-            .find_window(app.as_deref(), bundle_id.as_deref(), window_id)
-        {
-            Ok(w) => w,
-            Err(first_err) if window_id.is_none() && (app.is_some() || bundle_id.is_some()) => {
-                match self
-                    .backend
-                    .launch_or_activate_app(app.as_deref(), bundle_id.as_deref())
-                {
-                    Ok(true) => {
-                        let mut found = None;
-                        for attempt in 0..16 {
-                            if attempt > 0 {
-                                std::thread::sleep(Duration::from_millis(150));
+        let mut window =
+            match self
+                .backend
+                .find_window(app.as_deref(), bundle_id.as_deref(), window_id)
+            {
+                Ok(w) => w,
+                Err(first_err) if window_id.is_none() && (app.is_some() || bundle_id.is_some()) => {
+                    match self
+                        .backend
+                        .launch_or_activate_app(app.as_deref(), bundle_id.as_deref())
+                    {
+                        Ok(true) => {
+                            let mut found = None;
+                            for attempt in 0..16 {
+                                if attempt > 0 {
+                                    std::thread::sleep(Duration::from_millis(150));
+                                }
+                                if let Ok(w) = self.backend.find_window(
+                                    app.as_deref(),
+                                    bundle_id.as_deref(),
+                                    None,
+                                ) {
+                                    found = Some(w);
+                                    break;
+                                }
                             }
-                            if let Ok(w) =
-                                self.backend
-                                    .find_window(app.as_deref(), bundle_id.as_deref(), None)
-                            {
-                                found = Some(w);
-                                break;
+                            match found {
+                                Some(w) => w,
+                                None => return err_event(request_id, first_err),
                             }
                         }
-                        match found {
-                            Some(w) => w,
-                            None => return err_event(request_id, first_err),
-                        }
+                        Ok(false) => return err_event(request_id, first_err),
+                        Err(e) => return err_event(request_id, e),
                     }
-                    Ok(false) => return err_event(request_id, first_err),
-                    Err(e) => return err_event(request_id, e),
                 }
-            }
-            Err(e) => return err_event(request_id, e),
-        };
+                Err(e) => return err_event(request_id, e),
+            };
         if let Err(e) = check_desktop_app_allowed(&window.bundle_id, &window.app_name) {
             return err_event(request_id, e);
+        }
+        // Bring off-screen or hidden windows to the foreground on attach so subsequent
+        // captures and keystrokes land on a live visible window.
+        if (!window.is_on_screen || window.is_minimized)
+            && matches!(
+                self.backend
+                    .launch_or_activate_app(Some(&window.app_name), Some(&window.bundle_id)),
+                Ok(true)
+            )
+        {
+            std::thread::sleep(Duration::from_millis(120));
+            if let Ok(refreshed) = self.backend.find_window(None, None, Some(window.window_id)) {
+                window = refreshed;
+            }
         }
         let mut sess = DesktopSession::new(window.clone());
         // Warm initial visual baseline so TileGrid has a clean pre-batch frame.
@@ -535,6 +564,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                         "logicalHeight": lh,
                         "pixelWidth": fw,
                         "pixelHeight": fh,
+                        "coordinateSpace": "logical",
                         "rect": crop,
                         "paintSeq": paint_seq,
                     });
@@ -552,6 +582,76 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         }
     }
 
+    /// Keeps `sess.window` synchronized with live OS windows.
+    /// - If `follow_new_window` is true and the same app process opened a new substantial window
+    ///   (e.g. `Cmd+N` creating "Untitled 2"), rebinds `sess` to it automatically.
+    /// - If the attached `window_id` disappeared (e.g. an Open dialog closed after creating a new
+    ///   document), rebinds to the best remaining window of the same app.
+    /// Returns `true` when `sess.window` switched to a different `window_id`.
+    fn sync_or_rebind_window(
+        &mut self,
+        sess: &mut DesktopSession,
+        known_pid_windows: &mut HashSet<u32>,
+        follow_new_window: bool,
+    ) -> bool {
+        let Ok(windows) = self.backend.list_windows() else {
+            return false;
+        };
+        let pid = sess.window.pid;
+        let bundle_lower = sess.window.bundle_id.to_ascii_lowercase();
+        let current_wid = sess.window.window_id;
+
+        let same_pid: Vec<DesktopWindowInfo> =
+            windows.iter().filter(|w| w.pid == pid).cloned().collect();
+
+        if follow_new_window {
+            let newly_opened: Vec<DesktopWindowInfo> = same_pid
+                .iter()
+                .filter(|w| {
+                    w.window_id != current_wid
+                        && !known_pid_windows.contains(&w.window_id)
+                        && !w.is_minimized
+                        && w.bounds.width >= 120
+                        && w.bounds.height >= 120
+                })
+                .cloned()
+                .collect();
+            if let Some(best_new) = select_best_window(newly_opened) {
+                for w in &same_pid {
+                    known_pid_windows.insert(w.window_id);
+                }
+                sess.rebind_window(best_new);
+                return true;
+            }
+        }
+
+        if let Some(existing) = windows.iter().find(|w| w.window_id == current_wid).cloned() {
+            sess.window = existing;
+            for w in &same_pid {
+                known_pid_windows.insert(w.window_id);
+            }
+            return false;
+        }
+
+        // Attached window closed (e.g. Open dialog dismissed -> new document window opened).
+        let fallback: Vec<DesktopWindowInfo> = if !same_pid.is_empty() {
+            same_pid
+        } else if !bundle_lower.is_empty() {
+            windows
+                .into_iter()
+                .filter(|w| w.bundle_id.to_ascii_lowercase() == bundle_lower)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(replacement) = select_best_window(fallback) {
+            known_pid_windows.insert(replacement.window_id);
+            sess.rebind_window(replacement);
+            return true;
+        }
+        false
+    }
+
     /// Captures a new RGBA8 frame into `sess.latest_rgba`, updates `TileGrid`, and when
     /// `run_dirty_ocr` is true, runs Apple Vision ANE OCR **only** on the changed `TileGrid` region!
     fn refresh_frame(
@@ -561,12 +661,29 @@ impl<B: DesktopBackend> DesktopEngine<B> {
     ) -> Result<(), String> {
         let cap = match self.backend.capture_window_rgba(sess.window.window_id) {
             Ok(frame) => Ok(frame),
-            Err(_) if run_dirty_ocr => {
-                // Retry once after a brief pause in case the window just appeared/activated.
-                std::thread::sleep(Duration::from_millis(80));
-                self.backend.capture_window_rgba(sess.window.window_id)
+            Err(first_err) => {
+                // Distinguish a closed/replaced window (e.g. Open dialog -> Untitled document)
+                // from a genuine ScreenCaptureKit / Screen Recording permission failure.
+                if let Ok(windows) = self.backend.list_windows()
+                    && !windows.iter().any(|w| w.window_id == sess.window.window_id)
+                {
+                    let mut known = HashSet::new();
+                    if self.sync_or_rebind_window(sess, &mut known, false) {
+                        self.backend.capture_window_rgba(sess.window.window_id)
+                    } else {
+                        Err(format!(
+                            "Attached window {} ({}) is no longer open; call list_windows or attach",
+                            sess.window.window_id, sess.window.app_name
+                        ))
+                    }
+                } else if run_dirty_ocr {
+                    // Retry once after a brief pause in case the window just appeared/activated.
+                    std::thread::sleep(Duration::from_millis(80));
+                    self.backend.capture_window_rgba(sess.window.window_id)
+                } else {
+                    Err(first_err)
+                }
             }
-            Err(err) => Err(err),
         };
         let mut full_reset = false;
         match cap {
@@ -881,6 +998,17 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let _ = self.refresh_frame(&mut sess, false);
         sess.tile_grid.reset_accumulated_bbox();
 
+        let mut known_pid_windows: HashSet<u32> = self
+            .backend
+            .list_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.pid == sess.window.pid)
+            .map(|w| w.window_id)
+            .collect();
+        known_pid_windows.insert(sess.window.window_id);
+        let mut window_rebound = false;
+
         let mut queue: VecDeque<(usize, DesktopBatchStep)> =
             steps.into_iter().enumerate().collect();
         let mut step_results: Vec<serde_json::Value> = Vec::with_capacity(total_steps);
@@ -907,12 +1035,11 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 break;
             }
 
-            // Refresh window title/bounds lightly via backend if needed.
-            if let Ok(win) = self
-                .backend
-                .find_window(None, None, Some(sess.window.window_id))
-            {
-                sess.window = win;
+            // Refresh window title/bounds and follow new/replacement windows opened mid-batch
+            // (e.g. `Cmd+N` creating a new document or dismissing an Open dialog).
+            if self.sync_or_rebind_window(&mut sess, &mut known_pid_windows, true) {
+                window_rebound = true;
+                cached_nodes = None;
             }
             if let Err(err) =
                 check_desktop_app_allowed(&sess.window.bundle_id, &sess.window.app_name)
@@ -1381,6 +1508,15 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             }
                         }
                     } else if let (Some(px), Some(py)) = (x, y) {
+                        let (lw, lh) = sess.logical_size();
+                        if px < 0 || py < 0 || px >= lw as i32 || py >= lh as i32 {
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(format!(
+                                "Click coordinate ({px}, {py}) is outside logical window bounds {lw}x{lh} (use logicalWidth/logicalHeight, not Retina imageWidth/imageHeight)"
+                            ));
+                            break;
+                        }
                         let (fx, fy) = if snap != Some(false) {
                             let nodes = self
                                 .ensure_nodes(&mut sess, &mut cached_nodes, true, false)
@@ -1960,6 +2096,11 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             None
         };
 
+        // Re-check for newly opened/replaced windows from the final step before capturing.
+        if self.sync_or_rebind_window(&mut sess, &mut known_pid_windows, true) {
+            window_rebound = true;
+        }
+
         // Final observation (semantic ax_delta + Net-Diff foveated crop + `visualUnchanged`).
         let final_frame_ok = self.refresh_frame(&mut sess, false).is_ok();
         let (lw, lh) = sess.logical_size();
@@ -2019,9 +2160,17 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             elapsed_ms: started_at.elapsed().as_millis() as u64,
         });
         payload["focusStolen"] = serde_json::json!(focus_stolen);
-        if observe.wants_foveated() || foveated_crop.is_some() {
+        if window_rebound {
+            payload["reboundWindow"] = serde_json::json!({
+                "windowId": sess.window.window_id,
+                "title": sess.window.title,
+                "bounds": sess.window.bounds,
+            });
+        }
+        if observe.wants_foveated() || observe.wants_screenshot() || foveated_crop.is_some() {
             payload["logicalWidth"] = serde_json::json!(lw);
             payload["logicalHeight"] = serde_json::json!(lh);
+            payload["coordinateSpace"] = serde_json::json!("logical");
         }
         if let Some(rid) = saved_reflex_id {
             payload["savedReflex"] = serde_json::json!(rid);

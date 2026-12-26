@@ -203,8 +203,8 @@ char *selt_mac_list_windows_json(void) {
                     @"height": @((uint32_t)llround(fmax(0.0, bounds.size.height))),
                 },
                 @"scaleFactor": @(mainScale),
-                @"isOnScreen": @(onScreen),
-                @"isMinimized": @(isMinimized),
+                @"isOnScreen": onScreen ? @YES : @NO,
+                @"isMinimized": isMinimized ? @YES : @NO,
             }];
         }
         return copy_json_cstr(out);
@@ -280,8 +280,8 @@ static void walk_menu_container(
             NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"path": nextPath,
                 @"title": title,
-                @"enabled": @(enabled),
-                @"checked": @(mark != nil && mark.length > 0),
+                @"enabled": enabled ? @YES : @NO,
+                @"checked": (mark != nil && mark.length > 0) ? @YES : @NO,
                 @"axIndexPath": nextIdx,
             }];
             NSString *sc = format_menu_shortcut(cmdChar, cmdMods);
@@ -470,7 +470,7 @@ char *selt_mac_scan_ax_nodes_json(
         AXUIElementRef win = find_target_ax_window(app, winBounds, &winIdx);
         CFRelease(app);
         if (!win) {
-            return copy_json_cstr(@{ @"nodes": @[], @"hasSheet": @(NO) });
+            return copy_json_cstr(@{ @"nodes": @[], @"hasSheet": @NO });
         }
 
         BOOL hasSheet = NO;
@@ -567,8 +567,8 @@ char *selt_mac_scan_ax_nodes_json(
                             @"width": @(rw),
                             @"height": @(rh),
                         },
-                        @"interactive": @(interactive),
-                        @"disabled": @(!enabled),
+                        @"interactive": interactive ? @YES : @NO,
+                        @"disabled": (!enabled) ? @YES : @NO,
                         @"ancestorText": anc,
                     }];
                 }
@@ -589,7 +589,7 @@ char *selt_mac_scan_ax_nodes_json(
 
         return copy_json_cstr(@{
             @"nodes": outNodes,
-            @"hasSheet": @(hasSheet),
+            @"hasSheet": hasSheet ? @YES : @NO,
         });
     }
 }
@@ -906,6 +906,64 @@ static void activate_pid_if_needed(int32_t pid) {
     }
 }
 
+static void post_event_target(CGEventRef ev, int32_t pid, int allow_foreground) {
+    if (!ev) return;
+    if (allow_foreground) {
+        CGEventPost(kCGHIDEventTap, ev);
+    } else {
+        CGEventPostToPid((pid_t)pid, ev);
+    }
+}
+
+static void post_modifier_transitions(
+    CGEventSourceRef src,
+    int32_t pid,
+    uint64_t flags,
+    BOOL press,
+    int allow_foreground
+) {
+    static const struct {
+        uint64_t mask;
+        CGKeyCode keycode;
+    } kMods[] = {
+        { (uint64_t)kCGEventFlagMaskControl, (CGKeyCode)kVK_Control },
+        { (uint64_t)kCGEventFlagMaskAlternate, (CGKeyCode)kVK_Option },
+        { (uint64_t)kCGEventFlagMaskShift, (CGKeyCode)kVK_Shift },
+        { (uint64_t)kCGEventFlagMaskCommand, (CGKeyCode)kVK_Command },
+    };
+    uint64_t active = press ? 0 : flags;
+    for (size_t idx = 0; idx < 4; idx++) {
+        size_t i = press ? idx : (3 - idx);
+        if ((flags & kMods[i].mask) == 0) continue;
+        if (press) {
+            active |= kMods[i].mask;
+        } else {
+            active &= ~kMods[i].mask;
+        }
+        CGEventRef ev = CGEventCreateKeyboardEvent(src, kMods[i].keycode, press);
+        if (ev) {
+            CGEventSetType(ev, kCGEventFlagsChanged);
+            CGEventSetFlags(ev, (CGEventFlags)active);
+            post_event_target(ev, pid, allow_foreground);
+            CFRelease(ev);
+        }
+    }
+}
+
+static void post_plain_keycode(CGEventSourceRef src, int32_t pid, CGKeyCode keycode, int allow_foreground) {
+    CGEventRef down = CGEventCreateKeyboardEvent(src, keycode, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, keycode, false);
+    if (down && up) {
+        CGEventSetFlags(down, 0);
+        CGEventSetFlags(up, 0);
+        post_event_target(down, pid, allow_foreground);
+        usleep(4000);
+        post_event_target(up, pid, allow_foreground);
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+}
+
 int selt_mac_post_click(
     int32_t pid,
     int32_t screen_x,
@@ -919,13 +977,16 @@ int selt_mac_post_click(
         CGMouseButton cgBtn = (button == 1) ? kCGMouseButtonCenter : (button == 2 ? kCGMouseButtonRight : kCGMouseButtonLeft);
         CGEventType downType = (button == 1) ? kCGEventOtherMouseDown : (button == 2 ? kCGEventRightMouseDown : kCGEventLeftMouseDown);
         CGEventType upType = (button == 1) ? kCGEventOtherMouseUp : (button == 2 ? kCGEventRightMouseUp : kCGEventLeftMouseUp);
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
 
         if (!allow_foreground) {
             // Plane 2: Direct PID-targeted event without stealing cursor or focus.
             for (uint32_t c = 1; c <= clicks; c++) {
-                CGEventRef down = CGEventCreateMouseEvent(NULL, downType, target, cgBtn);
-                CGEventRef up = CGEventCreateMouseEvent(NULL, upType, target, cgBtn);
+                CGEventRef down = CGEventCreateMouseEvent(src, downType, target, cgBtn);
+                CGEventRef up = CGEventCreateMouseEvent(src, upType, target, cgBtn);
                 if (down && up) {
+                    CGEventSetFlags(down, 0);
+                    CGEventSetFlags(up, 0);
                     CGEventSetIntegerValueField(down, kCGMouseEventClickState, (int64_t)c);
                     CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)c);
                     CGEventPostToPid((pid_t)pid, down);
@@ -934,6 +995,7 @@ int selt_mac_post_click(
                 if (down) CFRelease(down);
                 if (up) CFRelease(up);
             }
+            if (src) CFRelease(src);
             return 2; // TargetedPid
         }
 
@@ -952,21 +1014,28 @@ int selt_mac_post_click(
         if (curEv) CFRelease(curEv);
 
         for (uint32_t c = 1; c <= clicks; c++) {
-            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, target, cgBtn);
-            CGEventRef down = CGEventCreateMouseEvent(NULL, downType, target, cgBtn);
-            CGEventRef up = CGEventCreateMouseEvent(NULL, upType, target, cgBtn);
-            if (move) { CGEventPost(kCGHIDEventTap, move); CFRelease(move); }
+            CGEventRef move = CGEventCreateMouseEvent(src, kCGEventMouseMoved, target, cgBtn);
+            CGEventRef down = CGEventCreateMouseEvent(src, downType, target, cgBtn);
+            CGEventRef up = CGEventCreateMouseEvent(src, upType, target, cgBtn);
+            if (move) {
+                CGEventSetFlags(move, 0);
+                CGEventPost(kCGHIDEventTap, move);
+                CFRelease(move);
+            }
             if (down) {
+                CGEventSetFlags(down, 0);
                 CGEventSetIntegerValueField(down, kCGMouseEventClickState, (int64_t)c);
                 CGEventPost(kCGHIDEventTap, down);
                 CFRelease(down);
             }
             if (up) {
+                CGEventSetFlags(up, 0);
                 CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)c);
                 CGEventPost(kCGHIDEventTap, up);
                 CFRelease(up);
             }
         }
+        if (src) CFRelease(src);
         // Teleport cursor right back so user never loses pointer position.
         CGWarpMouseCursorPosition(savedPos);
         return 3; // MicroLeaseTeleport
@@ -983,55 +1052,87 @@ int selt_mac_post_text(int32_t pid, const char *utf8_text, int allow_foreground)
         if (!buf) return 0;
         [text getCharacters:buf range:NSMakeRange(0, len)];
 
-        // Send in 16-char chunks so CGEventKeyboardSetUnicodeString never truncates.
+        // Use a private CGEventSource and explicit flags=0 so prior Cmd/Shift chords never
+        // leak into typed text. Send one character (or surrogate pair) per key event with brief
+        // pacing so AppKit apps (Calculator, TextEdit, Electron) never drop multi-char chunks.
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
         if (allow_foreground) {
             activate_pid_if_needed(pid);
         }
-        for (NSUInteger off = 0; off < len; off += 16) {
-            NSUInteger chunk = (len - off > 16) ? 16 : (len - off);
-            CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
-            CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+        useconds_t paceUs = (len <= 256) ? 4000 : 1000;
+        for (NSUInteger off = 0; off < len; ) {
+            UniChar ch = buf[off];
+            if (ch == '\r' || ch == '\n') {
+                post_plain_keycode(src, pid, (CGKeyCode)kVK_Return, allow_foreground);
+                off += (ch == '\r' && off + 1 < len && buf[off + 1] == '\n') ? 2 : 1;
+                usleep(paceUs);
+                continue;
+            }
+            if (ch == '\t') {
+                post_plain_keycode(src, pid, (CGKeyCode)kVK_Tab, allow_foreground);
+                off += 1;
+                usleep(paceUs);
+                continue;
+            }
+            NSUInteger unitLen = 1;
+            if (CFStringIsSurrogateHighCharacter(ch) && off + 1 < len && CFStringIsSurrogateLowCharacter(buf[off + 1])) {
+                unitLen = 2;
+            }
+            CGEventRef down = CGEventCreateKeyboardEvent(src, 0, true);
+            CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
             if (down && up) {
-                CGEventKeyboardSetUnicodeString(down, chunk, buf + off);
-                CGEventKeyboardSetUnicodeString(up, chunk, buf + off);
-                if (allow_foreground) {
-                    CGEventPost(kCGHIDEventTap, down);
-                    CGEventPost(kCGHIDEventTap, up);
-                } else {
-                    CGEventPostToPid((pid_t)pid, down);
-                    CGEventPostToPid((pid_t)pid, up);
-                }
+                CGEventSetFlags(down, 0);
+                CGEventSetFlags(up, 0);
+                CGEventKeyboardSetUnicodeString(down, unitLen, buf + off);
+                CGEventKeyboardSetUnicodeString(up, unitLen, buf + off);
+                post_event_target(down, pid, allow_foreground);
+                post_event_target(up, pid, allow_foreground);
             }
             if (down) CFRelease(down);
             if (up) CFRelease(up);
+            off += unitLen;
+            if (off < len) usleep(paceUs);
         }
+        if (src) CFRelease(src);
         free(buf);
         return allow_foreground ? 3 : 2;
     }
 }
 
 int selt_mac_post_key(int32_t pid, uint16_t keycode, uint64_t flags, int allow_foreground) {
-    CGEventRef down = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, true);
-    CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, false);
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, false);
     if (!down || !up) {
         if (down) CFRelease(down);
         if (up) CFRelease(up);
+        if (src) CFRelease(src);
         return 0;
     }
-    if (flags != 0) {
-        CGEventSetFlags(down, (CGEventFlags)flags);
-        CGEventSetFlags(up, (CGEventFlags)flags);
-    }
+    // Always set explicit flags (including 0) so synthetic key events never inherit stuck
+    // global HID modifier state, and pair modifier chords with FlagsChanged press/release.
+    CGEventSetFlags(down, (CGEventFlags)flags);
+    CGEventSetFlags(up, (CGEventFlags)flags);
     if (allow_foreground) {
         activate_pid_if_needed(pid);
-        CGEventPost(kCGHIDEventTap, down);
-        CGEventPost(kCGHIDEventTap, up);
+    }
+    if (flags != 0) {
+        post_modifier_transitions(src, pid, flags, YES, allow_foreground);
+        usleep(4000);
+    }
+    post_event_target(down, pid, allow_foreground);
+    usleep(8000);
+    post_event_target(up, pid, allow_foreground);
+    if (flags != 0) {
+        usleep(4000);
+        post_modifier_transitions(src, pid, flags, NO, allow_foreground);
+        usleep(8000);
     } else {
-        CGEventPostToPid((pid_t)pid, down);
-        CGEventPostToPid((pid_t)pid, up);
+        usleep(6000);
     }
     CFRelease(down);
     CFRelease(up);
+    if (src) CFRelease(src);
     return allow_foreground ? 3 : 2;
 }
 

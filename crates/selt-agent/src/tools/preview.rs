@@ -485,11 +485,11 @@ pub(crate) fn preview_input_schema() -> Value {
         },
         "interactive": {
             "type": "boolean",
-            "description": "Snapshot interactive elements + @refs (default true)."
+            "description": "Snapshot interactive elements + @refs (snapshot only, default true; set false to include non-interactive copy, headings, and badges)."
         },
         "compact": {
             "type": "boolean",
-            "description": "Omit empty wrappers in snapshot (default true)."
+            "description": "Omit empty wrappers in snapshot (snapshot only, default true; not used by batch)."
         },
         "urls": {
             "type": "boolean",
@@ -584,7 +584,7 @@ pub(crate) fn preview_input_schema() -> Value {
             "type": "array",
             "maxItems": 12,
             "items": { "type": "object" },
-            "description": "Batch step objects (1-12): {action: click|fill|type|press|select_option|hover|scroll|drag|wait|if_present|scroll_until|assert, ...}. Steps accept selector, (x,y), or intent {role, name, text, near, inside, index}."
+            "description": "Batch step objects (1-12): click(selector|intent|x,y), fill(selector|intent, text), type(text, optional selector|intent to type into focused element), press(key, optional selector|intent), select_option(selector|intent, value|label), hover, scroll, drag, wait(ms|selector|text|url_contains|state|timeout_ms), if_present(selector|intent, then), scroll_until, assert(selector|intent|text|url_contains|absent). Selectors support CSS, @refs, and Playwright text (:has-text, :text-is, text=)."
         },
         "drag_steps": {
             "type": "integer",

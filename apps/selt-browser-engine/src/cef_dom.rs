@@ -880,17 +880,31 @@ return {{ ok: true, data: {{ filled: sel }} }};
                 r#"
 const sel = {sel_json};
 const val = {text_json};
-const res = resolveElementWithError(sel);
-if (!res.el) return {{ ok: false, error: res.error }};
-const el = res.el;
-if (isDisabled(el)) return {{ ok: false, error: 'Element is disabled: ' + sel }};
-scrollIntoViewDeep(el);
-if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+let el = null;
+let targetLabel = '<focused>';
+if (sel) {{
+  const res = resolveElementWithError(sel);
+  if (!res.el) return {{ ok: false, error: res.error }};
+  el = res.el;
+  targetLabel = sel;
+  if (isDisabled(el)) return {{ ok: false, error: 'Element is disabled: ' + sel }};
+  scrollIntoViewDeep(el);
+  if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+}} else {{
+  el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) {{
+    el = el.shadowRoot.activeElement;
+  }}
+  if (!el || el === document.body || el === document.documentElement) {{
+    return {{ ok: false, error: 'No focused element to type into (provide selector/intent or focus an input first)' }};
+  }}
+  if (isDisabled(el)) return {{ ok: false, error: 'Focused element is disabled' }};
+}}
 if (el.tagName === 'SELECT') {{
   setNativeValue(el, val);
-  return {{ ok: true, data: {{ typed: sel, native: false }} }};
+  return {{ ok: true, data: {{ typed: targetLabel, native: false }} }};
 }}
-return {{ ok: true, data: {{ typed: sel, native: true }} }};
+return {{ ok: true, data: {{ typed: targetLabel, native: true }} }};
 "#
             )
         }
@@ -1436,12 +1450,13 @@ return {{ ok: true, data: {{ refs, selectorMatched, textMatched }} }};
     ))
 }
 
-/// Truncates `Get` response payload on UTF-8 boundaries when oversized.
+/// Truncates `Get` response payload on UTF-8 boundaries when oversized and marks truncation.
 pub(crate) fn clamp_get_value_json(data: &mut serde_json::Value) {
     let Some(val) = data.get("value").and_then(serde_json::Value::as_str) else {
         return;
     };
-    if val.len() <= PREVIEW_GET_MAX_BYTES {
+    let total_bytes = val.len();
+    if total_bytes <= PREVIEW_GET_MAX_BYTES {
         return;
     }
     let mut end = PREVIEW_GET_MAX_BYTES;
@@ -1450,6 +1465,8 @@ pub(crate) fn clamp_get_value_json(data: &mut serde_json::Value) {
     }
     let clamped = val[..end].to_string();
     data["value"] = serde_json::Value::String(clamped);
+    data["truncated"] = serde_json::Value::Bool(true);
+    data["totalBytes"] = serde_json::json!(total_bytes);
 }
 
 #[cfg(test)]
@@ -1472,6 +1489,8 @@ mod tests {
         let out = val["value"].as_str().unwrap();
         assert!(out.len() <= PREVIEW_GET_MAX_BYTES);
         assert!(out.len() > PREVIEW_GET_MAX_BYTES - 4);
+        assert_eq!(val["truncated"], true);
+        assert_eq!(val["totalBytes"], long.len());
     }
 
     #[test]
@@ -1558,5 +1577,20 @@ mod tests {
         assert!(
             REF_STORE_INIT_JS.contains("if (isSecretInput(el)) return [normText(elementLabel(el)")
         );
+    }
+
+    #[test]
+    fn type_js_supports_focused_element_when_selector_omitted() {
+        let js = build_dom_action_js(
+            &PreviewDomAction::Type {
+                selector: None,
+                text: "Changelog".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(js.contains("const sel = null;"));
+        assert!(js.contains("document.activeElement"));
+        assert!(js.contains("No focused element to type into"));
     }
 }

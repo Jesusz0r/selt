@@ -5192,7 +5192,13 @@ fn into_dom_action(req: PreviewAgentRequest) -> Result<(Option<String>, PreviewD
             selector,
             text,
             preview_id,
-        } => (preview_id, PreviewDomAction::Type { selector, text }),
+        } => (
+            preview_id,
+            PreviewDomAction::Type {
+                selector: Some(selector),
+                text,
+            },
+        ),
         PreviewAgentRequest::Press {
             key,
             selector,

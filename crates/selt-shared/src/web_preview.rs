@@ -468,15 +468,20 @@ fn validate_batch_step(step: &PreviewBatchStep, idx: usize, depth: usize) -> Res
         }
         PreviewBatchStep::Fill {
             selector, intent, ..
-        }
-        | PreviewBatchStep::Type {
-            selector, intent, ..
         } => {
             let modes = usize::from(has_non_empty(selector)) + usize::from(has_intent(intent));
             if modes != 1 {
                 return Err(format!(
-                    "batch step {idx} ({}): specify exactly one of selector or intent",
-                    step.action_name()
+                    "batch step {idx} (fill): specify exactly one of selector or intent"
+                ));
+            }
+        }
+        PreviewBatchStep::Type {
+            selector, intent, ..
+        } => {
+            if has_non_empty(selector) && has_intent(intent) {
+                return Err(format!(
+                    "batch step {idx} (type): specify at most one of selector or intent"
                 ));
             }
         }
@@ -889,14 +894,14 @@ impl PreviewBatchStep {
                     selector: sel.to_string(),
                     text: text.clone(),
                 }),
-            Self::Type { selector, text, .. } => selector
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|sel| PreviewDomAction::Type {
-                    selector: sel.to_string(),
-                    text: text.clone(),
-                }),
+            Self::Type { selector, text, .. } => Some(PreviewDomAction::Type {
+                selector: selector
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                text: text.clone(),
+            }),
             Self::Press { key, selector, .. } => Some(PreviewDomAction::Press {
                 key: key.clone(),
                 selector: selector
@@ -1123,7 +1128,8 @@ pub enum PreviewDomAction {
         text: String,
     },
     Type {
-        selector: String,
+        #[serde(default)]
+        selector: Option<String>,
         text: String,
     },
     Press {
@@ -2871,5 +2877,28 @@ mod tests {
             { "action": "click", "selector": "#a", "ref": "@e1" }
         ]));
         assert!(both.is_err(), "selector+ref must be rejected: {both:?}");
+    }
+
+    #[test]
+    fn batch_type_allows_focused_typing_without_selector_or_intent() {
+        let steps: Vec<PreviewBatchStep> = serde_json::from_value(serde_json::json!([
+            { "action": "press", "key": "Cmd+K" },
+            { "action": "type", "text": "Changelog" },
+        ]))
+        .unwrap();
+        assert!(validate_preview_batch_steps(&steps).is_ok());
+        assert_eq!(
+            steps[1].to_dom_action(),
+            Some(PreviewDomAction::Type {
+                selector: None,
+                text: "Changelog".into(),
+            })
+        );
+
+        let both: Vec<PreviewBatchStep> = serde_json::from_value(serde_json::json!([
+            { "action": "type", "selector": "#q", "intent": { "name": "Search" }, "text": "hi" }
+        ]))
+        .unwrap();
+        assert!(validate_preview_batch_steps(&both).is_err());
     }
 }

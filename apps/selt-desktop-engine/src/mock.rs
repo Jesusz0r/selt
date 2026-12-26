@@ -647,6 +647,7 @@ mod tests {
         windows: Vec<DesktopWindowInfo>,
         frontmost: String,
         frontmost_after_key: Option<String>,
+        windows_after_key: Option<Vec<DesktopWindowInfo>>,
         secure_input: bool,
         secure_holder: Option<String>,
         fail_captures_remaining: usize,
@@ -659,6 +660,7 @@ mod tests {
                 windows,
                 frontmost: "com.selt.app".into(),
                 frontmost_after_key: None,
+                windows_after_key: None,
                 secure_input: false,
                 secure_holder: None,
                 fail_captures_remaining: 0,
@@ -681,6 +683,14 @@ mod tests {
             app: Option<&str>,
             bundle_id: Option<&str>,
         ) -> Result<bool, String> {
+            if let Some(existing) = self.windows.iter_mut().find(|w| {
+                bundle_id.is_some_and(|b| w.bundle_id.eq_ignore_ascii_case(b))
+                    || app.is_some_and(|a| w.app_name.eq_ignore_ascii_case(a))
+            }) {
+                existing.is_on_screen = true;
+                existing.is_minimized = false;
+                return Ok(true);
+            }
             self.windows.push(DesktopWindowInfo {
                 window_id: 777,
                 pid: 7777,
@@ -760,10 +770,13 @@ mod tests {
             Ok(DesktopExecutionPlane::TargetedPid)
         }
 
-        fn capture_window_rgba(&mut self, _window_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        fn capture_window_rgba(&mut self, window_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
             if self.fail_captures_remaining > 0 {
                 self.fail_captures_remaining -= 1;
                 return Err("transient capture failure".into());
+            }
+            if !self.windows.iter().any(|w| w.window_id == window_id) {
+                return Err("ScreenCaptureKit capture failed".into());
             }
             Ok((64, 64, vec![200u8; 64 * 64 * 4]))
         }
@@ -805,6 +818,9 @@ mod tests {
         ) -> Result<DesktopExecutionPlane, String> {
             if let Some(next) = self.frontmost_after_key.take() {
                 self.frontmost = next;
+            }
+            if let Some(next_wins) = self.windows_after_key.take() {
+                self.windows = next_wins;
             }
             Ok(DesktopExecutionPlane::MicroLeaseTeleport)
         }
@@ -1040,5 +1056,268 @@ mod tests {
         let err = batch["error"].as_str().unwrap();
         assert!(err.contains("SecureInputActive"));
         assert!(err.contains("Terminal (com.apple.Terminal, pid 1234)"));
+    }
+
+    #[test]
+    fn find_window_matches_localized_macos_apps_by_bundle_id_and_activates_offscreen_on_attach() {
+        let backend = RegressionBackend::new(vec![
+            DesktopWindowInfo {
+                window_id: 40246,
+                pid: 26340,
+                bundle_id: "com.apple.calculator".into(),
+                app_name: "Calculadora".into(),
+                title: "Calculadora".into(),
+                bounds: ScreenRect::new(285, 402, 230, 408),
+                scale_factor: 2.0,
+                is_on_screen: false,
+                is_minimized: false,
+            },
+            DesktopWindowInfo {
+                window_id: 40339,
+                pid: 26476,
+                bundle_id: "com.apple.TextEdit".into(),
+                app_name: "Editor de Texto".into(),
+                title: "Sin título".into(),
+                bounds: ScreenRect::new(146, 72, 586, 488),
+                scale_factor: 2.0,
+                is_on_screen: false,
+                is_minimized: false,
+            },
+        ]);
+        let mut engine = DesktopEngine::new(backend);
+
+        let calc = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "calc".into(),
+            app: Some("Calculator".into()),
+            bundle_id: None,
+            window_id: None,
+        }));
+        assert_eq!(calc["window"]["windowId"], 40246);
+        assert_eq!(calc["window"]["isOnScreen"], true);
+
+        let edit = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a2".into(),
+            session_id: "edit".into(),
+            app: Some("Text Edit".into()),
+            bundle_id: None,
+            window_id: None,
+        }));
+        assert_eq!(edit["window"]["windowId"], 40339);
+        assert_eq!(edit["window"]["isOnScreen"], true);
+    }
+
+    #[test]
+    fn batch_follows_newly_opened_window_and_rejects_retina_out_of_bounds_clicks() {
+        let win1 = DesktopWindowInfo {
+            window_id: 40339,
+            pid: 26476,
+            bundle_id: "com.apple.TextEdit".into(),
+            app_name: "Editor de Texto".into(),
+            title: "Sin título".into(),
+            bounds: ScreenRect::new(146, 72, 230, 408),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+        let win2 = DesktopWindowInfo {
+            window_id: 40613,
+            pid: 26476,
+            bundle_id: "com.apple.TextEdit".into(),
+            app_name: "Editor de Texto".into(),
+            title: "Sin título 2".into(),
+            bounds: ScreenRect::new(175, 101, 586, 488),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+        let mut backend = RegressionBackend::new(vec![win1.clone()]);
+        backend.windows_after_key = Some(vec![win1, win2]);
+        let mut engine = DesktopEngine::new(backend);
+
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "te".into(),
+            app: Some("TextEdit".into()),
+            bundle_id: None,
+            window_id: None,
+        }));
+
+        // Out-of-bounds Retina 2x pixel click on 230x408 logical window fails with clear guidance.
+        let oob = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b0".into(),
+            session_id: "te".into(),
+            steps: vec![DesktopBatchStep::Click {
+                selector: None,
+                intent: None,
+                icon: None,
+                x: Some(400),
+                y: Some(424),
+                button: None,
+                clicks: None,
+                snap: Some(false),
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(oob["aborted"], true);
+        let oob_err = oob["error"].as_str().unwrap();
+        assert!(oob_err.contains("230x408"));
+        assert!(oob_err.contains("logicalWidth"));
+
+        // Cmd+N opens "Sin título 2" (40613); batch automatically rebinds and emits logical coords.
+        let batch = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "te".into(),
+            steps: vec![DesktopBatchStep::Press {
+                key: "Cmd+N".into(),
+                selector: None,
+                intent: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::Screenshot,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(batch["completed"], true);
+        assert_eq!(batch["reboundWindow"]["windowId"], 40613);
+        assert_eq!(batch["title"], "Sin título 2");
+        assert_eq!(batch["logicalWidth"], 586);
+        assert_eq!(batch["logicalHeight"], 488);
+        assert_eq!(batch["coordinateSpace"], "logical");
+        if let Some(path) = batch["imagePath"].as_str() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn screenshot_reports_closed_window_cleanly_and_rebinds_replaced_dialog() {
+        let open_dialog = DesktopWindowInfo {
+            window_id: 40300,
+            pid: 26476,
+            bundle_id: "com.apple.TextEdit".into(),
+            app_name: "Editor de Texto".into(),
+            title: "Abrir".into(),
+            bounds: ScreenRect::new(300, 134, 869, 442),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+        let new_doc = DesktopWindowInfo {
+            window_id: 40339,
+            pid: 26476,
+            bundle_id: "com.apple.TextEdit".into(),
+            app_name: "Editor de Texto".into(),
+            title: "Sin título".into(),
+            bounds: ScreenRect::new(146, 72, 586, 488),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+        let mut backend = RegressionBackend::new(vec![open_dialog]);
+        // Simulate closing "Abrir" and replacing it with "Sin título" after pressing Enter.
+        backend.windows_after_key = Some(vec![new_doc]);
+        let mut engine = DesktopEngine::new(backend);
+
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "te".into(),
+            app: Some("TextEdit".into()),
+            bundle_id: None,
+            window_id: None,
+        }));
+        let b = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "te".into(),
+            steps: vec![DesktopBatchStep::Press {
+                key: "Enter".into(),
+                selector: None,
+                intent: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(b["reboundWindow"]["windowId"], 40339);
+
+        let shot = unwrap_ok(engine.handle_command(DesktopEngineCommand::Screenshot {
+            request_id: "s1".into(),
+            session_id: "te".into(),
+            rect: None,
+        }));
+        assert_eq!(shot["logicalWidth"], 586);
+        assert_eq!(shot["logicalHeight"], 488);
+        assert_eq!(shot["coordinateSpace"], "logical");
+        if let Some(path) = shot["imagePath"].as_str() {
+            let _ = std::fs::remove_file(path);
+        }
+
+        // Now close all windows of the app and verify screenshot returns a clear closed-window error.
+        let mut closed_backend = RegressionBackend::new(vec![DesktopWindowInfo {
+            window_id: 99001,
+            pid: 999,
+            bundle_id: "com.apple.TextEdit".into(),
+            app_name: "Editor de Texto".into(),
+            title: "Temp".into(),
+            bounds: ScreenRect::new(0, 0, 400, 300),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        }]);
+        closed_backend.windows_after_key = Some(Vec::new());
+        let mut closed_engine = DesktopEngine::new(closed_backend);
+        let _ = unwrap_ok(closed_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a2".into(),
+            session_id: "te2".into(),
+            app: Some("TextEdit".into()),
+            bundle_id: None,
+            window_id: None,
+        }));
+        let _ = unwrap_ok(closed_engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b2".into(),
+            session_id: "te2".into(),
+            steps: vec![DesktopBatchStep::Press {
+                key: "Cmd+W".into(),
+                selector: None,
+                intent: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        match closed_engine.handle_command(DesktopEngineCommand::Screenshot {
+            request_id: "s2".into(),
+            session_id: "te2".into(),
+            rect: None,
+        }) {
+            DesktopEngineEvent::Result {
+                ok: false,
+                error: Some(err),
+                ..
+            } => {
+                assert!(err.contains("is no longer open"), "got: {err}");
+            }
+            other => panic!("expected closed-window error, got {other:?}"),
+        }
     }
 }
