@@ -7,6 +7,21 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.38] - 2026-12-26
+
+### Added
+- **Full Meta Muse model family & reasoning telemetry**: Extended provider, context-window, and encrypted-reasoning support to the full `muse-*` family (including `muse-ember-1.1` and `muse-glimmer-30b`) and recorded `reasoningTokens` in agent turn traces.
+- **Focused typing in Web Preview batches**: `preview` `batch` `type` steps now accept omitted `selector`/`intent` to type directly into the focused element (`document.activeElement`, including Shadow DOM) after shortcuts like `Cmd+K` or prior clicks.
+
+### Improved
+- **Desktop Computer Use window tracking & coordinate clarity**: `attach` now matches localized macOS apps via normalized `bundle_id` segments (e.g. `Calculator` → `Calculadora`, `TextEdit` → `Editor de Texto`) and activates off-screen windows; batches automatically rebind when the app opens a new document (`Cmd+N`) or replaces a closed dialog; screenshots always report `logicalWidth`, `logicalHeight`, and `coordinateSpace: "logical"`; and out-of-bounds Retina pixel clicks fail with clear logical-bounds guidance.
+- **Web Preview diagnostics & schema**: `get(html|text)` now flags oversized responses with `truncated: true` and `totalBytes`, and the `preview` tool schema clarifies `batch` step fields and `snapshot(interactive=false)`.
+- **Tighter agent scope guidance**: Refined `FROZEN_IDENTITY` to keep edits minimal, well-modularized, and faithful to the requested contract.
+
+### Fixed
+- **macOS AX tree & MenuGraph extraction**: Fixed Objective-C JSON boolean boxing (`@YES`/`@NO` instead of integer `0`/`1`) that prevented `scan_ax_nodes` and `menu_graph` from deserializing on macOS, restoring native Plane-0 menu commands and Plane-1 AX targeting, and surfaced AX JSON errors instead of silently returning empty nodes.
+- **macOS stuck keyboard modifiers & `type` reliability**: Isolated synthetic `CGEvent` input onto a private event source with explicit `CGEventSetFlags` resets and `kCGEventFlagsChanged` press/release transitions so `Shift`/`Cmd` chords no longer stick across subsequent keystrokes; paced per-character Unicode typing with native Return/Tab handling; and applied implicit `Shift` to bare uppercase key presses (e.g. `D`) without affecting chords like `Cmd+C`.
+
 ## [v0.3.37] - 2026-12-26
 
 ### Added
