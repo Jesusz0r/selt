@@ -1916,7 +1916,7 @@ mod tests {
         exec.on_tool_call_ready(
             "c2".into(),
             "bash".into(),
-            json!({ "command": "printf hello-b" }),
+            json!({ "command": "cat b.txt" }),
         );
         // Mutation barrier halts all subsequent speculative execution.
         exec.on_tool_call_ready(
@@ -1936,7 +1936,7 @@ mod tests {
             "duplicate read should not spawn a second thread"
         );
         let h2 = exec
-            .take_prefetched("c2", "bash", &json!({ "command": "printf hello-b" }))
+            .take_prefetched("c2", "bash", &json!({ "command": "cat b.txt" }))
             .expect("read-only bash prefetched");
         assert!(h2.join().unwrap().content.contains("hello-b"));
         assert!(

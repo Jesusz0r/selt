@@ -350,7 +350,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "grep",
             wire_definition: json!({
                 "name": "grep",
-                "description": "Search regex across project files (.gitignore respected; use instead of bash grep/rg). Supports single path or paths array, single glob or globs array (prefix '!' to exclude; includes + excludes combine), case_insensitive, files_only, and context lines.",
+                "description": "Search regex across project files (.gitignore respected). Supports single path or paths array, single glob or globs array (prefix '!' to exclude; includes + excludes combine), case_insensitive, files_only, and context lines.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -425,7 +425,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "glob",
             wire_definition: json!({
                 "name": "glob",
-                "description": "Find project files matching glob (*, **, ?); use instead of bash find/ls.",
+                "description": "Find project files matching glob (*, **, ?).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -445,7 +445,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "bash",
             wire_definition: json!({
                 "name": "bash",
-                "description": "Run a shell command for builds, tests, git, package managers, and CLIs only. Do NOT use bash to read, search, or list workspace files (cat, head, tail, sed -n, grep, rg, find, ls) — use read_file, read_files (supports per-file start_line/end_line via `files`), grep, glob, or symbols instead. Chain dependent build/test steps with '&&'; independent read-only CLI commands (e.g. git status, git log, git diff) run in parallel when emitted together. Pass background=true for dev servers or long-running daemons (returns pid, log file, initial output, and stop command).",
+                "description": "Run a shell command in the project dir. Prefer read_file/read_files, grep, glob, edit, write_file over cat/sed/grep/find; use bash for builds, tests, git, and CLIs. Chain dependent steps with '&&' (e.g. build && test) to save turns; independent read-only commands (e.g. git status, git log, git diff) run in parallel when emitted together. Pass background=true for dev servers or long-running daemons (returns pid, log file, initial output, and stop command).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
