@@ -375,7 +375,13 @@ impl GrepGlobFilter {
     }
 }
 
-fn resolve_grep_roots(ctx: &ToolContext, input: &Value) -> Result<(PathBuf, Vec<PathBuf>), String> {
+struct ResolvedGrepRoots {
+    workspace_root: PathBuf,
+    search_roots: Vec<PathBuf>,
+    skipped_missing: Vec<String>,
+}
+
+fn resolve_grep_roots(ctx: &ToolContext, input: &Value) -> Result<ResolvedGrepRoots, String> {
     let single_path = input.get("path").filter(|v| !v.is_null());
     let multi_paths = input.get("paths").filter(|v| !v.is_null());
     if single_path.is_some() && multi_paths.is_some() {
@@ -412,14 +418,34 @@ fn resolve_grep_roots(ctx: &ToolContext, input: &Value) -> Result<(PathBuf, Vec<
     };
 
     let workspace_root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+    let allow_partial_missing = raw_paths.len() >= 2;
     let mut search_roots: Vec<PathBuf> = Vec::with_capacity(raw_paths.len());
+    let mut skipped_missing: Vec<String> = Vec::new();
+    let mut first_missing_err: Option<String> = None;
     for raw in raw_paths {
-        let canon = resolve_read_path_with_root(ctx, &workspace_root, raw)?;
-        if !search_roots.contains(&canon) {
-            search_roots.push(canon);
+        match resolve_read_path_with_root(ctx, &workspace_root, raw) {
+            Ok(canon) => {
+                if !search_roots.contains(&canon) {
+                    search_roots.push(canon);
+                }
+            }
+            Err(err) if allow_partial_missing && err.starts_with("error: cannot resolve ") => {
+                if first_missing_err.is_none() {
+                    first_missing_err = Some(err);
+                }
+                skipped_missing.push(raw.to_string());
+            }
+            Err(err) => return Err(err),
         }
     }
-    Ok((workspace_root, search_roots))
+    if search_roots.is_empty() {
+        return Err(first_missing_err.unwrap_or_else(|| "error: no valid grep paths".to_string()));
+    }
+    Ok(ResolvedGrepRoots {
+        workspace_root,
+        search_roots,
+        skipped_missing,
+    })
 }
 
 fn parse_grep_globs(input: &Value) -> Result<Option<GrepGlobFilter>, String> {
@@ -993,12 +1019,25 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         Err(e) => return ToolExecResult::err(e),
     };
 
-    let (root, search_roots) = match resolve_grep_roots(ctx, input) {
-        Ok(pair) => pair,
+    let ResolvedGrepRoots {
+        workspace_root: root,
+        search_roots,
+        skipped_missing,
+    } = match resolve_grep_roots(ctx, input) {
+        Ok(resolved) => resolved,
         Err(e) => return ToolExecResult::err(e),
     };
+    let attach_skipped_missing = |mut res: ToolExecResult| -> ToolExecResult {
+        if !skipped_missing.is_empty() {
+            res.content.push_str(&format!(
+                "\n...[skipped missing paths: {}]",
+                skipped_missing.join(", ")
+            ));
+        }
+        res
+    };
     let Some((first_root, extra_roots)) = search_roots.split_first() else {
-        return ToolExecResult::ok(GREP_NO_MATCHES_PREFIX);
+        return attach_skipped_missing(ToolExecResult::ok(GREP_NO_MATCHES_PREFIX));
     };
 
     if ctx.cancel.load(Ordering::Relaxed) {
@@ -1044,7 +1083,7 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 groups.push((rel, file_lines));
             }
         }
-        return format_grep_output(groups, pattern, files_only, false);
+        return attach_skipped_missing(format_grep_output(groups, pattern, files_only, false));
     }
 
     let all_in_workspace = search_roots.iter().all(|p| is_under_root(p, &root));
@@ -1064,7 +1103,7 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             &ctx.cancel,
         )
     {
-        return res;
+        return attach_skipped_missing(res);
     }
 
     // Fallback path: streaming parallel walk for gigantic monorepos exceeding index limits.
@@ -1210,12 +1249,12 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     });
 
     let groups = grouped_hits.into_inner().unwrap_or_else(|e| e.into_inner());
-    format_grep_output(
+    attach_skipped_missing(format_grep_output(
         groups,
         pattern,
         files_only,
         truncated.load(Ordering::Relaxed),
-    )
+    ))
 }
 
 fn literal_glob_prefix(pattern: &str) -> PathBuf {
@@ -1772,6 +1811,32 @@ mod tests {
             "expected (?i-m)^foo_line to match line 2: {}",
             r_im.content
         );
+
+        // Partial missing paths in multi-path `grep` search existing paths instead of failing.
+        let partial = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "brand_new_symbol",
+                "paths": ["src/does_not_exist.rs", "src/b.rs"]
+            }),
+        );
+        assert!(!partial.is_error, "{}", partial.content);
+        assert!(partial.content.contains("src/b.rs:1:"));
+        assert!(
+            partial
+                .content
+                .contains("skipped missing paths: src/does_not_exist.rs")
+        );
+
+        // If every path in `paths` is missing, `grep` still errors.
+        let all_missing = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "brand_new_symbol",
+                "paths": ["src/nope1.rs", "src/nope2.rs"]
+            }),
+        );
+        assert!(all_missing.is_error);
 
         let _ = fs::remove_dir_all(&dir);
     }

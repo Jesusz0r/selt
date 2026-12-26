@@ -216,6 +216,7 @@ fn read_bounded_text(
     start_line: Option<usize>,
     end_line: Option<usize>,
     offset: Option<usize>,
+    with_line_numbers: bool,
 ) -> Result<String, String> {
     if offset.is_some() && (start_line.is_some() || end_line.is_some()) {
         return Err("error: cannot combine offset with start_line/end_line".to_string());
@@ -377,7 +378,7 @@ fn read_bounded_text(
         let mut emitted_truncation = false;
         let mut emitted_lines = 0usize;
         let requested_lines = end.saturating_sub(start) + 1;
-        for _ in start..=end {
+        for line_no in start..=end {
             if cur_byte >= scan_limit {
                 if selected_capped {
                     out.push_str("...[truncated — refine start_line/end_line]");
@@ -395,11 +396,17 @@ fn read_bounded_text(
             let raw_line = &selected[cur_byte..line_end];
             let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             let line_str = String::from_utf8_lossy(trimmed);
-            if out.len() + line_str.len() + 1 > READ_CAP_BYTES {
+            let prefix = if with_line_numbers {
+                format!("{line_no}\t")
+            } else {
+                String::new()
+            };
+            if out.len() + prefix.len() + line_str.len() + 1 > READ_CAP_BYTES {
                 out.push_str("...[truncated — refine start_line/end_line]");
                 emitted_truncation = true;
                 break;
             }
+            out.push_str(&prefix);
             out.push_str(&line_str);
             out.push('\n');
             emitted_lines += 1;
@@ -429,6 +436,67 @@ fn read_bounded_text(
         .map_err(|e| format!("error: cannot read '{}': {e}", canon.display()))?;
     if memchr::memchr(0, &slice).is_some() {
         return Err(format!("error: '{}' appears to be binary", canon.display()));
+    }
+    if with_line_numbers && start_off == 0 {
+        if slice.is_empty() {
+            return Ok(String::new());
+        }
+        let truncated_raw = slice.len() > READ_CAP_BYTES;
+        let scan_len = slice.len().min(READ_CAP_BYTES);
+        let mut out = String::with_capacity(READ_CAP_BYTES.min(scan_len + 256));
+        let mut pos = 0usize;
+        let mut line_no = 1usize;
+        let mut hit_cap = false;
+        while pos < scan_len {
+            let next_nl = memchr::memchr(b'\n', &slice[pos..scan_len]);
+            if next_nl.is_none() && truncated_raw {
+                // Avoid emitting a mid-line chop when raw read hit READ_CAP_BYTES.
+                if out.is_empty() {
+                    let prefix = format!("{line_no}\t");
+                    let avail = READ_CAP_BYTES.saturating_sub(prefix.len());
+                    let cut = selt_shared::utf8_truncation_boundary(&slice[pos..scan_len], avail);
+                    out.push_str(&prefix);
+                    out.push_str(&String::from_utf8_lossy(&slice[pos..pos + cut]));
+                    pos += cut;
+                }
+                hit_cap = true;
+                break;
+            }
+            let line_end = next_nl.map_or(scan_len, |off| pos + off);
+            let raw_line = &slice[pos..line_end];
+            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let line_str = String::from_utf8_lossy(trimmed);
+            let prefix = format!("{line_no}\t");
+            let has_nl = next_nl.is_some();
+            let extra = prefix.len() + line_str.len() + usize::from(has_nl);
+            if out.len() + extra > READ_CAP_BYTES {
+                if out.is_empty() {
+                    let avail = READ_CAP_BYTES.saturating_sub(prefix.len());
+                    let cut = selt_shared::utf8_truncation_boundary(trimmed, avail);
+                    out.push_str(&prefix);
+                    out.push_str(&String::from_utf8_lossy(&trimmed[..cut]));
+                    pos += cut;
+                }
+                hit_cap = true;
+                break;
+            }
+            out.push_str(&prefix);
+            out.push_str(&line_str);
+            if has_nl {
+                out.push('\n');
+                pos = line_end + 1;
+            } else {
+                pos = line_end;
+            }
+            line_no += 1;
+        }
+        if hit_cap || truncated_raw {
+            let last_emitted = line_no.saturating_sub(1);
+            out.push_str(&format!(
+                "\n...[truncated at line {last_emitted} (byte {pos}) — continue with start_line={line_no} or offset={pos}]"
+            ));
+        }
+        return Ok(out);
     }
     if slice.len() <= READ_CAP_BYTES {
         return Ok(String::from_utf8_lossy(&slice).into_owned());
@@ -489,7 +557,7 @@ pub fn run_read_file(ctx: &ToolContext, input: &Value) -> ToolExecResult {
         res.secret_approval_refused = true;
         return res;
     }
-    let mut text = match read_bounded_text(path, &canon, start_line, end_line, offset) {
+    let mut text = match read_bounded_text(path, &canon, start_line, end_line, offset, true) {
         Ok(t) => t,
         Err(e) => return ToolExecResult::err(e),
     };
@@ -696,6 +764,7 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                                         target.start_line,
                                         target.end_line,
                                         target.offset,
+                                        true,
                                     ),
                                 ));
                             }
@@ -723,6 +792,7 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             target.start_line,
             target.end_line,
             target.offset,
+            true,
         ));
     }
 
@@ -1005,7 +1075,7 @@ fn expand_file_tags_inner(
             omitted_count += 1;
             continue;
         }
-        let Ok(body) = read_bounded_text(tag, &canon, None, None, Some(0)) else {
+        let Ok(body) = read_bounded_text(tag, &canon, None, None, Some(0), false) else {
             continue;
         };
         let was_truncated = body.contains("...[truncated at");
@@ -2012,18 +2082,30 @@ mod tests {
         fs::write(&path, payload).unwrap();
         let canon = fs::canonicalize(&path).unwrap();
 
-        let out = read_bounded_text("big_crlf.txt", &canon, Some(1), Some(4_000), None).unwrap();
+        let out =
+            read_bounded_text("big_crlf.txt", &canon, Some(1), Some(4_000), None, false).unwrap();
         assert!(
             out.contains("...[truncated — refine start_line/end_line]"),
             "expected truncation marker on 4000-line CRLF file"
         );
-        // Every emitted numbered line before the marker must be complete (10 ASCII digits).
+        // Every emitted line before the marker must be complete (10 ASCII digits).
         for line in out.lines().skip(1) {
             if line.starts_with("...[truncated") {
                 break;
             }
             assert_eq!(line.len(), 10, "unexpected partial line: {line:?}");
         }
+
+        // Line-numbered mode prefixes every emitted line with 1-based `<line>\t`.
+        let numbered =
+            read_bounded_text("big_crlf.txt", &canon, Some(10), Some(12), None, true).unwrap();
+        assert!(
+            numbered.starts_with("big_crlf.txt lines 10-12\n10\t0000000009\n11\t0000000010\n"),
+            "unexpected numbered slice: {numbered:?}"
+        );
+        let whole_num = read_bounded_text("big_crlf.txt", &canon, None, None, None, true).unwrap();
+        assert!(whole_num.starts_with("1\t0000000000\n2\t0000000001\n"));
+        assert!(whole_num.contains("continue with start_line="));
 
         // Batch `read_files` mixing a file and a sibling directory must still inject
         // `<directory_instructions>` from the directory's `AGENTS.md`.

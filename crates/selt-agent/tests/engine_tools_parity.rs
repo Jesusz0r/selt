@@ -405,7 +405,7 @@ fn fs_edit_enforces_claims_mine_crlf_fuzzy_atomic_batch_and_read_contract() {
     assert!(
         range
             .content
-            .starts_with("src/crlf.rs lines 1-2\nfn main() {")
+            .starts_with("src/crlf.rs lines 1-2\n1\tfn main() {")
     );
 }
 

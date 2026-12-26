@@ -167,7 +167,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "read_file",
             wire_definition: json!({
                 "name": "read_file",
-                "description": "Read a single file or list a directory (sensitive paths outside project blocked); optional start_line/end_line or byte offset. For 2+ files or multiple line slices, prefer read_files in one batch call.",
+                "description": "Read a single file (lines prefixed with `<line>\\t`; omit prefix in edit) or list a directory; optional start_line/end_line or byte offset. For 2+ files or multiple line slices, prefer read_files in one batch call.",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -194,7 +194,7 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
             name: "read_files",
             wire_definition: json!({
                 "name": "read_files",
-                "description": "Read 1-20 files, line ranges, or list dirs in one batch call (prefer over multiple read_file calls or shell cat/head/tail/sed/ls). Use `paths` for whole files/dirs or `files` for per-file `{path, start_line?, end_line?, offset?}` slices (supports multiple ranges of the same file; pass `end_line` for exact bounds — omitting `end_line` in multi-entry batches defaults to 150 lines).",
+                "description": "Read 1-20 files (lines prefixed with `<line>\\t`; omit prefix in edit), line ranges, or list dirs in one batch call (prefer over multiple read_file calls or shell cat/head/tail/sed/ls). Use `paths` for whole files/dirs or `files` for per-file `{path, start_line?, end_line?, offset?}` slices (supports multiple ranges of the same file; pass `end_line` for exact bounds — omitting `end_line` in multi-entry batches defaults to 150 lines).",
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": false,
