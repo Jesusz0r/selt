@@ -583,10 +583,12 @@ impl<B: DesktopBackend> DesktopEngine<B> {
     }
 
     /// Keeps `sess.window` synchronized with live OS windows.
+    ///
     /// - If `follow_new_window` is true and the same app process opened a new substantial window
     ///   (e.g. `Cmd+N` creating "Untitled 2"), rebinds `sess` to it automatically.
     /// - If the attached `window_id` disappeared (e.g. an Open dialog closed after creating a new
     ///   document), rebinds to the best remaining window of the same app.
+    ///
     /// Returns `true` when `sess.window` switched to a different `window_id`.
     fn sync_or_rebind_window(
         &mut self,
