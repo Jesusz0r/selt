@@ -1816,9 +1816,7 @@ mod tests {
         fs::write(dir.join("src/a.rs"), repeated).unwrap();
 
         let ctx = test_ctx(dir.clone());
-        let diff = concat!(
-            "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -7,3 +7,3 @@\n fn repeated() {\n-    let x = 1;\n+    let x = 42;\n }\n"
-        );
+        let diff = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -7,3 +7,3 @@\n fn repeated() {\n-    let x = 1;\n+    let x = 42;\n }\n";
         let ok = run_patch(&ctx, &json!({ "unified_diff": diff }));
         assert!(!ok.is_error, "{}", ok.content);
         assert_eq!(
@@ -1828,9 +1826,7 @@ mod tests {
 
         // A far-away hint fails safely with the ambiguity error and modifies nothing.
         fs::write(dir.join("src/a.rs"), repeated).unwrap();
-        let far = concat!(
-            "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -100,3 +100,3 @@\n fn repeated() {\n-    let x = 1;\n+    let x = 42;\n }\n"
-        );
+        let far = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -100,3 +100,3 @@\n fn repeated() {\n-    let x = 1;\n+    let x = 42;\n }\n";
         let bad = run_patch(&ctx, &json!({ "unified_diff": far }));
         assert!(
             bad.is_error && bad.content.contains("matched 2 times"),
@@ -1840,9 +1836,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("src/a.rs")).unwrap(), repeated);
 
         // A tied hint (equidistant from both occurrences) also fails safely.
-        let tied = concat!(
-            "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -4,3 +4,3 @@\n fn repeated() {\n-    let x = 1;\n+    let x = 42;\n }\n"
-        );
+        let tied = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -4,3 +4,3 @@\n fn repeated() {\n-    let x = 1;\n+    let x = 42;\n }\n";
         let bad_tied = run_patch(&ctx, &json!({ "unified_diff": tied }));
         assert!(
             bad_tied.is_error && bad_tied.content.contains("matched 2 times"),
