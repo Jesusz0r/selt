@@ -115,12 +115,14 @@ fn reclaim_walks_oldest_first_enforces_cooldown_and_compaction_thresholds_match_
     assert_eq!(picks.len(), 1);
     assert_eq!(picks[0].target.sseq, 2);
 
-    // Cooldown holds for 2 turns unless fill hits >= 92% critical threshold.
+    // Cooldown holds for 6 turns unless fill hits >= 92% critical threshold.
     let mut cd = PruneCooldown::default();
     cd.record_prune(3);
     assert!(cd.holds(4, 82_000, 100_000));
     assert!(!cd.holds(4, 95_000, 100_000));
-    assert!(!cd.holds(5, 82_000, 100_000));
+    assert!(cd.holds(5, 82_000, 100_000));
+    assert!(cd.holds(8, 82_000, 100_000));
+    assert!(!cd.holds(9, 82_000, 100_000));
 
     // Compaction thresholds & helpers.
     assert_eq!(compact_cost_token_threshold(None), 100_000);

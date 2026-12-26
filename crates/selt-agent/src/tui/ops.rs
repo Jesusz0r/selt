@@ -28,7 +28,8 @@ use crate::catalog::{
     parse_model_ref, parse_model_switch, pick_default_model,
 };
 use crate::compaction::{
-    build_handoff_message, estimate_message_tokens, estimate_tokens, plan_summarization_span,
+    SummarizeMode, build_handoff_message, estimate_message_tokens, estimate_tokens,
+    plan_summarization_span,
 };
 use crate::front_matter::FrontMatterDiagnostics;
 use crate::mcp::client::{McpServerReport, McpServerState};
@@ -625,9 +626,12 @@ pub fn run_compact_session(app: &mut TuiApp, bundle: &SessionBundle) {
         .iter()
         .map(estimate_message_tokens)
         .sum::<u64>();
-    if let Some(plan) =
-        plan_summarization_span(&replayed.messages, app.context_window, current_tokens, true)
-    {
+    if let Some(plan) = plan_summarization_span(
+        &replayed.messages,
+        app.context_window,
+        current_tokens,
+        SummarizeMode::Manual,
+    ) {
         let evicted_chars = (plan.estimated_evicted_tokens as usize).saturating_mul(4);
         let excerpt_budget = (evicted_chars / 3).min(1_200);
         let serialized = if excerpt_budget >= 160 {

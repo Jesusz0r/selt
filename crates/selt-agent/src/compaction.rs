@@ -12,6 +12,27 @@ use crate::session::{MessageRole, ReplayContent, ReplayMessage};
 pub const HIGH_WATER: f64 = 0.8;
 pub const LOW_WATER: f64 = 0.6;
 pub const PROTECT_TURNS: usize = 2;
+/// Minimum share of the usable window an automatic (non-manual) summarization must evict;
+/// below this the handoff would be re-summarized every turn without reaching LOW_WATER.
+pub const MIN_AUTO_SUMMARIZE_EVICT_FRAC: f64 = 0.08;
+/// Fill fraction at or above which summarization drops to critical protection and the
+/// stricter critical minimum-eviction guard replaces the routine minimum.
+pub const CRITICAL_SUMMARIZE_WATER: f64 = 0.95;
+/// Minimum share of the usable window an automatic summarization must evict even at
+/// critical fill, so a handoff-plus-small-round span cannot loop every turn.
+pub const CRITICAL_MIN_SUMMARIZE_EVICT_FRAC: f64 = 0.03;
+/// Newest tool rounds protected from routine pruning/summarization.
+pub const PROTECT_TOOL_ROUNDS: usize = 6;
+/// Newest tool rounds protected only at critical fill (or manual compact).
+pub const CRITICAL_PROTECT_TOOL_ROUNDS: usize = 2;
+/// Tool rounds protected by non-critical automatic summarization; aligned with Stage 1
+/// pruning so Stage 2 never reaches more recently into active tool rounds than Stage 1.
+pub const SUMMARIZE_PROTECT_TOOL_ROUNDS: usize = PROTECT_TOOL_ROUNDS;
+
+/// Token count at `frac` of `usable_window` (floored).
+pub fn water_mark(usable_window: u64, frac: f64) -> u64 {
+    (usable_window as f64 * frac).floor() as u64
+}
 pub const CACHE_MISS_COMPACT_TOKENS: u64 = 100_000;
 pub const COMPACT_COST_REFERENCE_WINDOW: u64 = 2 * CACHE_MISS_COMPACT_TOKENS;
 const CACHE_MISS_COMPACT_SHARE: f64 = 0.5;
@@ -478,50 +499,61 @@ pub fn build_handoff_message(
     }
 }
 
+/// Why a summarization is being planned. `CacheCost` bypasses only the high-water gate;
+/// `Manual` (`/compact`) additionally bypasses the minimum-eviction guards and may drop
+/// protection to the critical tool-round window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummarizeMode {
+    Auto,
+    CacheCost,
+    Manual,
+}
+
 /// Plan a bounded summarization span respecting `PROTECT_TURNS` and skipping
 /// degenerate single-handoff re-summarization.
 pub fn plan_summarization_span(
     messages: &[ReplayMessage],
     usable_window: u64,
     current_fill_tokens: u64,
-    explicit_compact: bool,
+    mode: SummarizeMode,
 ) -> Option<SummarizationPlan> {
-    let high_mark = (usable_window as f64 * HIGH_WATER).floor() as u64;
-    let low_mark = (usable_window as f64 * LOW_WATER).floor() as u64;
-    if !explicit_compact && current_fill_tokens <= high_mark {
+    let manual = mode == SummarizeMode::Manual;
+    let high_mark = water_mark(usable_window, HIGH_WATER);
+    let low_mark = water_mark(usable_window, LOW_WATER);
+    if mode == SummarizeMode::Auto && current_fill_tokens <= high_mark {
         return None;
     }
 
     let prompt_boundary = protected_boundary(messages, PROTECT_TURNS);
     let single_prompt_mode = prompt_boundary == 0;
+    let critical = current_fill_tokens >= water_mark(usable_window, CRITICAL_SUMMARIZE_WATER);
+    // Single-prompt sessions have no prompt boundary, so tool rounds define protection:
+    // 6 rounds routinely (aligned with Stage 1 pruning), unconditionally 2 at critical
+    // fill or for a manual compact. A boundary of 0 means every round is protected.
     let protected_start = if prompt_boundary > 0 {
         prompt_boundary
-    } else if messages.len() >= 6 {
-        protected_tool_round_boundary(messages, 2)
+    } else if critical || manual {
+        protected_tool_round_boundary(messages, CRITICAL_PROTECT_TOOL_ROUNDS)
     } else {
-        0
+        protected_tool_round_boundary(messages, SUMMARIZE_PROTECT_TOOL_ROUNDS)
     };
     if protected_start == 0 {
         return None;
     }
 
     // Never summarize only the previous handoff alone.
-    let start_index = if messages.first().is_some_and(is_handoff_message) {
-        if protected_start <= 1 {
-            return None;
-        }
-        0
-    } else {
-        0
-    };
+    let start_index = 0;
+    if messages.first().is_some_and(is_handoff_message) && protected_start <= 1 {
+        return None;
+    }
 
-    let target_reclaim = if explicit_compact {
+    let target_reclaim = if manual {
         1
     } else {
         current_fill_tokens.saturating_sub(low_mark).max(1)
     };
-    let min_auto_batch = (usable_window as f64 * (HIGH_WATER - LOW_WATER)).floor() as u64;
-    let goal = if explicit_compact {
+    let min_auto_batch = water_mark(usable_window, HIGH_WATER - LOW_WATER);
+    let goal = if manual {
         target_reclaim
     } else {
         target_reclaim.max(min_auto_batch)
@@ -552,6 +584,26 @@ pub fn plan_summarization_span(
     if evict_count == 0 || (evict_count == 1 && is_handoff_message(&messages[start_index])) {
         return None;
     }
+    // Degenerate-loop guard: an automatic summary that evicts too little leaves fill above
+    // HIGH_WATER and would re-fire next turn (e.g. handoff + one small round). Critical
+    // fill lowers — but never removes — the minimum, and replacing an existing handoff
+    // must evict more than the handoff itself. Manual compacts are exempt.
+    if !manual {
+        let min_evict = if critical {
+            water_mark(usable_window, CRITICAL_MIN_SUMMARIZE_EVICT_FRAC)
+        } else {
+            water_mark(usable_window, MIN_AUTO_SUMMARIZE_EVICT_FRAC)
+        };
+        if acc < min_evict {
+            return None;
+        }
+        if critical
+            && messages.first().is_some_and(is_handoff_message)
+            && acc <= estimate_message_tokens(&messages[start_index])
+        {
+            return None;
+        }
+    }
     let inventory = extract_file_inventory(&messages[start_index..start_index + evict_count]);
     Some(SummarizationPlan {
         evict_count,
@@ -567,7 +619,7 @@ pub fn plan_last_resort_truncation(
     usable_window: u64,
     current_fill_tokens: u64,
 ) -> usize {
-    let low_mark = (usable_window as f64 * LOW_WATER).floor() as u64;
+    let low_mark = water_mark(usable_window, LOW_WATER);
     let mut needed = current_fill_tokens.saturating_sub(low_mark);
     if needed == 0 {
         return 0;
@@ -683,5 +735,78 @@ mod tests {
         assert_eq!(target.sseq, 2);
         assert_eq!(target.block_index, 1);
         assert!(target.chars >= IMAGE_BLOCK_EQUIV_CHARS);
+    }
+
+    #[test]
+    fn auto_summarize_rejects_degenerate_handoff_plus_small_round() {
+        fn sized(
+            sseq: u64,
+            role: MessageRole,
+            content: ReplayContent,
+            tokens: u64,
+        ) -> ReplayMessage {
+            ReplayMessage {
+                role,
+                content,
+                sseq,
+                tokens: Some(tokens),
+            }
+        }
+        let mut msgs = vec![build_handoff_message(
+            "prior summary",
+            &FileInventory::default(),
+            1,
+        )];
+        for round in 0..12u64 {
+            let a = 2 + round * 2;
+            msgs.push(sized(
+                a,
+                MessageRole::Assistant,
+                ReplayContent::Blocks(vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": format!("c{round}"),
+                    "name": "bash",
+                    "input": { "command": "ls" }
+                })]),
+                100,
+            ));
+            msgs.push(sized(
+                a + 1,
+                MessageRole::User,
+                ReplayContent::Blocks(vec![serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": format!("c{round}"),
+                    "content": "ok"
+                })]),
+                100,
+            ));
+        }
+
+        // Auto mode at 85% fill: only 1_200 non-handoff tokens sit before the protected
+        // window (newest 6 rounds), far below the 8% minimum eviction, so the plan that
+        // used to re-fire every turn is rejected.
+        assert!(plan_summarization_span(&msgs, 100_000, 85_000, SummarizeMode::Auto).is_none());
+        // CacheCost bypasses the high-water gate but still enforces the minimum eviction.
+        assert!(
+            plan_summarization_span(&msgs, 100_000, 50_000, SummarizeMode::CacheCost).is_none()
+        );
+        // Manual compact is never blocked by the minimum and protects only 2 rounds.
+        let manual = plan_summarization_span(&msgs, 100_000, 85_000, SummarizeMode::Manual)
+            .expect("manual compact plan");
+        assert_eq!(manual.evict_count, 3);
+        assert_eq!(manual.start_index, 0);
+        // Critical fill unconditionally protects only 2 rounds, but the lowered 3%
+        // minimum still rejects this tiny handoff replacement (2_000 evicted < 3_000),
+        // preventing a 1:1 summarize loop at >= 95% fill.
+        assert!(plan_summarization_span(&msgs, 100_000, 96_000, SummarizeMode::Auto).is_none());
+        // A genuinely large eviction still summarizes automatically, at routine and
+        // critical fill alike.
+        let mut big = msgs.clone();
+        big[1].tokens = Some(20_000);
+        big[2].tokens = Some(20_000);
+        assert!(plan_summarization_span(&big, 100_000, 85_000, SummarizeMode::Auto).is_some());
+        assert!(plan_summarization_span(&big, 100_000, 96_000, SummarizeMode::Auto).is_some());
+        // CacheCost with a large eviction summarizes even below high-water.
+        assert!(plan_summarization_span(&big, 100_000, 50_000, SummarizeMode::CacheCost).is_some());
     }
 }

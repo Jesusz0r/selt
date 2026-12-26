@@ -10,9 +10,9 @@ use selt_agent::cache::{
     attribute_cache_miss, build_cached_prefix, stamp_history_cache, strip_anthropic_cache_markers,
 };
 use selt_agent::compaction::{
-    PROTECT_TURNS, compact_cost_token_threshold, compaction_pressure, extract_file_inventory,
-    plan_emergency_overflow_stub, plan_last_resort_truncation, plan_summarization_span,
-    should_compact_for_cache_cost,
+    PROTECT_TURNS, SummarizeMode, compact_cost_token_threshold, compaction_pressure,
+    extract_file_inventory, plan_emergency_overflow_stub, plan_last_resort_truncation,
+    plan_summarization_span, should_compact_for_cache_cost,
 };
 use selt_agent::quiet_wins::{
     MAX_PAUSE_TURN_CONTINUATIONS, NO_QUIET_WINS_CLASS, PauseTurnTracker, TicketRunGuard,
@@ -120,7 +120,7 @@ fn reclaim_compaction_and_file_inventory_invariants() {
         Some(1_000_000)
     ));
 
-    let span = plan_summarization_span(&msgs, 1_000, 950, false).unwrap();
+    let span = plan_summarization_span(&msgs, 1_000, 950, SummarizeMode::Auto).unwrap();
     assert!(span.evict_count >= 1);
     assert!(plan_last_resort_truncation(&msgs, 1_000, 950) >= 1);
 

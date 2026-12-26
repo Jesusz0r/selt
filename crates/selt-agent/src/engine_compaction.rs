@@ -6,11 +6,11 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::compaction::{
-    FileInventory, HIGH_WATER, LOW_WATER, PROTECT_TURNS, build_handoff_message,
+    FileInventory, HIGH_WATER, LOW_WATER, PROTECT_TURNS, SummarizeMode, build_handoff_message,
     compaction_pressure, estimate_message_tokens, is_tool_result_message, is_user_prompt,
     overflow_protect_turns, plan_emergency_overflow_stub, plan_last_resort_truncation,
     plan_summarization_span, serialize_for_summary, should_compact_for_cache_cost_ext,
-    tail_tokens_after_last_assistant,
+    tail_tokens_after_last_assistant, water_mark,
 };
 use crate::projection::{ImageBase64Cache, RequestOverlays};
 use crate::reclaim::{
@@ -113,7 +113,6 @@ pub fn pre_request_compact_with_summarizer(
         .map(|p| (p.target.sseq, p.target.block_index))
         .collect();
     let image_picks = plan_image_reclamation(ctx.history, &exclude_targets);
-    let had_text_picks = !text_picks.is_empty();
     let mut combined_picks = text_picks;
     combined_picks.extend(image_picks);
     combined_picks.truncate(MAX_RECEIPT_TARGETS);
@@ -138,9 +137,8 @@ pub fn pre_request_compact_with_summarizer(
             ctx.session_id,
             ctx.cwd,
         )?;
-        if had_text_picks {
-            ctx.cooldown.record_prune(ctx.turn);
-        }
+        // Any committed Stage 1 revision (text or image-only) starts the cooldown.
+        ctx.cooldown.record_prune(ctx.turn);
         revised = true;
     }
 
@@ -159,20 +157,30 @@ pub fn pre_request_compact_with_summarizer(
             tail_tokens_after_last_assistant(ctx.history),
         )
     };
-    let high_mark = (ctx.usable_window as f64 * HIGH_WATER).floor() as u64;
+    let high_mark = water_mark(ctx.usable_window, HIGH_WATER);
     let cost_trigger = should_compact_for_cache_cost_ext(
         ctx.last_billed,
         ctx.cache_share,
         Some(ctx.usable_window),
         ctx.followed_revision || ctx.suppress_cache_cost_compact || revised,
     );
+    // Automatic and cache-cost summarization both honor the summarize cooldown
+    // (`summarize_holds` itself bypasses at critical fill except for its 2-turn
+    // anti-loop backoff); manual `/compact` never reaches this pipeline and is
+    // never blocked. `CacheCost` bypasses only the high-water gate inside the
+    // planner, never the cooldown or minimum-eviction guards.
+    let summarize_blocked = ctx
+        .cooldown
+        .summarize_holds(ctx.turn, fill_after, ctx.usable_window);
+    let summarize_mode = if cost_trigger && fill_after <= high_mark {
+        SummarizeMode::CacheCost
+    } else {
+        SummarizeMode::Auto
+    };
     if (fill_after > high_mark || cost_trigger)
-        && let Some(plan) = plan_summarization_span(
-            ctx.history,
-            ctx.usable_window,
-            fill_after,
-            cost_trigger && fill_after <= high_mark,
-        )
+        && !summarize_blocked
+        && let Some(plan) =
+            plan_summarization_span(ctx.history, ctx.usable_window, fill_after, summarize_mode)
     {
         let evicted_slice = &ctx.history[plan.start_index..plan.start_index + plan.evict_count];
         let digest = summarizer
@@ -197,6 +205,7 @@ pub fn pre_request_compact_with_summarizer(
             ctx.session_id,
             ctx.cwd,
         )?;
+        ctx.cooldown.record_summarize(ctx.turn);
         revised = true;
     }
 
@@ -372,7 +381,7 @@ fn plan_overflow_truncate(
     if history.len() <= 2 {
         return None;
     }
-    let low_mark = (usable_window as f64 * LOW_WATER).floor() as u64;
+    let low_mark = water_mark(usable_window, LOW_WATER);
     let keep_tail = if history.len() >= 2
         && history[history.len() - 2].role == MessageRole::Assistant
         && is_tool_result_message(&history[history.len() - 1])
@@ -928,7 +937,7 @@ mod tests {
                                 "type": "tool_use",
                                 "id": format!("call_{i}"),
                                 "name": "read_file",
-                                "input": { "path": format!("src/f{i}.rs"), "start_line": 10, "end_line": 40 }
+                                "input": { "path": format!("src/f{i}.rs"), "start_line": 10, "end_line": 40, "pad": "P".repeat(2_000) }
                             }),
                         ]),
                         sseq: a_seq,
@@ -960,8 +969,11 @@ mod tests {
 
         // Stage 1: single-prompt loop must reclaim rounds 1-2 (including BOTH thinking blocks in round 1)
         // while leaving rounds 3-4 protected, and clear stale msg.tokens on pruned assistant messages.
-        // With usable_window = 26_000: high_mark = 20_800, low_mark = 15_600; est_fill ~= 23_300 so
-        // Stage 1 reclaims rounds 1-2 down below 20_800 without immediately running Stage 2.
+        // With usable_window = 22_000: high_mark = 17_600, low_mark = 13_200, critical prune water
+        // = 20_240; est_fill ~= 23_300 is critical, so protection drops to the newest 2 rounds and
+        // Stage 1 reclaims rounds 1-2 down below 17_600 without immediately running Stage 2. (The
+        // padded tool_use inputs keep rounds 1-2 worth evicting in the Stage 2 call below, after
+        // their tokens fields are cleared by pruning.)
         let revised = pre_request_compact_with_summarizer(
             &mut CompactionCtx {
                 bundle: &bundle,
@@ -971,7 +983,7 @@ mod tests {
                 cooldown: &mut cooldown,
                 system_tokens: 500,
                 tool_schema_tokens: 0,
-                usable_window: 26_000,
+                usable_window: 22_000,
                 turn: 1,
                 last_billed: None,
                 cache_share: None,

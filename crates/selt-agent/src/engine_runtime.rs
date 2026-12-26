@@ -13,7 +13,7 @@ use crate::cache_policy::{
 };
 use crate::catalog::CatalogRouteHints;
 use crate::compaction::{
-    FileInventory, build_handoff_message, estimate_message_tokens, estimate_tokens,
+    FileInventory, SummarizeMode, build_handoff_message, estimate_message_tokens, estimate_tokens,
     plan_summarization_span, serialize_for_summary, summary_prompt,
 };
 use crate::engine::{AgentEngine, EngineEvent};
@@ -802,7 +802,9 @@ impl<T: ProviderTransport> AgentEngine<T> {
         let mut used_summary_model = false;
         let mut summary_model_used = None;
         let est_now = self.estimated_context_tokens();
-        if let Some(plan) = plan_summarization_span(&self.history, usable_window, est_now, true) {
+        if let Some(plan) =
+            plan_summarization_span(&self.history, usable_window, est_now, SummarizeMode::Manual)
+        {
             let evicted = &self.history[plan.start_index..plan.start_index + plan.evict_count];
             let configured_summary_model =
                 crate::prefs::load_app_preferences_from(self.preferences_path.as_deref())
@@ -852,6 +854,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
         }
 
         if reclaimed > 0 || summarized {
+            if reclaimed > 0 {
+                self.prune_cooldown.record_prune(self.total_turns);
+            }
+            if summarized {
+                self.prune_cooldown.record_summarize(self.total_turns);
+            }
             self.last_billed_input = None;
             self.pending_post_revision = true;
             self.consecutive_low_cache_share = 0;
