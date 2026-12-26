@@ -1647,7 +1647,7 @@ mod tests {
         let def = patch_tool_definition();
         for input in [
             json!({ "operations": [{ "op": "edit", "path": "src/a.rs", "old_text": "1", "new_text": "10" }] }),
-            json!({ "operations": [{ "op": "modify", "path": "src/b.rs", "edits": [{ "old_string": "2", "new_string": "20" }] }] }),
+            json!({ "operations": [{ "op": "modify", "path": "src/b.rs", "edits": [{ "old_string": "{ 2 }", "new_string": "{ 20 }" }] }] }),
             json!({ "operations": [{ "op": "add", "path": "src/c.rs", "content": "pub fn c() {}\n" }] }),
             json!({ "operations": [{ "op": "rename", "path": "src/b.rs", "to_path": "src/b2.rs", "old_string": "pub fn b", "new_string": "pub fn bb" }] }),
             json!({ "operations": [{ "op": "remove", "path": "src/d.rs" }] }),
@@ -1676,7 +1676,7 @@ mod tests {
         let nested = run_patch(
             &ctx,
             &json!({
-                "operations": [{ "op": "modify", "path": "src/b.rs", "edits": [{ "old_string": "2", "new_string": "20" }] }]
+                "operations": [{ "op": "modify", "path": "src/b.rs", "edits": [{ "old_string": "{ 2 }", "new_string": "{ 20 }" }] }]
             }),
         );
         assert!(!nested.is_error, "{}", nested.content);
