@@ -229,7 +229,7 @@ fn contract_rejection(text: &str) -> Option<String> {
     {
         return Some(format!("schema:{msg}"));
     }
-    if line == "error: glob only supports * ** ?" {
+    if line == crate::tools::fs_search::SEARCH_GLOB_SYNTAX_ERROR {
         return Some("glob-syntax".to_string());
     }
     if line == "error: cannot combine offset with start_line/end_line" {

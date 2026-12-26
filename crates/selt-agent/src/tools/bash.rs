@@ -21,6 +21,8 @@ pub const BASH_CAP_BYTES: usize = 20 * 1024;
 pub const BASH_MIN_TIMEOUT_S: u64 = 1;
 pub const BASH_MAX_TIMEOUT_S: u64 = 1_800;
 pub const BASH_DEFAULT_TIMEOUT_S: u64 = 600;
+pub const BASH_MIN_TIMEOUT_MS: u64 = 1;
+pub const BASH_MAX_TIMEOUT_MS: u64 = BASH_MAX_TIMEOUT_S * 1_000;
 const BASH_PIPE_DRAIN_MS: u64 = 250;
 const BASH_POLL_MIN_MS: u64 = 1;
 const BASH_POLL_MAX_MS: u64 = 15;
@@ -251,6 +253,26 @@ pub fn resolve_bash_timeout(timeout_s: Option<u64>) -> Duration {
         .map(|s| s.clamp(BASH_MIN_TIMEOUT_S, BASH_MAX_TIMEOUT_S))
         .unwrap_or(BASH_DEFAULT_TIMEOUT_S);
     Duration::from_secs(secs)
+}
+
+/// Resolve the bash timeout from tool input with precedence
+/// `timeout_s` (seconds) -> `timeout` (seconds) -> `timeout_ms` (milliseconds,
+/// rounded up to whole seconds and clamped) -> `BASH_DEFAULT_TIMEOUT_S`.
+pub fn resolve_bash_timeout_input(input: &Value) -> Duration {
+    if let Some(secs) = input.get("timeout_s").and_then(Value::as_u64) {
+        return resolve_bash_timeout(Some(secs));
+    }
+    if let Some(secs) = input.get("timeout").and_then(Value::as_u64) {
+        return resolve_bash_timeout(Some(secs));
+    }
+    if let Some(ms) = input.get("timeout_ms").and_then(Value::as_u64) {
+        let clamped_ms = ms.clamp(BASH_MIN_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS);
+        let secs = clamped_ms
+            .div_ceil(1_000)
+            .clamp(BASH_MIN_TIMEOUT_S, BASH_MAX_TIMEOUT_S);
+        return Duration::from_secs(secs);
+    }
+    resolve_bash_timeout(None)
 }
 
 /// Build an enriched `PATH` including common developer toolchains (`v0.1.80:main/bash.ts`).
@@ -633,7 +655,7 @@ pub fn run_bash_with_progress(
             return ToolExecResult::refused(redirect.refusal_message());
         }
     }
-    let timeout = resolve_bash_timeout(input.get("timeout_s").and_then(Value::as_u64));
+    let timeout = resolve_bash_timeout_input(input);
     let mut cmd = if let Some(ref profile) = sandbox_profile {
         let mut c = Command::new(SANDBOX_EXEC);
         c.args(["-p", profile, "bash"]);
@@ -996,5 +1018,67 @@ mod tests {
         assert_eq!(n2, 16 * 1024 + 1);
         assert_eq!(s2.len(), 16 * 1024);
         assert!(s2.ends_with('Z'));
+    }
+
+    #[test]
+    fn resolve_bash_timeout_input_supports_timeout_ms_alias_and_precedence() {
+        use serde_json::json;
+
+        assert_eq!(BASH_MIN_TIMEOUT_MS, 1);
+        assert_eq!(BASH_MAX_TIMEOUT_MS, 1_800_000);
+        assert_eq!(
+            resolve_bash_timeout_input(&json!({ "timeout_ms": 500 })),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            resolve_bash_timeout_input(&json!({ "timeout_ms": 1500 })),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            resolve_bash_timeout_input(&json!({ "timeout_ms": 30000 })),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            resolve_bash_timeout_input(&json!({ "timeout_ms": 9_999_999 })),
+            Duration::from_secs(BASH_MAX_TIMEOUT_S)
+        );
+        assert_eq!(
+            resolve_bash_timeout_input(&json!({ "timeout": 45 })),
+            Duration::from_secs(45)
+        );
+        // `timeout_s` wins over both aliases; `timeout` wins over `timeout_ms`.
+        assert_eq!(
+            resolve_bash_timeout_input(
+                &json!({ "timeout_s": 10, "timeout": 45, "timeout_ms": 30000 })
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            resolve_bash_timeout_input(&json!({ "timeout": 45, "timeout_ms": 30000 })),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            resolve_bash_timeout_input(&json!({})),
+            Duration::from_secs(BASH_DEFAULT_TIMEOUT_S)
+        );
+        assert_eq!(resolve_bash_timeout(Some(0)), Duration::from_secs(1));
+
+        // The declared bash schema accepts the new optional timeout forms.
+        let defs = crate::tools::builtin_tool_definitions();
+        let bash = defs.iter().find(|d| d.name == "bash").unwrap();
+        for input in [
+            json!({ "command": "true", "timeout_ms": 30000 }),
+            json!({ "command": "true", "timeout_ms": 120000 }),
+            json!({ "command": "true", "timeout": 30 }),
+            json!({ "command": "true", "timeout_s": 30 }),
+        ] {
+            assert_eq!(
+                crate::tool_dispatch::validate_builtin_input("bash", &input, &bash.schema),
+                None,
+                "{input}"
+            );
+        }
+        let bad = json!({ "command": "true", "timeout_ms": 0 });
+        assert!(crate::tool_dispatch::validate_builtin_input("bash", &bad, &bash.schema).is_some());
     }
 }

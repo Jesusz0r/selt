@@ -34,7 +34,7 @@ use serde_json::Value;
 use crate::permissions::{
     is_blocked_external_read_path, is_blocked_selt_internal_path, is_secret_credential_read_path,
 };
-use crate::skills::{is_under_root, is_valid_path_rule};
+use crate::skills::is_under_root;
 use crate::stall::GREP_NO_MATCHES_PREFIX;
 use crate::tools::fs_index::{
     RefreshMode, extract_trigram_query, get_or_refresh_workspace_index, search_worker_threads,
@@ -55,6 +55,107 @@ const MAX_GREP_CONTEXT_LINES: usize = 10;
 const BINARY_PROBE_BYTES: usize = 512;
 const SEARCH_WALL_BUDGET: Duration = Duration::from_secs(2);
 const MAX_TEDDY_LITERALS: usize = 64;
+
+/// Canonical syntax error returned by every search tool when a glob fails
+/// [`is_valid_search_glob`]. The stall classifier matches this string exactly.
+pub(crate) const SEARCH_GLOB_SYNTAX_ERROR: &str = "error: glob only supports * ** ? {a,b}";
+
+/// Expand single-level `{a,b}` brace alternatives (the caller has already bounded the
+/// product to <= 64 groups/alternatives, so the result stays small).
+fn expand_search_glob(raw: &str) -> Vec<String> {
+    let mut expansions = vec![String::new()];
+    let mut iter = raw.char_indices();
+    while let Some((_, ch)) = iter.next() {
+        if ch == '{' {
+            let mut content = String::new();
+            let mut closed = false;
+            for (_, c) in iter.by_ref() {
+                if c == '}' {
+                    closed = true;
+                    break;
+                }
+                content.push(c);
+            }
+            if !closed {
+                return expansions;
+            }
+            let alts: Vec<&str> = content.split(',').collect();
+            let mut next = Vec::with_capacity(expansions.len() * alts.len().max(1));
+            for prefix in &expansions {
+                for alt in &alts {
+                    let mut expanded = prefix.clone();
+                    expanded.push_str(alt);
+                    next.push(expanded);
+                }
+            }
+            expansions = next;
+        } else {
+            for expanded in &mut expansions {
+                expanded.push(ch);
+            }
+        }
+    }
+    expansions
+}
+
+/// Validate a search glob (`grep`/`glob`/`symbols`): `*`, `**`, `?`, and single-level
+/// `{a,b}` alternation with a bounded (<= 64) expansion product. Unlike
+/// `crate::skills::is_valid_path_rule` (skill front-matter, braces forbidden), brace
+/// expansion is supported here so model-emitted patterns such as `*.{ts,tsx}` work.
+/// Path traversal is rejected on every brace-expanded path segment, so forms like
+/// `{..,a}` or `.{.,a}` that would expand to a `..` segment are refused.
+pub(crate) fn is_valid_search_glob(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > crate::skills::MAX_PATH_RULE_LEN || raw.starts_with('/') {
+        return false;
+    }
+    if raw.contains('\\') || raw.contains('\0') || raw.contains('[') || raw.contains(']') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut group_start: Option<usize> = None;
+    let mut product = 1usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '{' => {
+                if depth == 1 {
+                    return false;
+                }
+                depth = 1;
+                group_start = Some(idx);
+            }
+            '}' => {
+                if depth == 0 {
+                    return false;
+                }
+                let start = group_start.unwrap_or(0);
+                let content = &raw[start + 1..idx];
+                if content.is_empty() {
+                    return false;
+                }
+                let alts: Vec<&str> = content.split(',').collect();
+                if alts.len() < 2 || alts.iter().any(|alt| alt.is_empty()) {
+                    return false;
+                }
+                product = product.saturating_mul(alts.len());
+                if product > 64 {
+                    return false;
+                }
+                depth = 0;
+                group_start = None;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    for expanded in expand_search_glob(raw) {
+        if expanded.starts_with('/') || expanded.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+    }
+    true
+}
 
 #[inline]
 fn count_newlines(slice: &[u8]) -> usize {
@@ -283,8 +384,8 @@ impl GrepGlobFilter {
                 Some(inner) => (true, inner),
                 None => (false, raw),
             };
-            if !is_valid_path_rule(pattern) {
-                return Err("error: glob only supports * ** ?".to_string());
+            if !is_valid_search_glob(pattern) {
+                return Err(SEARCH_GLOB_SYNTAX_ERROR.to_string());
             }
             let glob = GlobBuilder::new(pattern)
                 .literal_separator(true)
@@ -296,6 +397,8 @@ impl GrepGlobFilter {
                     && !dir_prefix.is_empty()
                     && !dir_prefix.contains('*')
                     && !dir_prefix.contains('?')
+                    && !dir_prefix.contains('{')
+                    && !dir_prefix.contains('}')
                 {
                     pruned_dir_rel_prefixes.push(dir_prefix.to_string());
                 }
@@ -1260,7 +1363,7 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
 fn literal_glob_prefix(pattern: &str) -> PathBuf {
     let mut prefix = PathBuf::new();
     for seg in pattern.split('/') {
-        if seg.contains('*') || seg.contains('?') {
+        if seg.contains('*') || seg.contains('?') || seg.contains('{') || seg.contains('}') {
             break;
         }
         if !seg.is_empty() && seg != "." {
@@ -1272,8 +1375,8 @@ fn literal_glob_prefix(pattern: &str) -> PathBuf {
 
 pub fn run_glob(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let pattern = input.get("pattern").and_then(Value::as_str).unwrap_or("");
-    if !is_valid_path_rule(pattern) {
-        return ToolExecResult::err("error: glob only supports * ** ?");
+    if !is_valid_search_glob(pattern) {
+        return ToolExecResult::err(SEARCH_GLOB_SYNTAX_ERROR);
     }
     let matcher = match GlobBuilder::new(pattern).literal_separator(true).build() {
         Ok(g) => g.compile_matcher(),
@@ -1837,6 +1940,143 @@ mod tests {
             }),
         );
         assert!(all_missing.is_error);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_glob_validator_supports_braces_and_rejects_traversal_and_explosion() {
+        for valid in [
+            "*.{rs,toml}",
+            "src/**/*.{ts,tsx}",
+            "*.{lock,min.js}",
+            "src/{a,b}/*.rs",
+            "*.rs",
+            "src/**/*.rs",
+            "{a,b}.{c,d}",
+            "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}",
+        ] {
+            assert!(is_valid_search_glob(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "../foo",
+            "a/../b",
+            "src/{..,a}/x",
+            "src/.{.,a}/x",
+            "src/{b,../c}",
+            "{/,a}etc/passwd",
+            "{/etc,src}/foo",
+            "[abc].rs",
+            "{a,b",
+            "a}b",
+            "{a,{b,c}}",
+            "{}",
+            "{a,}",
+            "{,b}",
+            "{a,,b}",
+            "{a}",
+            "/abs/*.rs",
+            "src\\*.rs",
+            "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}",
+        ] {
+            assert!(!is_valid_search_glob(invalid), "{invalid}");
+        }
+        // Skill front-matter rules stay brace-free; only search globs gained alternation.
+        assert!(!crate::skills::is_valid_path_rule("src/{a,b}.rs"));
+        assert!(crate::skills::is_valid_path_rule("src/**/*.rs"));
+        // The literal prefix stops at a brace segment so walking stays confined to `src`.
+        assert_eq!(literal_glob_prefix("src/{a,b}/*.rs"), PathBuf::from("src"));
+    }
+
+    #[test]
+    fn grep_and_glob_support_brace_expansion() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-fs-search-brace-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("src/a")).unwrap();
+        fs::create_dir_all(dir.join("src/b")).unwrap();
+        fs::create_dir_all(dir.join("src/c")).unwrap();
+        fs::write(dir.join("src/a/one.rs"), "BRACE_NEEDLE\n").unwrap();
+        fs::write(dir.join("src/b/two.rs"), "BRACE_NEEDLE\n").unwrap();
+        fs::write(dir.join("src/c/three.rs"), "BRACE_NEEDLE\n").unwrap();
+        fs::write(dir.join("src/a/note.toml"), "BRACE_NEEDLE\n").unwrap();
+        fs::write(dir.join("src/a/skip.lock"), "BRACE_NEEDLE\n").unwrap();
+
+        let ctx = test_ctx(dir.clone(), Arc::new(AtomicBool::new(false)));
+
+        let grep_brace = run_grep(
+            &ctx,
+            &serde_json::json!({ "pattern": "BRACE_NEEDLE", "glob": "*.{rs,toml}" }),
+        );
+        assert!(!grep_brace.is_error, "{}", grep_brace.content);
+        assert!(
+            grep_brace.content.contains("src/a/one.rs:1:"),
+            "{}",
+            grep_brace.content
+        );
+        assert!(
+            grep_brace.content.contains("src/a/note.toml:1:"),
+            "{}",
+            grep_brace.content
+        );
+        assert!(
+            !grep_brace.content.contains("skip.lock"),
+            "{}",
+            grep_brace.content
+        );
+
+        let grep_negated = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "BRACE_NEEDLE",
+                "globs": ["*.rs", "!*.{lock,min.js}"]
+            }),
+        );
+        assert!(!grep_negated.is_error, "{}", grep_negated.content);
+        assert!(
+            grep_negated.content.contains("one.rs"),
+            "{}",
+            grep_negated.content
+        );
+        assert!(
+            !grep_negated.content.contains("skip.lock"),
+            "{}",
+            grep_negated.content
+        );
+
+        let nested = run_grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "BRACE_NEEDLE",
+                "glob": "src/**/*.{ts,tsx}"
+            }),
+        );
+        assert!(!nested.is_error, "{}", nested.content);
+        assert!(nested.content.starts_with(GREP_NO_MATCHES_PREFIX));
+
+        let glob_brace = run_glob(&ctx, &serde_json::json!({ "pattern": "src/{a,b}/*.rs" }));
+        assert!(!glob_brace.is_error, "{}", glob_brace.content);
+        assert!(
+            glob_brace.content.contains("src/a/one.rs"),
+            "{}",
+            glob_brace.content
+        );
+        assert!(
+            glob_brace.content.contains("src/b/two.rs"),
+            "{}",
+            glob_brace.content
+        );
+        assert!(
+            !glob_brace.content.contains("three.rs"),
+            "{}",
+            glob_brace.content
+        );
+
+        let bad = run_glob(&ctx, &serde_json::json!({ "pattern": "src/{..,a}/x" }));
+        assert!(bad.is_error);
+        assert_eq!(bad.content, SEARCH_GLOB_SYNTAX_ERROR);
 
         let _ = fs::remove_dir_all(&dir);
     }

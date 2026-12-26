@@ -93,7 +93,7 @@ pub(super) fn check_mutation_guards(ctx: &ToolContext, target: &Path) -> Result<
 }
 
 /// Normalize CRLF to LF for matching without cloning LF-only files.
-fn normalize_crlf(raw: &str) -> (Cow<'_, str>, bool) {
+pub(crate) fn normalize_crlf(raw: &str) -> (Cow<'_, str>, bool) {
     if memmem::find(raw.as_bytes(), b"\r\n").is_some() {
         (Cow::Owned(raw.replace("\r\n", "\n")), true)
     } else {
@@ -101,7 +101,7 @@ fn normalize_crlf(raw: &str) -> (Cow<'_, str>, bool) {
     }
 }
 
-fn restore_crlf(lf_text: String, was_crlf: bool) -> String {
+pub(crate) fn restore_crlf(lf_text: String, was_crlf: bool) -> String {
     if was_crlf {
         lf_text.replace('\n', "\r\n")
     } else {
@@ -182,7 +182,11 @@ fn safe_fuzzy_replacement(file_span: &str, old_text: &str, new_text: &str) -> Op
 /// Locate a single whitespace/indent-tolerant span matching `old` line-by-line (trimmed).
 /// Uses an anchored 64-bit FxHash on the longest trimmed needle line to run in $O(N)$ expected
 /// time instead of $O(N \cdot M)$ string comparisons.
-fn find_fuzzy_edit_span(content: &str, old: &str, new: &str) -> Option<(usize, usize, String)> {
+pub(crate) fn find_fuzzy_edit_span(
+    content: &str,
+    old: &str,
+    new: &str,
+) -> Option<(usize, usize, String)> {
     let old_lines: Vec<&str> = old.split('\n').map(str::trim).collect();
     if old_lines.is_empty() || old_lines.iter().all(|l| l.is_empty()) {
         return None;
@@ -300,7 +304,7 @@ fn contains_ascii_icase_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// Build a concise near-miss hint showing the closest matching line and ±2-line context window.
 /// Uses zero per-line heap allocations, combining ASCII case-insensitive substring matching,
 /// token overlap, and Myers' bit-parallel Levenshtein similarity.
-fn edit_miss_diagnostic(content: &str, old: &str) -> String {
+pub(crate) fn edit_miss_diagnostic(content: &str, old: &str) -> String {
     let all_lines: Vec<&str> = content.lines().collect();
     let total_lines = all_lines.len();
     let needle = old
@@ -376,6 +380,26 @@ fn edit_miss_diagnostic(content: &str, old: &str) -> String {
     }
 }
 
+/// Format the shared ambiguity error for byte-offset `positions` in `content`
+/// (ascending), listing the first five 1-indexed line numbers ($O(N)$ scan).
+pub(crate) fn format_ambiguous_match_error(content: &str, positions: &[usize]) -> String {
+    let mut line_nums = Vec::with_capacity(positions.len().min(5));
+    let mut prev_pos = 0usize;
+    let mut line_no = 1usize;
+    let content_bytes = content.as_bytes();
+    for &pos in positions.iter().take(5) {
+        line_no += memchr::memchr_iter(b'\n', &content_bytes[prev_pos..pos]).count();
+        prev_pos = pos;
+        line_nums.push(line_no.to_string());
+    }
+    let more = if positions.len() > 5 { ", …" } else { "" };
+    format!(
+        "old_text matched {} times (lines {}{more}); provide more context or set replace_all=true",
+        positions.len(),
+        line_nums.join(", ")
+    )
+}
+
 struct EditSpec<'a> {
     old: &'a str,
     new: &'a str,
@@ -401,20 +425,8 @@ fn find_edit_spans(
             .collect());
     }
     if exact.len() > 1 {
-        let mut line_nums = Vec::with_capacity(exact.len().min(5));
-        let mut prev_pos = 0usize;
-        let mut line_no = 1usize;
-        for &(s, _) in exact.iter().take(5) {
-            line_no += memchr::memchr_iter(b'\n', &content_bytes[prev_pos..s]).count();
-            prev_pos = s;
-            line_nums.push(line_no.to_string());
-        }
-        let more = if exact.len() > 5 { ", …" } else { "" };
-        return Err(format!(
-            "old_text matched {} times (lines {}{more}); provide more context or set replace_all=true",
-            exact.len(),
-            line_nums.join(", ")
-        ));
+        let positions: Vec<usize> = exact.iter().map(|&(s, _)| s).collect();
+        return Err(format_ambiguous_match_error(content, &positions));
     }
     if !spec.replace_all
         && let Some((s, e, adjusted)) = find_fuzzy_edit_span(content, spec.old, spec.new)

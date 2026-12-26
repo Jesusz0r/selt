@@ -18,11 +18,12 @@ use selt_shared::permissions::AgentPermissionMode;
 use serde_json::{Value, json};
 
 use crate::permissions::{is_blocked_external_read_path, is_secret_credential_read_path};
-use crate::skills::{FileStamp, is_under_root, is_valid_path_rule};
+use crate::skills::{FileStamp, is_under_root};
 use crate::tool_dispatch::{SchemaType, ToolSchema};
 use crate::tools::fs_index::{
     FxHashMap, RefreshMode, get_or_refresh_workspace_index, search_worker_threads,
 };
+use crate::tools::fs_search::{SEARCH_GLOB_SYNTAX_ERROR, is_valid_search_glob};
 use crate::tools::fs_tools::{gate_secret_read, resolve_read_path};
 use crate::tools::{BuiltinToolDef, ToolContext, ToolExecResult};
 
@@ -1256,8 +1257,8 @@ fn compile_optional_glob(input: &Value) -> Result<Option<(GlobMatcher, bool)>, S
     else {
         return Ok(None);
     };
-    if !is_valid_path_rule(raw) {
-        return Err("error: glob only supports * ** ?".to_string());
+    if !is_valid_search_glob(raw) {
+        return Err(SEARCH_GLOB_SYNTAX_ERROR.to_string());
     }
     let matcher = GlobBuilder::new(raw)
         .literal_separator(true)
@@ -2105,5 +2106,17 @@ def helper():
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_optional_glob_supports_brace_expansion() {
+        let ok = compile_optional_glob(&json!({ "glob": "*.{rs,toml}" })).unwrap();
+        assert!(ok.is_some());
+        for bad in ["src/{..,a}/x", "{a,{b,c}}"] {
+            match compile_optional_glob(&json!({ "glob": bad })) {
+                Err(err) => assert_eq!(err, crate::tools::fs_search::SEARCH_GLOB_SYNTAX_ERROR),
+                Ok(_) => panic!("expected glob rejection for {bad}"),
+            }
+        }
     }
 }

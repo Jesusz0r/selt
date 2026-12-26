@@ -453,6 +453,8 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                     "properties": {
                         "command": { "type": "string", "minLength": 1 },
                         "timeout_s": { "type": "integer", "minimum": 1, "maximum": 1800 },
+                        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 1800000 },
+                        "timeout": { "type": "integer", "minimum": 1, "maximum": 1800 },
                         "background": { "type": "boolean" }
                     }
                 }
@@ -462,6 +464,8 @@ pub fn builtin_tool_definitions() -> Vec<BuiltinToolDef> {
                 vec![
                     ("command", str_prop(Some(1))),
                     ("timeout_s", int_prop(Some(1.0), Some(1800.0))),
+                    ("timeout_ms", int_prop(Some(1.0), Some(1_800_000.0))),
+                    ("timeout", int_prop(Some(1.0), Some(1800.0))),
                     (
                         "background",
                         ToolSchema {

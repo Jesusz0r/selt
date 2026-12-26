@@ -393,7 +393,11 @@ fn tools_permissions_retry_and_anchored_projection_work_cleanly() {
         execute_builtin_tool(&ctx, "glob", &json!({ "pattern": "src/*.rs" })).content,
         "src/a.rs"
     );
-    assert!(execute_builtin_tool(&ctx, "glob", &json!({ "pattern": "src/{a,b}.rs" })).is_error);
+    let brace_glob = execute_builtin_tool(&ctx, "glob", &json!({ "pattern": "src/{a,b}.rs" }));
+    assert!(!brace_glob.is_error, "{}", brace_glob.content);
+    assert_eq!(brace_glob.content, "src/a.rs");
+    assert!(execute_builtin_tool(&ctx, "glob", &json!({ "pattern": "src/[ab].rs" })).is_error);
+    assert!(execute_builtin_tool(&ctx, "glob", &json!({ "pattern": "src/{..,a}/x" })).is_error);
 
     // Timeout enforcement kills sleeping process group cleanly.
     let bash_timeout = execute_builtin_tool(
