@@ -750,6 +750,8 @@ fn spawn_subagent_rejects_unknown_schema_keys_and_batches_parallel_spawns() {
 
     // Background thread waits until BOTH bg-1 and bg-2 task files exist on disk before admitting either!
     // If spawns were sequential, this would deadlock until admission timeout!
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured);
     let ev_bg = events.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -766,6 +768,11 @@ fn spawn_subagent_rejects_unknown_schema_keys_and_batches_parallel_spawns() {
                     .unwrap();
                 commit_subagent_admission(&ev_bg, "term-batch", "bg-2", f2.created_at, Ok(()))
                     .unwrap();
+                // Wait until Turn 2 has been dispatched so results arrive during Turn 2 fan-in
+                // rather than racing Turn 1's mid-turn reconciliation on slow runners.
+                while !stop_bg.load(Ordering::Relaxed) && captured_bg.lock().unwrap().len() < 2 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 for id in ["bg-1", "bg-2"] {
                     let rf = SubagentResultFile {
                         version: selt_shared::subagent_wire::SUBAGENT_TASK_VERSION,
@@ -786,7 +793,6 @@ fn spawn_subagent_rejects_unknown_schema_keys_and_batches_parallel_spawns() {
         }
     });
 
-    let captured = Arc::new(Mutex::new(Vec::new()));
     let transport = ScriptedTransport {
         responses: Mutex::new(VecDeque::from([
             // Turn 1: unknown key `path` (instead of `paths`) must be rejected by schema validation,
@@ -912,6 +918,8 @@ fn live_child_outbox_surfaces_through_engine_subagent_progress_event() {
     fs::create_dir_all(&proj).unwrap();
     fs::create_dir_all(&events).unwrap();
 
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured);
     let ev_bg = events.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -929,6 +937,9 @@ fn live_child_outbox_surfaces_through_engine_subagent_progress_event() {
                     "live",
                 )
                 .unwrap();
+                while !stop_bg.load(Ordering::Relaxed) && captured_bg.lock().unwrap().len() < 2 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 append_subagent_outbox_message(&ev_bg, "term-prog", "bg-1", "checking module A")
                     .unwrap();
                 std::thread::sleep(Duration::from_millis(60));
@@ -953,7 +964,6 @@ fn live_child_outbox_surfaces_through_engine_subagent_progress_event() {
         }
     });
 
-    let captured = Arc::new(Mutex::new(Vec::new()));
     let transport = ScriptedTransport {
         responses: Mutex::new(VecDeque::from([
             ModelResponse {
