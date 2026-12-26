@@ -210,10 +210,8 @@ pub fn model_looks_mistral(model: &str) -> bool {
         || lower.starts_with("pixtral")
 }
 
-pub fn model_looks_muse_spark(model: &str) -> bool {
-    model_leaf(model)
-        .to_ascii_lowercase()
-        .starts_with("muse-spark")
+pub fn model_looks_muse(model: &str) -> bool {
+    model_leaf(model).to_ascii_lowercase().starts_with("muse-")
 }
 
 pub fn model_looks_codex(model: &str) -> bool {
@@ -380,7 +378,7 @@ pub fn zen_wire_protocol(model: &str, supported_endpoints: Option<&[&str]>) -> P
     } else if model_looks_openai(model)
         || model_looks_codex(model)
         || model_looks_grok(model)
-        || model_looks_muse_spark(model)
+        || model_looks_muse(model)
     {
         ProviderProtocol::OpenAiResponses
     } else {

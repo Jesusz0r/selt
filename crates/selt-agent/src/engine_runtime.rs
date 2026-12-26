@@ -914,6 +914,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             response_preview: response_preview.to_string(),
             input_tokens: usage.total_input_tokens().unwrap_or(0),
             output_tokens: usage.output_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
             cache_read_tokens: usage.cache_read_tokens.unwrap_or(0),
             cache_write_tokens: usage.cache_write_tokens.unwrap_or(0),
             cost,

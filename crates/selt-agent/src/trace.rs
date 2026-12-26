@@ -44,6 +44,8 @@ pub struct TraceRecord {
     pub response_preview: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub cost: Option<TraceCostResult>,
@@ -262,6 +264,7 @@ mod tests {
             response_preview: "done".into(),
             input_tokens: 100,
             output_tokens: 20,
+            reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             cost: None,
@@ -366,6 +369,7 @@ mod tests {
         let rec: TraceRecord = serde_json::from_str(legacy_record).unwrap();
         assert_eq!(rec.duration_ms, None);
         assert_eq!(rec.model_duration_ms, None);
+        assert_eq!(rec.reasoning_tokens, None);
         assert_eq!(rec.tools[0].duration_ms, None);
 
         let legacy_entry = r#"{
@@ -379,5 +383,6 @@ mod tests {
         let serialized = serde_json::to_string(&rec).unwrap();
         assert!(!serialized.contains("durationMs"));
         assert!(!serialized.contains("modelDurationMs"));
+        assert!(!serialized.contains("reasoningTokens"));
     }
 }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::providers::{
     ProviderId, ProviderProtocol, model_leaf, model_looks_claude, model_looks_gemini,
-    model_looks_gemma, model_looks_grok, model_looks_muse_spark, model_looks_openai,
+    model_looks_gemma, model_looks_grok, model_looks_muse, model_looks_openai,
 };
 
 pub const UNKNOWN_CONTEXT_FLOOR: u64 = 128_000;
@@ -199,12 +199,13 @@ pub fn is_o_series_model(model: &str) -> bool {
     leaf.starts_with('o') && leaf.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
 }
 
-/// Only OpenAI/Codex reasoning models accept `include: ["reasoning.encrypted_content"]`.
+/// OpenAI/Codex and Meta Muse reasoning models accept `include: ["reasoning.encrypted_content"]`
+/// on Responses endpoints (verified against OpenRouter `/api/v1/responses` for `meta/muse-ember-1.1`).
 pub fn include_encrypted_reasoning(provider: ProviderId, model: &str) -> bool {
     if provider == ProviderId::Xai || model_looks_grok(model) {
         return false;
     }
-    provider == ProviderId::OpenAiCodex || model_looks_openai(model)
+    provider == ProviderId::OpenAiCodex || model_looks_openai(model) || model_looks_muse(model)
 }
 
 fn openai_context_window(leaf: &str) -> Option<u64> {
@@ -240,8 +241,12 @@ pub fn fallback_context_window(provider: ProviderId, model: &str) -> u64 {
     if provider == ProviderId::Xai || model_looks_grok(&leaf) {
         return XAI_DEFAULT_CONTEXT_WINDOW;
     }
-    if model_looks_muse_spark(&leaf) {
-        return GOOGLE_DEFAULT_CONTEXT_WINDOW;
+    if model_looks_muse(&leaf) {
+        return if leaf.starts_with("muse-glimmer-30b") {
+            131_072
+        } else {
+            GOOGLE_DEFAULT_CONTEXT_WINDOW
+        };
     }
     if provider == ProviderId::Google {
         return if model_looks_gemini(&leaf) && !model_looks_gemma(&leaf) {
@@ -350,7 +355,7 @@ pub fn supported_effort_levels(
         ProviderProtocol::OpenAiResponses | ProviderProtocol::OpenAiCodexResponses => {
             if grok_is_non_reasoning(&leaf) {
                 Vec::new()
-            } else if model_looks_muse_spark(&leaf) || model_looks_grok(&leaf) {
+            } else if model_looks_muse(&leaf) || model_looks_grok(&leaf) {
                 vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
             } else if model_looks_openai(&leaf)
                 || matches!(provider, ProviderId::OpenAi | ProviderId::OpenAiCodex)
@@ -680,11 +685,23 @@ mod tests {
             ProviderId::OpenRouter,
             "openai/gpt-6-sol"
         ));
+        assert!(include_encrypted_reasoning(
+            ProviderId::OpenRouter,
+            "meta/muse-ember-1.1"
+        ));
         assert!(!include_encrypted_reasoning(
             ProviderId::OpenRouter,
             "anthropic/claude-sonnet-5"
         ));
         assert!(!include_encrypted_reasoning(ProviderId::Xai, "grok-4.7"));
+        assert_eq!(
+            fallback_context_window(ProviderId::OpenRouter, "meta/muse-ember-1.1"),
+            GOOGLE_DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(
+            fallback_context_window(ProviderId::OpenRouter, "meta/muse-glimmer-30b"),
+            131_072
+        );
 
         let g4 = supported_effort_levels(
             ProviderId::Google,
