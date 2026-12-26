@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::permissions::{PermissionDecision, evaluate_bash_permission};
+use crate::permissions::{
+    PermissionDecision, classify_redundant_read_search_bash, evaluate_bash_permission,
+};
 use crate::subagents::claims::{SANDBOX_EXEC, combined_bash_sandbox};
 use crate::tools::{ToolContext, ToolExecResult};
 
@@ -620,6 +622,13 @@ pub fn run_bash_with_progress(
         return run_bash_background(ctx, command, sandbox_profile.as_deref());
     }
 
+    if let Some(redirect) = classify_redundant_read_search_bash(command) {
+        return ToolExecResult::refused(format!(
+            "error: do not use bash for reading, searching, or listing workspace files — use native {} instead. Reserve bash for builds, tests, git, and CLIs.",
+            redirect.suggestion()
+        ));
+    }
+
     let timeout = resolve_bash_timeout(input.get("timeout_s").and_then(Value::as_u64));
     let mut cmd = if let Some(ref profile) = sandbox_profile {
         let mut c = Command::new(SANDBOX_EXEC);
@@ -983,5 +992,48 @@ mod tests {
         assert_eq!(n2, 16 * 1024 + 1);
         assert_eq!(s2.len(), 16 * 1024);
         assert!(s2.ends_with('Z'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bash_refuses_pure_workspace_read_search_and_allows_cli_commands() {
+        use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+        use std::sync::atomic::AtomicBool;
+
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir(),
+            allow_paths: Default::default(),
+            protected_paths: Default::default(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: None,
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+
+        let cat_res = run_bash(&ctx, &serde_json::json!({ "command": "cat src/lib.rs" }));
+        assert!(cat_res.is_error);
+        assert!(!cat_res.executed);
+        assert!(cat_res.content.contains("read_files"));
+
+        let grep_res = run_bash(
+            &ctx,
+            &serde_json::json!({ "command": "rg -n 'foo' src/ 2>/dev/null | head -n 20" }),
+        );
+        assert!(grep_res.is_error);
+        assert!(!grep_res.executed);
+        assert!(grep_res.content.contains("grep"));
+
+        let echo_res = run_bash(&ctx, &serde_json::json!({ "command": "echo allowed-ok" }));
+        assert!(!echo_res.is_error);
+        assert!(echo_res.executed);
+        assert!(echo_res.content.contains("allowed-ok"));
     }
 }
