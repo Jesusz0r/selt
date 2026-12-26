@@ -1644,7 +1644,7 @@ impl AppState {
                     && self.session_handoff_depth(stid, &target_project) >= 1
                 {
                     let _ = pending.reply_tx.send(CliControlResponse::err(
-                        "Nested handoff sessions are disabled (max depth 1); coordinate with your parent session or sibling tabs instead.",
+                        "Nested handoff sessions are disabled (max depth 1); use spawn_subagent for background parallel workers (works from handoff sessions with path claims and automatic result delivery), or coordinate with sibling tabs via sessions.",
                     ));
                     return;
                 }

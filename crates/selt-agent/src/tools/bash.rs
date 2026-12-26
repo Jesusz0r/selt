@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::permissions::{PermissionDecision, evaluate_bash_permission};
+use crate::permissions::{
+    NativeToolBashRedirect, PermissionDecision, classify_redundant_edit_or_sessions_bash,
+    evaluate_bash_permission,
+};
 use crate::subagents::claims::{SANDBOX_EXEC, combined_bash_sandbox};
 use crate::tools::{ToolContext, ToolExecResult};
 
@@ -620,6 +623,16 @@ pub fn run_bash_with_progress(
         return run_bash_background(ctx, command, sandbox_profile.as_deref());
     }
 
+    if let Some(redirect) = classify_redundant_edit_or_sessions_bash(command) {
+        let is_headless_subagent = ctx
+            .subagent_claims_ctx
+            .as_ref()
+            .and_then(|(_, _, self_id)| self_id.as_ref())
+            .is_some();
+        if !(redirect == NativeToolBashRedirect::SessionsCli && is_headless_subagent) {
+            return ToolExecResult::refused(redirect.refusal_message());
+        }
+    }
     let timeout = resolve_bash_timeout(input.get("timeout_s").and_then(Value::as_u64));
     let mut cmd = if let Some(ref profile) = sandbox_profile {
         let mut c = Command::new(SANDBOX_EXEC);

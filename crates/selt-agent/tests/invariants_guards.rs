@@ -93,6 +93,21 @@ fn reclaim_compaction_and_file_inventory_invariants() {
     );
 
     assert_eq!(compaction_pressure(1200, Some(1500), 100), 1600);
+    // Authoritative billed tokens must not be overridden upward by conservative bytes/3 estimates.
+    assert_eq!(compaction_pressure(165_000, Some(112_000), 1_500), 113_500);
+    assert_eq!(compaction_pressure(165_000, None, 1_500), 165_000);
+    // When billed tokens are comfortably below HIGH_WATER, over-estimated bytes/3 must not prune.
+    let no_false_prune = plan_reclamation(
+        &msgs,
+        &ReclaimPlanOptions {
+            system_tokens: 0,
+            tool_schema_tokens: 0,
+            usable_window: 2_700,
+            protect_turns: PROTECT_TURNS,
+            billed_tokens: Some(1_400),
+        },
+    );
+    assert!(no_false_prune.is_empty());
     assert_eq!(compact_cost_token_threshold(Some(1_000_000)), 500_000);
     assert!(should_compact_for_cache_cost(
         Some(550_000),

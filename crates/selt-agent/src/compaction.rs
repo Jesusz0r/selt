@@ -144,14 +144,23 @@ pub fn compact_cost_token_threshold(context_window: Option<u64>) -> u64 {
     CACHE_MISS_COMPACT_TOKENS.max(window / 2)
 }
 
+/// Estimate tokens appended after the most recent assistant message (since `last_billed`).
+pub fn tail_tokens_after_last_assistant(messages: &[ReplayMessage]) -> u64 {
+    let start = messages
+        .iter()
+        .rposition(|m| m.role == MessageRole::Assistant)
+        .map_or(0, |idx| idx + 1);
+    messages[start..].iter().map(estimate_message_tokens).sum()
+}
+
 pub fn compaction_pressure(
     estimated_tokens: u64,
     billed_tokens: Option<u64>,
     tokens_since_bill: u64,
 ) -> u64 {
     match billed_tokens {
-        None => estimated_tokens,
-        Some(billed) => estimated_tokens.max(billed.saturating_add(tokens_since_bill)),
+        Some(billed) if billed > 0 => billed.saturating_add(tokens_since_bill),
+        _ => estimated_tokens,
     }
 }
 

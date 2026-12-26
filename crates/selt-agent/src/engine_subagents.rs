@@ -23,10 +23,10 @@ use crate::subagents::protocol::{
 use crate::subagents::{
     SubagentDecisionRead, SubagentOutcome, SubagentParent, SubagentRegistry, SubagentRunState,
     SubagentSpawnRequest, SubagentTaskFile, clear_subagent_pre_spawn_artifacts,
-    consume_subagent_result_file, format_subagent_brief, permission_mode_str, protocol_str,
-    read_subagent_decision_file, read_subagent_result_file, reconcile_subagent_runs,
-    subagent_live_file_name, subagent_marker_exists, subagent_settling_file_name,
-    write_subagent_cancel_marker, write_subagent_task_file,
+    consume_subagent_result_file, format_resumed_subagent_brief, format_subagent_brief,
+    permission_mode_str, protocol_str, read_subagent_decision_file, read_subagent_result_file,
+    reconcile_subagent_runs, subagent_live_file_name, subagent_marker_exists,
+    subagent_settling_file_name, write_subagent_cancel_marker, write_subagent_task_file,
 };
 use crate::tool_dispatch::decode_tool_call_arguments;
 use crate::tools::ToolExecResult;
@@ -263,7 +263,15 @@ pub(crate) fn execute_spawn_subagent_batch(
             .filter(|r| r.id != run.id)
             .flat_map(|r| r.paths.iter().cloned())
             .collect();
-        let brief = format_subagent_brief(&run.task, &sibling_paths);
+        let base_brief = format_subagent_brief(&run.task, &sibling_paths);
+        let brief = match run
+            .resume_run_id
+            .as_deref()
+            .and_then(|prev_id| registry.get(prev_id))
+        {
+            Some(prev) => format_resumed_subagent_brief(&base_brief, prev),
+            None => base_brief,
+        };
         let task_file = SubagentTaskFile {
             version: selt_shared::subagent_wire::SUBAGENT_TASK_VERSION,
             run_id: run.id.clone(),
@@ -506,6 +514,77 @@ pub(crate) struct FanInOutcome {
     pub(crate) delegated_edits: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeliveredSubagentBatch {
+    pub(crate) text: String,
+    pub(crate) delegated_edits: bool,
+}
+
+/// Drain all settled-but-undelivered subagent runs, consume their result files,
+/// collect usage totals, and format the `[Subagent results]` block.
+pub(crate) fn take_formatted_subagent_results(
+    config: &AgentConfig,
+    registry: &mut SubagentRegistry,
+    outbox_seen: &mut BTreeMap<String, u64>,
+    settled_usages: &mut Vec<(String, selt_shared::usage::UsageTotals)>,
+    timed_out_ids: &BTreeSet<String>,
+) -> Option<DeliveredSubagentBatch> {
+    let (Some(dir), Some(tid)) = (
+        config.subagent.events_dir.as_deref(),
+        config.subagent.terminal_id.as_deref(),
+    ) else {
+        return None;
+    };
+    let pending = registry.take_undelivered_results();
+    if pending.is_empty() {
+        return None;
+    }
+    let mut sections = vec!["[Subagent results]".to_string()];
+    let mut delegated_edits = false;
+    for run in pending {
+        if let Some(usage) = run.usage
+            && !usage.is_empty()
+        {
+            settled_usages.push((run.id.clone(), usage));
+        }
+        if !timed_out_ids.contains(&run.id) {
+            consume_subagent_result_file(dir, tid, &run.id);
+            outbox_seen.remove(&run.id);
+        }
+        let state = run.state.as_str();
+        let body = if run.state == SubagentRunState::Settled {
+            run.result.unwrap_or_default()
+        } else {
+            run.error
+                .or(run.result)
+                .unwrap_or_else(|| format!("subagent {state}"))
+        };
+        let mut section = format!("### {} ({state})\n{}", run.id, body.trim());
+        if !run.touched.is_empty() {
+            delegated_edits = true;
+            const MAX_SHOWN: usize = 20;
+            let shown = run.touched.len().min(MAX_SHOWN);
+            let mut touched_line = format!("\nTouched files: {}", run.touched[..shown].join(", "));
+            let hidden = run.touched.len().saturating_sub(shown);
+            if hidden > 0 {
+                touched_line.push_str(&format!(" (+{hidden} more)"));
+            }
+            section.push_str(&touched_line);
+        }
+        sections.push(section);
+    }
+    if delegated_edits {
+        sections.push(
+            "Integration check required: review the touched files above for cross-module contract/import mismatches and run a full integration build/typecheck/test command (exit 0) before finalizing."
+                .to_string(),
+        );
+    }
+    Some(DeliveredSubagentBatch {
+        text: sections.join("\n\n"),
+        delegated_edits,
+    })
+}
+
 /// Wait for active background subagents to settle and fan their results into a
 /// follow-up user turn so the parent synthesizes child work before settling.
 /// Breaks early if mid-task user steering arrives so the parent can respond immediately.
@@ -644,59 +723,23 @@ pub(crate) fn wait_and_fan_in_subagents(
         }
     }
 
-    let pending = registry.take_undelivered_results();
-    if pending.is_empty() {
+    let Some(batch) = take_formatted_subagent_results(
+        config,
+        registry,
+        outbox_seen,
+        settled_usages,
+        &timed_out_ids,
+    ) else {
         return Ok(FanInOutcome {
             continued: !steering.is_empty(),
             delegated_edits: false,
         });
-    }
-    let mut sections = vec!["[Subagent results]".to_string()];
-    let mut delegated_edits = false;
-    for run in pending {
-        if let Some(usage) = run.usage
-            && !usage.is_empty()
-        {
-            settled_usages.push((run.id.clone(), usage));
-        }
-        if !timed_out_ids.contains(&run.id) {
-            consume_subagent_result_file(dir, tid, &run.id);
-            outbox_seen.remove(&run.id);
-        }
-        let state = run.state.as_str();
-        let body = if run.state == SubagentRunState::Settled {
-            run.result.unwrap_or_default()
-        } else {
-            run.error
-                .or(run.result)
-                .unwrap_or_else(|| format!("subagent {state}"))
-        };
-        let mut section = format!("### {} ({state})\n{}", run.id, body.trim());
-        if !run.touched.is_empty() {
-            delegated_edits = true;
-            const MAX_SHOWN: usize = 20;
-            let shown = run.touched.len().min(MAX_SHOWN);
-            let mut touched_line = format!("\nTouched files: {}", run.touched[..shown].join(", "));
-            let hidden = run.touched.len().saturating_sub(shown);
-            if hidden > 0 {
-                touched_line.push_str(&format!(" (+{hidden} more)"));
-            }
-            section.push_str(&touched_line);
-        }
-        sections.push(section);
-    }
-    if delegated_edits {
-        sections.push(
-            "Integration check required: review the touched files above for cross-module contract/import mismatches and run a full integration build/typecheck/test command (exit 0) before finalizing."
-                .to_string(),
-        );
-    }
-    let text = sections.join("\n\n");
+    };
     let sseq = *next_seq;
     *next_seq += 1;
     let msg = ReplayMessage {
         role: MessageRole::User,
-        content: ReplayContent::Text(text),
+        content: ReplayContent::Text(batch.text),
         sseq,
         tokens: None,
     };
@@ -709,7 +752,7 @@ pub(crate) fn wait_and_fan_in_subagents(
     history.push(msg);
     Ok(FanInOutcome {
         continued: true,
-        delegated_edits,
+        delegated_edits: batch.delegated_edits,
     })
 }
 
@@ -1483,6 +1526,80 @@ mod tests {
         );
         assert!(msg_rw.is_error);
         assert!(msg_rw.content.contains("read-only subagents only"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn take_formatted_subagent_results_drains_once_and_tracks_delegated_edits() {
+        let root = std::env::temp_dir().join(format!(
+            "selt-midturn-sub-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let events_dir = root.join("events");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        let cfg = test_config(
+            &root,
+            events_dir.clone(),
+            "term-mid",
+            Arc::new(AtomicBool::new(false)),
+            Some(2_000),
+            Some(50),
+        );
+        let parent = SubagentParent {
+            provider: cfg.provider,
+            model: cfg.model.clone(),
+            protocol: crate::providers::ProviderProtocol::AnthropicMessages,
+            effort: cfg.effort,
+            permission_mode: cfg.permission_mode,
+            depth: 0,
+        };
+        let mut reg = SubagentRegistry::new();
+        let run = reg
+            .spawn(
+                SubagentSpawnRequest {
+                    task: "audit delivery".to_string(),
+                    ..Default::default()
+                },
+                &parent,
+                |_| Ok(()),
+            )
+            .unwrap();
+        reg.settle_run_with_details(
+            &run.id,
+            "Found 4 P1 issues.",
+            SubagentOutcome::Settled,
+            None,
+            None,
+            vec!["src/delivery.rs".to_string()],
+        )
+        .unwrap();
+
+        let mut outbox_seen = BTreeMap::new();
+        let mut usages = Vec::new();
+        let empty_timeouts = BTreeSet::new();
+        let first = take_formatted_subagent_results(
+            &cfg,
+            &mut reg,
+            &mut outbox_seen,
+            &mut usages,
+            &empty_timeouts,
+        )
+        .expect("settled subagent must deliver mid-turn");
+        assert!(first.delegated_edits);
+        assert!(first.text.contains("[Subagent results]"));
+        assert!(first.text.contains("Found 4 P1 issues."));
+        assert!(first.text.contains("src/delivery.rs"));
+        assert!(!reg.has_undelivered_results());
+
+        let second = take_formatted_subagent_results(
+            &cfg,
+            &mut reg,
+            &mut outbox_seen,
+            &mut usages,
+            &empty_timeouts,
+        );
+        assert!(second.is_none(), "must not deliver the same run twice");
 
         let _ = std::fs::remove_dir_all(&root);
     }

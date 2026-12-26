@@ -222,6 +222,81 @@ impl SubagentHost {
             return Err(err);
         }
 
+        let mut brief_modified = false;
+        if let Some(prev_id) = task.resume_run_id.as_deref()
+            && !task.brief.contains("Resumed from previous subagent run ")
+        {
+            let prev_key = format!("{parent_tid}/{prev_id}");
+            let prior = self
+                .state
+                .lock()
+                .ok()
+                .and_then(|st| st.settled.get(&prev_key).cloned())
+                .or_else(|| {
+                    read_subagent_result_file(events_dir, parent_tid, prev_id)
+                        .ok()
+                        .flatten()
+                });
+            if let Some(prev) = prior {
+                const MIN_RESUMED_CTX_CHARS: usize = 128;
+                const MAX_HOST_RESUMED_BODY_CHARS: usize = 6_000;
+                const MAX_SHOWN_TOUCHED: usize = 20;
+                let sep = "\n\n";
+                let avail_chars = MAX_SUBAGENT_BRIEF_CHARS
+                    .saturating_sub(task.brief.chars().count())
+                    .saturating_sub(sep.len());
+                if avail_chars >= MIN_RESUMED_CTX_CHARS {
+                    let mut lines = vec![format!(
+                        "Resumed from previous subagent run {} ({}):",
+                        prev.run_id,
+                        prev.outcome.as_str()
+                    )];
+                    if !prev.touched.is_empty() {
+                        let shown = prev.touched.len().min(MAX_SHOWN_TOUCHED);
+                        let mut touched_line = format!(
+                            "Previous touched files: {}",
+                            prev.touched[..shown].join(", ")
+                        );
+                        let hidden = prev.touched.len().saturating_sub(shown);
+                        if hidden > 0 {
+                            touched_line.push_str(&format!(" (+{hidden} more)"));
+                        }
+                        lines.push(touched_line);
+                    }
+                    let body = if !prev.result.trim().is_empty() {
+                        Some(prev.result.trim())
+                    } else {
+                        prev.error
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    };
+                    if let Some(body) = body {
+                        let prefix_len: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
+                        let label = "Previous output:\n";
+                        let body_budget = avail_chars
+                            .saturating_sub(prefix_len)
+                            .saturating_sub(label.chars().count())
+                            .min(MAX_HOST_RESUMED_BODY_CHARS);
+                        if body_budget >= 32 {
+                            let excerpt: String = body.chars().take(body_budget).collect();
+                            lines.push(format!("{label}{excerpt}"));
+                        }
+                    }
+                    let mut section = lines.join("\n");
+                    if section.chars().count() > avail_chars {
+                        section = section.chars().take(avail_chars).collect();
+                        section = section.trim_end().to_string();
+                    }
+                    if !section.is_empty() {
+                        task.brief.push_str(sep);
+                        task.brief.push_str(&section);
+                        brief_modified = true;
+                    }
+                }
+            }
+        }
+
         if let Some(ctx) = board_context.map(str::trim).filter(|s| !s.is_empty()) {
             const MAX_INJECTED_BOARD_CTX_BYTES: usize = 3_072;
             const MIN_INJECTED_BOARD_CTX_CHARS: usize = 128;
@@ -238,12 +313,14 @@ impl SubagentHost {
                 if !bounded.is_empty() {
                     task.brief.push_str(sep);
                     task.brief.push_str(&bounded);
-                    if let Err(err) = write_subagent_task_file(events_dir, &task) {
-                        Self::reject_spawn(events_dir, parent_tid, run_id, task.created_at, &err);
-                        return Err(err);
-                    }
+                    brief_modified = true;
                 }
             }
+        }
+
+        if brief_modified && let Err(err) = write_subagent_task_file(events_dir, &task) {
+            Self::reject_spawn(events_dir, parent_tid, run_id, task.created_at, &err);
+            return Err(err);
         }
 
         let key = format!("{parent_tid}/{run_id}");
@@ -1408,6 +1485,37 @@ mod tests {
         let _ = host.wait_for_run("term-1", "bg-2", &events, Duration::from_secs(5));
         let unchanged = read_subagent_task_file(&events.join(&task_file2)).unwrap();
         assert_eq!(unchanged.brief, near_cap);
+
+        // Resuming a previously settled run rehydrates its result into the new task brief.
+        let resumed_task = SubagentTaskFile {
+            run_id: "bg-3".into(),
+            task: "follow up on bg-1".into(),
+            brief: "follow up on bg-1".into(),
+            resume_run_id: Some("bg-1".into()),
+            created_at: 3,
+            ..task2
+        };
+        let task_file3 = write_subagent_task_file(&events, &resumed_task).unwrap();
+        host.handle_spawn(
+            &events,
+            "term-1",
+            "bg-3",
+            &task_file3,
+            &proj,
+            false,
+            false,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let _ = host.wait_for_run("term-1", "bg-3", &events, Duration::from_secs(5));
+        let resumed_updated = read_subagent_task_file(&events.join(&task_file3)).unwrap();
+        assert!(
+            resumed_updated
+                .brief
+                .contains("Resumed from previous subagent run bg-1 (settled):")
+        );
+        assert!(resumed_updated.brief.contains("Previous output:\nok"));
 
         let _ = fs::remove_dir_all(&root);
     }

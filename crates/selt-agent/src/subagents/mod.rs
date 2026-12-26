@@ -256,6 +256,82 @@ pub fn format_subagent_brief(task: &str, sibling_paths: &[String]) -> String {
     }
 }
 
+pub const RESUMED_SUBAGENT_HEADER_PREFIX: &str = "Resumed from previous subagent run ";
+
+pub fn format_resumed_subagent_brief(base_brief: &str, previous: &SubagentRun) -> String {
+    const MIN_RESUMED_SECTION_CHARS: usize = 128;
+    const MAX_PRIOR_TASK_CHARS: usize = 600;
+    const MAX_PRIOR_BODY_CHARS: usize = 6_000;
+    const MAX_SHOWN_TOUCHED: usize = 20;
+
+    let sep = "\n\n";
+    let base_chars = base_brief.chars().count();
+    let avail = MAX_SUBAGENT_BRIEF_CHARS
+        .saturating_sub(base_chars)
+        .saturating_sub(sep.len());
+    if avail < MIN_RESUMED_SECTION_CHARS {
+        return base_brief.to_string();
+    }
+
+    let mut lines = vec![format!(
+        "{RESUMED_SUBAGENT_HEADER_PREFIX}{} ({}):",
+        previous.id,
+        previous.state.as_str()
+    )];
+    let prev_task = previous.task.trim();
+    if !prev_task.is_empty() {
+        let task_excerpt: String = prev_task.chars().take(MAX_PRIOR_TASK_CHARS).collect();
+        lines.push(format!("Previous task: {task_excerpt}"));
+    }
+    if !previous.touched.is_empty() {
+        let shown = previous.touched.len().min(MAX_SHOWN_TOUCHED);
+        let mut touched_line = format!(
+            "Previous touched files: {}",
+            previous.touched[..shown].join(", ")
+        );
+        let hidden = previous.touched.len().saturating_sub(shown);
+        if hidden > 0 {
+            touched_line.push_str(&format!(" (+{hidden} more)"));
+        }
+        lines.push(touched_line);
+    }
+
+    let body = previous
+        .result
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            previous
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(body) = body {
+        let prefix_len: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
+        let label = "Previous output:\n";
+        let body_budget = avail
+            .saturating_sub(prefix_len)
+            .saturating_sub(label.chars().count())
+            .min(MAX_PRIOR_BODY_CHARS);
+        if body_budget >= 32 {
+            let excerpt: String = body.chars().take(body_budget).collect();
+            lines.push(format!("{label}{excerpt}"));
+        }
+    }
+
+    let mut section = lines.join("\n");
+    if section.chars().count() > avail {
+        section = section.chars().take(avail).collect();
+        section = section.trim_end().to_string();
+    }
+    if section.is_empty() {
+        return base_brief.to_string();
+    }
+    format!("{base_brief}{sep}{section}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubagentRunState {
     Active,
@@ -695,6 +771,7 @@ impl SubagentRegistry {
 }
 
 fn finished_message_error(run: &SubagentRun) -> String {
+    const FINISHED_EXCERPT_CHARS: usize = 1_200;
     let outcome = format!("subagent run {} is already {}", run.id, run.state.as_str());
     if let Some(excerpt) = run
         .result
@@ -702,7 +779,7 @@ fn finished_message_error(run: &SubagentRun) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let short: String = excerpt.chars().take(300).collect();
+        let short: String = excerpt.chars().take(FINISHED_EXCERPT_CHARS).collect();
         return format!("{outcome} with result: {short}");
     }
     if let Some(err) = run
@@ -711,7 +788,7 @@ fn finished_message_error(run: &SubagentRun) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let short: String = err.chars().take(300).collect();
+        let short: String = err.chars().take(FINISHED_EXCERPT_CHARS).collect();
         return format!("{outcome} with error: {short}");
     }
     format!("{outcome} with an empty result")
@@ -889,5 +966,43 @@ mod tests {
         consume_subagent_result_file(&dir, tid, &run.id);
         assert!(!outbox_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_resumed_subagent_brief_preserves_prior_result_within_cap() {
+        let parent = sample_parent();
+        let mut reg = SubagentRegistry::new();
+        let run = reg
+            .spawn_with_defaults(
+                base_req(None, None),
+                &parent,
+                &DelegatedDefaults::default(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let settled = reg
+            .settle_run_with_details(
+                &run.id,
+                "4 P1 findings:\n1. Empty ETag stuck\n2. Quota leak",
+                SubagentOutcome::Settled,
+                None,
+                None,
+                vec!["internal/api/file_delivery.go".to_string()],
+            )
+            .unwrap();
+
+        let brief = format_resumed_subagent_brief("Report your 4 P1 findings", &settled);
+        assert!(brief.starts_with(
+            "Report your 4 P1 findings\n\nResumed from previous subagent run bg-1 (settled):"
+        ));
+        assert!(brief.contains("Empty ETag stuck"));
+        assert!(brief.contains("internal/api/file_delivery.go"));
+        assert!(brief.chars().count() <= MAX_SUBAGENT_BRIEF_CHARS);
+
+        // Long prior results stay bounded within MAX_SUBAGENT_BRIEF_CHARS (UTF-8 safe).
+        let mut big = settled;
+        big.result = Some("é".repeat(MAX_SUBAGENT_BRIEF_CHARS * 2));
+        let bounded = format_resumed_subagent_brief("Continue", &big);
+        assert!(bounded.chars().count() <= MAX_SUBAGENT_BRIEF_CHARS);
     }
 }

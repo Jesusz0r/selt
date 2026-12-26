@@ -460,6 +460,277 @@ pub fn is_read_only_bash_command(command: &str) -> bool {
     true
 }
 
+/// Strip benign stderr redirections (`2>/dev/null`, `2>&1`) outside quotes so commands can
+/// still be classified safely.
+fn strip_benign_stderr_redirects(cmd: &str) -> String {
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let ch = cmd[i..].chars().next().unwrap_or('\0');
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let prev_boundary =
+            i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&');
+        if prev_boundary {
+            let rest = &cmd[i..];
+            let matched = if rest.starts_with("2>/dev/null") {
+                Some("2>/dev/null".len())
+            } else if rest.starts_with("2>&1") {
+                Some("2>&1".len())
+            } else {
+                None
+            };
+            if let Some(len) = matched {
+                let end = i + len;
+                let next_boundary = end == bytes.len()
+                    || matches!(bytes[end], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&');
+                if next_boundary {
+                    out.push(' ');
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_virtual_fs_arg(arg: &str) -> bool {
+    arg.starts_with("/dev/") || arg.starts_with("/proc/") || arg.starts_with("/sys/")
+}
+
+fn is_tmp_or_log_path(arg: &str) -> bool {
+    arg.starts_with("/tmp/")
+        || arg.starts_with("/private/tmp/")
+        || arg.starts_with("/var/folders/")
+        || arg.ends_with(".log")
+}
+
+fn short_flag_contains(arg: &str, needle: &[char]) -> bool {
+    arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.len() > 1
+        && arg[1..].chars().any(|c| needle.contains(&c))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeToolBashRedirect {
+    InlineEdit,
+    SessionsCli,
+}
+
+impl NativeToolBashRedirect {
+    pub fn refusal_message(self) -> &'static str {
+        match self {
+            Self::InlineEdit => {
+                "error: do not use bash (`python3`/`sed -i`/`perl -pi`) to edit workspace files — use native edit, patch, or write_file instead so changes respect path claims and produce clean diffs."
+            }
+            Self::SessionsCli => {
+                "error: do not call `selt sessions` or `selt board` via bash — use the native sessions tool instead."
+            }
+        }
+    }
+}
+
+fn looks_like_inline_python_workspace_edit(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let has_inline_python = (lower.contains("python3 ") || lower.contains("python "))
+        && (lower.contains("<<") || lower.contains(" -c ") || lower.contains("\t-c "));
+    if !has_inline_python {
+        return false;
+    }
+    let has_file_write = lower.contains(".write_text(")
+        || lower.contains(".write_bytes(")
+        || (lower.contains("open(")
+            && (lower.contains(", 'w'")
+                || lower.contains(", \"w\"")
+                || lower.contains(", 'w+'")
+                || lower.contains(", \"w+\"")
+                || lower.contains(", 'wb'")
+                || lower.contains(", \"wb\"")
+                || lower.contains(",'w'")
+                || lower.contains(",\"w\"")));
+    if !has_file_write {
+        return false;
+    }
+    // Never intercept network/QA/test/temp/build scripts that happen to write a scratch file.
+    const ALLOWED_SCRIPT_HINTS: [&str; 14] = [
+        "urllib",
+        "http.client",
+        "requests",
+        "socket",
+        "subprocess",
+        "sqlite3",
+        "psycopg",
+        "pytest",
+        "unittest",
+        "tempfile",
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+        "sys.stdout",
+    ];
+    !ALLOWED_SCRIPT_HINTS.iter().any(|hint| lower.contains(hint))
+}
+
+/// Detect redundant inline workspace file edits (`python3` file writes, `sed -i`, `perl -pi`)
+/// or `selt sessions` / `selt board` CLI calls that should use native tools instead.
+pub fn classify_redundant_edit_or_sessions_bash(command: &str) -> Option<NativeToolBashRedirect> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if looks_like_inline_python_workspace_edit(trimmed) {
+        return Some(NativeToolBashRedirect::InlineEdit);
+    }
+
+    let cleaned = strip_benign_stderr_redirects(trimmed);
+    let (segments, has_bg_amp) = scan_bash_segments_meta(&cleaned)?;
+    if has_bg_amp || segments.is_empty() {
+        return None;
+    }
+    if segments
+        .iter()
+        .flatten()
+        .any(|tok| tok.starts_with('<') || is_virtual_fs_arg(tok))
+    {
+        return None;
+    }
+
+    // 1) Pure in-place `sed -i` / `perl -pi` workspace edits.
+    let mut has_inplace_edit = false;
+    let mut only_inplace_edit = true;
+    for seg in &segments {
+        let Some(core) = strip_env_prefix(seg) else {
+            only_inplace_edit = false;
+            break;
+        };
+        let Some(bin) = core.first() else {
+            continue;
+        };
+        let bin_lower = bin
+            .rsplit('/')
+            .next()
+            .unwrap_or(bin.as_str())
+            .to_ascii_lowercase();
+        let args = &core[1..];
+        match bin_lower.as_str() {
+            "sed" => {
+                let is_in_place = args.iter().any(|a| {
+                    a == "-i"
+                        || a.starts_with("-i")
+                        || a == "--in-place"
+                        || a.starts_with("--in-place=")
+                });
+                let touches_tmp = args.iter().any(|a| is_tmp_or_log_path(a));
+                if is_in_place && !touches_tmp {
+                    has_inplace_edit = true;
+                } else {
+                    only_inplace_edit = false;
+                    break;
+                }
+            }
+            "perl" => {
+                let is_in_place = args
+                    .iter()
+                    .any(|a| a == "-i" || a.starts_with("-i") || short_flag_contains(a, &['i']));
+                let touches_tmp = args.iter().any(|a| is_tmp_or_log_path(a));
+                if is_in_place && !touches_tmp {
+                    has_inplace_edit = true;
+                } else {
+                    only_inplace_edit = false;
+                    break;
+                }
+            }
+            "echo" | "printf" | "true" => {}
+            _ => {
+                only_inplace_edit = false;
+                break;
+            }
+        }
+    }
+    if only_inplace_edit && has_inplace_edit {
+        return Some(NativeToolBashRedirect::InlineEdit);
+    }
+
+    // 2) Pure `selt sessions` / `selt board` CLI calls (with optional pipe formatters).
+    let mut has_selt_sessions_cli = false;
+    for seg in &segments {
+        let core = strip_env_prefix(seg)?;
+        let Some(bin) = core.first() else {
+            continue;
+        };
+        let bin_lower = bin
+            .rsplit('/')
+            .next()
+            .unwrap_or(bin.as_str())
+            .to_ascii_lowercase();
+        let args = &core[1..];
+        match bin_lower.as_str() {
+            "selt" => {
+                let sub = args.first().map(|s| s.to_ascii_lowercase());
+                if matches!(sub.as_deref(), Some("sessions" | "board")) {
+                    has_selt_sessions_cli = true;
+                } else {
+                    return None;
+                }
+            }
+            "head" | "tail" | "cut" | "grep" | "egrep" | "fgrep" | "rg" | "sort" | "uniq"
+            | "tr" | "cat" | "echo" | "printf" | "true" => {}
+            _ => return None,
+        }
+    }
+    if has_selt_sessions_cli {
+        return Some(NativeToolBashRedirect::SessionsCli);
+    }
+    None
+}
+
 /// Evaluate whether `command` may execute directly or must prompt the user.
 pub fn evaluate_bash_permission(
     mode: AgentPermissionMode,
@@ -934,5 +1205,48 @@ mod tests {
             "/Users/u/Library//Keychains/login.keychain"
         )));
         assert!(is_blocked_external_read_path(Path::new("/tmp/.env./")));
+    }
+    #[test]
+    fn classify_redundant_edit_or_sessions_bash_redirects_inline_edits_and_selt_cli() {
+        for cmd in [
+            "python3 - <<'PY'\nfrom pathlib import Path\np = Path('internal/api/file_objects.go')\np.write_text(p.read_text().replace('a', 'b'))\nPY",
+            "set -e; python3 - <<'PY'\nfrom pathlib import Path\np = Path('src/main.rs')\np.write_bytes(b'ok')\nPY",
+            "python3 -c \"open('src/app.ts', 'w').write('x')\"",
+            "sed -i '' 's/foo/bar/g' src/a.rs",
+            "perl -pi -e 's/foo/bar/g' src/a.rs",
+        ] {
+            assert_eq!(
+                classify_redundant_edit_or_sessions_bash(cmd),
+                Some(NativeToolBashRedirect::InlineEdit),
+                "expected InlineEdit redirect for: {cmd}"
+            );
+        }
+
+        for cmd in [
+            "selt sessions list",
+            "selt sessions list | cut -c1-105",
+            "selt board read | grep '^-' | tail -n 20",
+        ] {
+            assert_eq!(
+                classify_redundant_edit_or_sessions_bash(cmd),
+                Some(NativeToolBashRedirect::SessionsCli),
+                "expected SessionsCli redirect for: {cmd}"
+            );
+        }
+
+        for allowed in [
+            "python3 - <<'PY'\nimport urllib.request as u\nprint(u.urlopen('http://localhost:8080/health').status)\nPY",
+            "python3 - <<'PY'\nfrom pathlib import Path\nPath('/tmp/probe.txt').write_text('ok')\nPY",
+            "sed -i '' 's/a/b/' /tmp/scratch.txt",
+            "selt preview status",
+            "cargo test --offline",
+            "git status --short && selt sessions list",
+        ] {
+            assert_eq!(
+                classify_redundant_edit_or_sessions_bash(allowed),
+                None,
+                "expected allowed (None) for: {allowed}"
+            );
+        }
     }
 }

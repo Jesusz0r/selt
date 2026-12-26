@@ -1,6 +1,6 @@
 # AGENTS.md — Selt
 
-Hybrid coding tool: left = real agent TUI in a PTY, right = native GPU code editor + file explorer. Desktop app: Rust 2024 + `anomalyco/rune` (GPU UI), `crates/selt-core` (snapshots/Git), `crates/selt-shared`, `crates/selt-runtime`, `crates/selt-editor`, `crates/selt-terminal`, `crates/selt-agent` (native Rust agent kernel + TUI), and `apps/selt-browser-engine` (lazy out-of-process CEF sidecar via `cef-rs`).
+Hybrid coding tool: left = real agent TUI in a PTY, right = native GPU code editor + file explorer. Desktop app: Rust 2024 + `anomalyco/rune` (GPU UI), `crates/selt-core` (snapshots/Git), `crates/selt-shared`, `crates/selt-computer` (shared Computer Use algorithms), `crates/selt-runtime`, `crates/selt-editor`, `crates/selt-terminal`, `crates/selt-agent` (native Rust agent kernel + TUI), `apps/selt-browser-engine` (lazy out-of-process CEF sidecar via `cef-rs`), and `apps/selt-desktop-engine` (out-of-process Desktop Computer Use sidecar).
 
 ## Decision priority (when rules conflict)
 
@@ -20,42 +20,33 @@ Use this order for implementation tradeoffs. If a task requires changing a data-
 One responsibility → one owner. Reuse, extend, or replace — never add a parallel path. When replacing: update all callers, delete the old, remove dead types/tests/docs.
 
 - `crates/selt-core` — sole owner of application Git/snapshot operations (capture, hashing, merge3, descriptor-bound promotion). Application code must not spawn the `git` CLI (developer Git commands and isolated test-fixture setup are fine).
-- `crates/selt-shared` — pure-Rust shared contracts & durability primitives (zero UI deps):
-  - **Persistence & hygiene:** `preferences.rs` (`AppPreferences`, `ThemeId`), `fsync.rs` (`sync_directory`, `sync_parent_dir`), `durable_write.rs` (`durable_atomic_write`, `reap_write_temps`), `project_keys.rs` (`ProjectKeyRegistry`, `sanitize_session_dir` — never derive project keys ad hoc), `crash_log.rs` (`install_panic_hook`, `write_crash_report_to_dir` in `~/.selt/app/logs`), `memory.rs`, `tty.rs`.
-  - **Commands, permissions & multi-session contracts:** `commands.rs` (`COMMAND_DEFINITIONS`), `permissions.rs`, `plan_task.rs`, `project_claims.rs`, `session_inbox.rs`, `session_meta.rs`, `subagent_wire.rs`, `subagent_approval.rs`, `review_hunk.rs`, `usage.rs`, `github_ref.rs`.
-  - **Preview & computer use:** `web_preview.rs`, `frame_shm.rs`, `computer_use.rs`.
-- `crates/selt-runtime` — workspace file I/O & tree, `notify` watcher, write leases, draft store, quick-open/content search, JSON-RPC stdio LSP client, PTY terminal lifecycle (`portable-pty`), JSONL sidecar tailer, `agent-activity` reducer, Session Timeline, Verify/sandbox, Worldlines, Plan Board, subagent supervisor, Session Search, commit message drafting, session retention, CLI PATH installer, and preview host bridge (zero `rune*` deps).
+- `crates/selt-shared` — pure-Rust shared contracts & durability primitives (zero UI deps). Never reimplement these ad hoc:
+  - **Persistence & hygiene:** `durable_atomic_write` / `reap_write_temps` (`durable_write.rs`), `sync_directory` / `sync_parent_dir` (`fsync.rs`), `ProjectKeyRegistry` / `sanitize_session_dir` (`project_keys.rs`), `AppPreferences` / `ThemeId` (`preferences.rs`), and `install_panic_hook` / `write_crash_report_to_dir` (`crash_log.rs`, in `~/.selt/app/logs`).
+  - **Contracts:** `COMMAND_DEFINITIONS` (`commands.rs`), `permissions.rs`, `project_claims.rs`, `plan_task.rs`, `session_inbox.rs`, `subagent_wire.rs`, `web_preview.rs`, `frame_shm.rs`, and `desktop_use.rs`.
+- `crates/selt-computer` — pure-Rust (`#![forbid(unsafe_code)]`, zero UI/OS deps) Computer Use algorithms and wire contracts (`TileGrid`, `CausalSettleMachine`, `IntentQuery`, `UiMemory`, `IconHash`) shared by `selt-browser-engine` and `selt-desktop-engine`.
+- `crates/selt-runtime` — workspace file I/O & tree, `notify` watcher, write leases, draft store, quick-open/content search, JSON-RPC stdio LSP client, PTY terminal lifecycle (`portable-pty`), JSONL sidecar tailer, `agent-activity` reducer, Session Timeline, Verify/sandbox, Worldlines, Plan Board, subagent supervisor, Session Search, commit message drafting, session retention, CLI PATH installer, and preview/desktop host bridges (zero `rune*` deps).
 - `crates/selt-editor` — GPU code editor, diff view, media previews (image/PDF), and canonical Selt palettes (`crates/selt-editor/src/kit.rs`, re-exported by `apps/selt/src/theme.rs`) on `rune-kit-core` (`#![forbid(unsafe_code)]`).
 - `crates/selt-terminal` — GPU terminal widget on `alacritty_terminal` + `rune` (`#![forbid(unsafe_code)]`).
-- `crates/selt-agent` — native Rust agent kernel, providers, prompt caching, OAuth/auth, MCP, skills, sessions, TUI, and `--subagent-task` (`#![forbid(unsafe_code)]`, zero `rune*` deps).
+- `crates/selt-agent` — native Rust agent kernel, providers, prompt caching, OAuth/auth, MCP, skills, sessions, TUI, and `--subagent-task` (`#![forbid(unsafe_code)]`, zero `rune*` deps). `bash` safety classification and native-tool redirection are owned solely by `crates/selt-agent/src/permissions.rs` (don't duplicate them in prompts).
 - `apps/selt` — Rune desktop shell (`#![forbid(unsafe_code)]`), layout composition, explorer rail, command palette, Change Review, Checks, Worldlines, and Plan Board panes. Only UI crates (`apps/selt`, `crates/selt-editor`, `crates/selt-terminal`) may depend on `rune*`.
   - `apps/selt/src/copy_button.rs` (`copy_icon_button`, `copy_text_button`) — every user-facing error surface (toasts, banners, overlay cards, modals) must reuse these helpers rather than shipping uncopyable error text or duplicate copy buttons.
   - Working-tree state (e.g. Change Review) is owned once per working tree via `ReviewScope` (`Project(key)` vs `Terminal(tid)` for isolated Worldline candidates), never merged ad hoc across per-terminal maps. Resolve Worldline candidate roots from `tab.cwd` / `review_root_for_scope`, not `active_root()`.
 - `apps/selt-browser-engine` — lazy out-of-process CEF (`cef-rs`) sidecar for isolated Web Preview (`#![cfg_attr(not(feature = "cef"), forbid(unsafe_code))]`).
+- `apps/selt-desktop-engine` — out-of-process Desktop Computer Use sidecar speaking NDJSON over stdio (`#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]`); native macOS FFI stays strictly inside `src/macos/`.
 
 An owner may be a module or directory with private helpers; its public API stays single. When adding a new cohesive lifecycle, invariant, or test surface to a file already exceeding 800 lines, prefer extracting a focused sibling module over growing the large file further.
 
 ## Rules
 
-**Clean-code defaults.** Use KISS + YAGNI by default, selective SOLID at architectural boundaries, and one owner per business rule ([CONTRIBUTING.md](CONTRIBUTING.md#clean-code-methodology)).
-
-**No backwards compat.** Don't add shims, deprecated aliases, or feature-flagged old paths. Migrate internal callers, delete the old interface. Temporary compat only at the narrowest boundary when legacy on-disk formats from previous releases force it (prefs/auth/mcp JSON, snapshot format, promotion journals); delegate to the canonical impl.
-
-**Refactor to fit, don't bolt on.** When adding or evolving a feature, refactor, adapt, or replace existing code whenever it leads to a cleaner, faster architecture for the end goal—don't layer new functionality on top of awkward code just to minimize diffs. Update all callers and delete superseded legacy code, types, and tests cleanly.
-
-**No overengineering / YAGNI.** Prefer in order: use existing → compose → small change → small helper → new abstraction → new subsystem. Don't add config/options/abstractions for hypothetical needs. `SELT_EVENTS_DIR` and `SELT_CORE_BIN` stay configurable.
-
-**Fix the root cause, not a patch.** When something is wrong, change the code that produces the wrong behavior. Don't compensate around it.
-
-**Reuse before inventing.** Search first. Reuse if semantics match.
-
-**Dependencies must earn their cost:** language → stdlib → Rune / existing workspace deps → small local impl → new crate. Keep `rune` pinned to an exact `rev` with matching `[patch.crates-io]` entries in root `Cargo.toml`, and keep UI dependencies out of domain crates.
-
-**Product:** sensible defaults over config; progressive disclosure; terminal stays source of truth; never expose sidecars/leases/core protocol in UI; never introduce hardcoded concurrency caps for subagents or sub-sessions.
+- **Clean-code defaults (KISS + YAGNI):** Search first and reuse if semantics match; prefer existing → compose → small change → small helper → new abstraction → new subsystem ([CONTRIBUTING.md](CONTRIBUTING.md#clean-code-methodology)). Don't add config/options/abstractions for hypothetical needs (`SELT_EVENTS_DIR` and `SELT_CORE_BIN` stay configurable).
+- **Fix root causes & refactor to fit:** Change the code producing the wrong behavior rather than patching around it, and refactor awkward code rather than bolting layers on to minimize diffs.
+- **No backwards compat:** Don't add shims, deprecated aliases, or feature-flagged old paths. Migrate internal callers and delete superseded code/types/tests. Temporary compat is allowed only at the narrowest boundary for legacy on-disk formats from previous releases (prefs/auth/mcp JSON, snapshot format, promotion journals), delegating to the canonical impl.
+- **Dependencies must earn their cost:** language → stdlib → Rune / existing workspace deps → small local impl → new crate. Keep `rune` pinned to an exact `rev` with matching `[patch.crates-io]` entries in root `Cargo.toml`, and keep UI dependencies out of domain crates.
+- **Product:** sensible defaults over config; progressive disclosure; terminal stays source of truth; never expose sidecars/leases/core protocol in UI; never introduce hardcoded concurrency caps for subagents or sub-sessions.
 
 ## Process isolation & performance
 
-- UI code never bypasses write leases or touches protected trees directly. Use candidate sandboxes (`sandbox-exec` / Linux offline profiles) for Verify/Evidence isolation. Strip `PI_SESSION_*` (and other `PI_*`) from agent and MCP child env so a leftover host install cannot pin the wrong session.
+- UI code never bypasses write leases or touches protected trees directly. Use candidate sandboxes (`sandbox-exec` / Linux offline profiles) for Verify/Evidence isolation. Strip `PI_*`, `SELT_CLI_*`, `SELT_EXTERNAL_HOOK_*`, and `SELT_INITIAL_PROMPT` from spawned child env (canonical owner: `is_stripped_child_env_key` in `crates/selt-agent/src/tools/mod.rs`) so child processes cannot pin the wrong session or bypass control-socket/permission boundaries.
 - Keep the Rune UI thread at 60–120 Hz: no blocking fs/git/network calls inside `view()` or UI handlers. Captures, merges, and hashing stay in `selt-core`; PTY I/O, watchers, search, and LSP run on background threads/actors.
 
 ## Styling
@@ -77,7 +68,7 @@ Include the relevant documentation URLs in the change summary; if docs are unava
 
 - **User-facing harness:** `~/.agents/AGENTS.md`, project `AGENTS.md`, and skills (`~/.agents/skills` then `<cwd>/.agents/skills`). Skill bodies stay out of zone 1; the index lists names and the model loads `SKILL.md` with `read_file`. Future harness experiments land as a skill, a project instruction, or a change to the single `FROZEN_IDENTITY`.
 - **Settle gates:** No Quiet Wins (a success claim after file edits with no observed exit-code-0 check fails closed) and one-ticket-one-run (one finding ticket maps to one verify run).
-- **Harness change isolation:** A PR that edits `FROZEN_IDENTITY`, stall detection, or settle logic (`agent_settled`, No Quiet Wins / one-ticket-one-run, `pause_turn` continuation cap) must not also rewrite prompt templates, skill index formatting, host overlay copy, or environment text in the same PR.
+- **Harness change isolation:** A PR that edits `FROZEN_IDENTITY`, stall detection, or settle logic (`agent_settled`, No Quiet Wins / one-ticket-one-run, `pause_turn` continuation cap) must not also rewrite prompt templates, skill index formatting, host overlay copy, or environment text in the same PR (keep behavioral/telemetry changes isolated from prompt-copy rewrites so benchmarks remain attributable).
 
 ## Key references & skills
 
@@ -97,10 +88,10 @@ Run = one agent session (`agent_start` → `agent_settled`). Sidecar = JSONL per
   - Observed checks safe to run locally: `bash scripts/no-git-cli.sh`, `cargo fmt --all -- --check`, and `cargo update --workspace --offline` (lockfile updates without building `target/`).
   - Run compiling checks in CI or a remote sandbox, or locally only when explicitly requested. Never claim unrun checks passed — state clearly what ran locally and what is deferred to CI.
 - **Static pre-commit check when compilation is deferred to CI:** Before committing Rust edits or tests without running `cargo check`, read the defining source file to verify every referenced struct/enum field, trait impl (e.g. `Default`), parser contract, import, borrow lifetime, and `clippy --workspace --all-targets -- -D warnings` (Rust `stable`) compliance — never assume them from memory. Use UTF-8-safe slicing (`is_char_boundary`, `char_indices`, `strip_prefix`, `chars().take()`) on user/chat/plan text. Keep test fixtures deterministic and host-independent (`git -c commit.gpgsign=false`, explicit `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env, no reliance on host CLIs or host `~/.selt`).
-- **Dual-feature `selt-browser-engine` & `cef-rs`:** `lint.yml` runs `cargo clippy --workspace --all-targets -- -D warnings` and `cargo build -p selt-browser-engine` **without** `feature = "cef"`, and macOS smoke/bundling (`scripts/bundle-browser-engine.sh`) **with** `feature = "cef"`. Verify both `#[cfg(feature = "cef")]` and `#[cfg(not(feature = "cef"))]` paths; never invent unverified `cef-rs` methods or enum variants when `cef` is not unpacked locally.
+- **Platform & feature-gated sidecars:** `lint.yml` runs `cargo clippy --workspace --all-targets -- -D warnings` and `cargo build -p selt-browser-engine -p selt-desktop-engine` on Linux (**without** `feature = "cef"` and with `forbid(unsafe_code)` active on `selt-desktop-engine`), and on macOS runs CEF bundling (`scripts/bundle-browser-engine.sh`, `scripts/verify-macos-cef-no-clone.py`) **with** `feature = "cef"`. Verify both `#[cfg(feature = "cef")]` / `#[cfg(not(feature = "cef"))]` and `#[cfg(target_os = "macos")]` / non-macOS paths; never invent unverified `cef-rs` methods or leak `unsafe` outside `apps/selt-desktop-engine/src/macos/`.
 - **When builds/tests run (CI, remote sandbox, or explicit user request):**
   - `cargo clippy --workspace --all-targets -- -D warnings`
-  - `cargo test --offline -p <crate>` (`selt-core`, `selt-shared`, `selt-runtime`, `selt-editor`, `selt-terminal`, `selt-agent`, `selt`). On macOS APFS, `crates/selt-core/tests/path_utf8.rs` is Linux-only (APFS rejects non-UTF-8 filenames; never `#[ignore]` it).
+  - `cargo test --offline -p <crate>` (`selt-computer`, `selt-core`, `selt-shared`, `selt-runtime`, `selt-editor`, `selt-terminal`, `selt-agent`, `selt-desktop-engine`, `selt`). On macOS APFS, `crates/selt-core/tests/path_utf8.rs` is Linux-only (APFS rejects non-UTF-8 filenames; never `#[ignore]` it).
   - Headless UI check: `cargo run --offline -p selt -- --snap /tmp/selt-check.png --tree /tmp/selt-check.json`
 - Clean up temporary `/tmp/selt-*` artifacts after verification. Never modify the host `~/.selt/agent` tree in tests.
 

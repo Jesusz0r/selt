@@ -97,11 +97,28 @@ impl SidecarWriter {
     }
 
     pub fn emit_agent_settled(&self, outcome: &str, critical_class: Option<&str>) {
+        self.emit_agent_settled_with_error(outcome, critical_class, None);
+    }
+
+    pub fn emit_agent_settled_with_error(
+        &self,
+        outcome: &str,
+        critical_class: Option<&str>,
+        error: Option<&str>,
+    ) {
+        const MAX_SETTLED_ERROR_CHARS: usize = 512;
         let mut obj = serde_json::Map::new();
         obj.insert("type".into(), json!("agent_settled"));
         obj.insert("outcome".into(), json!(outcome));
         if let Some(cls) = critical_class {
             obj.insert("criticalClass".into(), json!(cls));
+        }
+        if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
+            let single_line: String = err.split_whitespace().collect::<Vec<_>>().join(" ");
+            let bounded: String = single_line.chars().take(MAX_SETTLED_ERROR_CHARS).collect();
+            if !bounded.is_empty() {
+                obj.insert("error".into(), json!(bounded));
+            }
         }
         self.emit(obj);
     }

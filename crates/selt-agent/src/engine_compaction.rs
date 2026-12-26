@@ -10,6 +10,7 @@ use crate::compaction::{
     compaction_pressure, estimate_message_tokens, is_tool_result_message, is_user_prompt,
     overflow_protect_turns, plan_emergency_overflow_stub, plan_last_resort_truncation,
     plan_summarization_span, serialize_for_summary, should_compact_for_cache_cost_ext,
+    tail_tokens_after_last_assistant,
 };
 use crate::projection::{ImageBase64Cache, RequestOverlays};
 use crate::reclaim::{
@@ -83,8 +84,13 @@ pub fn pre_request_compact_with_summarizer(
     summarizer: Option<SummaryFn<'_>>,
 ) -> Result<bool, String> {
     let mut revised = false;
+    let mut reclaimed_tokens = 0u64;
     let est = estimated_fill(ctx.history, ctx.system_tokens, ctx.tool_schema_tokens);
-    let fill = compaction_pressure(est, ctx.last_billed, 0);
+    let fill = compaction_pressure(
+        est,
+        ctx.last_billed,
+        tail_tokens_after_last_assistant(ctx.history),
+    );
 
     // Stage 1: Reclaim bulky tool results / thinking blocks behind PROTECT_TURNS,
     // combined in one atomic revision with hysteresis image pruning (`DropImages`).
@@ -112,6 +118,7 @@ pub fn pre_request_compact_with_summarizer(
     combined_picks.extend(image_picks);
     combined_picks.truncate(MAX_RECEIPT_TARGETS);
     if !combined_picks.is_empty() {
+        reclaimed_tokens = combined_picks.iter().map(|p| p.reclaimed_tokens).sum();
         let sseq = alloc(ctx.next_seq);
         let rev_id = format!("rev-{sseq}");
         let receipt = build_reclaim_receipt(rev_id, &combined_picks);
@@ -140,9 +147,17 @@ pub fn pre_request_compact_with_summarizer(
     // Stage 2: High-water or cache-cost-driven summarization handoff.
     let est_after = estimated_fill(ctx.history, ctx.system_tokens, ctx.tool_schema_tokens);
     let fill_after = if revised {
-        est_after
+        if ctx.last_billed.is_some_and(|b| b > 0) {
+            fill.saturating_sub(reclaimed_tokens)
+        } else {
+            est_after
+        }
     } else {
-        compaction_pressure(est_after, ctx.last_billed, 0)
+        compaction_pressure(
+            est_after,
+            ctx.last_billed,
+            tail_tokens_after_last_assistant(ctx.history),
+        )
     };
     let high_mark = (ctx.usable_window as f64 * HIGH_WATER).floor() as u64;
     let cost_trigger = should_compact_for_cache_cost_ext(

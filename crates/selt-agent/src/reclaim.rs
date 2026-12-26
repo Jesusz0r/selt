@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::compaction::{
-    HIGH_WATER, IMAGE_TOKEN_ESTIMATE, LOW_WATER, PROTECT_TURNS, estimate_message_tokens,
-    protected_boundary, protected_tool_round_boundary,
+    HIGH_WATER, IMAGE_TOKEN_ESTIMATE, LOW_WATER, PROTECT_TURNS, compaction_pressure,
+    estimate_message_tokens, protected_boundary, protected_tool_round_boundary,
+    tail_tokens_after_last_assistant,
 };
 use crate::session::{
     PruneAction, ReclaimOriginal, ReclaimRecovery, ReclaimTarget, ReplayContent, ReplayMessage,
@@ -217,7 +218,11 @@ pub fn plan_reclamation(messages: &[ReplayMessage], opts: &ReclaimPlanOptions) -
         .system_tokens
         .saturating_add(opts.tool_schema_tokens)
         .saturating_add(msg_tokens);
-    let fill = opts.billed_tokens.map_or(est_fill, |b| b.max(est_fill));
+    let fill = compaction_pressure(
+        est_fill,
+        opts.billed_tokens,
+        tail_tokens_after_last_assistant(messages),
+    );
     let high_mark = (opts.usable_window as f64 * HIGH_WATER).floor() as u64;
     let low_mark = (opts.usable_window as f64 * LOW_WATER).floor() as u64;
     if fill <= high_mark {

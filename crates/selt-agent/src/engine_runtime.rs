@@ -1332,7 +1332,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     .as_ref()
                     .is_some_and(|r| r.executed && !r.is_error)
             }) {
-                self.no_progress_hops = 0;
+                self.reset_no_progress_hops();
             }
 
             if !runnable_mcp.is_empty() {
@@ -1374,48 +1374,21 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
 
             for (idx, inp) in runnable_session_sends {
-                let res = crate::tools::sessions::run_sessions_with_hop(
-                    &tool_ctx,
-                    &inp,
-                    self.no_progress_hops,
-                );
-                if !res.is_error {
-                    let action = inp.get("action").and_then(Value::as_str).map(str::trim);
-                    let counts_hop = match action {
-                        Some("send") => true,
-                        Some("board_post") => {
-                            let broadcast = inp
-                                .get("broadcast")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(true);
-                            let has_targets = inp
-                                .get("notify_terminals")
-                                .and_then(Value::as_array)
-                                .is_some_and(|arr| !arr.is_empty());
-                            broadcast || has_targets
-                        }
-                        Some("plan_submit_review") => inp
-                            .get("reviewer_terminal_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty()),
-                        Some("plan_complete") => {
-                            inp.get("outcome").and_then(Value::as_str).map(str::trim)
-                                == Some("reopen")
-                                && inp
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .is_some_and(|s| !s.is_empty())
-                        }
-                        _ => false,
-                    };
-                    if counts_hop {
-                        self.no_progress_hops = self
-                            .no_progress_hops
-                            .saturating_add(1)
-                            .min(selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS);
-                    }
+                let target_key = sessions_hop_target_key(&inp);
+                let effective_hop = target_key
+                    .as_deref()
+                    .and_then(|k| self.no_progress_hops_by_target.get(k).copied())
+                    .unwrap_or(0)
+                    .max(self.no_progress_hops);
+                let res =
+                    crate::tools::sessions::run_sessions_with_hop(&tool_ctx, &inp, effective_hop);
+                if !res.is_error
+                    && let Some(key) = target_key
+                {
+                    let next = effective_hop
+                        .saturating_add(1)
+                        .min(selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS);
+                    self.no_progress_hops_by_target.insert(key, next);
                 }
                 exec_results[idx] = Some(res);
             }
@@ -1440,6 +1413,68 @@ impl<T: ProviderTransport> AgentEngine<T> {
             }
         }
         (exec_results, steered_now)
+    }
+}
+
+/// Return a per-target hop-tracking key for inter-session `sessions` mutations that can
+/// notify another session. Scoping hops per destination allows an orchestrator to dispatch
+/// or review multiple distinct workers without tripping the loop guard while still stopping
+/// ping-pong loops with the same peer or topic.
+fn sessions_hop_target_key(inp: &Value) -> Option<String> {
+    let action = inp.get("action").and_then(Value::as_str).map(str::trim)?;
+    match action {
+        "send" => {
+            let dest = inp
+                .get("terminal_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    inp.get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("unknown");
+            Some(format!("send:{dest}"))
+        }
+        "board_post" => {
+            let broadcast = inp
+                .get("broadcast")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let has_targets = inp
+                .get("notify_terminals")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !broadcast && !has_targets {
+                return None;
+            }
+            let topic = inp
+                .get("topic")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("general");
+            Some(format!("board:{topic}"))
+        }
+        "plan_submit_review" => inp
+            .get("reviewer_terminal_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rtid| format!("review:{rtid}")),
+        "plan_complete" => {
+            let is_reopen = inp.get("outcome").and_then(Value::as_str).map(str::trim)
+                == Some("reopen")
+                && inp
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+            is_reopen.then(|| "plan_complete".to_string())
+        }
+        _ => None,
     }
 }
 
@@ -1979,5 +2014,40 @@ mod tests {
         );
         exec.reset();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessions_hop_target_key_scopes_hops_per_destination_and_topic() {
+        assert_eq!(
+            sessions_hop_target_key(&json!({ "action": "send", "terminal_id": "term-18" }))
+                .as_deref(),
+            Some("send:term-18")
+        );
+        assert_eq!(
+            sessions_hop_target_key(&json!({ "action": "send", "terminal_id": "term-22" }))
+                .as_deref(),
+            Some("send:term-22")
+        );
+        assert_eq!(
+            sessions_hop_target_key(&json!({ "action": "board_post", "topic": "F8-api" }))
+                .as_deref(),
+            Some("board:F8-api")
+        );
+        assert_eq!(
+            sessions_hop_target_key(&json!({
+                "action": "board_post",
+                "topic": "F8-api",
+                "broadcast": false
+            })),
+            None
+        );
+        assert_eq!(
+            sessions_hop_target_key(&json!({
+                "action": "plan_submit_review",
+                "reviewer_terminal_id": "term-9"
+            }))
+            .as_deref(),
+            Some("review:term-9")
+        );
     }
 }

@@ -29,7 +29,7 @@ use crate::engine_compaction::{
 use crate::engine_runtime::{compute_main_turn_cost, summarize_evicted_with_transport};
 use crate::engine_subagents::{
     connect_prompt_mcp_servers, drain_child_inbox_turns, has_pending_child_inbox,
-    record_child_outbox_turn, wait_and_fan_in_subagents,
+    record_child_outbox_turn, take_formatted_subagent_results, wait_and_fan_in_subagents,
 };
 use crate::front_matter::{FrontMatterOpts, build_frozen_system};
 use crate::hash::sha256_hex;
@@ -277,6 +277,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     subagent_outbox_seen: BTreeMap<String, u64>,
     pub(crate) last_mailbox_hash: Option<String>,
     pub(crate) no_progress_hops: u8,
+    pub(crate) no_progress_hops_by_target: BTreeMap<String, u8>,
     child_inbox_seq: u64,
     pending_delegated_integration_check: bool,
     awaiting_more_handoff_siblings: bool,
@@ -382,6 +383,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             subagent_outbox_seen: BTreeMap::new(),
             last_mailbox_hash: None,
             no_progress_hops: 0,
+            no_progress_hops_by_target: BTreeMap::new(),
             child_inbox_seq: 0,
             pending_delegated_integration_check: false,
             awaiting_more_handoff_siblings: false,
@@ -473,6 +475,14 @@ impl<T: ProviderTransport> AgentEngine<T> {
 
     pub fn set_no_progress_hops(&mut self, hops: u8) {
         self.no_progress_hops = hops;
+        if hops == 0 {
+            self.no_progress_hops_by_target.clear();
+        }
+    }
+
+    pub(crate) fn reset_no_progress_hops(&mut self) {
+        self.no_progress_hops = 0;
+        self.no_progress_hops_by_target.clear();
     }
 
     pub fn no_progress_hops(&self) -> u8 {
@@ -687,7 +697,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             self.pending_delegated_integration_check = false;
         }
         if !record.is_error && matches!(name, "edit" | "edit_file" | "write_file" | "patch") {
-            self.no_progress_hops = 0;
+            self.reset_no_progress_hops();
         }
         if !record.is_error
             && (name == "handoff"
@@ -809,7 +819,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         connect_prompt_mcp_servers(&self.config, &mut self.mcp_session, &expanded);
         let overlay = format_steering_overlay(*steer_count, original_task);
         self.append_user_prompt(&expanded, Some(&overlay))?;
-        self.no_progress_hops = 0;
+        self.reset_no_progress_hops();
         Ok(true)
     }
 
@@ -896,8 +906,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.config.sidecar.emit_agent_start(&run_id);
         let res =
             self.run_prompt_with_images_inner(prompt, images, host_context, run_started, on_event);
-        if res.is_err() {
-            self.config.sidecar.emit_agent_settled("failure", None);
+        if let Err(ref err) = res {
+            let err_class = classify_agent_failure_error(err);
+            self.config.sidecar.emit_agent_settled_with_error(
+                "failure",
+                Some(err_class),
+                Some(err),
+            );
         }
         res
     }
@@ -1431,6 +1446,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 }
                 if fan_in.delegated_edits {
                     self.pending_delegated_integration_check = true;
+                    self.reset_no_progress_hops();
                     if !self.awaiting_more_handoff_siblings {
                         outcomes.push(ToolOutcomeRecord {
                             tool_name: "delegated_edit".to_string(),
@@ -1626,6 +1642,47 @@ impl<T: ProviderTransport> AgentEngine<T> {
             );
             result_blocks.push(json!({ "type": "text", "text": model_meter }));
 
+            if let (Some(events_dir), Some(tid)) = (
+                self.config.subagent.events_dir.as_deref(),
+                self.config.subagent.terminal_id.as_deref(),
+            ) {
+                let newly_settled =
+                    reconcile_subagent_runs(events_dir, tid, &mut self.subagent_registry);
+                if !newly_settled.is_empty() {
+                    on_event(EngineEvent::SubagentCount(
+                        self.subagent_registry.active_runs().len(),
+                    ));
+                }
+                if self.subagent_registry.has_undelivered_results() {
+                    let mut mid_turn_usages = Vec::new();
+                    let empty_timeouts = BTreeSet::new();
+                    if let Some(batch) = take_formatted_subagent_results(
+                        &self.config,
+                        &mut self.subagent_registry,
+                        &mut self.subagent_outbox_seen,
+                        &mut mid_turn_usages,
+                        &empty_timeouts,
+                    ) {
+                        for (run_id, usage) in mid_turn_usages {
+                            self.record_subagent_usage(&run_id, usage);
+                        }
+                        if batch.delegated_edits {
+                            self.pending_delegated_integration_check = true;
+                            self.reset_no_progress_hops();
+                            if !self.awaiting_more_handoff_siblings {
+                                outcomes.push(ToolOutcomeRecord {
+                                    tool_name: "delegated_edit".to_string(),
+                                    is_error: false,
+                                    exit_code: None,
+                                });
+                                no_quiet_wins_retries = 0;
+                            }
+                        }
+                        result_blocks.push(json!({ "type": "text", "text": batch.text }));
+                    }
+                }
+            }
+
             let stall_verdict = if !steered_now.is_empty() {
                 StallVerdict::Continue
             } else {
@@ -1727,9 +1784,12 @@ impl<T: ProviderTransport> AgentEngine<T> {
         turns: usize,
         run_started: Instant,
     ) -> Result<RunSummary, String> {
+        let settled_error = (status == "failure")
+            .then_some(final_text.trim())
+            .filter(|s| !s.is_empty());
         self.config
             .sidecar
-            .emit_agent_settled(status, critical_class);
+            .emit_agent_settled_with_error(status, critical_class, settled_error);
         Ok(RunSummary {
             status: status.to_string(),
             critical_class: critical_class.map(ToString::to_string),
@@ -1752,6 +1812,48 @@ impl<T: ProviderTransport> AgentEngine<T> {
 impl<T: ProviderTransport> Drop for AgentEngine<T> {
     fn drop(&mut self) {
         self.mcp_session.shutdown();
+    }
+}
+
+fn classify_agent_failure_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("insufficient_quota")
+        || lower.contains("quota")
+        || lower.contains("usage limit")
+        || lower.contains("billing")
+        || lower.contains("credit")
+    {
+        "quota_exceeded"
+    } else if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+    {
+        "rate_limit"
+    } else if crate::compaction::is_context_overflow_message(err) {
+        "context_overflow"
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid_api_key")
+        || lower.contains("authentication")
+        || lower.contains("token expired")
+    {
+        "auth_error"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("529")
+        || lower.contains("overloaded")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+    {
+        "provider_unavailable"
+    } else {
+        "transport_error"
     }
 }
 
@@ -2064,12 +2166,25 @@ mod tests {
             .count();
         let settled_fail = log
             .lines()
-            .filter(|l| l.contains("\"agent_settled\"") && l.contains("\"outcome\":\"failure\""))
+            .filter(|l| {
+                l.contains("\"agent_settled\"")
+                    && l.contains("\"outcome\":\"failure\"")
+                    && l.contains("\"criticalClass\":\"transport_error\"")
+                    && l.contains("\"error\":\"unexpected extra model turn\"")
+            })
             .count();
         assert_eq!(starts, 1, "expected 1 agent_start event, got:\n{log}");
         assert_eq!(
             settled_fail, 1,
-            "expected 1 failure agent_settled event, got:\n{log}"
+            "expected 1 failure agent_settled event with diagnostic class/error, got:\n{log}"
+        );
+        assert_eq!(
+            classify_agent_failure_error("HTTP 429: rate limit exceeded"),
+            "rate_limit"
+        );
+        assert_eq!(
+            classify_agent_failure_error("insufficient_quota: usage limit reached"),
+            "quota_exceeded"
         );
 
         let _ = std::fs::remove_dir_all(&root);
