@@ -7,11 +7,14 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.37] - 2026-12-26
+
 ### Added
 - **Desktop Computer Use screenshots**: `screenshot` and `batch` now return real PNG images (with automatic downscaling up to 1568 px and `0600` temp-file cleanup).
 - **Web Preview selector upgrades**: Added Playwright-style text selectors (`:has-text`, `:text-is`, `:text`, `text=`) with secret-value redaction, a `ref` alias for `selector` across all preview actions, and same-root `.localhost` subdomain origin support.
 - **Latency & cost telemetry**: Agent traces now record per-turn (`durationMs`, `modelDurationMs`) and per-tool (`durationMs`) latency; `opencode-go` resolves model rates cleanly with primary precedence; and `RateCatalog` caches to disk (`rate-catalog-v1.json`) so delegated subagents and `-p` runs report accurate costs immediately.
 - **Code tool ergonomics**: Added single-level `{a,b}` brace globs in `grep`, `glob`, and `symbols`; optional `timeout_ms` on `bash`; and operation aliases, multi-update merging, and unified-diff line disambiguation in `patch`.
+- **Public Changelog & Release Notes**: Added a curated `CHANGELOG.md` powering both GitHub Release notes and the new website changelog page.
 
 ### Improved
 - **Narrated-intent recovery**: Broadened automatic recovery when an agent describes its next tool action instead of calling it (English and Spanish) while filtering out false positives.
