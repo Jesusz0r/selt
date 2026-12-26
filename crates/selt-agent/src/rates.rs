@@ -599,16 +599,11 @@ mod tests {
         assert_eq!(snap.rates.input, Some(9.0));
         assert_eq!(snap.rates.output, Some(9.0));
         // Unknown models still fail closed.
-        assert!(
-            catalog
-                .rates
-                .get(&catalog_key(
-                    ProviderId::OpenCodeGo,
-                    "no-such-model",
-                    RateRole::Main
-                ))
-                .is_none()
-        );
+        assert!(!catalog.rates.contains_key(&catalog_key(
+            ProviderId::OpenCodeGo,
+            "no-such-model",
+            RateRole::Main
+        )));
     }
 
     #[test]
