@@ -1414,7 +1414,7 @@ mod tests {
         let mock_bin = root.join("mock-agent.sh");
         fs::write(
             &mock_bin,
-            "#!/bin/sh\necho 'SUBAGENT_RESULT {\"outcome\":\"settled\",\"result\":\"ok\"}'\n",
+            "#!/bin/sh\nprintf '%s\\n' 'SUBAGENT_RESULT {\"ok\":true,\"result\":\"ok\"}'\n",
         )
         .unwrap();
         {
