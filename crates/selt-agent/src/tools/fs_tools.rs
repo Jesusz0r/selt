@@ -25,6 +25,7 @@ pub use crate::tools::fs_search::{run_glob, run_grep};
 
 pub const READ_CAP_BYTES: usize = 40 * 1024;
 pub const READ_FILES_BATCH_CAP_BYTES: usize = 160 * 1024;
+const READ_FILES_DEFAULT_SLICE_LINES: usize = 150;
 pub const GREP_CAP_BYTES: usize = 64 * 1024;
 pub const MAX_GREP_VISITS: usize = 2_000;
 pub const FILE_TAG_ATTACH_CAP: usize = 8;
@@ -593,27 +594,61 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
     let root = fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
     enum BatchEntry<'a> {
         Error(&'a str, String, bool),
-        Ready(ReadFileTarget<'a>, PathBuf),
+        Ready(ReadFileTarget<'a>, PathBuf, Option<usize>),
     }
 
+    // First pass: resolve canonical paths so we can compute non-overlapping default windows
+    // when multi-entry batches pass `start_line` without `end_line` (prevents 40 KiB/slice
+    // overlap from blowing the 160 KiB batch cap and dropping later files).
+    let mut resolved: Vec<(usize, ReadFileTarget<'_>, Result<PathBuf, String>)> =
+        Vec::with_capacity(targets.len());
+    for (idx, target) in targets.iter().copied().enumerate() {
+        let canon_res = resolve_read_path_with_root(ctx, &root, target.path);
+        resolved.push((idx, target, canon_res));
+    }
+
+    let apply_default_slice_cap = targets.len() >= 2;
     let mut entries: Vec<(usize, BatchEntry<'_>)> = Vec::with_capacity(targets.len());
     type ReadDedupKey = (PathBuf, Option<usize>, Option<usize>, Option<usize>);
     let mut seen_reads: std::collections::HashSet<ReadDedupKey> = std::collections::HashSet::new();
     let mut secret_gate_cache: std::collections::HashMap<PathBuf, Result<(), String>> =
         std::collections::HashMap::new();
-    for (idx, target) in targets.iter().copied().enumerate() {
-        let canon = match resolve_read_path_with_root(ctx, &root, target.path) {
-            Ok(c) => c,
+    for (pos, (idx, target, canon_res)) in resolved.iter().enumerate() {
+        let canon = match canon_res {
+            Ok(c) => c.clone(),
             Err(err) => {
-                entries.push((idx, BatchEntry::Error(target.path, err, false)));
+                entries.push((*idx, BatchEntry::Error(target.path, err.clone(), false)));
                 continue;
             }
         };
+        let mut effective = *target;
+        let mut defaulted_end: Option<usize> = None;
+        if apply_default_slice_cap
+            && let Some(start) = target.start_line
+            && target.end_line.is_none()
+            && target.offset.is_none()
+        {
+            let mut end = start.saturating_add(READ_FILES_DEFAULT_SLICE_LINES - 1);
+            // If another entry in this batch starts later in the same file, stop before it
+            // so adjacent slices never return duplicate lines.
+            for (other_pos, (_, other_target, other_canon)) in resolved.iter().enumerate() {
+                if other_pos != pos
+                    && let Ok(oc) = other_canon
+                    && *oc == canon
+                    && let Some(other_start) = other_target.start_line
+                    && other_start > start
+                {
+                    end = end.min(other_start - 1);
+                }
+            }
+            effective.end_line = Some(end.max(start));
+            defaulted_end = effective.end_line;
+        }
         if !seen_reads.insert((
             canon.clone(),
-            target.start_line,
-            target.end_line,
-            target.offset,
+            effective.start_line,
+            effective.end_line,
+            effective.offset,
         )) {
             continue;
         }
@@ -621,17 +656,17 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             .entry(canon.clone())
             .or_insert_with(|| gate_secret_read(ctx, &root, &canon));
         if let Err(err) = gate_res {
-            entries.push((idx, BatchEntry::Error(target.path, err.clone(), true)));
+            entries.push((*idx, BatchEntry::Error(target.path, err.clone(), true)));
             continue;
         }
-        entries.push((idx, BatchEntry::Ready(target, canon)));
+        entries.push((*idx, BatchEntry::Ready(effective, canon, defaulted_end)));
     }
 
     // Read ready files concurrently with a bounded worker pool (avoids spawning 20 threads).
     let ready_indices: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter_map(|(i, (_, e))| matches!(e, BatchEntry::Ready(_, _)).then_some(i))
+        .filter_map(|(i, (_, e))| matches!(e, BatchEntry::Ready(_, _, _)).then_some(i))
         .collect();
     let mut read_results: Vec<Option<Result<String, String>>> = vec![None; entries.len()];
     if ready_indices.len() >= 2 {
@@ -650,7 +685,9 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                             let Some(&entry_idx) = ready_ref.get(pos) else {
                                 break;
                             };
-                            if let (_, BatchEntry::Ready(target, canon)) = &entries_ref[entry_idx] {
+                            if let (_, BatchEntry::Ready(target, canon, _)) =
+                                &entries_ref[entry_idx]
+                            {
                                 local.push((
                                     entry_idx,
                                     read_bounded_text(
@@ -678,7 +715,7 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
             }
         }
     } else if let Some(&entry_idx) = ready_indices.first()
-        && let (_, BatchEntry::Ready(target, canon)) = &entries[entry_idx]
+        && let (_, BatchEntry::Ready(target, canon, _)) = &entries[entry_idx]
     {
         read_results[entry_idx] = Some(read_bounded_text(
             target.path,
@@ -702,9 +739,9 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 }
                 sections.push(format!("=== {p} ===\n{err}"));
             }
-            BatchEntry::Ready(target, canon) => {
+            BatchEntry::Ready(target, canon, defaulted_end) => {
                 let p = target.path;
-                let body = match body_opt {
+                let mut body = match body_opt {
                     Some(Ok(b)) => b,
                     Some(Err(err)) => {
                         sections.push(format!("=== {p} ===\n{err}"));
@@ -715,6 +752,15 @@ pub fn run_read_files(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                         continue;
                     }
                 };
+                if let Some(end) = defaulted_end
+                    && let Some(start) = target.start_line
+                    && body.starts_with(&format!("{p} lines {start}-{end}\n"))
+                    && !body.contains("...[truncated")
+                {
+                    body.push_str(&format!(
+                        "...[batch slice defaulted to {start}-{end} — pass end_line to read further]"
+                    ));
+                }
                 let sec = format!("=== {p} ===\n{body}");
                 if total_bytes + sec.len() > READ_FILES_BATCH_CAP_BYTES {
                     let omitted = targets[idx..]
@@ -1346,7 +1392,7 @@ mod tests {
         fs::create_dir_all(dir.join("src/nested")).unwrap();
         fs::write(dir.join(".git/objects/fake.rs"), "NEEDLE_TOKEN\n").unwrap();
         let mut many_hits = String::new();
-        for i in 1..=20 {
+        for i in 1..=70 {
             many_hits.push_str(&format!("NEEDLE_TOKEN line {i}\n"));
         }
         fs::write(dir.join("src/nested/deep.rs"), &many_hits).unwrap();
@@ -1370,17 +1416,32 @@ mod tests {
             memory_root: None,
         };
 
-        // `glob: "*.rs"` matches nested `src/nested/deep.rs`, skips `.git/`, and caps at 8 hits.
+        // `glob: "*.rs"` matches nested `src/nested/deep.rs`, skips `.git/`, and caps at 20 hits.
         let grep_res = run_grep(
             &ctx,
             &serde_json::json!({ "pattern": "NEEDLE_TOKEN", "glob": "*.rs" }),
         );
         assert!(!grep_res.is_error, "{}", grep_res.content);
         assert!(grep_res.content.contains("src/nested/deep.rs:1:"));
-        assert!(grep_res.content.contains("src/nested/deep.rs:8:"));
-        assert!(!grep_res.content.contains("src/nested/deep.rs:9:"));
+        assert!(grep_res.content.contains("src/nested/deep.rs:20:"));
+        assert!(!grep_res.content.contains("src/nested/deep.rs:21:"));
+        assert!(grep_res.content.contains("per-file cap of 20 hits reached"));
         assert!(!grep_res.content.contains(".git/"));
         assert!(!grep_res.content.contains("other.txt"));
+
+        // Direct explicit-file grep lifts the per-file cap to 64 hits.
+        let direct_res = run_grep(
+            &ctx,
+            &serde_json::json!({ "pattern": "NEEDLE_TOKEN", "path": "src/nested/deep.rs" }),
+        );
+        assert!(!direct_res.is_error, "{}", direct_res.content);
+        assert!(direct_res.content.contains("src/nested/deep.rs:64:"));
+        assert!(!direct_res.content.contains("src/nested/deep.rs:65:"));
+        assert!(
+            direct_res
+                .content
+                .contains("per-file cap of 64 hits reached")
+        );
 
         // `glob` skips `.git/`.
         let glob_res = run_glob(&ctx, &serde_json::json!({ "pattern": "**/*.rs" }));
@@ -1394,7 +1455,7 @@ mod tests {
         );
         assert!(oob.is_error);
         assert!(oob.content.contains("out of range"));
-        assert!(oob.content.contains("20 lines"));
+        assert!(oob.content.contains("70 lines"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1719,6 +1780,27 @@ mod tests {
         assert!(secret_res.content.contains("SECRET_1=a"));
         assert!(secret_res.content.contains("SECRET_3=c"));
         assert_eq!(prompts.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Multi-entry `files` with open-ended `start_line` caps each slice to a non-overlapping
+        // default window so later entries are not dropped by the batch cap.
+        let big_lines: String = (1..=400).map(|i| format!("big_line_{i}\n")).collect();
+        fs::write(dir.join("big.txt"), big_lines).unwrap();
+        let windowed = run_read_files(
+            &ctx,
+            &serde_json::json!({
+                "files": [
+                    { "path": "big.txt", "start_line": 10 },
+                    { "path": "big.txt", "start_line": 60 },
+                    { "path": "big.txt", "start_line": 220 }
+                ]
+            }),
+        );
+        assert!(!windowed.is_error, "{}", windowed.content);
+        assert!(windowed.content.contains("big.txt lines 10-59\n"));
+        assert!(windowed.content.contains("big.txt lines 60-209\n"));
+        assert!(windowed.content.contains("big.txt lines 220-369\n"));
+        assert_eq!(windowed.content.matches("big_line_60\n").count(), 1);
+        assert!(windowed.content.contains("batch slice defaulted to 10-59"));
 
         let _ = fs::remove_dir_all(&dir);
     }

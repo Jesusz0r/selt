@@ -46,7 +46,8 @@ use crate::tools::{ToolContext, ToolExecResult};
 
 const MAX_GLOB_RESULTS: usize = 200;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const GREP_MAX_HITS_PER_FILE: usize = 8;
+const GREP_MAX_HITS_PER_FILE: usize = 20;
+const GREP_MAX_HITS_EXPLICIT_FILE: usize = 64;
 const GREP_MAX_LINE_CHARS: usize = 240;
 const MAX_GREP_PATHS: usize = 16;
 const MAX_GREP_GLOBS: usize = 16;
@@ -663,6 +664,7 @@ fn scan_file_for_grep(
     matcher: &CompiledMatcher,
     files_only: bool,
     context: usize,
+    max_hits_per_file: usize,
     buf: &mut Vec<u8>,
 ) -> Vec<(bool, String)> {
     if !read_searchable_file(path, buf) {
@@ -676,18 +678,46 @@ fn scan_file_for_grep(
             vec![(true, rel.to_string())]
         };
     }
+    let probe_cap = max_hits_per_file.saturating_add(1);
     if context == 0 {
-        return find_matching_lines(buf, matcher, GREP_MAX_HITS_PER_FILE, true)
+        let mut matched = find_matching_lines(buf, matcher, probe_cap, true);
+        let hit_cap = matched.len() > max_hits_per_file;
+        if hit_cap {
+            matched.truncate(max_hits_per_file);
+        }
+        let mut lines: Vec<(bool, String)> = matched
             .into_iter()
             .map(|(line_no, clipped)| (true, format!("{rel}:{line_no}: {clipped}")))
             .collect();
+        if hit_cap {
+            lines.push((
+                false,
+                format!(
+                    "...[{rel}: per-file cap of {max_hits_per_file} hits reached — narrow pattern]"
+                ),
+            ));
+        }
+        return lines;
     }
-    let matched = find_matching_lines(buf, matcher, GREP_MAX_HITS_PER_FILE, false);
+    let mut matched = find_matching_lines(buf, matcher, probe_cap, false);
     if matched.is_empty() {
         return Vec::new();
     }
+    let hit_cap = matched.len() > max_hits_per_file;
+    if hit_cap {
+        matched.truncate(max_hits_per_file);
+    }
     let match_line_nos: Vec<usize> = matched.into_iter().map(|(ln, _)| ln).collect();
-    format_matches_with_context(buf, rel, &match_line_nos, context)
+    let mut lines = format_matches_with_context(buf, rel, &match_line_nos, context);
+    if hit_cap {
+        lines.push((
+            false,
+            format!(
+                "...[{rel}: per-file cap of {max_hits_per_file} hits reached — narrow pattern]"
+            ),
+        ));
+    }
+    lines
 }
 
 type GrepFileHits = (String, Vec<(bool, String)>);
@@ -841,7 +871,15 @@ fn try_run_grep_indexed(
                 truncated.store(true, Ordering::Relaxed);
                 break;
             }
-            let file_lines = scan_file_for_grep(path, rel, matcher, files_only, context, &mut buf);
+            let file_lines = scan_file_for_grep(
+                path,
+                rel,
+                matcher,
+                files_only,
+                context,
+                GREP_MAX_HITS_PER_FILE,
+                &mut buf,
+            );
             if !file_lines.is_empty() {
                 let added: usize = file_lines.iter().map(|(_, h)| h.len() + 1).sum();
                 local.push((rel.to_string(), file_lines));
@@ -883,8 +921,15 @@ fn try_run_grep_indexed(
                             break;
                         };
                         iter_count += 1;
-                        let file_lines =
-                            scan_file_for_grep(path, rel, matcher, files_only, context, &mut buf);
+                        let file_lines = scan_file_for_grep(
+                            path,
+                            rel,
+                            matcher,
+                            files_only,
+                            context,
+                            GREP_MAX_HITS_PER_FILE,
+                            &mut buf,
+                        );
                         if !file_lines.is_empty() {
                             let added: usize = file_lines.iter().map(|(_, h)| h.len() + 1).sum();
                             let prev = approx_ref.fetch_add(added, Ordering::Relaxed);
@@ -964,25 +1009,41 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
 
     let skip_secrets = ctx.permission_mode != AgentPermissionMode::Always;
 
-    // Fast path 1: direct single-file search — zero thread-pool spawn, zero index overhead.
-    if extra_roots.is_empty() && first_root.is_file() {
-        let rel = first_root
-            .strip_prefix(&root)
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| first_root.to_string_lossy().replace('\\', "/"));
-        if (skip_secrets && is_secret_credential_read_path(&rel))
-            || glob_filter.as_ref().is_some_and(|f| !f.matches(&rel))
-        {
-            return format_grep_output(Vec::new(), pattern, files_only, false);
-        }
+    // Fast path 1: direct explicit file search (1..=16 files) — zero index/walker overhead
+    // and higher per-file hit cap so targeted searches do not silently truncate at 20 lines.
+    if search_roots.iter().all(|p| p.is_file()) {
         let mut buf = Vec::new();
-        let file_lines =
-            scan_file_for_grep(first_root, &rel, &matcher, files_only, context, &mut buf);
-        let groups = if file_lines.is_empty() {
-            Vec::new()
-        } else {
-            vec![(rel, file_lines)]
-        };
+        let mut groups = Vec::new();
+        let mut seen = HashSet::new();
+        for file_path in &search_roots {
+            if ctx.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let rel = file_path
+                .strip_prefix(&root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| file_path.to_string_lossy().replace('\\', "/"));
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            if (skip_secrets && is_secret_credential_read_path(&rel))
+                || glob_filter.as_ref().is_some_and(|f| !f.matches(&rel))
+            {
+                continue;
+            }
+            let file_lines = scan_file_for_grep(
+                file_path,
+                &rel,
+                &matcher,
+                files_only,
+                context,
+                GREP_MAX_HITS_EXPLICIT_FILE,
+                &mut buf,
+            );
+            if !file_lines.is_empty() {
+                groups.push((rel, file_lines));
+            }
+        }
         return format_grep_output(groups, pattern, files_only, false);
     }
 
@@ -1126,8 +1187,15 @@ pub fn run_grep(ctx: &ToolContext, input: &Value) -> ToolExecResult {
                 }
             }
 
-            let file_lines =
-                scan_file_for_grep(&path, &rel, matcher_ref, files_only, context, &mut buf);
+            let file_lines = scan_file_for_grep(
+                &path,
+                &rel,
+                matcher_ref,
+                files_only,
+                context,
+                GREP_MAX_HITS_PER_FILE,
+                &mut buf,
+            );
             if !file_lines.is_empty() {
                 let added_bytes: usize = file_lines.iter().map(|(_, h)| h.len() + 1).sum();
                 let prev = approx_bytes_ref.fetch_add(added_bytes, Ordering::Relaxed);
