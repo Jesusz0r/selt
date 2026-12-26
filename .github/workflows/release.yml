@@ -59,10 +59,10 @@ jobs:
 
           if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
             changed="$(git diff-tree --no-commit-id --name-only -r HEAD)"
-            if [ -n "$changed" ] && ! echo "$changed" | grep -qvE '^(Cargo\.toml|Cargo\.lock)$'; then
+            if [ -n "$changed" ] && ! echo "$changed" | grep -qvE '^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md)$'; then
               parent_sha="$(git rev-parse HEAD^)"
               if has_passing_lint "$parent_sha"; then
-                echo "HEAD ($head_sha) only touches Cargo.toml/Cargo.lock and lint.yml already passed for HEAD^ ($parent_sha)"
+                echo "HEAD ($head_sha) only touches Cargo.toml/Cargo.lock/CHANGELOG.md and lint.yml already passed for HEAD^ ($parent_sha)"
                 echo "already_passed=true" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
@@ -241,6 +241,16 @@ jobs:
             cp -- "$asset" "release-assets/$(basename "$asset")"
           done < <(find "$mac" "$linux" -maxdepth 1 -type f -print0)
           find release-assets -maxdepth 1 -type f -size +0 -print
+      - name: Checkout changelog extractor
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: changelog-src
+          sparse-checkout: |
+            CHANGELOG.md
+            scripts/changelog.mjs
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
       - name: Create or reuse draft release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         run: |
@@ -251,7 +261,11 @@ jobs:
               exit 1
             fi
           else
-            gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
+            if node changelog-src/scripts/changelog.mjs extract "${GITHUB_REF_NAME}" changelog-src/CHANGELOG.md > release-notes.md && [ -s release-notes.md ]; then
+              gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "${GITHUB_REF_NAME}" --notes-file release-notes.md
+            else
+              gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "${GITHUB_REF_NAME}" --generate-notes
+            fi
           fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

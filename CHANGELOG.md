@@ -1,0 +1,112 @@
+# Changelog
+
+All notable user-facing changes to Selt are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Desktop Computer Use screenshots**: `screenshot` and `batch` now return real PNG images (with automatic downscaling up to 1568 px and `0600` temp-file cleanup).
+- **Web Preview selector upgrades**: Added Playwright-style text selectors (`:has-text`, `:text-is`, `:text`, `text=`) with secret-value redaction, a `ref` alias for `selector` across all preview actions, and same-root `.localhost` subdomain origin support.
+- **Latency & cost telemetry**: Agent traces now record per-turn (`durationMs`, `modelDurationMs`) and per-tool (`durationMs`) latency; `opencode-go` resolves model rates cleanly with primary precedence; and `RateCatalog` caches to disk (`rate-catalog-v1.json`) so delegated subagents and `-p` runs report accurate costs immediately.
+- **Code tool ergonomics**: Added single-level `{a,b}` brace globs in `grep`, `glob`, and `symbols`; optional `timeout_ms` on `bash`; and operation aliases, multi-update merging, and unified-diff line disambiguation in `patch`.
+
+### Improved
+- **Narrated-intent recovery**: Broadened automatic recovery when an agent describes its next tool action instead of calling it (English and Spanish) while filtering out false positives.
+
+### Fixed
+- **Compaction stability**: Prevented turn-by-turn `summarize` loops and protected recently read files during `prune`.
+- **Multi-session coordination**: Scoped the coordinator hop guard per target, defaulted `status` Plan Board notes to non-broadcast, isolated broadcasts by handoff family, coalesced repeated inbox topics, and clarified settled subagent errors with `spawn_subagent(resume=...)` guidance.
+- **Subagent outbox isolation**: Scoped subagent outbox progress to owned runs and cleared stale terminal event artifacts.
+
+## [v0.3.36] - 2026-12-26
+
+### Added
+- **Per-file line ranges in `read_files`**: Batch file reads now accept individual line ranges per path and include line numbers in output.
+
+### Improved
+- **Faster agent turns**: Raised `grep` per-file match caps, bounded open-ended `read_files` slices, and tuned native tool ergonomics to cut wasted search and subagent turns.
+- **Subagent & compaction hardening**: Strengthened subagent lifecycle handling, settle telemetry, compaction stability, and inline edit/session bash guards.
+
+### Fixed
+- **macOS Desktop Computer Use**: Hardened window attach, focus management, key dispatch, OCR capture, and diagnostics.
+- **External CLI coordination**: Fixed coordination edge cases between `selt-agent` and external CLIs.
+
+## [v0.3.35] - 2026-12-25
+
+### Added
+- **Native macOS Desktop Computer Use**: Added the out-of-process `selt-desktop-engine` sidecar for native macOS UI inspection, actions, and clipboard paste support.
+- **Shared `selt-computer` core**: Introduced `TileDiff`, causal settle detection, semantic intent targeting, foveated vision, `UiMemory` self-healing, and reactive batching shared across browser and desktop engines.
+- **Web Computer Use batching**: Added multi-step preview batching, adaptive settle, semantic DOM deltas, and cache-safe image pruning.
+
+### Improved
+- **Browser automation performance**: Precompiled V8 DOM helpers, added interactive-only probes, net-diff foveation, zero-idle batch chaining, lazy delta refs, and leaner wire envelopes.
+
+## [v0.3.34] - 2026-12-25
+
+### Fixed
+- **External CLI activity lifecycle**: Fixed working, attention, and idle state tracking across Muse Code, Claude Code, Codex, Grok, and Antigravity (`agy`) so external sessions no longer get stuck showing as working.
+
+## [v0.3.33] - 2026-12-24
+
+### Added
+- **1:1 external CLI parity**: Brought Muse Code, Claude Code, Codex, Grok, and `agy` to full parity with `selt-agent` across the Plan Board, file claims, handoffs, multi-CLI task dispatch, bidirectional mid-turn/Stop/idle-PTY messaging, `PostToolUse` path extraction, and `sessions_read`.
+- **External file access**: Allowed opening and inspecting non-sensitive files outside the active project across the UI and primary agent tools.
+
+### Fixed
+- **Muse & Codex hooks**: Injected Selt MCP and hook environment configuration for Muse Code and fixed Codex `SessionStart` output handling.
+
+## [v0.3.32] - 2026-12-24
+
+### Added
+- **External CLI preview & context**: Automatically injected Selt CLI context on `SessionStart` across supported external CLIs and allowed external preview origins without blocking non-localhost URLs.
+
+### Improved
+- **Website & User Guide**: Switched the landing page to the canonical Selt Dark palette and refreshed the User Guide to match current features.
+
+## [v0.3.31] - 2026-12-23
+
+### Improved
+- **Harness tool performance**: Optimized all core agent tools with shared caches and hardened edge cases across file search and editing.
+- **Landing page redesign**: Rebuilt the Selt website with an interactive workspace preview, Worldlines lab, and site command palette (`⌘K`).
+
+## [v0.3.30] - 2026-12-23
+
+### Added
+- **Accelerated code tools**: Added trigram-indexed search, SIMD prefiltering, workspace symbol lookup (`symbols`), and atomic multi-file `patch`.
+
+## [v0.3.29] - 2026-12-23
+
+### Added
+- **Interactive editor minimap**: Added a syntax-highlighted minimap to the native GPU code editor.
+
+## [v0.3.28] - 2026-12-23
+
+### Fixed
+- **CLI handoff & argument safety**: Added `handoff` dispatch to the CLI and MCP bridge, and prevented unknown CLI flags from accidentally spawning the desktop GUI.
+
+## [v0.3.27] - 2026-12-23
+
+### Added
+- **More model providers**: Added Mistral AI (OIDC and API key) and Alibaba Coding Plan login support.
+- **Session CLI & MCP tools**: Added `selt sessions read` and `selt sessions search` to both the CLI and MCP bridge.
+- **Richer `grep` options**: Added `paths`, multi-glob filtering, `case_insensitive`, `files_only`, and context lines.
+
+### Improved
+- **Subagent delegation**: Enabled read-only subagents in `/plan` mode and improved proactive delegation for parallel work.
+
+### Fixed
+- **CLI PATH installer**: Canonicalized the source binary path to prevent self-referential `selt` symlinks.
+
+## [v0.3.26] - 2026-12-22
+
+### Added
+- **Web Preview for external CLIs**: Exposed Web Preview controls to external CLIs via both the MCP bridge and the `selt` CLI.
+
+### Improved
+- **Parallel search & agent speed**: Parallelized `grep`, `glob`, and content search with SIMD prefiltering, and accelerated `bash`, parallel file reads, SSE prefetch, and background execution.
+
+### Fixed
+- **Subagent cancellation**: Scoped cancel markers and stale rejections by `created_at`.

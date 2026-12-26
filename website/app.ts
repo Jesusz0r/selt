@@ -434,6 +434,7 @@ function initCommandPalette(switchCockpitMode: (mode: string) => void): void {
     { label: "Jump to download", category: "Section", run: () => { document.getElementById("install")?.scrollIntoView(); } },
     { label: "Copy CLI commands", category: "Action", run: () => { void copyText("selt open .\nselt preview http://localhost:5173\nselt verify\nselt attention"); } },
     { label: "Open User Guide", category: "Docs", run: () => { window.location.href = "guide.html"; } },
+    { label: "Open Changelog", category: "Docs", run: () => { window.location.href = "changelog.html"; } },
   ];
 
   let filtered = commands.slice();

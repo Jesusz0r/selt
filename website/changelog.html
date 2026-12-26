@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0b0d11">
+  <title>Selt — Changelog</title>
+  <meta name="description" content="Release history and user-facing changes for Selt, the native Rust desktop workspace for coding agents.">
+  <link rel="icon" type="image/svg+xml" href="assets/icon.svg?v=__VERSION__">
+  <link rel="icon" type="image/png" sizes="512x512" href="assets/icon.png?v=__VERSION__">
+  <link rel="shortcut icon" href="favicon.ico?v=__VERSION__">
+  <link rel="apple-touch-icon" href="assets/icon.png?v=__VERSION__">
+  <link rel="stylesheet" href="styles.css?v=__VERSION__">
+</head>
+<body>
+
+  <!-- ============ NAV ============ -->
+  <header class="nav">
+    <div class="container nav-inner">
+      <a href="index.html" class="brand">
+        <img src="assets/icon.svg?v=__VERSION__" alt="Selt">
+        SELT
+        <span class="ver">v__VERSION__</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="index.html#cockpit">Workspace</a>
+        <a href="index.html#worldlines">Worldlines</a>
+        <a href="index.html#capabilities">Features</a>
+        <a href="guide.html">Guide</a>
+        <a href="changelog.html" aria-current="page">Changelog</a>
+      </nav>
+      <div class="nav-actions">
+        <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">GitHub</a>
+        <a href="index.html#install" class="btn btn-primary btn-sm">Download</a>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============ HEADER ============ -->
+  <section class="guide-hero">
+    <div class="container changelog-container">
+      <span class="eyebrow">Release notes</span>
+      <h1>What's new in <span class="hl">Selt.</span></h1>
+      <p class="section-sub">
+        User-facing changes across the desktop workspace, native agent, Web Preview,
+        Desktop Computer Use, and external CLI integrations. Generated directly from
+        <a class="link" href="https://github.com/Jesusz0r/selt/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md</a>.
+      </p>
+    </div>
+  </section>
+
+  <!-- ============ RELEASES ============ -->
+  <main class="container changelog-container">
+    <div class="changelog-list">
+<!-- __CHANGELOG_ENTRIES__ -->
+    </div>
+
+    <div class="guide-end">
+      <a href="index.html#install" class="btn btn-primary">↓ Download Selt v__VERSION__</a>
+      <a href="https://github.com/Jesusz0r/selt/releases" target="_blank" rel="noopener" class="btn btn-ghost">All GitHub Releases ↗</a>
+    </div>
+  </main>
+
+  <!-- ============ FOOTER ============ -->
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>SELT © 2026 JESUS MENDOZA · MIT</span>
+      <div class="footer-links">
+        <a href="index.html">HOME</a>
+        <a href="guide.html">GUIDE</a>
+        <a href="changelog.html">CHANGELOG</a>
+        <a href="https://github.com/Jesusz0r/selt" target="_blank" rel="noopener">GITHUB</a>
+        <a href="https://github.com/Jesusz0r/selt/releases" target="_blank" rel="noopener">RELEASES</a>
+      </div>
+    </div>
+  </footer>
+
+</body>
+</html>

@@ -6,6 +6,8 @@ on:
     paths:
       - "website/**"
       - "Cargo.toml"
+      - "CHANGELOG.md"
+      - "scripts/changelog.mjs"
       - "scripts/stamp-website.ts"
       - ".github/workflows/pages.yml"
   workflow_dispatch:

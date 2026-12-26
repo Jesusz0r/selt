@@ -2,10 +2,11 @@
 name: selt-review-and-release
 description: >-
   Run Selt's pre-commit static review, non-compiling local validation, fast
-  verified release workflow (lint.yml + release.yml), and isolated dev app
-  launch alongside production. Use when reviewing or committing Selt changes,
-  cutting a release tag, debugging duplicate/skipped CI runs, or launching a
-  dev build without colliding with the running prod app.
+  verified release workflow (updating CHANGELOG.md, Cargo.toml/Cargo.lock,
+  lint.yml + release.yml + pages.yml), and isolated dev app launch alongside
+  production. Use when reviewing or committing Selt changes, updating the
+  changelog, cutting a release tag, debugging duplicate/skipped CI runs, or
+  launching a dev build without colliding with the running prod app.
 ---
 
 # Selt Review, Release, and Isolated Dev Workflow
@@ -53,19 +54,47 @@ unless the user explicitly asks):
 
 Report clearly in the summary what ran locally and what is deferred to CI.
 
-## 3. Fast Verified Release & CI Flow
+## 3. Fast Verified Release & Changelog Flow
 
 `release.yml` checks whether `lint.yml` already passed for `HEAD`, or for
-`HEAD^` when `HEAD` touches only `Cargo.toml` and `Cargo.lock`.
+`HEAD^` when `HEAD` touches only `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md`.
 
-1. Push code commits first and wait for `lint.yml` to succeed on that SHA.
-2. Bump workspace version in a standalone commit prefixed with `chore(release):`
-   (e.g. `chore(release): bump version to v<version>`) modifying only
-   `Cargo.toml` and `Cargo.lock`.
-3. Tag `v<version>` matching `Cargo.toml` and push the commit and tag.
-4. `release.yml` skips redundant fallback `clippy` and `cargo test` when
-   `lint.yml` already passed on `HEAD` or qualifying `HEAD^`; otherwise it
-   runs them automatically before packaging.
+1. **Ensure code is verified on `main` first.** Push code commits first and wait
+   for `lint.yml` to succeed on that SHA.
+2. **Audit every commit since the last release tag.** Do not assume
+   `## [Unreleased]` in `CHANGELOG.md` is complete — inspect:
+   ```bash
+   last_tag="$(git describe --tags --abbrev=0)"
+   git log "${last_tag}..HEAD" --oneline
+   ```
+3. **Update `CHANGELOG.md` in English** (Keep a Changelog format):
+   - Promote/merge every user-facing change since `${last_tag}` (both existing
+     `## [Unreleased]` bullets and any newly landed commits) into a new heading
+     `## [v<version>] - YYYY-MM-DD` (UTC date) right below an empty
+     `## [Unreleased]` heading.
+   - Group bullets under `### Added`, `### Improved`, and `### Fixed` (omit
+     empty subsections). Write concise, user-facing English with bold lead-ins
+     (`- **Feature**: ...`); omit internal noise (Clippy fixes, test-only
+     tweaks, pure refactors, version bumps).
+   - Verify the exact GitHub Release extractor succeeds on the new tag before
+     committing:
+     ```bash
+     node scripts/changelog.mjs extract "v<version>"
+     ```
+     Confirm exit code 0 and clean rendered markdown output.
+4. **Bump version + changelog in one standalone commit.** Update
+   `[workspace.package].version` in `Cargo.toml`, refresh `Cargo.lock` without
+   compiling (`cargo update --workspace --offline`), and commit **only**
+   `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` with message
+   `chore(release): bump version to v<version>`.
+5. **Tag and push.** Create tag `v<version>` matching `Cargo.toml`, push
+   `origin main` and `v<version>`.
+6. **Verify automation.**
+   - `release.yml` skips redundant fallback `clippy` and `cargo test` when
+     `lint.yml` passed on `HEAD` or qualifying `HEAD^`, and populates the GitHub
+     Release notes from `CHANGELOG.md` via `scripts/changelog.mjs extract`.
+   - `pages.yml` automatically stamps `website/changelog.html` (and `__VERSION__`
+     tokens) from the same `CHANGELOG.md` via `scripts/stamp-website.ts`.
 
 ## 4. Isolated Dev Launch Alongside Prod
 
