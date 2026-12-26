@@ -623,6 +623,90 @@ pub fn clear_subagent_pre_spawn_artifacts(events_dir: &Path, parent_tid: &str, r
     }
 }
 
+/// Remove all leftover per-terminal IPC/subagent/context artifacts for `terminal_id` inside
+/// `events_dir` (e.g. when a terminal closes or before a new PTY reuses `term-N` across restarts).
+///
+/// Exact delimiter matching guarantees `term-1` never touches `term-10`. Symlinks are never
+/// followed or removed.
+pub fn clear_terminal_events_artifacts(events_dir: &Path, terminal_id: &str) {
+    if !is_valid_terminal_id(terminal_id) {
+        return;
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(events_dir) else {
+        return;
+    };
+    if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
+        return;
+    }
+
+    let subagent_run_prefix = format!("subagent-{terminal_id}-");
+    let claims_exact = format!("subagent-{terminal_id}.claims.json");
+    let approval_req_prefix = format!("subagent-approval-req-{terminal_id}-");
+    let approval_resp_prefix = format!("subagent-approval-resp-{terminal_id}-");
+    let child_sidecar_prefix = format!("{terminal_id}-");
+    let preflight_gate_exact = format!("preflight-gate-{terminal_id}.json");
+    let preflight_req_prefix = format!("preflight-request-{terminal_id}-");
+    let preflight_resp_prefix = format!("preflight-response-{terminal_id}-");
+    let mine_exact = format!("mine-{terminal_id}.json");
+    let exact_context_files = [
+        format!("mailbox-{terminal_id}.txt"),
+        format!("mailbox-{terminal_id}.md"),
+        format!("verify-{terminal_id}.txt"),
+        format!("verify-{terminal_id}.md"),
+        format!("edits-{terminal_id}.txt"),
+        format!("edits-{terminal_id}.md"),
+        format!("project-{terminal_id}.txt"),
+        format!("project-{terminal_id}.md"),
+        format!("diagnostics-{terminal_id}.txt"),
+        format!("diagnostics-{terminal_id}.md"),
+    ];
+
+    if let Ok(entries) = fs::read_dir(events_dir) {
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let matches_file = name == claims_exact
+                || name == mine_exact
+                || name == preflight_gate_exact
+                || exact_context_files.iter().any(|c| c == name)
+                || name
+                    .strip_prefix(&subagent_run_prefix)
+                    .is_some_and(|rest| rest.starts_with("bg-"))
+                || name
+                    .strip_prefix(&approval_req_prefix)
+                    .is_some_and(|rest| rest.starts_with("bg-"))
+                || name
+                    .strip_prefix(&approval_resp_prefix)
+                    .is_some_and(|rest| rest.starts_with("bg-"))
+                || name
+                    .strip_prefix(&child_sidecar_prefix)
+                    .is_some_and(|rest| rest.starts_with("bg-") && rest.ends_with(".jsonl"))
+                || name.starts_with(&preflight_req_prefix)
+                || name.starts_with(&preflight_resp_prefix);
+            if !matches_file {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.file_type().is_file()
+                && !meta.file_type().is_symlink()
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    if let Some(inbox_dir) = crate::session_inbox::session_inbox_dir(events_dir, terminal_id)
+        && let Ok(meta) = fs::symlink_metadata(&inbox_dir)
+        && meta.file_type().is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_dir_all(inbox_dir);
+    }
+}
+
 /// Write a run-scoped cancel marker tagged with `created_at` so stale cancellations from
 /// an earlier session/run reusing the same `(parent_tid, run_id)` cannot poison a newer spawn.
 pub fn write_subagent_cancel_marker(
@@ -1157,6 +1241,70 @@ mod tests {
             commit_subagent_admission(&dir, "term-1", "bg-2", 3000, Ok(())),
             Err("subagent cancelled before admission".to_string())
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_terminal_events_artifacts_removes_only_matching_terminal_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-wire-clear-term-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let term1_files = [
+            "subagent-term-1-bg-7.outbox.json",
+            "subagent-term-1-bg-7.inbox.json",
+            "subagent-term-1-bg-7.result.json",
+            "subagent-term-1-bg-7.task.json",
+            "subagent-term-1-bg-7.decision.json",
+            "subagent-term-1-bg-7.live",
+            "subagent-term-1-bg-7.cancel",
+            "subagent-term-1-bg-7.settling",
+            "subagent-term-1-bg-7.commit.lock",
+            "subagent-term-1.claims.json",
+            "subagent-approval-req-term-1-bg-7-req1.json",
+            "subagent-approval-resp-term-1-bg-7-req1.json",
+            "term-1-bg-7.jsonl",
+            "mailbox-term-1.txt",
+            "mine-term-1.json",
+            "preflight-gate-term-1.json",
+            "preflight-request-term-1-pf-1.json",
+            "preflight-response-term-1-pf-1.json",
+        ];
+        for f in term1_files {
+            fs::write(dir.join(f), "{}").unwrap();
+        }
+        let inbox1 = crate::session_inbox::session_inbox_dir(&dir, "term-1").unwrap();
+        fs::create_dir_all(&inbox1).unwrap();
+        fs::write(inbox1.join("msg-1.json"), "{}").unwrap();
+
+        // Sibling terminal `term-10` shares the `term-1` string prefix and must remain untouched.
+        let keep_files = [
+            "subagent-term-10-bg-7.outbox.json",
+            "subagent-term-10.claims.json",
+            "term-10-bg-7.jsonl",
+            "mailbox-term-10.txt",
+            "unrelated.json",
+        ];
+        for f in keep_files {
+            fs::write(dir.join(f), "{}").unwrap();
+        }
+        let inbox10 = crate::session_inbox::session_inbox_dir(&dir, "term-10").unwrap();
+        fs::create_dir_all(&inbox10).unwrap();
+        fs::write(inbox10.join("msg-1.json"), "{}").unwrap();
+
+        clear_terminal_events_artifacts(&dir, "term-1");
+
+        for f in term1_files {
+            assert!(!dir.join(f).exists(), "expected {f} to be removed");
+        }
+        assert!(!inbox1.exists(), "expected inbox-term-1 to be removed");
+        for f in keep_files {
+            assert!(dir.join(f).exists(), "expected {f} to be preserved");
+        }
+        assert!(inbox10.exists(), "expected inbox-term-10 to be preserved");
 
         let _ = fs::remove_dir_all(&dir);
     }

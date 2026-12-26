@@ -429,6 +429,11 @@ impl SubagentRegistry {
             .collect()
     }
 
+    /// Returns all subagent run IDs registered by this session (active or settled).
+    pub fn known_run_ids(&self) -> Vec<String> {
+        self.runs.iter().map(|r| r.id.clone()).collect()
+    }
+
     pub fn get(&self, run_id: &str) -> Option<&SubagentRun> {
         self.runs.iter().find(|r| r.id == run_id)
     }

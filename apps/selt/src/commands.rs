@@ -605,19 +605,22 @@ impl AppState {
                 self.review_ui.terminal_id = None;
             }
         }
-        if let Some(inbox_dir) = self
-            .terminals
-            .events_dir()
-            .and_then(|dir| selt_shared::session_inbox::session_inbox_dir(dir, tid))
-        {
+        if let Some(events_dir) = self.terminals.events_dir().cloned() {
+            let tid_owned = tid.clone();
             if self.bg_wake.is_some() {
                 let _ = std::thread::Builder::new()
-                    .name("selt-inbox-cleanup".to_string())
+                    .name("selt-events-cleanup".to_string())
                     .spawn(move || {
-                        let _ = std::fs::remove_dir_all(inbox_dir);
+                        selt_shared::subagent_wire::clear_terminal_events_artifacts(
+                            &events_dir,
+                            &tid_owned,
+                        );
                     });
             } else {
-                let _ = std::fs::remove_dir_all(inbox_dir);
+                selt_shared::subagent_wire::clear_terminal_events_artifacts(
+                    &events_dir,
+                    &tid_owned,
+                );
             }
         }
         notified_parent

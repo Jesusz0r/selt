@@ -669,8 +669,15 @@ pub(crate) fn wait_and_fan_in_subagents(
         poll_ms = (poll_ms * 2).min(150);
     }
     reconcile_subagent_runs(dir, tid, registry);
+    let final_tracked_ids = registry.known_run_ids();
     let mut final_stamps = std::collections::HashMap::new();
-    for line in take_subagent_outbox_lines_cached(dir, tid, None, outbox_seen, &mut final_stamps) {
+    for line in take_subagent_outbox_lines_cached(
+        dir,
+        tid,
+        Some(&final_tracked_ids),
+        outbox_seen,
+        &mut final_stamps,
+    ) {
         if let Some(rest) = line.strip_prefix('[')
             && let Some((rid, note)) = rest.split_once("] ")
         {

@@ -158,13 +158,15 @@ impl SidecarTailer {
         self.events_dir.as_ref()
     }
 
-    /// Remove any leftover `<terminal_id>.jsonl` from a prior app run before spawning a new PTY
-    /// so stale un-settled `agent_start`/`tool_start` lines can never replay as `Working`.
+    /// Remove any leftover `<terminal_id>.jsonl` and per-terminal subagent/mailbox/inbox
+    /// artifacts from a prior app run before spawning a new PTY so stale events or orphaned
+    /// `bg-*` outboxes can never replay into a brand-new session reusing `term-N`.
     pub fn prepare_terminal_file(&self, terminal_id: &str) {
         if let Some(dir) = &self.events_dir {
             let _guard = sidecar_file_lock().lock().ok();
             let path = dir.join(format!("{terminal_id}.jsonl"));
             let _ = std::fs::remove_file(path);
+            selt_shared::subagent_wire::clear_terminal_events_artifacts(dir, terminal_id);
         }
     }
 
@@ -707,10 +709,19 @@ mod tests {
             "{\"type\":\"agent_start\",\"generation\":1}\n{\"type\":\"tool_start\",\"name\":\"bash\",\"generation\":1}\n",
         )
         .unwrap();
+        let stale_outbox = dir.join("subagent-term-1-bg-7.outbox.json");
+        let stale_mailbox = dir.join("mailbox-term-1.txt");
+        let other_outbox = dir.join("subagent-term-10-bg-1.outbox.json");
+        fs::write(&stale_outbox, "{}").unwrap();
+        fs::write(&stale_mailbox, "old note").unwrap();
+        fs::write(&other_outbox, "{}").unwrap();
 
         let mut tailer = SidecarTailer::new(Some(dir.clone()));
         tailer.prepare_terminal_file("term-1");
         assert!(!file_path.exists());
+        assert!(!stale_outbox.exists());
+        assert!(!stale_mailbox.exists());
+        assert!(other_outbox.exists());
         tailer.register_terminal("term-1", 1);
         assert!(tailer.poll().is_empty());
 

@@ -52,7 +52,7 @@ use crate::session::{
 };
 use crate::sidecar::SidecarWriter;
 use crate::stall::{StallMonitor, StallVerdict, ToolTurnCall};
-use crate::subagents::protocol::take_subagent_outbox_lines;
+use crate::subagents::protocol::take_subagent_outbox_lines_for_runs;
 use crate::subagents::{
     MAX_SUBAGENT_DEPTH, SubagentOutcome, SubagentRegistry, SubagentRunState,
     reconcile_subagent_runs, subagent_tool_schemas, visible_subagent_tools,
@@ -1017,9 +1017,13 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         self.subagent_registry.active_runs().len(),
                     ));
                 }
-                for line in
-                    take_subagent_outbox_lines(events_dir, tid, &mut self.subagent_outbox_seen)
-                {
+                let tracked_ids = self.subagent_registry.known_run_ids();
+                for line in take_subagent_outbox_lines_for_runs(
+                    events_dir,
+                    tid,
+                    &tracked_ids,
+                    &mut self.subagent_outbox_seen,
+                ) {
                     on_event(EngineEvent::SubagentProgress(line));
                 }
             }

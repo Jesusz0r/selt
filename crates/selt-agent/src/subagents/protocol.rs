@@ -171,6 +171,28 @@ pub fn take_subagent_outbox_lines(
     take_subagent_outbox_lines_cached(events_dir, parent_tid, None, seen, &mut stamps)
 }
 
+/// Read newly appended subagent outbox progress lines strictly for `known_run_ids` owned by this
+/// session so orphaned `.outbox.json` files left on disk by an earlier session reusing `parent_tid`
+/// can never leak into a fresh session.
+pub fn take_subagent_outbox_lines_for_runs(
+    events_dir: &Path,
+    parent_tid: &str,
+    known_run_ids: &[String],
+    seen: &mut std::collections::BTreeMap<String, u64>,
+) -> Vec<String> {
+    if known_run_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut stamps = std::collections::HashMap::new();
+    take_subagent_outbox_lines_cached(
+        events_dir,
+        parent_tid,
+        Some(known_run_ids),
+        seen,
+        &mut stamps,
+    )
+}
+
 /// Read newly appended subagent outbox progress lines without re-scanning `events_dir` when
 /// `known_run_ids` is supplied, and without opening/JSON-parsing unchanged `.outbox.json` files
 /// (verified via `FileStamp`).

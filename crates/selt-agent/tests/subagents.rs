@@ -2262,3 +2262,86 @@ fn project_claims_block_edit_write_and_bash_across_tabs_and_exempt_worldline() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn new_session_ignores_orphaned_subagent_outbox_files_for_reused_terminal_id() {
+    let dir = temp_dir("orphan-outbox");
+    let proj = dir.join("proj");
+    let events = dir.join("events");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&events).unwrap();
+
+    // Simulate orphaned outbox files left behind in SELT_EVENTS_DIR by an earlier session
+    // from another project that used the same `term-1` terminal ID.
+    append_subagent_outbox_message(&events, "term-1", "bg-7", "stale note from other project")
+        .unwrap();
+    append_subagent_outbox_message(
+        &events,
+        "term-1",
+        "bg-12",
+        "stale review from other project",
+    )
+    .unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedTransport {
+        responses: Mutex::new(VecDeque::from([ModelResponse {
+            blocks: vec![json!({"type": "text", "text": "Fresh audit started."})],
+            stop_reason: StopReason::EndTurn,
+            usage: ResponseUsage::default(),
+        }])),
+        captured_prompts: Arc::clone(&captured),
+    };
+
+    let mut engine = AgentEngine::new(
+        AgentConfig {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+            cwd: proj,
+            user_agents_path: None,
+            user_skill_dir: None,
+            session_id: "s-fresh".into(),
+            session_bundle: SessionBundle::new(dir.join("sess")),
+            sidecar: SidecarWriter::new(Some(events.clone()), Some("term-1".into()), 1),
+            effort: EffortLevel::Medium,
+            max_tokens: 1024,
+            context_window: None,
+            catalog_hints: Default::default(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            plan_mode: false,
+            read_only: false,
+            worldline_candidate: false,
+            mcp_config_path: None,
+            mcp_auth_path: None,
+            allow_loopback_mcp: false,
+            subagent: SubagentRuntimeConfig {
+                depth: 0,
+                events_dir: Some(events),
+                terminal_id: Some("term-1".into()),
+                active_run_id: None,
+                admission_timeout_ms: Some(2_000),
+                fan_in_timeout_ms: Some(5_000),
+            },
+            approve_bash: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        transport,
+    );
+
+    let mut progress_events = Vec::new();
+    let sum = engine
+        .run_prompt("Audit another directory", None, &mut |ev| {
+            if let EngineEvent::SubagentProgress(line) = ev {
+                progress_events.push(line);
+            }
+        })
+        .unwrap();
+
+    assert_eq!(sum.status, "success");
+    assert!(
+        progress_events.is_empty(),
+        "fresh session must not emit orphaned bg-* outbox progress: {progress_events:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
