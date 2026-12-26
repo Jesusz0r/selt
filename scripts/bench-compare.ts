@@ -27,7 +27,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export type AgentName = "selt" | "selt-base" | "opencode" | "pi";
+export type AgentName = "selt" | "selt-base" | "opencode" | "pi" | "muse";
 export type SeltMode = "headless" | "desktop";
 
 export interface BoardSeedNote {
@@ -57,6 +57,7 @@ export interface BenchOptions {
   readonly model?: string;
   readonly opencodeModel?: string;
   readonly piModel?: string;
+  readonly museModel?: string;
   readonly effort?: string;
   readonly subagentModel?: string;
   readonly subagentEffort?: string;
@@ -67,6 +68,7 @@ export interface BenchOptions {
   readonly seltBaseAppBin?: string;
   readonly opencodeBin?: string;
   readonly piBin?: string;
+  readonly museBin?: string;
   readonly judge?: boolean;
   readonly keepWorktrees?: boolean;
   readonly defaultTimeoutS?: number;
@@ -448,6 +450,53 @@ export function buildPiCommand(opts: {
   };
 }
 
+export function resolveMuseModel(opts: {
+  readonly model?: string;
+  readonly museModel?: string;
+}): string | undefined {
+  if (opts.museModel?.trim()) return opts.museModel.trim();
+  const model = opts.model?.trim();
+  if (!model) return undefined;
+  const slash = model.lastIndexOf("/");
+  return slash >= 0 ? model.slice(slash + 1) : model;
+}
+
+export function buildMuseCommand(opts: {
+  readonly prompt: string;
+  readonly museBin: string;
+  readonly cwd: string;
+  readonly model?: string;
+  readonly museModel?: string;
+  readonly effort?: string;
+  readonly baseEnv?: NodeJS.ProcessEnv;
+}): CommandSpec {
+  const env = sanitizeBenchEnv(opts.baseEnv);
+  const resolvedModel = resolveMuseModel(opts);
+  const args: string[] = [
+    "exec",
+    "--json",
+    "--no-session-log",
+    "--yolo",
+    "--no-foreign-personal-context",
+    "--disable-web-tools",
+    "--disable-request-user-input",
+    "--workspace",
+    opts.cwd,
+  ];
+  if (resolvedModel) {
+    args.push("--model", resolvedModel);
+  }
+  if (opts.effort?.trim()) {
+    args.push("--reasoning-effort", opts.effort.trim());
+  }
+  args.push("--", opts.prompt);
+  return {
+    command: opts.museBin,
+    args,
+    env,
+  };
+}
+
 function finiteNonNegNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
@@ -606,6 +655,99 @@ export function parsePiJsonl(raw: string): AgentMetrics {
 }
 
 /**
+ * Parse Muse Code (`muse exec --json`) JSONL output into `AgentMetrics`.
+ * Uses the final `run.usage` record (falling back to model task proposals if timed out)
+ * and normalizes `input` to uncached input tokens (`input_tokens - cached_tokens`)
+ * so `cacheHitRate` matches Selt, OpenCode, and Pi apples-to-apples.
+ */
+export function parseMuseJsonl(raw: string): AgentMetrics {
+  let proposedModelCalls = 0;
+  let toolCalls = 0;
+  let malformedLines = 0;
+  let lastUsage: Record<string, unknown> | null = null;
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      malformedLines += 1;
+      continue;
+    }
+    if (!isRecord(parsed)) {
+      malformedLines += 1;
+      continue;
+    }
+    const payloadType = typeof parsed.payload_type === "string" ? parsed.payload_type : "";
+    const payload = isRecord(parsed.payload) ? parsed.payload : null;
+    if (!payload) continue;
+
+    if (payloadType === "task.lifecycle.proposed") {
+      const ev = isRecord(payload.event) ? payload.event : null;
+      const taskKind = ev && typeof ev.task_kind === "string" ? ev.task_kind : "";
+      if (taskKind.startsWith("tool.")) {
+        toolCalls += 1;
+      } else if (taskKind.startsWith("model.")) {
+        proposedModelCalls += 1;
+      }
+    } else if (payloadType === "run.usage") {
+      lastUsage = payload;
+    }
+  }
+
+  let turns = proposedModelCalls;
+  const input: NullableCounterAcc = { seen: false, sum: 0 };
+  const cacheRead: NullableCounterAcc = { seen: false, sum: 0 };
+  const output: NullableCounterAcc = { seen: false, sum: 0 };
+  const reasoning: NullableCounterAcc = { seen: false, sum: 0 };
+
+  if (lastUsage) {
+    const usageCalls = finiteNonNegNumber(lastUsage.calls);
+    if (usageCalls !== null) {
+      turns = usageCalls;
+    }
+    const addModelRow = (row: unknown) => {
+      if (!isRecord(row)) return;
+      const totalIn = finiteNonNegNumber(row.input_tokens);
+      const cached = finiteNonNegNumber(row.cached_tokens) ?? 0;
+      if (totalIn !== null) {
+        addNullable(input, Math.max(0, totalIn - cached));
+      }
+      addNullable(cacheRead, row.cached_tokens);
+      addNullable(output, row.output_tokens);
+      addNullable(reasoning, row.reasoning_tokens);
+    };
+    if (Array.isArray(lastUsage.models)) {
+      for (const m of lastUsage.models) addModelRow(m);
+    }
+    if (lastUsage.children_included === false && isRecord(lastUsage.children)) {
+      const childCalls = finiteNonNegNumber(lastUsage.children.calls);
+      if (childCalls !== null) turns += childCalls;
+      if (Array.isArray(lastUsage.children.models)) {
+        for (const m of lastUsage.children.models) addModelRow(m);
+      }
+    }
+  }
+
+  return {
+    turns,
+    toolCalls,
+    input: input.seen ? input.sum : null,
+    cacheRead: cacheRead.seen ? cacheRead.sum : null,
+    cacheWrite: null,
+    output: output.seen ? output.sum : null,
+    reasoning: reasoning.seen ? reasoning.sum : null,
+    costUsd: null,
+    editsWithoutCheck: null,
+    settledFailures: null,
+    nqwFailures: null,
+    malformedLines,
+  };
+}
+
+/**
  * Collect Rust `selt-agent` Trace v2 metrics from `<sessionDir>/traces/turn-*.json`.
  * Normalizes `input` to uncached input tokens (`total - cacheRead - cacheWrite`)
  * so `cacheHitRate` matches OpenCode and Pi apples-to-apples.
@@ -639,6 +781,7 @@ export function collectSeltMetrics(traceDir: string, stderr: string): AgentMetri
   const cacheRead: NullableCounterAcc = { seen: false, sum: 0 };
   const cacheWrite: NullableCounterAcc = { seen: false, sum: 0 };
   const output: NullableCounterAcc = { seen: false, sum: 0 };
+  const reasoning: NullableCounterAcc = { seen: false, sum: 0 };
   const costUsd: NullableCounterAcc = { seen: false, sum: 0 };
 
   const files = readdirSync(traceDir)
@@ -668,6 +811,7 @@ export function collectSeltMetrics(traceDir: string, stderr: string): AgentMetri
     addNullable(cacheRead, parsed.cacheReadTokens);
     addNullable(cacheWrite, parsed.cacheWriteTokens);
     addNullable(output, parsed.outputTokens);
+    addNullable(reasoning, parsed.reasoningTokens);
     const cost = isRecord(parsed.cost) ? parsed.cost : null;
     if (cost) addNullable(costUsd, cost.usd);
 
@@ -693,7 +837,7 @@ export function collectSeltMetrics(traceDir: string, stderr: string): AgentMetri
     cacheRead: cacheRead.seen ? cacheRead.sum : null,
     cacheWrite: cacheWrite.seen ? cacheWrite.sum : null,
     output: output.seen ? output.sum : null,
-    reasoning: null,
+    reasoning: reasoning.seen ? reasoning.sum : null,
     costUsd: costUsd.seen ? Math.round(costUsd.sum * 1e8) / 1e8 : null,
     editsWithoutCheck: sawEdit && !sawBashCheck ? 1 : 0,
     settledFailures,
@@ -742,6 +886,16 @@ export function resolveDefaultPiBin(env: NodeJS.ProcessEnv = process.env): strin
     if (isExecutableFile(candidate)) return candidate;
   }
   const fallback = join(homedir(), ".local", "bin", "pi");
+  return isExecutableFile(fallback) ? fallback : null;
+}
+
+export function resolveDefaultMuseBin(env: NodeJS.ProcessEnv = process.env): string | null {
+  const pathDirs = (env.PATH ?? "").split(process.platform === "win32" ? ";" : ":").filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = join(dir, "muse");
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  const fallback = join(homedir(), ".local", "bin", "muse");
   return isExecutableFile(fallback) ? fallback : null;
 }
 
@@ -1000,6 +1154,7 @@ export function collectSeltDesktopMetrics(opts: {
   const cacheRead: NullableCounterAcc = { seen: false, sum: 0 };
   const cacheWrite: NullableCounterAcc = { seen: false, sum: 0 };
   const output: NullableCounterAcc = { seen: false, sum: 0 };
+  const reasoning: NullableCounterAcc = { seen: false, sum: 0 };
   const costUsd: NullableCounterAcc = { seen: false, sum: 0 };
 
   const modelAcc = new Map<
@@ -1031,6 +1186,7 @@ export function collectSeltDesktopMetrics(opts: {
     addNullable(cacheRead, parsed.cacheReadTokens);
     addNullable(cacheWrite, parsed.cacheWriteTokens);
     addNullable(output, parsed.outputTokens);
+    addNullable(reasoning, parsed.reasoningTokens);
     const cost = isRecord(parsed.cost) ? parsed.cost : null;
     const turnCost = cost ? finiteNonNegNumber(cost.usd) : null;
     if (turnCost !== null) addNullable(costUsd, turnCost);
@@ -1343,7 +1499,7 @@ export function collectSeltDesktopMetrics(opts: {
     cacheRead: cacheRead.seen ? cacheRead.sum : null,
     cacheWrite: cacheWrite.seen ? cacheWrite.sum : null,
     output: output.seen ? output.sum : null,
-    reasoning: null,
+    reasoning: reasoning.seen ? reasoning.sum : null,
     costUsd: costUsd.seen ? Math.round(costUsd.sum * 1e8) / 1e8 : null,
     editsWithoutCheck: sawEdit && !sawBashCheck ? 1 : 0,
     settledFailures,
@@ -2225,6 +2381,12 @@ export async function runBenchmark(
   if (opts.agents.includes("pi") && !piBin) {
     throw new Error("Pi executable not found on PATH or ~/.local/bin/pi (pass --pi-bin)");
   }
+  const museBin = opts.agents.includes("muse")
+    ? (opts.museBin ?? resolveDefaultMuseBin(opts.baseEnv))
+    : null;
+  if (opts.agents.includes("muse") && !museBin) {
+    throw new Error("Muse executable not found on PATH or ~/.local/bin/muse (pass --muse-bin)");
+  }
 
   const results: TaskRunResult[] = [];
   const defaultTimeoutS = opts.defaultTimeoutS ?? DEFAULT_TIMEOUT_S;
@@ -2353,7 +2515,7 @@ export async function runBenchmark(
             writeFileSync(join(artifactDir, "stdout.jsonl"), outcome.stdout, "utf8");
             writeFileSync(join(artifactDir, "stderr.log"), outcome.stderr, "utf8");
             metrics = parseOpencodeJsonl(outcome.stdout);
-          } else {
+          } else if (agent === "pi") {
             const spec = buildPiCommand({
               prompt: task.prompt,
               piBin: piBin!,
@@ -2376,6 +2538,29 @@ export async function runBenchmark(
             writeFileSync(join(artifactDir, "stdout.jsonl"), outcome.stdout, "utf8");
             writeFileSync(join(artifactDir, "stderr.log"), outcome.stderr, "utf8");
             metrics = parsePiJsonl(outcome.stdout);
+          } else {
+            const spec = buildMuseCommand({
+              prompt: task.prompt,
+              museBin: museBin!,
+              cwd: worktreeDir,
+              model: opts.model,
+              museModel: opts.museModel,
+              effort: opts.effort,
+              baseEnv: opts.baseEnv,
+            });
+            const outcome = await spawnBounded({
+              command: spec.command,
+              args: spec.args,
+              cwd: worktreeDir,
+              env: spec.env,
+              timeoutMs,
+            });
+            agentExitCode = outcome.exitCode;
+            timedOut = outcome.timedOut;
+            durationMs = outcome.durationMs;
+            writeFileSync(join(artifactDir, "stdout.jsonl"), outcome.stdout, "utf8");
+            writeFileSync(join(artifactDir, "stderr.log"), outcome.stderr, "utf8");
+            metrics = parseMuseJsonl(outcome.stdout);
           }
 
           diff = captureDiffStats(worktreeDir, join(artifactDir, "diff.patch"), judgeDiffPath);
@@ -2414,6 +2599,10 @@ export async function runBenchmark(
 
         const verified = !timedOut && runError === undefined && verifyExitCode === 0;
         const failureKind = classifyVerifyFailure({ verified, timedOut, runError, verifyLog });
+        const statusTag = timedOut ? "TIMEOUT" : verified ? "PASS" : `FAIL(${failureKind})`;
+        process.stderr.write(
+          `[bench] ${task.id} ${agent} r${rep}: ${statusTag} ${(durationMs / 1000).toFixed(1)}s turns=${metrics.turns} tools=${metrics.toolCalls ?? "n/a"}\n`,
+        );
         const result: TaskRunResult = {
           taskId: task.id,
           agent,
@@ -2476,11 +2665,12 @@ function printHelp(): void {
     "",
     "Options:",
     "  --tasks <path>           JSON file containing BenchTask[] or { tasks: BenchTask[] } (required)",
-    "  --agents <list>          Comma-separated agents: selt,selt-base,opencode,pi (default: selt,opencode)",
+    "  --agents <list>          Comma-separated agents: selt,selt-base,opencode,pi,muse (default: selt,opencode)",
     "  --provider <id>          Provider name passed to Selt/Pi (and prefix for OpenCode if --opencode-model unset)",
     "  --model <id>             Model ID for Selt/Pi (e.g. gpt-5.4)",
     "  --opencode-model <id>    Explicit OpenCode model (provider/model); overrides --provider/--model",
     "  --pi-model <id>          Explicit Pi --model pattern/id; overrides --provider/--model",
+    "  --muse-model <id>        Explicit Muse Code model id (e.g. muse-ember-1.1); overrides --model",
     "  --effort <level>         Reasoning effort level passed to Selt/Pi (e.g. low, medium, high)",
     "  --subagent-model <p/m>   Executor model for Selt desktop subagents/handoffs (e.g. openrouter/meta/muse-ember-1.1)",
     "  --subagent-effort <lvl>  Executor reasoning effort for Selt desktop subagents/handoffs",
@@ -2494,6 +2684,7 @@ function printHelp(): void {
     "  --selt-base-app-bin <p>  Path to baseline Selt desktop app binary (required for selt-base in desktop mode)",
     "  --opencode-bin <path>    Path to opencode CLI binary (default: auto-detect PATH or ~/.opencode/bin/opencode)",
     "  --pi-bin <path>          Path to pi CLI binary (default: auto-detect PATH or ~/.local/bin/pi)",
+    "  --muse-bin <path>        Path to muse CLI binary (default: auto-detect PATH or ~/.local/bin/muse)",
     "  --keep-worktrees         Keep detached worktrees after the run for inspection",
     "  --help, -h               Show this help text",
   ];
@@ -2512,6 +2703,7 @@ export function parseCliArgs(argv: readonly string[]): {
   let model: string | undefined;
   let opencodeModel: string | undefined;
   let piModel: string | undefined;
+  let museModel: string | undefined;
   let effort: string | undefined;
   let subagentModel: string | undefined;
   let subagentEffort: string | undefined;
@@ -2525,6 +2717,7 @@ export function parseCliArgs(argv: readonly string[]): {
   let seltBaseAppBin: string | undefined;
   let opencodeBin: string | undefined;
   let piBin: string | undefined;
+  let museBin: string | undefined;
   let keepWorktrees = false;
 
   const takeValue = (index: number, flag: string): string => {
@@ -2546,7 +2739,7 @@ export function parseCliArgs(argv: readonly string[]): {
         .map((s) => s.trim())
         .filter(Boolean);
       for (const a of parsed) {
-        if (a !== "selt" && a !== "selt-base" && a !== "opencode" && a !== "pi") {
+        if (a !== "selt" && a !== "selt-base" && a !== "opencode" && a !== "pi" && a !== "muse") {
           throw new Error(`unknown agent '${a}'`);
         }
       }
@@ -2559,6 +2752,8 @@ export function parseCliArgs(argv: readonly string[]): {
       opencodeModel = takeValue(i++, arg);
     } else if (arg === "--pi-model") {
       piModel = takeValue(i++, arg);
+    } else if (arg === "--muse-model") {
+      museModel = takeValue(i++, arg);
     } else if (arg === "--effort") {
       effort = takeValue(i++, arg);
     } else if (arg === "--subagent-model") {
@@ -2591,6 +2786,8 @@ export function parseCliArgs(argv: readonly string[]): {
       opencodeBin = takeValue(i++, arg);
     } else if (arg === "--pi-bin") {
       piBin = takeValue(i++, arg);
+    } else if (arg === "--muse-bin") {
+      museBin = takeValue(i++, arg);
     } else if (arg === "--keep-worktrees") {
       keepWorktrees = true;
     } else {
@@ -2609,6 +2806,7 @@ export function parseCliArgs(argv: readonly string[]): {
       model,
       opencodeModel,
       piModel,
+      museModel,
       effort,
       subagentModel,
       subagentEffort,
@@ -2619,6 +2817,7 @@ export function parseCliArgs(argv: readonly string[]): {
       seltBaseAppBin,
       opencodeBin,
       piBin,
+      museBin,
       judge,
       keepWorktrees,
     },

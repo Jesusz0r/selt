@@ -6,10 +6,12 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   aggregateResults,
+  buildMuseCommand,
   buildPiCommand,
   classifyVerifyFailure,
   collectSeltDesktopMetrics,
   formatMarkdownReport,
+  parseMuseJsonl,
   parseTasksFile,
   type TaskRunResult,
 } from "../bench-compare.ts";
@@ -392,4 +394,63 @@ test("collectSeltDesktopMetrics extracts contract, gate, and post-child bash tel
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("buildMuseCommand strips provider prefix and parseMuseJsonl extracts usage and tool calls", () => {
+  const cmd = buildMuseCommand({
+    prompt: "solve it",
+    museBin: "/Users/test/.local/bin/muse",
+    cwd: "/tmp/ws",
+    model: "meta/muse-ember-1.1",
+    effort: "high",
+  });
+  assert.equal(cmd.command, "/Users/test/.local/bin/muse");
+  assert.ok(cmd.args.includes("exec"));
+  assert.ok(cmd.args.includes("--json"));
+  assert.ok(cmd.args.includes("--yolo"));
+  assert.equal(cmd.args[cmd.args.indexOf("--model") + 1], "muse-ember-1.1");
+  assert.equal(cmd.args[cmd.args.indexOf("--reasoning-effort") + 1], "high");
+  assert.equal(cmd.args[cmd.args.indexOf("--workspace") + 1], "/tmp/ws");
+
+  const sampleJsonl = [
+    JSON.stringify({
+      payload_type: "task.lifecycle.proposed",
+      payload: { event: { task_kind: "model.meta.response" } },
+    }),
+    JSON.stringify({
+      payload_type: "task.lifecycle.proposed",
+      payload: { event: { task_kind: "tool.bash" } },
+    }),
+    JSON.stringify({
+      payload_type: "task.lifecycle.proposed",
+      payload: { event: { task_kind: "tool.read_file" } },
+    }),
+    JSON.stringify({
+      payload_type: "run.usage",
+      payload: {
+        calls: 2,
+        models: [
+          {
+            model: "muse-ember-1.1",
+            input_tokens: 77406,
+            cached_tokens: 38516,
+            output_tokens: 189,
+            reasoning_tokens: 85,
+            calls: 2,
+          },
+        ],
+        children_included: false,
+        children: null,
+      },
+    }),
+  ].join("\n");
+
+  const m = parseMuseJsonl(sampleJsonl);
+  assert.equal(m.turns, 2);
+  assert.equal(m.toolCalls, 2);
+  assert.equal(m.input, 77406 - 38516);
+  assert.equal(m.cacheRead, 38516);
+  assert.equal(m.output, 189);
+  assert.equal(m.reasoning, 85);
+  assert.equal(m.malformedLines, 0);
 });
