@@ -669,8 +669,10 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     assert!(rt.presented("terminal-empty-agent").is_some());
     assert!(rt.presented("terminal-empty-shell").is_some());
 
-    // 2. Pressing the + button opens the New Agent chooser with Agent (core) first + only installed CLIs (no shells).
+    // 2. Pressing the + button opens the unified chooser in Agents-first order
+    //    (Agents section on top, Terminals section below, only installed CLIs shown).
     rt.click("terminal-new");
+    rt.frame(1.0 / 60.0);
     assert!(rt.state.terminal_chooser.open);
     assert_eq!(
         rt.state.terminal_chooser.mode,
@@ -678,14 +680,28 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     );
     assert_eq!(rt.state.terminal_chooser.selected, 0);
     assert!(rt.presented("terminal-chooser").is_some());
+    assert!(rt.presented("terminal-chooser-section-agents").is_some());
     assert!(rt.presented("terminal-chooser-item-agent").is_some());
     assert!(
-        !rt.state
+        rt.state
             .terminal_chooser
             .items
             .iter()
             .any(|item| item.badge == "shell"),
-        "New Agent chooser must not include shells"
+        "Unified chooser opened from Agents must also include Terminals section"
+    );
+    let first_shell_idx = rt
+        .state
+        .terminal_chooser
+        .items
+        .iter()
+        .position(|item| item.badge == "shell")
+        .expect("expected at least one shell item");
+    assert!(
+        rt.state.terminal_chooser.items[..first_shell_idx]
+            .iter()
+            .all(|item| item.badge != "shell"),
+        "Agents must precede Terminals when opened from the Agents panel"
     );
     for cli in selt_runtime::terminal::external_cli_options() {
         let shown = rt
@@ -699,28 +715,46 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
             cli.resolved_path.is_some()
         );
     }
-    // Deterministic check: installed CLIs appear and missing CLIs (e.g. codex) are omitted.
+    // Deterministic check: installed CLIs appear, missing CLIs are omitted,
+    // and Agents section renders above Terminals section.
+    let shell_bin = selt_runtime::terminal::default_shell();
     rt.update(|s, _| {
-        s.terminal_chooser.open_with_clis(vec![
-            selt_runtime::terminal::ExternalCliOption {
-                id: "claude",
-                label: "Claude Code",
-                binary: "claude",
-                description: "Anthropic CLI",
-                resolved_path: Some("/usr/local/bin/claude".into()),
-            },
-            selt_runtime::terminal::ExternalCliOption {
-                id: "codex",
-                label: "Codex",
-                binary: "codex",
-                description: "OpenAI CLI",
-                resolved_path: None,
-            },
-        ]);
+        s.terminal_chooser.open_for(
+            crate::terminal_chooser::ChooserMode::Agents,
+            vec![
+                selt_runtime::terminal::ExternalCliOption {
+                    id: "claude",
+                    label: "Claude Code",
+                    binary: "claude",
+                    description: "Anthropic CLI",
+                    resolved_path: Some("/usr/local/bin/claude".into()),
+                },
+                selt_runtime::terminal::ExternalCliOption {
+                    id: "codex",
+                    label: "Codex",
+                    binary: "codex",
+                    description: "OpenAI CLI",
+                    resolved_path: None,
+                },
+            ],
+            vec![selt_runtime::terminal::ShellOption {
+                name: "zsh".into(),
+                path: shell_bin.clone(),
+            }],
+        );
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("terminal-chooser-item-cli-claude").is_some());
     assert!(rt.find("terminal-chooser-item-cli-codex").is_none());
+    let agents_rect = rt.presented("terminal-chooser-section-agents").unwrap().0;
+    let terms_rect = rt
+        .presented("terminal-chooser-section-terminals")
+        .unwrap()
+        .0;
+    assert!(
+        agents_rect[1] < terms_rect[1],
+        "Agents section must render above Terminals when opened from Agents"
+    );
 
     // 3. Escape dismisses the chooser.
     rt.key(KeyEvent::from(Key::Escape));
@@ -728,7 +762,8 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     assert!(!rt.state.terminal_chooser.open);
     assert!(rt.find("terminal-chooser").is_none());
 
-    // 4. `new-terminal` (Cmd+T) reopens New Agent; arrow keys navigate selection.
+    // 4. `new-terminal` (Cmd+T) reopens in Agents-first order; arrow keys navigate across
+    //    both sections, and pressing `new-terminal` again toggles it closed.
     rt.update(|s, tx| s.run_command("new-terminal", tx));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.terminal_chooser.open);
@@ -737,58 +772,124 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
         crate::terminal_chooser::ChooserMode::Agents
     );
     assert_eq!(rt.state.terminal_chooser.selected, 0);
-    // Seed a deterministic 2-item list (Agent + Claude Code) so navigation does not depend on host $PATH.
     rt.update(|s, _| {
-        s.terminal_chooser.open_with_clis(vec![
-            selt_runtime::terminal::ExternalCliOption {
+        s.terminal_chooser.open_for(
+            crate::terminal_chooser::ChooserMode::Agents,
+            vec![selt_runtime::terminal::ExternalCliOption {
                 id: "claude",
                 label: "Claude Code",
                 binary: "claude",
                 description: "Anthropic CLI",
                 resolved_path: Some("/usr/local/bin/claude".into()),
-            },
-            selt_runtime::terminal::ExternalCliOption {
-                id: "codex",
-                label: "Codex",
-                binary: "codex",
-                description: "OpenAI CLI",
-                resolved_path: None,
-            },
-        ]);
+            }],
+            vec![selt_runtime::terminal::ShellOption {
+                name: "zsh".into(),
+                path: shell_bin.clone(),
+            }],
+        );
     });
     rt.frame(1.0 / 60.0);
     rt.key(KeyEvent::from(Key::Down));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.terminal_chooser.selected, 1);
+    // Crossing from last Agent into Terminals section.
+    rt.key(KeyEvent::from(Key::Down));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.terminal_chooser.selected, 2);
+    assert_eq!(
+        rt.state.terminal_chooser.selected_item().map(|i| i.key),
+        Some("shell-zsh".to_string())
+    );
     rt.key(KeyEvent::from(Key::Up));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.terminal_chooser.selected, 0);
+    assert_eq!(rt.state.terminal_chooser.selected, 1);
 
-    // 5. Right-side Terminal chooser lists shells only and spawns into RightPane::Shell.
-    rt.update(|s, _| s.seed_workspace_scene());
-    rt.update(|s, tx| s.open_shell_chooser(tx));
+    // Pressing Cmd+T again toggles the chooser closed cleanly.
+    rt.update(|s, tx| s.run_command("new-terminal", tx));
     rt.frame(1.0 / 60.0);
+    assert!(!rt.state.terminal_chooser.open);
+
+    // 5. Cross-launch (Agents -> Terminal): opening Cmd+T from Agents and clicking a shell
+    //    spawns into RightPane::Shell AND transfers keyboard focus to `shell-terminal-viewport`.
+    rt.update(|s, _| s.seed_workspace_scene());
+    rt.frame(1.0 / 60.0);
+    let initial_shells = rt.state.shells.tabs.len();
+    rt.update(|s, tx| s.run_command("new-terminal", tx));
+    assert_eq!(
+        rt.state.terminal_chooser.mode,
+        crate::terminal_chooser::ChooserMode::Agents
+    );
+    rt.update(|s, _| {
+        s.terminal_chooser.open_for(
+            crate::terminal_chooser::ChooserMode::Agents,
+            Vec::new(),
+            vec![selt_runtime::terminal::ShellOption {
+                name: "sh".into(),
+                path: shell_bin.clone(),
+            }],
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("terminal-chooser-item-shell-sh");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.terminal_chooser.open);
+    assert_eq!(rt.state.right_pane, RightPane::Shell);
+    assert_eq!(rt.state.active_pane, ActivePane::Shell);
+    assert_eq!(rt.state.shells.tabs.len(), initial_shells + 1);
+    assert_eq!(rt.state.terminals.tabs.len(), initial_tabs);
+    assert_eq!(rt.presented_focus_key(), Some("shell-terminal-viewport"));
+
+    // 6. Cross-launch (Terminals -> Agent): with focus on the Terminals pane, Cmd+T opens
+    //    the same modal in Terminals-first order (Terminals above Agents). Launching an agent
+    //    even while the Agents pane was hidden reveals it AND transfers focus to `terminal-viewport`.
+    rt.update(|s, _| {
+        s.show_terminal = false;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| s.run_command("new-terminal", tx));
     assert!(rt.state.terminal_chooser.open);
     assert_eq!(
         rt.state.terminal_chooser.mode,
         crate::terminal_chooser::ChooserMode::Shells
     );
-    let first_shell_key = rt
-        .state
-        .terminal_chooser
-        .items
-        .iter()
-        .find(|item| item.badge == "shell")
-        .map(|item| format!("terminal-chooser-item-{}", item.key))
-        .expect("expected at least one shell item in New Terminal chooser");
-    assert!(rt.presented(&first_shell_key).is_some());
-    assert!(rt.find("terminal-chooser-item-agent").is_none());
-    let initial_shells = rt.state.shells.tabs.len();
-    rt.click(&first_shell_key);
+    rt.update(|s, _| {
+        s.terminal_chooser.open_for(
+            crate::terminal_chooser::ChooserMode::Shells,
+            vec![selt_runtime::terminal::ExternalCliOption {
+                id: "test-cli",
+                label: "Test CLI",
+                binary: "sh",
+                description: "Deterministic test CLI",
+                resolved_path: Some(shell_bin.clone()),
+            }],
+            vec![selt_runtime::terminal::ShellOption {
+                name: "sh".into(),
+                path: shell_bin.clone(),
+            }],
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.terminal_chooser.selected, 0);
+    assert_eq!(rt.state.terminal_chooser.items[0].badge, "shell");
+    let terms_rect_2 = rt
+        .presented("terminal-chooser-section-terminals")
+        .unwrap()
+        .0;
+    let agents_rect_2 = rt.presented("terminal-chooser-section-agents").unwrap().0;
+    assert!(
+        terms_rect_2[1] < agents_rect_2[1],
+        "Terminals section must render above Agents when opened from Terminals"
+    );
+    assert!(rt.presented("terminal-chooser-item-agent").is_some());
+    assert!(rt.presented("terminal-chooser-item-cli-test-cli").is_some());
+
+    rt.click("terminal-chooser-item-cli-test-cli");
+    rt.frame(1.0 / 60.0);
     assert!(!rt.state.terminal_chooser.open);
-    assert_eq!(rt.state.right_pane, crate::app::RightPane::Shell);
-    assert_eq!(rt.state.shells.tabs.len(), initial_shells + 1);
-    assert_eq!(rt.state.terminals.tabs.len(), initial_tabs);
+    assert!(rt.state.show_terminal);
+    assert_eq!(rt.state.active_pane, ActivePane::Terminal);
+    assert_eq!(rt.state.terminals.tabs.len(), initial_tabs + 1);
+    assert_eq!(rt.presented_focus_key(), Some("terminal-viewport"));
 
     let _ = fs::remove_dir_all(&data_dir);
 }

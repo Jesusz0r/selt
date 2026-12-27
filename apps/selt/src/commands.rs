@@ -190,42 +190,54 @@ impl AppState {
     }
 
     pub(crate) fn spawn_right_shell(&mut self, tx: &mut Tx) {
-        self.spawn_right_shell_path(selt_runtime::terminal::default_shell(), tx);
+        let _ = self.spawn_right_shell_path(selt_runtime::terminal::default_shell(), tx);
     }
 
-    pub(crate) fn spawn_right_shell_path(&mut self, shell: String, tx: &mut Tx) {
+    pub(crate) fn spawn_right_shell_path(&mut self, shell: String, tx: &mut Tx) -> bool {
         let key = self.active_project_key();
         self.shells.set_active_project(key);
         let cwd = self.default_terminal_cwd();
         let env = self.cli_env_vars();
         match self.shells.spawn_shell_path_with_env(cwd, shell, env) {
             Ok(_id) => {
+                self.terminals.find.query.focused = false;
+                self.terminals.cancel_tab_rename();
+                self.shells.find.query.focused = false;
+                self.shells.cancel_tab_rename();
                 self.set_terminal_fullscreen(false);
                 self.set_right_pane(RightPane::Shell);
                 self.active_pane = ActivePane::Shell;
                 tx.focus_when_shown("shell-terminal-viewport", false);
                 self.save_layout_prefs();
+                true
             }
             Err(err) => {
                 self.push_toast(
                     crate::notifications::ToastTone::Error,
                     format!("Terminal failed: {err}"),
                 );
+                false
             }
         }
     }
 
-    pub(crate) fn open_shell_chooser(&mut self, tx: &mut Tx) {
+    pub(crate) fn open_terminal_chooser(
+        &mut self,
+        mode: crate::terminal_chooser::ChooserMode,
+        tx: &mut Tx,
+    ) {
         self.context_menu = None;
         if self.active_modal == ActiveModal::TerminalChooser
             && self.terminal_chooser.open
-            && self.terminal_chooser.mode == crate::terminal_chooser::ChooserMode::Shells
+            && self.terminal_chooser.mode == mode
         {
-            self.close_active_modal();
-            tx.focus_when_shown("shell-terminal-viewport", false);
+            crate::terminal_chooser::close_chooser_and_restore_focus(self, tx);
         } else {
             self.set_active_modal(ActiveModal::TerminalChooser);
-            self.terminal_chooser.open_shells();
+            match mode {
+                crate::terminal_chooser::ChooserMode::Agents => self.terminal_chooser.open(),
+                crate::terminal_chooser::ChooserMode::Shells => self.terminal_chooser.open_shells(),
+            }
             tx.focus("terminal-chooser", false);
         }
     }
@@ -415,6 +427,7 @@ impl AppState {
         }
         if next != ActiveModal::None {
             self.terminals.cancel_tab_rename();
+            self.shells.cancel_tab_rename();
         }
         if self.active_modal == ActiveModal::Settings && next != ActiveModal::Settings {
             self.settings_search = TextEdit::new("");
@@ -820,17 +833,15 @@ impl AppState {
             }
             "refresh" => self.refresh_tree(),
             "new-terminal" => {
-                if self.active_pane == ActivePane::Shell
+                let mode = if self.active_pane == ActivePane::Shell
                     && self.right_pane == RightPane::Shell
                     && !self.terminal_fullscreen
                 {
-                    self.open_shell_chooser(tx);
+                    crate::terminal_chooser::ChooserMode::Shells
                 } else {
-                    self.context_menu = None;
-                    self.set_active_modal(ActiveModal::TerminalChooser);
-                    self.terminal_chooser.open();
-                    tx.focus("terminal-chooser", false);
-                }
+                    crate::terminal_chooser::ChooserMode::Agents
+                };
+                self.open_terminal_chooser(mode, tx);
             }
             "terminal.new_agent" => {
                 if self.active_modal == ActiveModal::TerminalChooser {
@@ -839,7 +850,7 @@ impl AppState {
                     self.terminal_chooser.close();
                 }
                 self.spawn_core_agent();
-                self.focus_terminal_if_visible(tx);
+                self.reveal_and_focus_agent_pane(tx);
             }
             "close-terminal" => {
                 if let Some(idx) = self.terminals.active {

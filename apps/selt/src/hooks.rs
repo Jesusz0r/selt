@@ -267,17 +267,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
         get_tab_rename_mut: Rc::new(|s| &mut s.terminals.tab_rename.edit),
         has_project: Rc::new(|s| s.workspace.active_project().is_some()),
         on_new_tab: Rc::new(|s, tx| {
-            s.context_menu = None;
-            if s.active_modal == ActiveModal::TerminalChooser
-                && s.terminal_chooser.open
-                && s.terminal_chooser.mode == crate::terminal_chooser::ChooserMode::Agents
-            {
-                s.close_active_modal();
-            } else {
-                s.set_active_modal(ActiveModal::TerminalChooser);
-                s.terminal_chooser.open();
-                tx.focus("terminal-chooser", false);
-            }
+            s.open_terminal_chooser(crate::terminal_chooser::ChooserMode::Agents, tx);
         }),
         on_new_agent: Rc::new(|s, tx| {
             if s.active_modal == ActiveModal::TerminalChooser {
@@ -286,7 +276,7 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
                 s.terminal_chooser.close();
             }
             s.spawn_core_agent();
-            s.focus_terminal_if_visible(tx);
+            s.reveal_and_focus_agent_pane(tx);
         }),
         on_new_shell: Rc::new(|s, tx| {
             if s.active_modal == ActiveModal::TerminalChooser {
@@ -524,10 +514,12 @@ pub(crate) fn shell_hooks() -> TerminalHooks<AppState> {
         get_find_mut: Rc::new(|s| &mut s.shells.find.query),
         get_tab_rename_mut: Rc::new(|s| &mut s.shells.tab_rename.edit),
         has_project: Rc::new(|s| s.workspace.active_project().is_some()),
-        on_new_tab: Rc::new(|s, tx| s.open_shell_chooser(tx)),
+        on_new_tab: Rc::new(|s, tx| {
+            s.open_terminal_chooser(crate::terminal_chooser::ChooserMode::Shells, tx);
+        }),
         on_new_agent: Rc::new(|s, tx| {
             s.spawn_core_agent();
-            s.focus_terminal_if_visible(tx);
+            s.reveal_and_focus_agent_pane(tx);
         }),
         on_new_shell: Rc::new(|s, tx| s.spawn_right_shell(tx)),
         on_open_folder: Rc::new(|s, tx| s.run_command("open-folder", tx)),

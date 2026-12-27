@@ -148,6 +148,19 @@ impl AppState {
         crate::sync_external_inbox_wake(self, tx);
     }
 
+    /// Reveal the left Agents pane if it was hidden and transfer keyboard focus to it
+    /// (e.g. when launching a new agent from the Terminals pane or `Cmd+T`).
+    pub(crate) fn reveal_and_focus_agent_pane(&mut self, tx: &mut Tx) {
+        self.shells.find.query.focused = false;
+        self.shells.cancel_tab_rename();
+        if !self.show_terminal && !self.terminal_fullscreen {
+            self.show_terminal = true;
+            self.preview_expanded_hid_terminal = false;
+            self.save_layout_prefs();
+        }
+        self.focus_terminal_if_visible(tx);
+    }
+
     pub(crate) fn has_focused_text_input(&self) -> bool {
         let explorer_open = self.show_explorer && !self.terminal_fullscreen;
         let right_open = !self.terminal_fullscreen;

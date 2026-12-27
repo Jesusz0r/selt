@@ -25,7 +25,8 @@ use selt_runtime::external_cli::session::{
 };
 use selt_runtime::roster::{RosterTerminalType, TerminalRosterEntry};
 use selt_runtime::terminal::{
-    ExternalCliOption, available_shells, default_shell, external_cli_options, resolve_external_cli,
+    ExternalCliOption, ShellOption, available_shells, default_shell, external_cli_options,
+    resolve_external_cli,
 };
 use selt_shared::session_meta::{
     SessionMeta, derive_session_name_from_prompt, normalize_session_name,
@@ -76,57 +77,87 @@ pub(crate) struct TerminalChooserState {
     pub(crate) items: Vec<TerminalChoice>,
 }
 
+fn agent_choices(clis: Vec<ExternalCliOption>) -> Vec<TerminalChoice> {
+    let mut items = Vec::with_capacity(clis.len() + 1);
+    items.push(TerminalChoice {
+        key: "agent".to_string(),
+        label: "Agent (core)".to_string(),
+        description: "Selt's native Rust coding agent".to_string(),
+        badge: "agent",
+        kind: TerminalChoiceKind::CoreAgent,
+    });
+    for cli in clis {
+        let Some(resolved_path) = cli.resolved_path.filter(|p| !p.trim().is_empty()) else {
+            continue;
+        };
+        items.push(TerminalChoice {
+            key: format!("cli-{}", cli.id),
+            label: cli.label.to_string(),
+            description: cli.description.to_string(),
+            badge: "cli",
+            kind: TerminalChoiceKind::ExternalCli {
+                id: cli.id,
+                label: cli.label,
+                resolved_path,
+            },
+        });
+    }
+    items
+}
+
+fn shell_choices(shells: Vec<ShellOption>) -> Vec<TerminalChoice> {
+    shells
+        .into_iter()
+        .map(|shell| TerminalChoice {
+            key: format!("shell-{}", shell.name),
+            label: shell.name.clone(),
+            description: format!("Interactive {} shell", shell.name),
+            badge: "shell",
+            kind: TerminalChoiceKind::Shell {
+                name: shell.name,
+                path: shell.path,
+            },
+        })
+        .collect()
+}
+
 impl TerminalChooserState {
     pub(crate) fn open(&mut self) {
-        self.open_with_clis(external_cli_options());
-    }
-
-    pub(crate) fn open_with_clis(&mut self, clis: Vec<ExternalCliOption>) {
-        let mut items = Vec::new();
-        items.push(TerminalChoice {
-            key: "agent".to_string(),
-            label: "Agent (core)".to_string(),
-            description: "Selt's native Rust coding agent".to_string(),
-            badge: "agent",
-            kind: TerminalChoiceKind::CoreAgent,
-        });
-        for cli in clis {
-            let Some(resolved_path) = cli.resolved_path.filter(|p| !p.trim().is_empty()) else {
-                continue;
-            };
-            items.push(TerminalChoice {
-                key: format!("cli-{}", cli.id),
-                label: cli.label.to_string(),
-                description: cli.description.to_string(),
-                badge: "cli",
-                kind: TerminalChoiceKind::ExternalCli {
-                    id: cli.id,
-                    label: cli.label,
-                    resolved_path,
-                },
-            });
-        }
-        self.mode = ChooserMode::Agents;
-        self.items = items;
-        self.open = true;
-        self.selected = 0;
+        self.open_for(
+            ChooserMode::Agents,
+            external_cli_options(),
+            available_shells(),
+        );
     }
 
     pub(crate) fn open_shells(&mut self) {
-        let items = available_shells()
-            .into_iter()
-            .map(|shell| TerminalChoice {
-                key: format!("shell-{}", shell.name),
-                label: shell.name.clone(),
-                description: format!("Interactive {} shell", shell.name),
-                badge: "shell",
-                kind: TerminalChoiceKind::Shell {
-                    name: shell.name,
-                    path: shell.path,
-                },
-            })
-            .collect();
-        self.mode = ChooserMode::Shells;
+        self.open_for(
+            ChooserMode::Shells,
+            external_cli_options(),
+            available_shells(),
+        );
+    }
+
+    pub(crate) fn open_for(
+        &mut self,
+        mode: ChooserMode,
+        clis: Vec<ExternalCliOption>,
+        shells: Vec<ShellOption>,
+    ) {
+        let agents = agent_choices(clis);
+        let terminals = shell_choices(shells);
+        let mut items = Vec::with_capacity(agents.len() + terminals.len());
+        match mode {
+            ChooserMode::Agents => {
+                items.extend(agents);
+                items.extend(terminals);
+            }
+            ChooserMode::Shells => {
+                items.extend(terminals);
+                items.extend(agents);
+            }
+        }
+        self.mode = mode;
         self.items = items;
         self.open = true;
         self.selected = 0;
@@ -159,29 +190,45 @@ impl TerminalChooserState {
     }
 }
 
-fn close_chooser_and_restore_focus(state: &mut AppState, tx: &mut Tx) {
-    let was_shells = state.terminal_chooser.mode == ChooserMode::Shells;
-    state.terminal_chooser.close();
-    if state.active_modal == ActiveModal::TerminalChooser {
-        state.active_modal = ActiveModal::None;
-    }
-    if was_shells && state.right_pane == crate::app::RightPane::Shell && !state.terminal_fullscreen
+fn restore_chooser_origin_focus(state: &mut AppState, origin_mode: ChooserMode, tx: &mut Tx) {
+    if origin_mode == ChooserMode::Shells
+        && state.right_pane == crate::app::RightPane::Shell
+        && !state.terminal_fullscreen
     {
+        state.active_pane = ActivePane::Shell;
         tx.focus_when_shown("shell-terminal-viewport", false);
     } else {
         state.focus_terminal_if_visible(tx);
     }
 }
 
+pub(crate) fn close_chooser_and_restore_focus(state: &mut AppState, tx: &mut Tx) {
+    let origin_mode = state.terminal_chooser.mode;
+    state.terminal_chooser.close();
+    if state.active_modal == ActiveModal::TerminalChooser {
+        state.active_modal = ActiveModal::None;
+    }
+    restore_chooser_origin_focus(state, origin_mode, tx);
+}
+
 pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoice, tx: &mut Tx) {
+    let origin_mode = state.terminal_chooser.mode;
     state.terminal_chooser.close();
     if state.active_modal == ActiveModal::TerminalChooser {
         state.active_modal = ActiveModal::None;
     }
     match choice.kind {
         TerminalChoiceKind::CoreAgent => {
-            state.spawn_core_agent();
-            state.focus_terminal_if_visible(tx);
+            if state
+                .spawn_core_agent_configured(
+                    None, None, None, None, None, None, None, None, None, None, true, true,
+                )
+                .is_ok()
+            {
+                state.reveal_and_focus_agent_pane(tx);
+            } else {
+                restore_chooser_origin_focus(state, origin_mode, tx);
+            }
         }
         TerminalChoiceKind::ExternalCli {
             id,
@@ -189,11 +236,16 @@ pub(crate) fn launch_terminal_choice(state: &mut AppState, choice: TerminalChoic
             resolved_path,
         } => {
             let cwd = state.default_terminal_cwd();
-            let _ = spawn_external_cli_tab(state, cwd, id, label, resolved_path, None, true);
-            state.focus_terminal_if_visible(tx);
+            if spawn_external_cli_tab(state, cwd, id, label, resolved_path, None, true).is_some() {
+                state.reveal_and_focus_agent_pane(tx);
+            } else {
+                restore_chooser_origin_focus(state, origin_mode, tx);
+            }
         }
         TerminalChoiceKind::Shell { name: _, path } => {
-            state.spawn_right_shell_path(path, tx);
+            if !state.spawn_right_shell_path(path, tx) {
+                restore_chooser_origin_focus(state, origin_mode, tx);
+            }
         }
     }
 }
@@ -1255,6 +1307,13 @@ pub(crate) fn handle_chooser_key(state: &mut AppState, event: &KeyEvent, tx: &mu
     if !state.terminal_chooser.open {
         return false;
     }
+    if let Some(chord) = crate::shortcuts::electron_to_rune_chord(
+        crate::shortcuts::effective_shortcut(&state.prefs, "new-terminal"),
+    ) && crate::menu::matches_chord(&chord, event, tx)
+    {
+        close_chooser_and_restore_focus(state, tx);
+        return true;
+    }
     if event.mods.cmd || event.mods.logo {
         return false;
     }
@@ -1379,47 +1438,110 @@ fn choice_row(choice: &TerminalChoice, is_selected: bool, p: SeltPalette) -> El 
         )
 }
 
-pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
-    if !state.terminal_chooser.open {
-        return None;
-    }
-
-    let mut list = col()
-        .key("terminal-chooser-list")
+fn chooser_section(
+    section_key: &'static str,
+    heading: &'static str,
+    rows: &[(usize, &TerminalChoice)],
+    selected: usize,
+    p: SeltPalette,
+) -> El {
+    let mut group = col()
         .w_full()
-        .max_h(440.0)
-        .scroll(ScrollSpec::default());
+        .min_w(0.0)
+        .radius(radius::MD)
+        .continuous_corners()
+        .clip_rounded(radius::MD)
+        .fill(p.bg_panel)
+        .border(1.0, p.border.alpha(0.55));
 
-    for (idx, item) in state.terminal_chooser.items.iter().enumerate() {
-        if idx > 0 {
-            list = list.child(
+    for (pos, (idx, item)) in rows.iter().enumerate() {
+        if pos > 0 {
+            group = group.child(
                 el().key(format!("terminal-chooser-div-{idx}"))
                     .w_full()
                     .h(1.0)
                     .fill(p.border.alpha(0.45)),
             );
         }
-        list = list.child(choice_row(item, idx == state.terminal_chooser.selected, p));
+        group = group.child(choice_row(item, *idx == selected, p));
     }
 
-    let list_box = col()
+    col()
+        .key(section_key)
         .w_full()
-        .radius(radius::MD)
-        .continuous_corners()
-        .clip_rounded(radius::MD)
-        .fill(p.bg_panel)
-        .border(1.0, p.border.alpha(0.55))
-        .child(list);
+        .min_w(0.0)
+        .gap(5.0)
+        .child(
+            el().w_full().px(4.0).child(
+                text(heading)
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(p.text_dim.alpha(0.7)),
+            ),
+        )
+        .child(group)
+}
 
-    let (title, a11y_label, close_label) = match state.terminal_chooser.mode {
-        ChooserMode::Agents => ("New Agent", "New agent", "Close agent chooser"),
-        ChooserMode::Shells => ("New Terminal", "New terminal", "Close terminal chooser"),
-    };
+pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
+    if !state.terminal_chooser.open {
+        return None;
+    }
+
+    let mut agent_rows: Vec<(usize, &TerminalChoice)> = Vec::new();
+    let mut shell_rows: Vec<(usize, &TerminalChoice)> = Vec::new();
+    for (idx, item) in state.terminal_chooser.items.iter().enumerate() {
+        match item.kind {
+            TerminalChoiceKind::CoreAgent | TerminalChoiceKind::ExternalCli { .. } => {
+                agent_rows.push((idx, item));
+            }
+            TerminalChoiceKind::Shell { .. } => {
+                shell_rows.push((idx, item));
+            }
+        }
+    }
+
+    let ordered_sections: [(&'static str, &'static str, &[(usize, &TerminalChoice)]); 2] =
+        match state.terminal_chooser.mode {
+            ChooserMode::Agents => [
+                ("terminal-chooser-section-agents", "AGENTS", &agent_rows),
+                (
+                    "terminal-chooser-section-terminals",
+                    "TERMINALS",
+                    &shell_rows,
+                ),
+            ],
+            ChooserMode::Shells => [
+                (
+                    "terminal-chooser-section-terminals",
+                    "TERMINALS",
+                    &shell_rows,
+                ),
+                ("terminal-chooser-section-agents", "AGENTS", &agent_rows),
+            ],
+        };
+
+    let mut list = col()
+        .key("terminal-chooser-list")
+        .w_full()
+        .max_h(460.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default());
+
+    for (section_key, heading, rows) in ordered_sections {
+        if !rows.is_empty() {
+            list = list.child(chooser_section(
+                section_key,
+                heading,
+                rows,
+                state.terminal_chooser.selected,
+                p,
+            ));
+        }
+    }
 
     let card = col()
         .key("terminal-chooser")
         .role("menu")
-        .label(a11y_label)
+        .label("New session")
         .focusable(true)
         .autofocus()
         .modal_tx(true, |s: &mut AppState, tx: &mut Tx| {
@@ -1445,11 +1567,15 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                 .justify_between()
                 .fill(p.bg_panel)
                 .border_sides([0.0, 0.0, 1.0, 0.0], p.border.alpha(0.55))
-                .child(text(title).font(TextStyle::new(13.0, 600.0)).color(p.text))
+                .child(
+                    text("New Session")
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(p.text),
+                )
                 .child(
                     el().key("terminal-chooser-close")
                         .role("button")
-                        .label(close_label)
+                        .label("Close session chooser")
                         .focusable(true)
                         .h(22.0)
                         .px(7.0)
@@ -1470,7 +1596,7 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
                         ),
                 ),
         )
-        .child(el().w_full().padding(12.0).child(list_box));
+        .child(el().w_full().padding(12.0).child(list));
 
     Some(
         el().key("terminal-chooser-backdrop")
