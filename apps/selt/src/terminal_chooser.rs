@@ -1499,25 +1499,38 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         }
     }
 
-    let ordered_sections: [(&'static str, &'static str, &[(usize, &TerminalChoice)]); 2] =
-        match state.terminal_chooser.mode {
-            ChooserMode::Agents => [
-                ("terminal-chooser-section-agents", "AGENTS", &agent_rows),
-                (
-                    "terminal-chooser-section-terminals",
-                    "TERMINALS",
-                    &shell_rows,
-                ),
-            ],
-            ChooserMode::Shells => [
-                (
-                    "terminal-chooser-section-terminals",
-                    "TERMINALS",
-                    &shell_rows,
-                ),
-                ("terminal-chooser-section-agents", "AGENTS", &agent_rows),
-            ],
-        };
+    struct ChooserSection<'a> {
+        key: &'static str,
+        heading: &'static str,
+        rows: &'a [(usize, &'a TerminalChoice)],
+    }
+
+    let ordered_sections = match state.terminal_chooser.mode {
+        ChooserMode::Agents => [
+            ChooserSection {
+                key: "terminal-chooser-section-agents",
+                heading: "AGENTS",
+                rows: &agent_rows,
+            },
+            ChooserSection {
+                key: "terminal-chooser-section-terminals",
+                heading: "TERMINALS",
+                rows: &shell_rows,
+            },
+        ],
+        ChooserMode::Shells => [
+            ChooserSection {
+                key: "terminal-chooser-section-terminals",
+                heading: "TERMINALS",
+                rows: &shell_rows,
+            },
+            ChooserSection {
+                key: "terminal-chooser-section-agents",
+                heading: "AGENTS",
+                rows: &agent_rows,
+            },
+        ],
+    };
 
     let mut list = col()
         .key("terminal-chooser-list")
@@ -1526,12 +1539,12 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         .gap(12.0)
         .scroll(ScrollSpec::default());
 
-    for (section_key, heading, rows) in ordered_sections {
-        if !rows.is_empty() {
+    for section in ordered_sections {
+        if !section.rows.is_empty() {
             list = list.child(chooser_section(
-                section_key,
-                heading,
-                rows,
+                section.key,
+                section.heading,
+                section.rows,
                 state.terminal_chooser.selected,
                 p,
             ));
