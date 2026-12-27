@@ -752,7 +752,7 @@ pub(crate) fn companion_tab(state: &AppState, p: SeltPalette) -> El {
                         .radius(radius::SM)
                         .continuous_corners()
                         .clip_rounded(radius::SM)
-                        .pixels_fit(qr_pixels.clone(), SurfaceFit::Fit),
+                        .pixels_fit(qr_pixels, SurfaceFit::Fit),
                 )
                 .child(
                     col()
