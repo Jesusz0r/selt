@@ -7,6 +7,16 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.41] - 2026-12-27
+
+### Added
+- **Cloudflare Quick Tunnel (`Tunnel (HTTPS)`) for Remote Companion**: Access Selt Remote from anywhere over HTTPS without port forwarding or bundling extra binaries. Selt automatically reuses an installed `cloudflared` binary or offers a 1-click on-demand installer (SHA-256 verified) into Selt's app folder, keeps the local server bound strictly to `127.0.0.1`, pins `POST` `Origin` validation to the active tunnel origin, and sets `Secure` session cookies over HTTPS.
+- **Scannable QR code in Settings → Remote**: Renders a native QR code alongside the active Tunnel or Tailscale URL for instant phone pairing.
+- **Interactive mobile Companion dashboard**: Inspect live secret-redacted agent output, filter sessions by project, send prompts with draft preservation across live updates, interrupt running agents (`Stop`), and approve or deny pending subagent requests from your phone.
+
+### Fixed
+- **macOS Tailscale CLI detection**: Remote Companion's `Tailscale` bind mode now checks `/Applications/Tailscale.app/Contents/MacOS/Tailscale` and Homebrew paths instead of relying only on the minimal macOS GUI `PATH`.
+
 ## [v0.3.40] - 2026-12-27
 
 ### Improved
