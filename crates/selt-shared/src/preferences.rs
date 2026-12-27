@@ -878,9 +878,9 @@ mod tests {
         assert_eq!(json_out["soundAlerts"]["blocked"], "ping");
 
         // Tunnel bind mode round-trips cleanly.
-        let tunnel_prefs = sanitize_preferences(Some(&serde_json::json!({
+        let tunnel_prefs = normalize_app_preferences(&json!({
             "companionBindMode": "tunnel",
-        })));
+        }));
         assert_eq!(tunnel_prefs.companion_bind_mode, CompanionBindMode::Tunnel);
         assert_eq!(
             serde_json::to_value(&tunnel_prefs).unwrap()["companionBindMode"],
