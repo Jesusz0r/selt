@@ -7,6 +7,16 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.39] - 2026-12-27
+
+### Improved
+- **Universal macOS keyboard layout support**: Replaced hardcoded US ANSI letter and symbol keycodes in `selt-desktop-engine` with live Carbon `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate` resolution (skipping dead keys, falling back to the ASCII-capable layout for non-Latin/CJK shortcuts and to Unicode text for bare dead-key/IME/emoji characters) so chords like `Cmd++`, `Cmd+-`, `Cmd+Z`, and layout-specific symbols work across all languages and keyboard layouts.
+- **Multilingual Apple Vision OCR**: Enabled automatic language detection across all supported Apple Vision languages on macOS 13+ (falling back to system preferred languages on earlier versions) instead of restricting OCR recognition to English and Spanish.
+
+### Fixed
+- **No duplicate Selt Dock icon**: Configured `selt-desktop-engine` with `NSApplicationActivationPolicyProhibited` on startup so macOS no longer spawns a second Selt icon in the Dock or `Cmd+Tab` while keeping unified `Selt.app` TCC permissions.
+- **`@ocr` batch target resolution**: `desktop` `batch` steps now automatically load OCR nodes when resolving `@ocrN` / `ocr:` selectors returned by `snapshot`.
+
 ## [v0.3.38] - 2026-12-26
 
 ### Added
