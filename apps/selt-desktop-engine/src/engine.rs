@@ -2295,7 +2295,8 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let sc = sess.scope_key();
         let mem_hint = intent.and_then(|q| self.ui_memory.lookup_intent(&sc, q).cloned());
 
-        let nodes = match self.ensure_nodes(sess, cached, true, false) {
+        let want_ocr = selector.is_some_and(|s| s.starts_with("@ocr") || s.starts_with("ocr:"));
+        let nodes = match self.ensure_nodes(sess, cached, true, want_ocr) {
             Ok(n) => n,
             Err(_) => self
                 .ensure_nodes(sess, cached, true, true)
@@ -2307,6 +2308,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 .iter()
                 .find(|n| n.ref_id == sel || n.selector == sel)
                 .cloned()
+            {
+                return Ok((found, None));
+            }
+            if !want_ocr
+                && let Ok(with_ocr) = self.ensure_nodes(sess, cached, true, true)
+                && let Some(found) = with_ocr
+                    .into_iter()
+                    .find(|n| n.ref_id == sel || n.selector == sel)
             {
                 return Ok((found, None));
             }

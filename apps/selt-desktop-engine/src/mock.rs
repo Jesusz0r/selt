@@ -1034,6 +1034,31 @@ mod tests {
         assert_eq!(snap["total"], 1);
         assert!(snap["snapshot"].as_str().unwrap().contains("Uso"));
 
+        // Clicking an `@ocr1` ref returned by snapshot resolves via OCR in batch too.
+        let ocr_click = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b_ocr".into(),
+            session_id: "gpt".into(),
+            steps: vec![DesktopBatchStep::Click {
+                selector: Some("@ocr1".into()),
+                intent: None,
+                icon: None,
+                x: None,
+                y: None,
+                button: None,
+                clicks: None,
+                snap: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(ocr_click["completed"], true);
+
         // SecureInputActive error reports the exact holding process.
         let batch = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
             request_id: "b1".into(),

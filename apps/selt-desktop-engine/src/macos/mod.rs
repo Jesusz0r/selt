@@ -10,6 +10,7 @@ use selt_shared::web_preview::{PreviewMouseButton, PreviewScrollDirection};
 
 unsafe extern "C" {
     fn selt_mac_free(ptr: *mut c_void);
+    fn selt_mac_init_background_process();
     fn selt_mac_is_ax_trusted() -> c_int;
     fn selt_mac_is_secure_input_enabled() -> c_int;
     fn selt_mac_secure_input_holder() -> *mut c_char;
@@ -51,6 +52,11 @@ unsafe extern "C" {
         allow_foreground: c_int,
     ) -> c_int;
     fn selt_mac_post_text(pid: i32, utf8_text: *const c_char, allow_foreground: c_int) -> c_int;
+    fn selt_mac_resolve_char_key(
+        codepoint: u32,
+        out_keycode: *mut u16,
+        out_flags: *mut u64,
+    ) -> c_int;
     fn selt_mac_post_key(pid: i32, keycode: u16, flags: u64, allow_foreground: c_int) -> c_int;
     fn selt_mac_post_scroll(
         pid: i32,
@@ -91,14 +97,26 @@ fn plane_from_code(code: c_int) -> Result<DesktopExecutionPlane, String> {
     }
 }
 
-/// Parses a human key chord (`"Enter"`, `"Escape"`, `"Cmd+S"`, `"Shift+Tab"`, `":"`, `"."`,
-/// `"Cmd++"`) into macOS `(keycode, CGEventFlags)` using Carbon US ANSI virtual keycodes.
-fn parse_macos_key_chord(spec: &str) -> Option<(u16, u64)> {
-    const FLAG_SHIFT: u64 = 0x0002_0000;
-    const FLAG_CTRL: u64 = 0x0004_0000;
-    const FLAG_ALT: u64 = 0x0008_0000;
-    const FLAG_CMD: u64 = 0x0010_0000;
+const FLAG_SHIFT: u64 = 0x0002_0000;
+const FLAG_CTRL: u64 = 0x0004_0000;
+const FLAG_ALT: u64 = 0x0008_0000;
+const FLAG_CMD: u64 = 0x0010_0000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedKeyTarget {
+    /// Hardware virtual keycode identical across every macOS keyboard layout (Enter, Tab,
+    /// Space, Escape, Backspace, Arrows, Home/End, PageUp/PageDown, F1..F12).
+    VirtualKey(u16),
+    /// Character key resolved dynamically against the active macOS keyboard layout via Carbon
+    /// `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate` (works across all languages
+    /// and layouts: US, Spanish ISO/LatAm, AZERTY, QWERTZ, Dvorak, Cyrillic, Arabic, Greek,
+    /// Hebrew, CJK IME, etc.).
+    Character(char),
+}
+
+/// Parses a human key chord (`"Enter"`, `"Escape"`, `"Cmd+S"`, `"Shift+Tab"`, `":"`, `"+"`,
+/// `"Cmd++"`, `"D"`, `"ñ"`, `"я"`) into `(ParsedKeyTarget, CGEventFlags)`.
+fn parse_macos_key_chord(spec: &str) -> Option<(ParsedKeyTarget, u64)> {
     let trimmed = if spec == " " { " " } else { spec.trim() };
     if trimmed.is_empty() {
         return None;
@@ -125,120 +143,99 @@ fn parse_macos_key_chord(spec: &str) -> Option<(u16, u64)> {
         rest = if tail == " " { " " } else { tail.trim() };
     }
 
-    // Bare single uppercase ASCII letters (with no explicit modifiers) imply Shift, while
-    // chords like "Cmd+C" or "Cmd+L" keep their conventional unshifted key meaning.
-    let implicit_shift = if flags == 0 && rest.len() == 1 && rest.as_bytes()[0].is_ascii_uppercase()
-    {
-        FLAG_SHIFT
-    } else {
-        0
+    let lower = rest.to_ascii_lowercase();
+    let target = match lower.as_str() {
+        "enter" | "return" => ParsedKeyTarget::VirtualKey(36),
+        "tab" => ParsedKeyTarget::VirtualKey(48),
+        "space" | " " => ParsedKeyTarget::VirtualKey(49),
+        "backspace" | "delete" => ParsedKeyTarget::VirtualKey(51),
+        "escape" | "esc" => ParsedKeyTarget::VirtualKey(53),
+        "forwarddelete" | "del" => ParsedKeyTarget::VirtualKey(117),
+        "home" => ParsedKeyTarget::VirtualKey(115),
+        "end" => ParsedKeyTarget::VirtualKey(119),
+        "pageup" => ParsedKeyTarget::VirtualKey(116),
+        "pagedown" => ParsedKeyTarget::VirtualKey(121),
+        "left" | "arrowleft" => ParsedKeyTarget::VirtualKey(123),
+        "right" | "arrowright" => ParsedKeyTarget::VirtualKey(124),
+        "down" | "arrowdown" => ParsedKeyTarget::VirtualKey(125),
+        "up" | "arrowup" => ParsedKeyTarget::VirtualKey(126),
+        "f1" => ParsedKeyTarget::VirtualKey(122),
+        "f2" => ParsedKeyTarget::VirtualKey(120),
+        "f3" => ParsedKeyTarget::VirtualKey(99),
+        "f4" => ParsedKeyTarget::VirtualKey(118),
+        "f5" => ParsedKeyTarget::VirtualKey(96),
+        "f6" => ParsedKeyTarget::VirtualKey(97),
+        "f7" => ParsedKeyTarget::VirtualKey(98),
+        "f8" => ParsedKeyTarget::VirtualKey(100),
+        "f9" => ParsedKeyTarget::VirtualKey(101),
+        "f10" => ParsedKeyTarget::VirtualKey(109),
+        "f11" => ParsedKeyTarget::VirtualKey(103),
+        "f12" => ParsedKeyTarget::VirtualKey(111),
+        // Named punctuation/symbol aliases resolve through the active keyboard layout too.
+        "equal" | "equals" => ParsedKeyTarget::Character('='),
+        "minus" | "hyphen" => ParsedKeyTarget::Character('-'),
+        "rightbracket" => ParsedKeyTarget::Character(']'),
+        "leftbracket" => ParsedKeyTarget::Character('['),
+        "quote" | "apostrophe" => ParsedKeyTarget::Character('\''),
+        "semicolon" => ParsedKeyTarget::Character(';'),
+        "backslash" => ParsedKeyTarget::Character('\\'),
+        "comma" => ParsedKeyTarget::Character(','),
+        "slash" => ParsedKeyTarget::Character('/'),
+        "period" | "dot" => ParsedKeyTarget::Character('.'),
+        "grave" | "backquote" => ParsedKeyTarget::Character('`'),
+        "exclam" => ParsedKeyTarget::Character('!'),
+        "at" => ParsedKeyTarget::Character('@'),
+        "hash" => ParsedKeyTarget::Character('#'),
+        "dollar" => ParsedKeyTarget::Character('$'),
+        "caret" => ParsedKeyTarget::Character('^'),
+        "percent" => ParsedKeyTarget::Character('%'),
+        "plus" => ParsedKeyTarget::Character('+'),
+        "leftparen" => ParsedKeyTarget::Character('('),
+        "ampersand" => ParsedKeyTarget::Character('&'),
+        "underscore" => ParsedKeyTarget::Character('_'),
+        "asterisk" => ParsedKeyTarget::Character('*'),
+        "rightparen" => ParsedKeyTarget::Character(')'),
+        "rightbrace" => ParsedKeyTarget::Character('}'),
+        "leftbrace" => ParsedKeyTarget::Character('{'),
+        "doublequote" => ParsedKeyTarget::Character('"'),
+        "colon" => ParsedKeyTarget::Character(':'),
+        "pipe" => ParsedKeyTarget::Character('|'),
+        "less" => ParsedKeyTarget::Character('<'),
+        "question" => ParsedKeyTarget::Character('?'),
+        "greater" => ParsedKeyTarget::Character('>'),
+        "tilde" => ParsedKeyTarget::Character('~'),
+        _ => {
+            let mut chars = rest.chars();
+            let ch = match (chars.next(), chars.next()) {
+                (Some(c), None) if !c.is_control() && !c.is_whitespace() => c,
+                _ => return None,
+            };
+            // In modifier chords (e.g. "Cmd+C", "Cmd+Shift+L", "Shift+Ñ"), normalize letters
+            // to lowercase so the layout returns the base keycode and `flags` controls Shift.
+            // For bare characters (e.g. "D", "Ñ", "Я"), preserve exact case so UCKeyTranslate
+            // resolves the shifted key cleanly on the active layout.
+            let resolved = if flags != 0 && ch.is_uppercase() {
+                let mut lo = ch.to_lowercase();
+                match (lo.next(), lo.next()) {
+                    (Some(lc), None) => lc,
+                    _ => ch,
+                }
+            } else {
+                ch
+            };
+            ParsedKeyTarget::Character(resolved)
+        }
     };
-
-    let (keycode, extra_flags) = match rest.to_ascii_lowercase().as_str() {
-        "enter" | "return" => (36, 0),
-        "tab" => (48, 0),
-        "space" | " " => (49, 0),
-        "backspace" | "delete" => (51, 0),
-        "escape" | "esc" => (53, 0),
-        "forwarddelete" | "del" => (117, 0),
-        "home" => (115, 0),
-        "end" => (119, 0),
-        "pageup" => (116, 0),
-        "pagedown" => (121, 0),
-        "left" | "arrowleft" => (123, 0),
-        "right" | "arrowright" => (124, 0),
-        "down" | "arrowdown" => (125, 0),
-        "up" | "arrowup" => (126, 0),
-        "f1" => (122, 0),
-        "f2" => (120, 0),
-        "f3" => (99, 0),
-        "f4" => (118, 0),
-        "f5" => (96, 0),
-        "f6" => (97, 0),
-        "f7" => (98, 0),
-        "f8" => (100, 0),
-        "f9" => (101, 0),
-        "f10" => (109, 0),
-        "f11" => (103, 0),
-        "f12" => (111, 0),
-        "a" => (0, 0),
-        "s" => (1, 0),
-        "d" => (2, 0),
-        "f" => (3, 0),
-        "h" => (4, 0),
-        "g" => (5, 0),
-        "z" => (6, 0),
-        "x" => (7, 0),
-        "c" => (8, 0),
-        "v" => (9, 0),
-        "b" => (11, 0),
-        "q" => (12, 0),
-        "w" => (13, 0),
-        "e" => (14, 0),
-        "r" => (15, 0),
-        "y" => (16, 0),
-        "t" => (17, 0),
-        "1" => (18, 0),
-        "2" => (19, 0),
-        "3" => (20, 0),
-        "4" => (21, 0),
-        "6" => (22, 0),
-        "5" => (23, 0),
-        "=" | "equal" | "equals" => (24, 0),
-        "9" => (25, 0),
-        "7" => (26, 0),
-        "-" | "minus" | "hyphen" => (27, 0),
-        "8" => (28, 0),
-        "0" => (29, 0),
-        "]" | "rightbracket" => (30, 0),
-        "o" => (31, 0),
-        "u" => (32, 0),
-        "[" | "leftbracket" => (33, 0),
-        "i" => (34, 0),
-        "p" => (35, 0),
-        "l" => (37, 0),
-        "j" => (38, 0),
-        "'" | "quote" | "apostrophe" => (39, 0),
-        "k" => (40, 0),
-        ";" | "semicolon" => (41, 0),
-        "\\" | "backslash" => (42, 0),
-        "," | "comma" => (43, 0),
-        "/" | "slash" => (44, 0),
-        "n" => (45, 0),
-        "m" => (46, 0),
-        "." | "period" | "dot" => (47, 0),
-        "`" | "grave" | "backquote" => (50, 0),
-        // Shifted ANSI symbols
-        "!" | "exclam" => (18, FLAG_SHIFT),
-        "@" | "at" => (19, FLAG_SHIFT),
-        "#" | "hash" => (20, FLAG_SHIFT),
-        "$" | "dollar" => (21, FLAG_SHIFT),
-        "^" | "caret" => (22, FLAG_SHIFT),
-        "%" | "percent" => (23, FLAG_SHIFT),
-        "+" | "plus" => (24, FLAG_SHIFT),
-        "(" | "leftparen" => (25, FLAG_SHIFT),
-        "&" | "ampersand" => (26, FLAG_SHIFT),
-        "_" | "underscore" => (27, FLAG_SHIFT),
-        "*" | "asterisk" => (28, FLAG_SHIFT),
-        ")" | "rightparen" => (29, FLAG_SHIFT),
-        "}" | "rightbrace" => (30, FLAG_SHIFT),
-        "{" | "leftbrace" => (33, FLAG_SHIFT),
-        "\"" | "doublequote" => (39, FLAG_SHIFT),
-        ":" | "colon" => (41, FLAG_SHIFT),
-        "|" | "pipe" => (42, FLAG_SHIFT),
-        "<" | "less" => (43, FLAG_SHIFT),
-        "?" | "question" => (44, FLAG_SHIFT),
-        ">" | "greater" => (47, FLAG_SHIFT),
-        "~" | "tilde" => (50, FLAG_SHIFT),
-        _ => return None,
-    };
-    Some((keycode, flags | extra_flags | implicit_shift))
+    Some((target, flags))
 }
 
 pub struct MacosDesktopBackend;
 
 impl MacosDesktopBackend {
     pub fn new() -> Self {
+        // SAFETY: Configures AppKit activation policy as Prohibited before any AppKit/SCK call
+        // so macOS never shows a duplicate Selt Dock icon for this sidecar process.
+        unsafe { selt_mac_init_background_process() };
         Self
     }
 
@@ -500,9 +497,35 @@ impl DesktopBackend for MacosDesktopBackend {
     ) -> Result<DesktopExecutionPlane, String> {
         self.require_ax_trusted()?;
         self.ensure_foreground_allowed(allow_foreground)?;
-        let (kc, flags) = parse_macos_key_chord(key)
+        let (target, flags) = parse_macos_key_chord(key)
             .ok_or_else(|| format!("Unsupported or blocked macOS key spec: {key}"))?;
-        let code = unsafe { selt_mac_post_key(pid, kc, flags, c_int::from(allow_foreground)) };
+        let (kc, final_flags) = match target {
+            ParsedKeyTarget::VirtualKey(kc) => (kc, flags),
+            ParsedKeyTarget::Character(ch) => {
+                let mut kc = 0u16;
+                let mut layout_flags = 0u64;
+                // SAFETY: `selt_mac_resolve_char_key` writes valid `u16`/`u64` on success using
+                // the active macOS keyboard layout (with ASCII-capable fallback for non-Latin/IME).
+                let ok = unsafe {
+                    selt_mac_resolve_char_key(u32::from(ch), &mut kc, &mut layout_flags) != 0
+                };
+                if ok {
+                    (kc, flags | layout_flags)
+                } else if (flags & (FLAG_CMD | FLAG_CTRL | FLAG_ALT)) == 0 {
+                    // Dead-key or IME-only characters (e.g. accented vowels, CJK, emoji) that do
+                    // not map to a single non-dead physical key fall back cleanly to Unicode text.
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    return self.post_targeted_text(pid, s, allow_foreground);
+                } else {
+                    return Err(format!(
+                        "Cannot resolve active macOS keyboard layout keycode for '{key}'"
+                    ));
+                }
+            }
+        };
+        let code =
+            unsafe { selt_mac_post_key(pid, kc, final_flags, c_int::from(allow_foreground)) };
         plane_from_code(code)
     }
 
@@ -550,34 +573,52 @@ impl DesktopBackend for MacosDesktopBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_macos_key_chord;
+    use super::{FLAG_CMD, FLAG_SHIFT, ParsedKeyTarget, parse_macos_key_chord};
 
     #[test]
-    fn parses_punctuation_symbols_and_chords() {
-        const SHIFT: u64 = 0x0002_0000;
-        const CMD: u64 = 0x0010_0000;
+    fn parses_punctuation_symbols_unicode_and_chords() {
+        use ParsedKeyTarget::{Character as Ch, VirtualKey as Vk};
 
-        assert_eq!(parse_macos_key_chord("Cmd+L"), Some((37, CMD)));
-        assert_eq!(parse_macos_key_chord("Cmd+C"), Some((8, CMD)));
-        assert_eq!(parse_macos_key_chord("D"), Some((2, SHIFT)));
-        assert_eq!(parse_macos_key_chord("d"), Some((2, 0)));
-        assert_eq!(parse_macos_key_chord("Shift+D"), Some((2, SHIFT)));
-        assert_eq!(parse_macos_key_chord("."), Some((47, 0)));
-        assert_eq!(parse_macos_key_chord("period"), Some((47, 0)));
-        assert_eq!(parse_macos_key_chord(":"), Some((41, SHIFT)));
-        assert_eq!(parse_macos_key_chord("colon"), Some((41, SHIFT)));
-        assert_eq!(parse_macos_key_chord("/"), Some((44, 0)));
-        assert_eq!(parse_macos_key_chord("-"), Some((27, 0)));
-        assert_eq!(parse_macos_key_chord("_"), Some((27, SHIFT)));
-        assert_eq!(parse_macos_key_chord("+"), Some((24, SHIFT)));
-        assert_eq!(parse_macos_key_chord("Cmd++"), Some((24, CMD | SHIFT)));
+        assert_eq!(parse_macos_key_chord("Cmd+L"), Some((Ch('l'), FLAG_CMD)));
+        assert_eq!(parse_macos_key_chord("Cmd+C"), Some((Ch('c'), FLAG_CMD)));
+        assert_eq!(parse_macos_key_chord("D"), Some((Ch('D'), 0)));
+        assert_eq!(parse_macos_key_chord("d"), Some((Ch('d'), 0)));
+        assert_eq!(
+            parse_macos_key_chord("Shift+D"),
+            Some((Ch('d'), FLAG_SHIFT))
+        );
+        assert_eq!(parse_macos_key_chord("."), Some((Ch('.'), 0)));
+        assert_eq!(parse_macos_key_chord("period"), Some((Ch('.'), 0)));
+        assert_eq!(parse_macos_key_chord(":"), Some((Ch(':'), 0)));
+        assert_eq!(parse_macos_key_chord("colon"), Some((Ch(':'), 0)));
+        assert_eq!(parse_macos_key_chord("/"), Some((Ch('/'), 0)));
+        assert_eq!(parse_macos_key_chord("-"), Some((Ch('-'), 0)));
+        assert_eq!(parse_macos_key_chord("_"), Some((Ch('_'), 0)));
+        assert_eq!(parse_macos_key_chord("+"), Some((Ch('+'), 0)));
+        assert_eq!(parse_macos_key_chord("plus"), Some((Ch('+'), 0)));
+        assert_eq!(parse_macos_key_chord("Cmd++"), Some((Ch('+'), FLAG_CMD)));
         assert_eq!(
             parse_macos_key_chord("Cmd+Shift+."),
-            Some((47, CMD | SHIFT))
+            Some((Ch('.'), FLAG_CMD | FLAG_SHIFT))
         );
-        assert_eq!(parse_macos_key_chord("F5"), Some((96, 0)));
-        assert_eq!(parse_macos_key_chord("Home"), Some((115, 0)));
-        assert_eq!(parse_macos_key_chord(" "), Some((49, 0)));
+        // Non-ASCII international characters across scripts parse cleanly for active-layout /
+        // Unicode dispatch.
+        assert_eq!(parse_macos_key_chord("ñ"), Some((Ch('ñ'), 0)));
+        assert_eq!(parse_macos_key_chord("Ñ"), Some((Ch('Ñ'), 0)));
+        assert_eq!(
+            parse_macos_key_chord("Shift+Ñ"),
+            Some((Ch('ñ'), FLAG_SHIFT))
+        );
+        assert_eq!(parse_macos_key_chord("я"), Some((Ch('я'), 0)));
+        assert_eq!(parse_macos_key_chord("Ω"), Some((Ch('Ω'), 0)));
+        assert_eq!(parse_macos_key_chord("ع"), Some((Ch('ع'), 0)));
+        assert_eq!(parse_macos_key_chord("日"), Some((Ch('日'), 0)));
+        // Fixed layout-independent virtual keys.
+        assert_eq!(parse_macos_key_chord("F5"), Some((Vk(96), 0)));
+        assert_eq!(parse_macos_key_chord("Home"), Some((Vk(115), 0)));
+        assert_eq!(parse_macos_key_chord(" "), Some((Vk(49), 0)));
+        assert_eq!(parse_macos_key_chord("Enter"), Some((Vk(36), 0)));
         assert_eq!(parse_macos_key_chord(""), None);
+        assert_eq!(parse_macos_key_chord("shift"), None);
     }
 }

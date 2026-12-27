@@ -40,6 +40,15 @@ void selt_mac_free(void *ptr) {
     if (ptr) free(ptr);
 }
 
+void selt_mac_init_background_process(void) {
+    @autoreleasepool {
+        // Keep the out-of-process desktop sidecar invisible in the Dock and Cmd+Tab when
+        // AppKit / ScreenCaptureKit initializes, while staying inside Selt.app for TCC.
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    }
+}
+
 int selt_mac_is_ax_trusted(void) {
     return AXIsProcessTrusted() ? 1 : 0;
 }
@@ -873,8 +882,9 @@ char *selt_mac_ocr_rgba_region_json(
         req.usesLanguageCorrection = YES;
         if (@available(macOS 13.0, *)) {
             req.automaticallyDetectsLanguage = YES;
+        } else {
+            req.recognitionLanguages = [NSLocale preferredLanguages];
         }
-        req.recognitionLanguages = @[@"en-US", @"es-ES"];
 
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
         NSError *performErr = nil;
@@ -1097,6 +1107,84 @@ int selt_mac_post_text(int32_t pid, const char *utf8_text, int allow_foreground)
         free(buf);
         return allow_foreground ? 3 : 2;
     }
+}
+
+static int resolve_char_in_input_source(
+    TISInputSourceRef source,
+    UniChar target,
+    uint16_t *out_keycode,
+    uint64_t *out_flags
+) {
+    if (!source || !out_keycode || !out_flags) return 0;
+    CFDataRef layoutData = (CFDataRef)TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    if (!layoutData) return 0;
+    const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(layoutData);
+    if (!layout) return 0;
+
+    static const struct {
+        UInt32 carbonMods;
+        uint64_t cgFlags;
+    } kLevels[] = {
+        { 0, 0 },
+        { (UInt32)(shiftKey >> 8), (uint64_t)kCGEventFlagMaskShift },
+        { (UInt32)(optionKey >> 8), (uint64_t)kCGEventFlagMaskAlternate },
+        { (UInt32)((shiftKey | optionKey) >> 8), (uint64_t)(kCGEventFlagMaskShift | kCGEventFlagMaskAlternate) },
+    };
+
+    UInt32 kbdType = (UInt32)LMGetKbdType();
+    for (size_t li = 0; li < sizeof(kLevels) / sizeof(kLevels[0]); li++) {
+        for (uint16_t kc = 0; kc < 128; kc++) {
+            UInt32 deadKeyState = 0;
+            UniChar chars[4] = { 0 };
+            UniCharCount actualLen = 0;
+            // optionBits = 0 (not NoDeadKeysMask) so dead keys report deadKeyState != 0 and
+            // are skipped instead of stalling subsequent keystrokes in composition mode.
+            OSStatus st = UCKeyTranslate(
+                layout,
+                kc,
+                kUCKeyActionDown,
+                kLevels[li].carbonMods,
+                kbdType,
+                0,
+                &deadKeyState,
+                4,
+                &actualLen,
+                chars
+            );
+            if (st == noErr && deadKeyState == 0 && actualLen == 1 && chars[0] == target) {
+                *out_keycode = kc;
+                *out_flags = kLevels[li].cgFlags;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int selt_mac_resolve_char_key(uint32_t codepoint, uint16_t *out_keycode, uint64_t *out_flags) {
+    if (codepoint == 0 || codepoint > 0xFFFF || !out_keycode || !out_flags) return 0;
+    // Carbon TIS APIs assert main-thread execution on modern macOS.
+    if (![NSThread isMainThread]) return 0;
+    UniChar target = (UniChar)codepoint;
+
+    // 1. Try the active keyboard layout (handles Spanish ISO, AZERTY, QWERTZ, Dvorak, Cyrillic,
+    //    Arabic, Hebrew, Greek, Turkish, etc. natively).
+    TISInputSourceRef current = TISCopyCurrentKeyboardLayoutInputSource();
+    if (current) {
+        int found = resolve_char_in_input_source(current, target, out_keycode, out_flags);
+        CFRelease(current);
+        if (found) return 1;
+    }
+
+    // 2. Fallback to the active ASCII-capable layout (handles Command shortcuts like Cmd+C/Cmd+V
+    //    when a non-Latin layout or CJK IME is active, matching macOS system shortcut behavior).
+    TISInputSourceRef ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+    if (ascii) {
+        int found = resolve_char_in_input_source(ascii, target, out_keycode, out_flags);
+        CFRelease(ascii);
+        if (found) return 1;
+    }
+    return 0;
 }
 
 int selt_mac_post_key(int32_t pid, uint16_t keycode, uint64_t flags, int allow_foreground) {
