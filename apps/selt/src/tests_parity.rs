@@ -753,7 +753,7 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
         .0;
     assert!(
         agents_rect[1] < terms_rect[1],
-        "Agents section must render above Terminals when opened from Agents"
+        "Agents section ({agents_rect:?}) must render above Terminals ({terms_rect:?}) when opened from Agents"
     );
 
     // 3. Escape dismisses the chooser.
@@ -878,7 +878,7 @@ fn terminal_plus_button_and_cmd_t_open_chooser_with_agent_and_shell() {
     let agents_rect_2 = rt.presented("terminal-chooser-section-agents").unwrap().0;
     assert!(
         terms_rect_2[1] < agents_rect_2[1],
-        "Terminals section must render above Agents when opened from Terminals"
+        "Terminals section ({terms_rect_2:?}) must render above Agents ({agents_rect_2:?}) when opened from Terminals"
     );
     assert!(rt.presented("terminal-chooser-item-agent").is_some());
     assert!(rt.presented("terminal-chooser-item-cli-test-cli").is_some());

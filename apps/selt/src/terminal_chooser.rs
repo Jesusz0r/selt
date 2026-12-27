@@ -1537,6 +1537,7 @@ pub(crate) fn terminal_chooser_overlay(state: &AppState, p: SeltPalette) -> Opti
         .w_full()
         .max_h(460.0)
         .gap(12.0)
+        .instant_changes()
         .scroll(ScrollSpec::default());
 
     for section in ordered_sections {
