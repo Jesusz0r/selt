@@ -1,25 +1,36 @@
 //! Opt-in Remote Companion HTTP + SSE server (`v0.1.80:electron/companion-server.ts`).
 //!
 //! Security invariants:
-//! - Opt-in (disabled by default); binds `127.0.0.1` (loopback) or Tailscale CGNAT fallback.
+//! - Opt-in (disabled by default); binds `127.0.0.1` (loopback / Cloudflare Quick Tunnel)
+//!   or Tailscale CGNAT IPv4.
 //! - Single-use 2-minute pairing codes rate-limited to 5 failed attempts / 5 min.
 //! - 256-bit random session tokens kept strictly in memory (never written to disk),
-//!   delivered via `HttpOnly; SameSite=Strict` cookies and checked in constant time.
-//! - Strict `Origin` validation on all `POST` requests, `X-Frame-Options: DENY`,
-//!   and `Content-Security-Policy`. Never exposes raw PTY, sidecars, leases, or files.
+//!   delivered via `HttpOnly; SameSite=Strict` cookies (`; Secure` over HTTPS tunnels)
+//!   and checked in constant time.
+//! - Strict `Origin` validation on all `POST` requests (local origin or the exact active
+//!   tunnel origin only), `X-Frame-Options: DENY`, and `Content-Security-Policy`.
+//!   Never exposes raw PTY, sidecars, leases, or files.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+pub use selt_shared::preferences::CompanionBindMode;
 use selt_shared::{constant_time_eq, now_ms};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+pub use crate::companion_tunnel::{
+    CLOUDFLARED_VERSION, CompanionTunnelState, install_cloudflared, managed_cloudflared_path,
+    resolve_cloudflared_bin,
+};
+use crate::companion_tunnel::{TunnelProcess, resolve_tailscale_bin};
 
 pub const COMPANION_PAIRING_TTL_MS: u64 = 2 * 60_000;
 pub const COMPANION_PAIR_RATE_WINDOW_MS: u64 = 5 * 60_000;
@@ -37,14 +48,6 @@ const COMPANION_MAX_HEADERS: usize = 64;
 const COOKIE_NAME: &str = "selt_companion";
 const PAIRING_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CompanionBindMode {
-    #[default]
-    Loopback,
-    Tailscale,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionPairingInfo {
@@ -58,8 +61,21 @@ pub struct CompanionStatus {
     pub running: bool,
     pub bind_mode: CompanionBindMode,
     pub url: Option<String>,
+    pub public_url: Option<String>,
+    pub tunnel: CompanionTunnelState,
     pub active_sessions: usize,
     pub pairing: Option<CompanionPairingInfo>,
+}
+
+impl CompanionStatus {
+    /// Returns the URL the user should open on their remote device:
+    /// the HTTPS tunnel URL once ready in `Tunnel` mode, or the local/Tailscale URL otherwise.
+    pub fn share_url(&self) -> Option<&str> {
+        match self.bind_mode {
+            CompanionBindMode::Tunnel => self.public_url.as_deref(),
+            CompanionBindMode::Loopback | CompanionBindMode::Tailscale => self.url.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -75,10 +91,14 @@ pub struct CompanionProjectBrief {
 #[serde(rename_all = "camelCase")]
 pub struct CompanionTerminalBrief {
     pub terminal_id: String,
+    #[serde(default)]
+    pub title: String,
     pub project_name: String,
     pub kind: String,
     pub state: String,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub recent_output: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,12 +121,15 @@ pub struct CompanionAttentionPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompanionCommand {
     SendPrompt { terminal_id: String, text: String },
+    Interrupt { terminal_id: String },
     ResolveApproval { request_id: String, approved: bool },
 }
 
 struct CompanionShared {
     bind_mode: CompanionBindMode,
     url: String,
+    public_url: Option<String>,
+    tunnel: CompanionTunnelState,
     pairing: Option<CompanionPairingInfo>,
     sessions: VecDeque<String>,
     failed_pair_attempts: VecDeque<u64>,
@@ -119,19 +142,61 @@ pub struct CompanionServer {
     shared: Arc<Mutex<CompanionShared>>,
     stop: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<CompanionCommand>,
+    tunnel: Option<TunnelProcess>,
 }
 
 impl CompanionServer {
     pub fn start(bind_mode: CompanionBindMode, port: u16) -> Result<Self, String> {
+        Self::start_with_options(bind_mode, port, None, None)
+    }
+
+    pub fn start_with_options(
+        bind_mode: CompanionBindMode,
+        port: u16,
+        data_dir: Option<PathBuf>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
+        let tunnel_bin = if bind_mode == CompanionBindMode::Tunnel {
+            Some(resolve_cloudflared_bin(data_dir.as_deref()).ok_or_else(|| {
+                "cloudflared is not installed. Use \"Install cloudflared\" below or run `brew install cloudflared`.".to_string()
+            })?)
+        } else {
+            None
+        };
+        Self::start_internal(bind_mode, port, tunnel_bin, wake)
+    }
+
+    /// Start in `Tunnel` mode using an explicit `cloudflared` executable path.
+    pub fn start_with_tunnel_bin(
+        port: u16,
+        cloudflared_bin: PathBuf,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
+        Self::start_internal(CompanionBindMode::Tunnel, port, Some(cloudflared_bin), wake)
+    }
+
+    fn start_internal(
+        bind_mode: CompanionBindMode,
+        port: u16,
+        tunnel_bin: Option<PathBuf>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
         let host = resolve_bind_ip(bind_mode);
         let listener = TcpListener::bind((host.as_str(), port))
             .map_err(|e| format!("companion bind {host}:{port} failed: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let url = format!("http://{}:{}", addr.ip(), addr.port());
+        let initial_tunnel = if bind_mode == CompanionBindMode::Tunnel {
+            CompanionTunnelState::Connecting
+        } else {
+            CompanionTunnelState::Off
+        };
 
         let shared = Arc::new(Mutex::new(CompanionShared {
             bind_mode,
-            url,
+            url: url.clone(),
+            public_url: None,
+            tunnel: initial_tunnel,
             pairing: None,
             sessions: VecDeque::new(),
             failed_pair_attempts: VecDeque::new(),
@@ -140,6 +205,25 @@ impl CompanionServer {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();
+
+        let tunnel = if let Some(bin) = tunnel_bin {
+            let shared_tunnel = Arc::clone(&shared);
+            let wake_tunnel = wake.clone();
+            Some(TunnelProcess::spawn(bin, url, move |next_state| {
+                if let Ok(mut g) = shared_tunnel.lock() {
+                    g.public_url = match &next_state {
+                        CompanionTunnelState::Ready { public_url } => Some(public_url.clone()),
+                        _ => None,
+                    };
+                    g.tunnel = next_state;
+                }
+                if let Some(ref w) = wake_tunnel {
+                    w();
+                }
+            })?)
+        } else {
+            None
+        };
 
         let shared_bg = Arc::clone(&shared);
         let stop_bg = Arc::clone(&stop);
@@ -183,6 +267,7 @@ impl CompanionServer {
             shared,
             stop,
             cmd_rx,
+            tunnel,
         })
     }
 
@@ -195,6 +280,10 @@ impl CompanionServer {
             .lock()
             .map(|g| g.url.clone())
             .unwrap_or_default()
+    }
+
+    pub fn public_url(&self) -> Option<String> {
+        self.shared.lock().ok().and_then(|g| g.public_url.clone())
     }
 
     pub fn generate_pairing_code(&self) -> CompanionPairingInfo {
@@ -253,6 +342,8 @@ impl CompanionServer {
             running: !self.stop.load(Ordering::Acquire),
             bind_mode: g.bind_mode,
             url: Some(g.url.clone()),
+            public_url: g.public_url.clone(),
+            tunnel: g.tunnel.clone(),
             active_sessions: g.sessions.len(),
             pairing: g.pairing.clone(),
         }
@@ -268,6 +359,9 @@ impl CompanionServer {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.stop();
+        }
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
     }
 }
@@ -280,16 +374,17 @@ impl Drop for CompanionServer {
 
 fn resolve_bind_ip(mode: CompanionBindMode) -> String {
     match mode {
-        CompanionBindMode::Loopback => "127.0.0.1".to_string(),
+        CompanionBindMode::Loopback | CompanionBindMode::Tunnel => "127.0.0.1".to_string(),
         CompanionBindMode::Tailscale => {
             if let Ok(env_ip) = std::env::var("SELT_TAILSCALE_IP")
                 && is_tailscale_cgnat_ipv4(env_ip.trim())
             {
                 return env_ip.trim().to_string();
             }
-            if let Ok(output) = std::process::Command::new("tailscale")
-                .args(["ip", "-4"])
-                .output()
+            if let Some(ts_bin) = resolve_tailscale_bin()
+                && let Ok(output) = std::process::Command::new(ts_bin)
+                    .args(["ip", "-4"])
+                    .output()
                 && output.status.success()
                 && let Ok(stdout) = String::from_utf8(output.stdout)
                 && let Some(first) = stdout.lines().map(str::trim).find(|l| !l.is_empty())
@@ -484,7 +579,11 @@ fn extract_cookie(headers: &BTreeMap<String, String>) -> Option<String> {
     None
 }
 
-fn is_valid_post_origin(headers: &BTreeMap<String, String>, expected_url: &str) -> bool {
+fn is_valid_post_origin(
+    headers: &BTreeMap<String, String>,
+    expected_url: &str,
+    allowed_public_origin: Option<&str>,
+) -> bool {
     let Some(origin) = headers.get("origin") else {
         return false;
     };
@@ -498,7 +597,30 @@ fn is_valid_post_origin(headers: &BTreeMap<String, String>, expected_url: &str) 
     {
         return true;
     }
+    if let Some(pub_origin) = allowed_public_origin
+        && clean_origin == pub_origin.trim_end_matches('/')
+    {
+        return true;
+    }
     false
+}
+
+fn request_is_https(
+    headers: &BTreeMap<String, String>,
+    allowed_public_origin: Option<&str>,
+) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    allowed_public_origin.is_some_and(|pub_origin| {
+        pub_origin.starts_with("https://")
+            && headers
+                .get("origin")
+                .is_some_and(|o| o.trim_end_matches('/') == pub_origin.trim_end_matches('/'))
+    })
 }
 
 fn is_authenticated(shared: &CompanionShared, headers: &BTreeMap<String, String>) -> bool {
@@ -584,18 +706,27 @@ fn handle_connection(
         HttpReadOutcome::EofOrInvalid => return,
     };
 
-    if req.method == "POST" {
-        let expected_url = shared.lock().map(|g| g.url.clone()).unwrap_or_default();
-        if !is_valid_post_origin(&req.headers, &expected_url) {
-            write_json(
-                &mut stream,
-                403,
-                "Forbidden",
-                &[],
-                &json!({ "error": "invalid Origin header" }),
-            );
-            return;
-        }
+    let (expected_url, allowed_public_origin) = shared
+        .lock()
+        .map(|g| (g.url.clone(), g.public_url.clone()))
+        .unwrap_or_default();
+    let secure_cookie = request_is_https(&req.headers, allowed_public_origin.as_deref());
+
+    if req.method == "POST"
+        && !is_valid_post_origin(
+            &req.headers,
+            &expected_url,
+            allowed_public_origin.as_deref(),
+        )
+    {
+        write_json(
+            &mut stream,
+            403,
+            "Forbidden",
+            &[],
+            &json!({ "error": "invalid Origin header" }),
+        );
+        return;
     }
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -619,7 +750,7 @@ fn handle_connection(
                 COMPANION_APP_JS.as_bytes(),
             );
         }
-        ("POST", "/api/pair") => handle_pair(&mut stream, &shared, &req.body),
+        ("POST", "/api/pair") => handle_pair(&mut stream, &shared, &req.body, secure_cookie),
         ("POST", "/api/logout") => {
             if let Some(tok) = extract_cookie(&req.headers)
                 && let Ok(mut g) = shared.lock()
@@ -627,7 +758,10 @@ fn handle_connection(
                 g.sessions
                     .retain(|s| !constant_time_eq(s.as_bytes(), tok.as_bytes()));
             }
-            let clear = format!("{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+            let secure_attr = if secure_cookie { "; Secure" } else { "" };
+            let clear = format!(
+                "{COOKIE_NAME}=; HttpOnly; SameSite=Strict{secure_attr}; Path=/; Max-Age=0"
+            );
             write_json(
                 &mut stream,
                 200,
@@ -730,6 +864,50 @@ fn handle_connection(
             });
             write_json(&mut stream, 200, "OK", &[], &json!({ "ok": true }));
         }
+        ("POST", "/api/interrupt") => {
+            let authed = shared
+                .lock()
+                .map(|g| is_authenticated(&g, &req.headers))
+                .unwrap_or(false);
+            if !authed {
+                write_json(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &[],
+                    &json!({ "error": "pairing required" }),
+                );
+                return;
+            }
+            let Ok(val) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &[],
+                    &json!({ "error": "invalid JSON" }),
+                );
+                return;
+            };
+            let tid = val
+                .get("terminalId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if tid.is_empty() {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &[],
+                    &json!({ "error": "terminalId required" }),
+                );
+                return;
+            }
+            let _ = cmd_tx.send(CompanionCommand::Interrupt { terminal_id: tid });
+            write_json(&mut stream, 200, "OK", &[], &json!({ "ok": true }));
+        }
         ("POST", "/api/approval") => {
             let authed = shared
                 .lock()
@@ -793,7 +971,12 @@ fn handle_connection(
     }
 }
 
-fn handle_pair(stream: &mut TcpStream, shared: &Arc<Mutex<CompanionShared>>, body: &[u8]) {
+fn handle_pair(
+    stream: &mut TcpStream,
+    shared: &Arc<Mutex<CompanionShared>>,
+    body: &[u8],
+    secure_cookie: bool,
+) {
     let now = now_ms();
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         write_json(
@@ -871,7 +1054,9 @@ fn handle_pair(stream: &mut TcpStream, shared: &Arc<Mutex<CompanionShared>>, bod
             );
         }
         PairOutcome::Paired(token) => {
-            let cookie = format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/");
+            let secure_attr = if secure_cookie { "; Secure" } else { "" };
+            let cookie =
+                format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict{secure_attr}; Path=/");
             write_json(
                 stream,
                 200,
@@ -889,7 +1074,7 @@ fn handle_sse(
     stop: &Arc<AtomicBool>,
     session_token: &str,
 ) {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Frame-Options: DENY\r\nConnection: keep-alive\r\n\r\n";
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nX-Frame-Options: DENY\r\nConnection: keep-alive\r\n\r\n";
     let initial = shared.lock().ok().and_then(|g| {
         serde_json::to_string(&g.attention)
             .ok()
@@ -953,25 +1138,192 @@ fn handle_sse(
 const COMPANION_INDEX_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Selt Remote Companion</title>
-<style>body{font-family:system-ui,sans-serif;background:#141518;color:#e6e8ec;max-width:680px;margin:24px auto;padding:0 16px}
-.card{background:#1d1f24;border:1px solid #2c303a;border-radius:10px;padding:12px;margin:10px 0}
-input,button{padding:8px 10px;border-radius:6px;border:1px solid #383e4c;background:#141518;color:#e6e8ec}
-button{background:#3b82f6;border-color:#3b82f6;color:#fff;cursor:pointer}</style></head>
-<body><h2>Selt Remote Companion</h2>
-<div id="pair" class="card"><input id="code" placeholder="XXXX-XXXX"><button id="pair-btn">Pair</button><span id="msg"></span></div>
+<style>
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;background:#111216;color:#e6e8ec;max-width:680px;margin:0 auto;padding:20px 16px 40px}
+header{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+h2{margin:0;font-size:18px;font-weight:600}
+.muted{color:#949aa8;font-size:13px}
+.card{background:#181a20;border:1px solid #282c36;border-radius:10px;padding:14px;margin:10px 0}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.between{justify-content:space-between}
+.pill{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:#262a34;color:#cbd2e1}
+.pill.working{background:rgba(59,130,246,.18);color:#60a5fa}
+.pill.attention{background:rgba(234,179,8,.18);color:#facc15}
+.filter-bar{display:flex;gap:6px;overflow-x:auto;padding-bottom:4px;margin:8px 0 4px}
+.filter-chip{font-size:12px;font-weight:500;padding:5px 10px;border-radius:999px;border:1px solid #2a2f3c;background:#181a20;color:#9ea5b4;white-space:nowrap}
+.filter-chip.active{background:rgba(59,130,246,.18);border-color:rgba(59,130,246,.45);color:#93c5fd}
+input,textarea{font:inherit;padding:9px 11px;border-radius:8px;border:1px solid #303645;background:#111216;color:#e6e8ec;width:100%}
+textarea{min-height:64px;resize:vertical}
+button{font:inherit;font-size:13px;font-weight:600;padding:8px 13px;border-radius:8px;border:1px solid #303645;background:#232732;color:#e6e8ec;cursor:pointer}
+button.primary{background:#3b82f6;border-color:#3b82f6;color:#fff}
+button.danger{background:rgba(239,68,68,.16);border-color:rgba(239,68,68,.4);color:#f87171}
+button.small{font-size:12px;padding:5px 10px}
+.hidden{display:none}
+.code-row{display:flex;gap:8px}
+.code-row input{flex:1;font-family:ui-monospace,monospace;text-transform:uppercase;letter-spacing:.08em}
+.section-label{font-size:11px;font-weight:600;letter-spacing:.06em;color:#8a909e;margin:18px 0 6px}
+pre{margin:8px 0 0;padding:10px 11px;background:#111216;border:1px solid #242834;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45;overflow-x:auto;white-space:pre-wrap;word-break:break-word;color:#d2d7e2}
+pre.output{max-height:240px;overflow-y:auto}
+</style></head>
+<body>
+<header><h2>Selt Remote</h2><button id="logout-btn" class="hidden">Sign out</button></header>
+<div id="pair" class="card">
+  <div class="muted" style="margin-bottom:8px">Enter the single-use pairing code from Selt Settings → Remote.</div>
+  <div class="code-row"><input id="code" placeholder="XXXX-XXXX" autocomplete="one-time-code"><button id="pair-btn" class="primary">Pair</button></div>
+  <div id="msg" class="muted" style="margin-top:8px"></div>
+</div>
+<div id="approvals"></div>
+<div id="filters"></div>
 <div id="feed"></div>
-<script src="/app.js"></script></body></html>"#;
+<script src="/app.js"></script>
+</body></html>"#;
 
-const COMPANION_APP_JS: &str = r#"async function pair(){
-const code=document.getElementById('code').value;
-const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
-document.getElementById('msg').textContent=r.ok?' Paired!':' Failed';
-if(r.ok)start();}
+const COMPANION_APP_JS: &str = r#"let es=null;
+let lastData=null;
+let selectedProject='__all__';
+const drafts=new Map();
+function showAuthed(ok){
+  document.getElementById('pair').classList.toggle('hidden',ok);
+  document.getElementById('logout-btn').classList.toggle('hidden',!ok);
+}
+async function pair(){
+  const input=document.getElementById('code');
+  const msg=document.getElementById('msg');
+  const code=(input.value||'').trim();
+  if(!code){msg.textContent='Enter a pairing code.';return;}
+  msg.textContent='Pairing...';
+  const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+  if(r.ok){input.value='';msg.textContent='';showAuthed(true);start();}
+  else{let err='Pairing failed.';try{const j=await r.json();if(j&&j.error)err=j.error;}catch(_){}msg.textContent=err;}
+}
+async function logout(){
+  if(es){es.close();es=null;}
+  lastData=null;
+  selectedProject='__all__';
+  drafts.clear();
+  await fetch('/api/logout',{method:'POST'});
+  document.getElementById('approvals').replaceChildren();
+  document.getElementById('filters').replaceChildren();
+  document.getElementById('feed').replaceChildren();
+  showAuthed(false);
+}
+async function sendPrompt(tid,textarea,statusEl){
+  const text=(textarea.value||'').trim();
+  if(!text)return;
+  statusEl.textContent='Sending...';
+  const r=await fetch('/api/prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({terminalId:tid,text})});
+  if(r.ok){textarea.value='';drafts.delete(tid);statusEl.textContent='Sent.';}
+  else{statusEl.textContent='Failed to send.';}
+}
+async function interruptSession(tid,btn,statusEl){
+  btn.disabled=true;
+  statusEl.textContent='Stopping...';
+  const r=await fetch('/api/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({terminalId:tid})});
+  statusEl.textContent=r.ok?'Interrupt sent.':'Failed to stop.';
+  btn.disabled=false;
+}
+async function resolveApproval(reqId,approved,btn){
+  btn.disabled=true;
+  await fetch('/api/approval',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({requestId:reqId,approved})});
+}
+function renderApprovals(list){
+  const root=document.getElementById('approvals');
+  root.replaceChildren();
+  if(!Array.isArray(list)||!list.length)return;
+  const h=document.createElement('div');h.className='section-label';h.textContent='APPROVALS';root.appendChild(h);
+  for(const a of list){
+    const c=document.createElement('div');c.className='card';
+    const cmd=document.createElement('pre');cmd.textContent=String(a.command||'');c.appendChild(cmd);
+    const bar=document.createElement('div');bar.className='row';bar.style.marginTop='10px';
+    const ok=document.createElement('button');ok.className='primary';ok.textContent='Approve';
+    ok.addEventListener('click',()=>resolveApproval(a.requestId,true,ok));
+    const no=document.createElement('button');no.className='danger';no.textContent='Deny';
+    no.addEventListener('click',()=>resolveApproval(a.requestId,false,no));
+    bar.appendChild(ok);bar.appendChild(no);c.appendChild(bar);root.appendChild(c);
+  }
+}
+function renderFilters(list){
+  const root=document.getElementById('filters');
+  root.replaceChildren();
+  const names=[];
+  for(const t of list){const p=String(t.projectName||'General');if(!names.includes(p))names.push(p);}
+  if(names.length<=1){selectedProject='__all__';return;}
+  if(selectedProject!=='__all__'&&!names.includes(selectedProject))selectedProject='__all__';
+  const bar=document.createElement('div');bar.className='filter-bar';
+  const addChip=(val,label)=>{
+    const btn=document.createElement('button');
+    btn.className='filter-chip'+(selectedProject===val?' active':'');
+    btn.textContent=label;
+    btn.addEventListener('click',()=>{selectedProject=val;if(lastData)renderFeed(lastData);});
+    bar.appendChild(btn);
+  };
+  addChip('__all__','All ('+list.length+')');
+  for(const name of names){addChip(name,name);}
+  root.appendChild(bar);
+}
 function renderFeed(d){
-const feed=document.getElementById('feed');feed.replaceChildren();
-const list=Array.isArray(d.terminals)?d.terminals:[];
-if(!list.length){const c=document.createElement('div');c.className='card';c.textContent='No active terminals';feed.appendChild(c);return;}
-for(const t of list){const c=document.createElement('div');c.className='card';const b=document.createElement('b');b.textContent=String(t.terminalId||'');c.appendChild(b);
-c.appendChild(document.createTextNode(' ('+String(t.projectName||'')+') \u00b7 '+String(t.state||'')));feed.appendChild(c);}}
-function start(){const es=new EventSource('/api/events');es.addEventListener('attention',e=>{try{renderFeed(JSON.parse(e.data));}catch(_){}});}
-document.getElementById('pair-btn').addEventListener('click',pair);"#;
+  lastData=d;
+  const activeTid=document.activeElement&&document.activeElement.dataset?document.activeElement.dataset.tid:null;
+  renderApprovals(d.approvals);
+  const all=Array.isArray(d.terminals)?d.terminals:[];
+  renderFilters(all);
+  const list=selectedProject==='__all__'?all:all.filter(t=>String(t.projectName||'General')===selectedProject);
+  const feed=document.getElementById('feed');feed.replaceChildren();
+  const h=document.createElement('div');h.className='section-label';h.textContent='SESSIONS';feed.appendChild(h);
+  if(!list.length){const c=document.createElement('div');c.className='card muted';c.textContent='No active sessions.';feed.appendChild(c);return;}
+  let refocus=null;
+  for(const t of list){
+    const c=document.createElement('div');c.className='card';
+    const top=document.createElement('div');top.className='row between';
+    const title=document.createElement('div');
+    const b=document.createElement('b');b.textContent=String(t.title||t.projectName||'Agent');title.appendChild(b);
+    title.appendChild(document.createTextNode(' \u00b7 '+String(t.projectName||'General')+' \u00b7 '+String(t.kind||'agent')));
+    const pill=document.createElement('span');
+    const st=String(t.state||'idle');
+    pill.className='pill'+(st==='working'?' working':(st==='waiting'||st==='blocked'||st==='attention'?' attention':''));
+    pill.textContent=st;
+    top.appendChild(title);top.appendChild(pill);c.appendChild(top);
+    if(t.reason){const r=document.createElement('div');r.className='muted';r.style.marginTop='6px';r.textContent=String(t.reason);c.appendChild(r);}
+    if(t.recentOutput){
+      const out=document.createElement('pre');out.className='output';out.textContent=String(t.recentOutput);
+      c.appendChild(out);
+      out.scrollTop=out.scrollHeight;
+    }
+    if(t.kind!=='shell'){
+      const box=document.createElement('div');box.style.marginTop='10px';
+      const ta=document.createElement('textarea');ta.placeholder='Send prompt to this agent...';ta.dataset.tid=t.terminalId;
+      ta.value=drafts.get(t.terminalId)||'';
+      ta.addEventListener('input',()=>drafts.set(t.terminalId,ta.value));
+      if(activeTid&&activeTid===t.terminalId)refocus=ta;
+      const bar=document.createElement('div');bar.className='row between';bar.style.marginTop='6px';
+      const stEl=document.createElement('span');stEl.className='muted';
+      const actions=document.createElement('div');actions.className='row';
+      if(st==='working'||st==='waiting'){
+        const stopBtn=document.createElement('button');stopBtn.className='danger small';stopBtn.textContent='Stop';
+        stopBtn.addEventListener('click',()=>interruptSession(t.terminalId,stopBtn,stEl));
+        actions.appendChild(stopBtn);
+      }
+      const btn=document.createElement('button');btn.className='primary';btn.textContent='Send prompt';
+      btn.addEventListener('click',()=>sendPrompt(t.terminalId,ta,stEl));
+      actions.appendChild(btn);
+      bar.appendChild(stEl);bar.appendChild(actions);box.appendChild(ta);box.appendChild(bar);c.appendChild(box);
+    }
+    feed.appendChild(c);
+  }
+  if(refocus){refocus.focus();refocus.selectionStart=refocus.selectionEnd=refocus.value.length;}
+}
+function start(){
+  if(es){es.close();es=null;}
+  es=new EventSource('/api/events');
+  es.addEventListener('attention',e=>{try{renderFeed(JSON.parse(e.data));}catch(_){}});
+}
+async function boot(){
+  const r=await fetch('/api/attention');
+  if(r.ok){showAuthed(true);try{renderFeed(await r.json());}catch(_){}start();}
+  else{showAuthed(false);}
+}
+document.getElementById('pair-btn').addEventListener('click',pair);
+document.getElementById('code').addEventListener('keydown',e=>{if(e.key==='Enter')pair();});
+document.getElementById('logout-btn').addEventListener('click',logout);
+boot();"#;

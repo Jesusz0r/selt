@@ -100,10 +100,12 @@ fn companion_enforces_single_use_pairing_rate_limit_cookie_auth_origin_and_sse()
         projects: vec![],
         terminals: vec![CompanionTerminalBrief {
             terminal_id: "term-1".into(),
+            title: "Agent".into(),
             project_name: "demo".into(),
             kind: "agent".into(),
             state: "working".into(),
             reason: None,
+            recent_output: Some("running cargo test...".into()),
         }],
         approvals: vec![],
     });
@@ -226,4 +228,152 @@ fn companion_rejects_oversized_headers_and_body_without_unbounded_reads() {
     );
 
     srv.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn companion_tunnel_accepts_public_https_origin_sets_secure_cookie_and_rejects_other_origins() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Instant;
+
+    use selt_runtime::companion::CompanionTunnelState;
+
+    let dir = std::env::temp_dir().join(format!(
+        "selt-companion-tunnel-it-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let fake_bin = dir.join("fake-cloudflared.sh");
+    fs::write(
+        &fake_bin,
+        "#!/bin/sh\necho 'INF | https://selt-tunnel-42.trycloudflare.com |' >&2\nsleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let srv = CompanionServer::start_with_tunnel_bin(0, fake_bin, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let public_url = loop {
+        if let Some(u) = srv.public_url() {
+            break u;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tunnel Ready state: {:?}",
+            srv.status().tunnel
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(public_url, "https://selt-tunnel-42.trycloudflare.com");
+    assert_eq!(
+        srv.status().tunnel,
+        CompanionTunnelState::Ready {
+            public_url: public_url.clone(),
+        }
+    );
+    assert_eq!(srv.status().share_url(), Some(public_url.as_str()));
+
+    let addr = srv.addr();
+    let pair_info = srv.generate_pairing_code();
+    let body = format!("{{\"code\":\"{}\"}}", pair_info.code);
+
+    // Unrelated trycloudflare origin MUST be rejected with 403.
+    let forged = http_call(
+        addr,
+        &format!(
+            "POST /api/pair HTTP/1.1\r\nHost: selt-tunnel-42.trycloudflare.com\r\nOrigin: https://other-host.trycloudflare.com\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(forged.starts_with("HTTP/1.1 403"), "got: {forged}");
+
+    // Exact active tunnel HTTPS Origin succeeds and sets HttpOnly; SameSite=Strict; Secure cookie.
+    let ok_pair = http_call(
+        addr,
+        &format!(
+            "POST /api/pair HTTP/1.1\r\nHost: selt-tunnel-42.trycloudflare.com\r\nOrigin: {public_url}\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(ok_pair.starts_with("HTTP/1.1 200"), "got: {ok_pair}");
+    assert!(
+        ok_pair.contains("HttpOnly; SameSite=Strict; Secure; Path=/"),
+        "expected Secure cookie over HTTPS tunnel, got: {ok_pair}"
+    );
+    let cookie_val = ok_pair
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Authenticated POST /api/prompt works with the active tunnel Origin.
+    let pbody = r#"{"terminalId":"term-1","text":"check tunnel"}"#;
+    let prompt_resp = http_call(
+        addr,
+        &format!(
+            "POST /api/prompt HTTP/1.1\r\nHost: selt-tunnel-42.trycloudflare.com\r\nOrigin: {public_url}\r\nX-Forwarded-Proto: https\r\nCookie: {cookie_val}\r\nContent-Length: {}\r\n\r\n{pbody}",
+            pbody.len()
+        ),
+    );
+    assert!(
+        prompt_resp.starts_with("HTTP/1.1 200"),
+        "got: {prompt_resp}"
+    );
+    assert_eq!(
+        srv.drain_commands(),
+        vec![CompanionCommand::SendPrompt {
+            terminal_id: "term-1".into(),
+            text: "check tunnel".into(),
+        }]
+    );
+
+    // Authenticated POST /api/interrupt queues CompanionCommand::Interrupt.
+    let ibody = r#"{"terminalId":"term-1"}"#;
+    let intr_resp = http_call(
+        addr,
+        &format!(
+            "POST /api/interrupt HTTP/1.1\r\nHost: selt-tunnel-42.trycloudflare.com\r\nOrigin: {public_url}\r\nX-Forwarded-Proto: https\r\nCookie: {cookie_val}\r\nContent-Length: {}\r\n\r\n{ibody}",
+            ibody.len()
+        ),
+    );
+    assert!(intr_resp.starts_with("HTTP/1.1 200"), "got: {intr_resp}");
+    assert_eq!(
+        srv.drain_commands(),
+        vec![CompanionCommand::Interrupt {
+            terminal_id: "term-1".into(),
+        }]
+    );
+
+    // SSE response sets anti-buffering headers so Cloudflare proxies stream events live.
+    let mut sse = TcpStream::connect(addr).unwrap();
+    sse.set_read_timeout(Some(Duration::from_millis(800)))
+        .unwrap();
+    sse.write_all(
+        format!(
+            "GET /api/events HTTP/1.1\r\nHost: selt-tunnel-42.trycloudflare.com\r\nCookie: {cookie_val}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut sse_text = String::new();
+    let mut sse_buf = [0u8; 2048];
+    while !sse_text.contains("event: attention") {
+        match sse.read(&mut sse_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => sse_text.push_str(&String::from_utf8_lossy(&sse_buf[..n])),
+        }
+    }
+    assert!(sse_text.contains("X-Accel-Buffering: no"));
+    assert!(sse_text.contains("Cache-Control: no-cache, no-transform"));
+
+    srv.stop();
+    let _ = fs::remove_dir_all(&dir);
 }

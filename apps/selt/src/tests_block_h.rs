@@ -140,6 +140,37 @@ fn settings_remote_companion_starts_pairs_receives_prompt_and_revokes() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.mcp_ui.companion.status.running);
 
+    // Switching to Tunnel (HTTPS) mode persists preference and shows the on-demand
+    // cloudflared installer card whenever cloudflared is unavailable.
+    rt.click("companion-bind-tunnel");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.mcp_ui.companion.bind_mode,
+        selt_runtime::companion::CompanionBindMode::Tunnel
+    );
+    assert_eq!(
+        rt.state.prefs.companion_bind_mode,
+        selt_shared::preferences::CompanionBindMode::Tunnel
+    );
+    rt.update(|s, _| {
+        s.mcp_ui.companion.cloudflared_available = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("companion-cloudflared-install").is_some());
+    assert!(rt.presented("companion-install-cloudflared-btn").is_some());
+
+    // When a shareable remote URL is ready, the QR card renders cached Pixels cleanly.
+    rt.update(|s, _| {
+        s.mcp_ui.companion.cloudflared_available = true;
+        let url = "https://selt-demo-77.trycloudflare.com".to_string();
+        let (w, h, rgba) = crate::qr_code::qr_to_rgba(&url, 4).unwrap();
+        s.mcp_ui.companion.qr_url = Some(url);
+        s.mcp_ui.companion.qr_pixels = Some(rune::Pixels::from_rgba(w, h, rgba));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("companion-qr-card").is_some());
+    assert!(rt.presented("companion-qr-image").is_some());
+
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
@@ -163,7 +194,7 @@ fn companion_send_prompt_rejects_shell_tab_and_allows_agent_tab() {
     }
     let shell_tid = state.terminals.seed_demo_tab("shell", b"$ ");
 
-    // Shell tab MUST be rejected.
+    // Shell tab MUST be rejected for both SendPrompt and Interrupt.
     assert!(state.apply_companion_command(CompanionCommand::SendPrompt {
         terminal_id: shell_tid.clone(),
         text: "rm -rf /tmp/nope".into(),
@@ -175,13 +206,25 @@ fn companion_send_prompt_rejects_shell_tab_and_allows_agent_tab() {
             .iter()
             .any(|t| t.message.contains("agent tabs only"))
     );
+    assert!(state.apply_companion_command(CompanionCommand::Interrupt {
+        terminal_id: shell_tid.clone(),
+    }));
+    assert!(
+        state
+            .stacked_toasts
+            .iter()
+            .any(|t| t.message.contains("Rejected remote interrupt"))
+    );
 
-    // Agent tab MUST succeed.
+    // Agent tab MUST succeed for both SendPrompt and Interrupt.
     assert!(state.apply_companion_command(CompanionCommand::SendPrompt {
-        terminal_id: agent_tid,
+        terminal_id: agent_tid.clone(),
         text: "summarize diff".into(),
     }));
     assert_eq!(state.last_preview_draft.as_deref(), Some("summarize diff"));
+    assert!(state.apply_companion_command(CompanionCommand::Interrupt {
+        terminal_id: agent_tid,
+    }));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

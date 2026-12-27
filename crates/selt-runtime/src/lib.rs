@@ -10,6 +10,7 @@ pub mod cli_install;
 pub mod cli_server;
 pub mod commit_message;
 pub mod companion;
+pub mod companion_tunnel;
 pub mod drafts;
 pub mod external_cli;
 pub mod github;

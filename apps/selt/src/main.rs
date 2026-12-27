@@ -31,6 +31,7 @@ mod preview;
 mod preview_ops;
 mod project_claims_ipc;
 mod project_rail;
+mod qr_code;
 mod review_diff;
 mod review_panel;
 mod right_rail;

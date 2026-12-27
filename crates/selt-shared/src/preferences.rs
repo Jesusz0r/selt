@@ -92,6 +92,7 @@ pub enum CompanionBindMode {
     #[default]
     Loopback,
     Tailscale,
+    Tunnel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -728,6 +729,7 @@ pub fn normalize_app_preferences(raw: &Value) -> AppPreferences {
     let companion_bind_mode = match input.get("companionBindMode").and_then(|v| v.as_str()) {
         Some("loopback") => CompanionBindMode::Loopback,
         Some("tailscale") => CompanionBindMode::Tailscale,
+        Some("tunnel") => CompanionBindMode::Tunnel,
         _ => defaults.companion_bind_mode,
     };
 
@@ -874,6 +876,16 @@ mod tests {
         assert_eq!(json_out["companionBindMode"], "tailscale");
         assert_eq!(json_out["soundAlerts"]["enabled"], true);
         assert_eq!(json_out["soundAlerts"]["blocked"], "ping");
+
+        // Tunnel bind mode round-trips cleanly.
+        let tunnel_prefs = sanitize_preferences(Some(&serde_json::json!({
+            "companionBindMode": "tunnel",
+        })));
+        assert_eq!(tunnel_prefs.companion_bind_mode, CompanionBindMode::Tunnel);
+        assert_eq!(
+            serde_json::to_value(&tunnel_prefs).unwrap()["companionBindMode"],
+            "tunnel"
+        );
     }
 
     #[test]
