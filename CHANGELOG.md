@@ -7,6 +7,14 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.40] - 2026-12-27
+
+### Improved
+- **Unified two-section `Cmd+T` / `+` session chooser**: `Cmd+T` and the `+` tab buttons in both the Agents and Terminals panels now reuse the same `New Session` modal with separate `AGENTS` (`Agent (core)` plus installed external CLIs) and `TERMINALS` (default shell first, followed by other detected shells) sections ordered contextually for the active panel, seamless keyboard navigation across sections, instant section positioning on rapid reopen, and consistent `Cmd+T` toggle dismissal.
+
+### Fixed
+- **Bidirectional cross-launch focus handoff**: Launching a terminal from the Agents panel opens the Terminals pane and transfers keyboard focus directly to the new terminal, and launching an agent from the Terminals panel automatically reveals the Agents pane if it was hidden and transfers keyboard focus directly to the new agent.
+
 ## [v0.3.39] - 2026-12-27
 
 ### Improved
