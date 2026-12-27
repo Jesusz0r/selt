@@ -16,6 +16,40 @@ Canonical shipped reference implementation:
    - **Bottom Activity drawer (`activity_pane.rs`)**: read-only live pulse. Show what is actively working right now, concise recent activity/messages, honest counts, and a pinned right-side `<Pane> ↗` navigation link. Do not place mutation/toggle buttons in the drawer.
    - **Right-side panes (`*_view.rs` / `*_panel.rs`)**: full workspace for inspection, filtering, and actions. Use a single unified header and architectural underline sub-tabs whenever a pane covers multiple views.
 
+### Interface Craft Rules
+
+> **How to apply these:** Treat these as pragmatic defaults to guide fast decisions, not blind prohibitions. Follow them as your starting point; if a concrete exception (for example, an eyebrow label, an extra border, or a subtle gradient) clearly improves hierarchy or solves a real legibility problem, use it deliberately and sparingly.
+
+1. **No colored left borders.** Do not signal severity or status with colored left accent stripes on cards or rows; rely on typography, icons, subtle surface washes, or exception pills instead.
+2. **Delete extra text.** Remove subtitles that repeat the title, obvious instructions, and redundant notices; keep copy only when it adds context the data or control cannot explain on its own.
+3. **Never nest modals.** Do not open a dialog, sheet, or modal on top of another (`ActiveModal` enforces a single active modal); when a flow needs another step, replace the modal's content, navigate to a pane, or close the previous modal first.
+4. **Write plain copy.** Use short, direct user-facing sentences; avoid unexplained jargon, acronyms, or internal plumbing (`term-N`, sidecars, leases, raw protocol names).
+5. **Critique it, then delete more.** After finishing a view or block, do a second pass and cut phrases, columns, banners, or chrome that do not help the user decide or act, without sacrificing honesty or traceability.
+6. **Badges are for exceptions.** Reserve semantic pills/badges for alerts, anomalies, active/attention states, or estimated/pending values; use plain text for normal or expected states.
+7. **No layout shift.** Reserve space for asynchronous or lazily loaded regions upfront so incoming data or hydrated notices do not push or jump the active surface.
+8. **Make the full row clickable.** In navigable tables and lists with one primary destination per row, make the full row surface interactive and place secondary actions as sibling controls (never nested `.on_press` handlers; see §6).
+9. **Study real apps.** Before inventing a novel table, filter, form, or diff pattern, compare against mature native and developer apps and adopt proven conventions.
+10. **Use one loading pattern.** Use one consistent loading/placeholder pattern across panes instead of mixing ad-hoc `"Loading..."` strings, empty voids, and mismatched skeletons.
+11. **Less is more.** Default to the simplest layout that answers the view's primary question; add a card, metric, filter, column, or control only when it directly helps decide or act.
+12. **No glows or gradients except when they actually work.** Avoid decorative glows and gradients by default; use them only when they solve a real contrast, legibility, or depth problem.
+13. **Emojis are not icons.** Use crisp vector icons rather than emojis for UI controls, states, and buttons.
+14. **No fake live dots.** Never show live status dots or pulsing animations on static or snapshot data; render solid status dots (`6.0×6.0` `p.accent`) only when real activity or a live connection is in progress.
+15. **No unnecessary eyebrow labels.** Avoid placing uppercase micro-labels above every heading by default; use them only when they genuinely clarify section hierarchy or category.
+16. **No nested scrollbars.** Do not put vertically scrolling lists inside panes that already scroll vertically, except in dedicated containers (modals, popovers, or chat/terminal viewports); allow horizontal scroll (`.scroll_x()`) inside overflow strips and tables.
+17. **Buttons name the action.** Prefer a specific verb and object (`Save file`, `Dispatch batch`, `Close session`, `Revoke key`) over vague labels (`OK`, `Accept`, `Continue`, `Submit`).
+18. **Use fewer font sizes.** Stick to the typography scale in §5 and build hierarchy first through weight, muted `p.text_dim`, and spacing; step outside the scale only when genuinely needed.
+19. **Avoid unusual decorative characters.** Prefer vector icons or clear words over stray Unicode arrows or ornaments, and use standard separators (`·`, `—`, `…`) consistently.
+20. **Don't invent numbers.** Never fill missing data with fabricated zeros, divide-by-zero percentages, or unsupported averages; show `—` or state the absence explicitly, and always mark estimates or preliminary values.
+21. **Reuse components before creating new ones.** Search existing shared helpers first (`apps/selt/src/copy_button.rs`, `plan_board_view.rs`, `activity_pane.rs`, `rune-kit-core`); extract repeated patterns into shared helpers instead of duplicating view code.
+22. **Format dates and numbers one way.** Route relative times, counts, and numeric figures through canonical formatters (`format_elapsed_short`, `format_elapsed_ago`, `.mono()` tabular figures) so sibling views never mix formats.
+23. **Use color only for meaning.** Keep chrome monochrome (`p.bg`, `p.bg_panel`, `p.bg_raised`, `p.border`) and reserve `SeltPalette` semantic colors (`accent`, `green`, `yellow`, `red`, `purple`) to communicate state — always paired with text or an icon.
+24. **Highlight interactive rows on hover.** Apply a subtle hover background fill (`p.bg_hover` / `p.bg_hover.alpha(0.55..0.65)`) on navigable rows and lists to signal interactivity.
+25. **One primary button per block.** Keep at most one `ButtonStyle::Primary` CTA per view, card, or modal; place secondary actions in secondary or ghost styles unless two actions genuinely carry equal weight.
+26. **Delete AI filler words.** Cut empty promotional adjectives (`seamlessly`, `empower`, `supercharge`, `robust`, `comprehensive`, `intelligent`, `intuitively`, `streamline`) in favor of plain, natural, sober wording.
+27. **Use fewer borders.** Avoid stacking bordered boxes inside bordered boxes; separate regions with spacing, surface tone shifts (`bg` → `bg_panel` → `bg_raised`), or `1.0px` hairlines (`p.border.alpha(0.45)`), adding outer borders only when regions would otherwise blur together.
+28. **Keep every sibling surface the same width.** Follow shared pane widths, modal widths, and body padding (`padding(16.0)` / `px(16.0)`) so sibling views do not shift width arbitrarily.
+29. **Align everything exactly.** Right-align numeric columns with `.mono()` figures, keep labels and controls on a shared baseline (`center_y()`), align headers with cells, and use consistent `4px` spacing multiples.
+
 ---
 
 ## 2. Surfaces, Hairlines & Cards (`SeltPalette`)
