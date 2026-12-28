@@ -7,6 +7,15 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.43] - 2026-12-28
+
+### Added
+- **Maximize buttons in Editor and Terminal headers**: Added matching `⤢` / `⤡` maximize toggle buttons to the Editor, Terminals (Shell), and Agents panel headers — expanding Editor or Terminals hides the Agents panel with per-project restore semantics identical to Web Preview, while maximizing Agents toggles terminal fullscreen.
+
+### Fixed
+- **Web Preview `SIGSEGV` crash on FedCM / Google One Tap pages**: Disabled Chromium's `FedCm` and `WebIdentityDigitalCredentials` features (plus Blink `FedCm`) in windowless CEF mode so sites triggering FedCM prompts no longer crash `IdentityDialogController` on a null native `Browser*` and instead fall back cleanly to standard OAuth sign-in flows.
+- **Editor tab bar breathing room at default split widths**: Raised the compact action-bar breakpoint to `640px` and tightened header icon spacing so open editor tabs stay visible alongside the new maximize button on standard split screens.
+
 ## [v0.3.42] - 2026-12-28
 
 ### Improved
