@@ -12,6 +12,42 @@ fn normalize_app_token(s: &str) -> String {
         .collect()
 }
 
+/// Captured RGBA8 framebuffer along with the exact logical screen rectangle that the
+/// frame represents (e.g. `SCContentFilter.contentRect` on macOS, which covers the full
+/// composited window including Immersive Fullscreen tab/toolbar strips across any display).
+#[derive(Clone, Debug)]
+pub struct CapturedWindowFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub logical_bounds: Option<ScreenRect>,
+}
+
+/// Reconciles a previously captured composited logical rect (`SCContentFilter.contentRect`)
+/// when `CGWindowList` reports updated raw window bounds (e.g. window moved horizontally or
+/// settled from a Space-switch slide). Preserves fullscreen header offsets while tracking
+/// translations, and invalidates when the raw window size changes.
+pub(crate) fn reconcile_capture_bounds(
+    old_window_bounds: ScreenRect,
+    new_window_bounds: ScreenRect,
+    prev_capture: Option<ScreenRect>,
+) -> Option<ScreenRect> {
+    let prev = prev_capture?;
+    if old_window_bounds.width != new_window_bounds.width
+        || old_window_bounds.height != new_window_bounds.height
+    {
+        return None;
+    }
+    let dx = new_window_bounds.x.saturating_sub(old_window_bounds.x);
+    let dy = new_window_bounds.y.saturating_sub(old_window_bounds.y);
+    Some(ScreenRect::new(
+        prev.x.saturating_add(dx),
+        prev.y.saturating_add(dy),
+        prev.width,
+        prev.height,
+    ))
+}
+
 /// Prefer real content windows over thin auxiliary strips/overlays (e.g. Chrome's
 /// 41px fullscreen toolbar window): non-minimized, >= 120x120, titled, on-screen, largest area.
 pub(crate) fn select_best_window(
@@ -97,6 +133,10 @@ pub trait DesktopBackend {
         Ok(false)
     }
 
+    /// Waits briefly for an activated window to finish moving (e.g. macOS Space-switch slide
+    /// animation) before reading its bounds or posting pointer events.
+    fn wait_window_settled(&mut self, _pid: i32, _window_id: u32) {}
+
     fn is_secure_input_enabled(&self) -> bool;
 
     /// Best-effort diagnostic identifying which OS process currently holds Secure Event Input.
@@ -148,7 +188,7 @@ pub trait DesktopBackend {
     ) -> Result<DesktopExecutionPlane, String>;
 
     /// Capture the target window's RGBA8 framebuffer in place (`SCContentFilter(desktopIndependentWindow:)`).
-    fn capture_window_rgba(&mut self, window_id: u32) -> Result<(u32, u32, Vec<u8>), String>;
+    fn capture_window_rgba(&mut self, window_id: u32) -> Result<CapturedWindowFrame, String>;
 
     /// Breakthrough #2: Run Apple Vision OCR (`VNRecognizeTextRequest`) on ONLY the dirty crop rect.
     /// Returned `OcrTextSpan` rects are in window-relative logical coordinates `(0..logical_w, 0..logical_h)`.

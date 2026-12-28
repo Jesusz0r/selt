@@ -7,7 +7,7 @@ use selt_computer::{MenuCommand, MenuGraph, OcrTextSpan, ScreenRect, SemanticNod
 use selt_shared::desktop_use::{DesktopExecutionPlane, DesktopWindowInfo};
 use selt_shared::web_preview::{PreviewMouseButton, PreviewScrollDirection};
 
-use crate::backend::DesktopBackend;
+use crate::backend::{CapturedWindowFrame, DesktopBackend};
 
 pub struct MockDesktopBackend {
     stub_mode: bool,
@@ -327,8 +327,13 @@ impl DesktopBackend for MockDesktopBackend {
         Ok(DesktopExecutionPlane::ShadowAx)
     }
 
-    fn capture_window_rgba(&mut self, _window_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
-        Ok((self.frame_w, self.frame_h, self.rgba.clone()))
+    fn capture_window_rgba(&mut self, _window_id: u32) -> Result<CapturedWindowFrame, String> {
+        Ok(CapturedWindowFrame {
+            width: self.frame_w,
+            height: self.frame_h,
+            rgba: self.rgba.clone(),
+            logical_bounds: None,
+        })
     }
 
     fn ocr_rgba_region(
@@ -651,6 +656,11 @@ mod tests {
         secure_input: bool,
         secure_holder: Option<String>,
         fail_captures_remaining: usize,
+        capture_logical_bounds: Option<ScreenRect>,
+        capture_bounds_after_key: Option<ScreenRect>,
+        settle_bounds_on_wait: Option<ScreenRect>,
+        wait_settled_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        clicked_screen_points: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>,
         typed_texts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
@@ -664,6 +674,11 @@ mod tests {
                 secure_input: false,
                 secure_holder: None,
                 fail_captures_remaining: 0,
+                capture_logical_bounds: None,
+                capture_bounds_after_key: None,
+                settle_bounds_on_wait: None,
+                wait_settled_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                clicked_screen_points: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 typed_texts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
@@ -689,6 +704,7 @@ mod tests {
             }) {
                 existing.is_on_screen = true;
                 existing.is_minimized = false;
+                self.frontmost = existing.bundle_id.clone();
                 return Ok(true);
             }
             self.windows.push(DesktopWindowInfo {
@@ -703,6 +719,17 @@ mod tests {
                 is_minimized: false,
             });
             Ok(true)
+        }
+
+        fn wait_window_settled(&mut self, _pid: i32, window_id: u32) {
+            self.wait_settled_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(settled) = self.settle_bounds_on_wait
+                && let Some(w) = self.windows.iter_mut().find(|w| w.window_id == window_id)
+            {
+                w.bounds = settled;
+                w.is_on_screen = true;
+            }
         }
 
         fn is_secure_input_enabled(&self) -> bool {
@@ -770,7 +797,7 @@ mod tests {
             Ok(DesktopExecutionPlane::TargetedPid)
         }
 
-        fn capture_window_rgba(&mut self, window_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        fn capture_window_rgba(&mut self, window_id: u32) -> Result<CapturedWindowFrame, String> {
             if self.fail_captures_remaining > 0 {
                 self.fail_captures_remaining -= 1;
                 return Err("transient capture failure".into());
@@ -778,7 +805,12 @@ mod tests {
             if !self.windows.iter().any(|w| w.window_id == window_id) {
                 return Err("ScreenCaptureKit capture failed".into());
             }
-            Ok((64, 64, vec![200u8; 64 * 64 * 4]))
+            Ok(CapturedWindowFrame {
+                width: 64,
+                height: 64,
+                rgba: vec![200u8; 64 * 64 * 4],
+                logical_bounds: self.capture_logical_bounds,
+            })
         }
 
         fn ocr_rgba_region(
@@ -800,13 +832,17 @@ mod tests {
         fn post_targeted_click(
             &mut self,
             _pid: i32,
-            _window_bounds: ScreenRect,
-            _x: i32,
-            _y: i32,
+            window_bounds: ScreenRect,
+            x: i32,
+            y: i32,
             _button: PreviewMouseButton,
             _clicks: u32,
             _allow_foreground: bool,
         ) -> Result<DesktopExecutionPlane, String> {
+            self.clicked_screen_points.lock().unwrap().push((
+                window_bounds.x.saturating_add(x),
+                window_bounds.y.saturating_add(y),
+            ));
             Ok(DesktopExecutionPlane::MicroLeaseTeleport)
         }
 
@@ -821,6 +857,9 @@ mod tests {
             }
             if let Some(next_wins) = self.windows_after_key.take() {
                 self.windows = next_wins;
+            }
+            if let Some(next_cap) = self.capture_bounds_after_key.take() {
+                self.capture_logical_bounds = Some(next_cap);
             }
             Ok(DesktopExecutionPlane::MicroLeaseTeleport)
         }
@@ -1009,8 +1048,9 @@ mod tests {
             is_on_screen: true,
             is_minimized: false,
         }]);
-        // Fail both attach warm-up capture and first snapshot capture so retry inside refresh_frame runs.
-        backend.fail_captures_remaining = 2;
+        // Fail attach warm-up (attempt + retry = 2) and first snapshot attempt (1) so
+        // refresh_frame's retry path is exercised on snapshot.
+        backend.fail_captures_remaining = 3;
         backend.secure_input = true;
         backend.secure_holder = Some("Terminal (com.apple.Terminal, pid 1234)".into());
 
@@ -1344,5 +1384,369 @@ mod tests {
             }
             other => panic!("expected closed-window error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fullscreen_and_large_external_display_capture_bounds_align_clicks_and_screenshots() {
+        // Case 1: Chrome Immersive Fullscreen on a 1470x956 MacBook where CGWindowBounds
+        // reports only the content sub-frame (y=155, h=801) while SCContentFilter captures
+        // the full composited window (y=33, h=923).
+        let chrome_macbook = DesktopWindowInfo {
+            window_id: 37601,
+            pid: 14322,
+            bundle_id: "com.google.Chrome".into(),
+            app_name: "Google Chrome".into(),
+            title: "Voztro: Company Page Admin | LinkedIn".into(),
+            bounds: ScreenRect::new(0, 155, 1470, 801),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+        let mut mb_backend = RegressionBackend::new(vec![chrome_macbook]);
+        mb_backend.frontmost = "com.google.Chrome".into();
+        mb_backend.capture_logical_bounds = Some(ScreenRect::new(0, 33, 1470, 923));
+        let mb_clicks = mb_backend.clicked_screen_points.clone();
+        let mut mb_engine = DesktopEngine::new(mb_backend);
+
+        let att = unwrap_ok(mb_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "chrome".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(37601),
+        }));
+        assert_eq!(att["window"]["bounds"]["y"], 33);
+        assert_eq!(att["window"]["bounds"]["height"], 923);
+
+        let shot = unwrap_ok(mb_engine.handle_command(DesktopEngineCommand::Screenshot {
+            request_id: "s1".into(),
+            session_id: "chrome".into(),
+            rect: None,
+        }));
+        assert_eq!(shot["logicalWidth"], 1470);
+        assert_eq!(shot["logicalHeight"], 923);
+        if let Some(p) = shot["imagePath"].as_str() {
+            let _ = std::fs::remove_file(p);
+        }
+
+        let _ = unwrap_ok(mb_engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "chrome".into(),
+            steps: vec![DesktopBatchStep::Click {
+                selector: None,
+                intent: None,
+                icon: None,
+                x: Some(437),
+                y: Some(458),
+                button: None,
+                clicks: None,
+                snap: Some(false),
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: Some("com.google.Chrome".into()),
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(
+            *mb_clicks.lock().unwrap(),
+            vec![(437, 33 + 458)],
+            "click must map via composited capture_bounds origin (y=33), not raw CGWindow y=155"
+        );
+
+        // Case 2: Chrome Immersive Fullscreen on a larger 2560x1440 external monitor positioned
+        // to the right of the built-in display (x=1470, y=25).
+        let chrome_external = DesktopWindowInfo {
+            window_id: 48801,
+            pid: 14322,
+            bundle_id: "com.google.Chrome".into(),
+            app_name: "Google Chrome".into(),
+            title: "LinkedIn".into(),
+            bounds: ScreenRect::new(1470, 147, 2560, 1293),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+        let mut ext_backend = RegressionBackend::new(vec![chrome_external]);
+        ext_backend.frontmost = "com.google.Chrome".into();
+        ext_backend.capture_logical_bounds = Some(ScreenRect::new(1470, 25, 2560, 1415));
+        let ext_clicks = ext_backend.clicked_screen_points.clone();
+        let mut ext_engine = DesktopEngine::new(ext_backend);
+
+        let _ = unwrap_ok(ext_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a2".into(),
+            session_id: "ext".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(48801),
+        }));
+        let _ = unwrap_ok(ext_engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b2".into(),
+            session_id: "ext".into(),
+            steps: vec![DesktopBatchStep::Click {
+                selector: None,
+                intent: None,
+                icon: None,
+                x: Some(1200),
+                y: Some(1350),
+                button: None,
+                clicks: None,
+                snap: Some(false),
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(
+            *ext_clicks.lock().unwrap(),
+            vec![(1470 + 1200, 25 + 1350)],
+            "clicks on large external monitors must allow coords up to 2560x1415 and use monitor origin"
+        );
+    }
+
+    #[test]
+    fn space_switch_settle_prevents_mid_animation_negative_bounds() {
+        let chrome_other_space = DesktopWindowInfo {
+            window_id: 37601,
+            pid: 14322,
+            bundle_id: "com.google.Chrome".into(),
+            app_name: "Google Chrome".into(),
+            title: "Feed | LinkedIn".into(),
+            bounds: ScreenRect::new(-1106, 155, 1470, 801),
+            scale_factor: 2.0,
+            is_on_screen: false,
+            is_minimized: false,
+        };
+        let mut backend = RegressionBackend::new(vec![chrome_other_space]);
+        backend.settle_bounds_on_wait = Some(ScreenRect::new(0, 155, 1470, 801));
+        let waits = backend.wait_settled_calls.clone();
+        let clicks = backend.clicked_screen_points.clone();
+        let mut engine = DesktopEngine::new(backend);
+
+        let att = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "sp".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(37601),
+        }));
+        assert!(waits.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        assert_eq!(
+            att["window"]["bounds"]["x"], 0,
+            "attach must wait for Space-slide settle before reporting bounds"
+        );
+
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "sp".into(),
+            steps: vec![DesktopBatchStep::Click {
+                selector: None,
+                intent: None,
+                icon: None,
+                x: Some(437),
+                y: Some(458),
+                button: None,
+                clicks: None,
+                snap: Some(false),
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(*clicks.lock().unwrap(), vec![(437, 155 + 458)]);
+    }
+
+    #[test]
+    fn transient_capture_retry_and_persistent_screenshot_error_surfacing() {
+        let win = DesktopWindowInfo {
+            window_id: 505,
+            pid: 5050,
+            bundle_id: "com.google.Chrome".into(),
+            app_name: "Google Chrome".into(),
+            title: "LinkedIn".into(),
+            bounds: ScreenRect::new(0, 33, 1470, 923),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+
+        // Verify a single transient failure during plain `screenshot` recovers via retry.
+        let mut retry_backend = RegressionBackend::new(vec![win.clone()]);
+        retry_backend.frontmost = "com.google.Chrome".into();
+        // Attach warm-up consumes 2 (attempt + retry), screenshot consumes 1 then retries and succeeds.
+        retry_backend.fail_captures_remaining = 3;
+        let mut retry_engine = DesktopEngine::new(retry_backend);
+        let _ = unwrap_ok(retry_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a2".into(),
+            session_id: "s2".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(505),
+        }));
+        let shot = unwrap_ok(
+            retry_engine.handle_command(DesktopEngineCommand::Screenshot {
+                request_id: "sh".into(),
+                session_id: "s2".into(),
+                rect: None,
+            }),
+        );
+        assert_eq!(shot["mediaType"], "image/png");
+        if let Some(p) = shot["imagePath"].as_str() {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // Verify persistent capture failure on `batch(observe="screenshot")` surfaces `screenshotError`.
+        let mut fail_backend = RegressionBackend::new(vec![win]);
+        fail_backend.frontmost = "com.google.Chrome".into();
+        fail_backend.fail_captures_remaining = 20;
+        let mut fail_engine = DesktopEngine::new(fail_backend);
+        let _ = unwrap_ok(fail_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a3".into(),
+            session_id: "s3".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(505),
+        }));
+        let batch = unwrap_ok(fail_engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b3".into(),
+            session_id: "s3".into(),
+            steps: vec![DesktopBatchStep::Wait {
+                ms: Some(1),
+                text_contains: None,
+                title_contains: None,
+                visual_stable_ms: None,
+                timeout_ms: None,
+            }],
+            observe: ComputerObserveMode::Screenshot,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert!(
+            batch.get("imagePath").is_none(),
+            "failed capture must not emit bogus imagePath"
+        );
+        let err = batch["screenshotError"]
+            .as_str()
+            .expect("persistent failure must surface screenshotError");
+        assert!(err.contains("transient capture failure"), "got: {err}");
+    }
+
+    #[test]
+    fn reconcile_capture_bounds_tracks_translation_and_resets_on_resize() {
+        use crate::backend::reconcile_capture_bounds;
+
+        let old_raw = ScreenRect::new(-962, 155, 1470, 801);
+        let new_raw = ScreenRect::new(0, 155, 1470, 801);
+        let prev_cap = Some(ScreenRect::new(-962, 33, 1470, 923));
+        assert_eq!(
+            reconcile_capture_bounds(old_raw, new_raw, prev_cap),
+            Some(ScreenRect::new(0, 33, 1470, 923))
+        );
+
+        // Moving to a larger display changes dimensions -> invalidate so next capture refreshes.
+        let resized_raw = ScreenRect::new(1470, 147, 2560, 1293);
+        assert_eq!(
+            reconcile_capture_bounds(
+                new_raw,
+                resized_raw,
+                Some(ScreenRect::new(0, 33, 1470, 923))
+            ),
+            None
+        );
+
+        // End-to-end: move Chrome from 14" MacBook (1470x923) to 27" monitor (2560x1415 @ x=1470)
+        // between batches; handle_batch must sync raw bounds BEFORE refresh_frame so the fresh
+        // capture_bounds survives into the click step.
+        let mb_win = DesktopWindowInfo {
+            window_id: 37601,
+            pid: 14322,
+            bundle_id: "com.google.Chrome".into(),
+            app_name: "Google Chrome".into(),
+            title: "LinkedIn".into(),
+            bounds: ScreenRect::new(0, 155, 1470, 801),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+        let ext_win = DesktopWindowInfo {
+            bounds: ScreenRect::new(1470, 147, 2560, 1293),
+            ..mb_win.clone()
+        };
+        let mut backend = RegressionBackend::new(vec![mb_win]);
+        backend.frontmost = "com.google.Chrome".into();
+        backend.capture_logical_bounds = Some(ScreenRect::new(0, 33, 1470, 923));
+        backend.windows_after_key = Some(vec![ext_win]);
+        backend.capture_bounds_after_key = Some(ScreenRect::new(1470, 25, 2560, 1415));
+        let clicks = backend.clicked_screen_points.clone();
+        let mut engine = DesktopEngine::new(backend);
+
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "move".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(37601),
+        }));
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "move".into(),
+            steps: vec![DesktopBatchStep::Press {
+                key: "Tab".into(),
+                selector: None,
+                intent: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b2".into(),
+            session_id: "move".into(),
+            steps: vec![DesktopBatchStep::Click {
+                selector: None,
+                intent: None,
+                icon: None,
+                x: Some(1800),
+                y: Some(1100),
+                button: None,
+                clicks: None,
+                snap: Some(false),
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(
+            *clicks.lock().unwrap(),
+            vec![(1470 + 1800, 25 + 1100)],
+            "moving to a larger display mid-session must preserve fresh composited capture_bounds"
+        );
     }
 }

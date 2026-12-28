@@ -25,7 +25,7 @@ use selt_shared::web_preview::{
     BatchResultEnvelope, PreviewMouseButton, PreviewScrollDirection, build_batch_result_json,
 };
 
-use crate::backend::{DesktopBackend, select_best_window};
+use crate::backend::{DesktopBackend, reconcile_capture_bounds, select_best_window};
 
 const MAX_DESKTOP_BATCH_BUDGET_MS: u64 = 20_000;
 /// Maximum edge (px) for non-`full_scale` screenshot PNGs; Retina frames downscale to fit.
@@ -192,6 +192,9 @@ fn encode_rgba_crop_to_temp_png(
 
 struct DesktopSession {
     window: DesktopWindowInfo,
+    /// Exact logical screen rectangle represented by the captured framebuffer (e.g. from
+    /// `SCContentFilter.contentRect`), covering composited fullscreen chrome across any display.
+    capture_bounds: Option<ScreenRect>,
     tile_grid: TileGrid,
     text_map: ScreenTextMap,
     latest_rgba: Vec<u8>,
@@ -202,12 +205,14 @@ struct DesktopSession {
     last_sheet_present: bool,
     last_ocr_frame_seq: u64,
     ocr_dirty_bbox: Option<ScreenRect>,
+    last_ax_warning: Option<String>,
 }
 
 impl DesktopSession {
     fn new(window: DesktopWindowInfo) -> Self {
         Self {
             window,
+            capture_bounds: None,
             tile_grid: TileGrid::new(),
             text_map: ScreenTextMap::new(),
             latest_rgba: Vec::new(),
@@ -218,11 +223,13 @@ impl DesktopSession {
             last_sheet_present: false,
             last_ocr_frame_seq: 0,
             ocr_dirty_bbox: None,
+            last_ax_warning: None,
         }
     }
 
     fn rebind_window(&mut self, window: DesktopWindowInfo) {
         self.window = window;
+        self.capture_bounds = None;
         self.tile_grid = TileGrid::new();
         self.text_map = ScreenTextMap::new();
         self.latest_rgba.clear();
@@ -232,13 +239,18 @@ impl DesktopSession {
         self.last_sheet_present = false;
         self.last_ocr_frame_seq = 0;
         self.ocr_dirty_bbox = None;
+        self.last_ax_warning = None;
+    }
+
+    /// Canonical logical screen-space rectangle matching the captured framebuffer, OCR spans,
+    /// AX node rects, and pointer dispatch coordinates.
+    fn effective_bounds(&self) -> ScreenRect {
+        self.capture_bounds.unwrap_or(self.window.bounds)
     }
 
     fn logical_size(&self) -> (u32, u32) {
-        (
-            self.window.bounds.width.max(1),
-            self.window.bounds.height.max(1),
-        )
+        let b = self.effective_bounds();
+        (b.width.max(1), b.height.max(1))
     }
 
     fn scope_key(&self) -> String {
@@ -428,8 +440,8 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         if let Err(e) = check_desktop_app_allowed(&window.bundle_id, &window.app_name) {
             return err_event(request_id, e);
         }
-        // Bring off-screen or hidden windows to the foreground on attach so subsequent
-        // captures and keystrokes land on a live visible window.
+        // Bring off-screen or hidden windows to the foreground on attach and wait for any
+        // Space-switch slide animation to settle before reading bounds or capturing.
         if (!window.is_on_screen || window.is_minimized)
             && matches!(
                 self.backend
@@ -437,14 +449,18 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 Ok(true)
             )
         {
-            std::thread::sleep(Duration::from_millis(120));
+            self.backend
+                .wait_window_settled(window.pid, window.window_id);
             if let Ok(refreshed) = self.backend.find_window(None, None, Some(window.window_id)) {
                 window = refreshed;
             }
         }
         let mut sess = DesktopSession::new(window.clone());
-        // Warm initial visual baseline so TileGrid has a clean pre-batch frame.
+        // Warm initial visual baseline so TileGrid has a clean pre-batch frame and
+        // `capture_bounds` reflects the true composited rect (e.g. Immersive Fullscreen).
         let _ = self.refresh_frame(&mut sess, false);
+        let mut reported_window = sess.window.clone();
+        reported_window.bounds = sess.effective_bounds();
         // Warm MenuGraph in cache once per bundle_id.
         let bid = sess.app_scope();
         if !self.menu_cache.contains_key(&bid)
@@ -463,7 +479,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             request_id,
             serde_json::json!({
                 "sessionId": session_id,
-                "window": window,
+                "window": reported_window,
                 "menuCommands": menu_count,
             }),
         )
@@ -628,6 +644,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         }
 
         if let Some(existing) = windows.iter().find(|w| w.window_id == current_wid).cloned() {
+            let old_bounds = sess.window.bounds;
+            sess.capture_bounds =
+                reconcile_capture_bounds(old_bounds, existing.bounds, sess.capture_bounds);
             sess.window = existing;
             for w in &same_pid {
                 known_pid_windows.insert(w.window_id);
@@ -654,6 +673,36 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         false
     }
 
+    /// Ensures an off-screen or non-frontmost window is activated and has finished any
+    /// Space-switch animation before reading its `effective_bounds()` for Plane-3 pointer input.
+    fn sync_before_foreground_pointer(
+        &mut self,
+        sess: &mut DesktopSession,
+        known_pid_windows: &mut HashSet<u32>,
+        allow_foreground: bool,
+    ) {
+        if !allow_foreground {
+            return;
+        }
+        let is_front = self
+            .backend
+            .frontmost_bundle_id()
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(&sess.window.bundle_id));
+        if sess.window.is_on_screen && is_front {
+            return;
+        }
+        if matches!(
+            self.backend
+                .launch_or_activate_app(Some(&sess.window.app_name), Some(&sess.window.bundle_id)),
+            Ok(true)
+        ) {
+            self.backend
+                .wait_window_settled(sess.window.pid, sess.window.window_id);
+            let _ = self.sync_or_rebind_window(sess, known_pid_windows, false);
+        }
+    }
+
     /// Captures a new RGBA8 frame into `sess.latest_rgba`, updates `TileGrid`, and when
     /// `run_dirty_ocr` is true, runs Apple Vision ANE OCR **only** on the changed `TileGrid` region!
     fn refresh_frame(
@@ -663,9 +712,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
     ) -> Result<(), String> {
         let cap = match self.backend.capture_window_rgba(sess.window.window_id) {
             Ok(frame) => Ok(frame),
-            Err(first_err) => {
+            Err(_first_err) => {
                 // Distinguish a closed/replaced window (e.g. Open dialog -> Untitled document)
-                // from a genuine ScreenCaptureKit / Screen Recording permission failure.
+                // from a transient ScreenCaptureKit failure (e.g. mid-Space-switch / animation).
                 if let Ok(windows) = self.backend.list_windows()
                     && !windows.iter().any(|w| w.window_id == sess.window.window_id)
                 {
@@ -678,25 +727,34 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             sess.window.window_id, sess.window.app_name
                         ))
                     }
-                } else if run_dirty_ocr {
-                    // Retry once after a brief pause in case the window just appeared/activated.
-                    std::thread::sleep(Duration::from_millis(80));
-                    self.backend.capture_window_rgba(sess.window.window_id)
                 } else {
-                    Err(first_err)
+                    // Always retry once after a brief pause for transient ScreenCaptureKit errors,
+                    // including plain `screenshot` and `batch(observe="screenshot")`.
+                    std::thread::sleep(Duration::from_millis(120));
+                    self.backend.capture_window_rgba(sess.window.window_id)
                 }
             }
         };
         let mut full_reset = false;
         match cap {
-            Ok((fw, fh, rgba)) => {
+            Ok(frame) => {
+                let prev_effective = sess.effective_bounds();
+                if let Some(lb) = frame.logical_bounds {
+                    sess.capture_bounds = Some(lb);
+                }
+                let bounds_changed = sess.effective_bounds() != prev_effective;
+                let (fw, fh, rgba) = (frame.width, frame.height, frame.rgba);
                 let now_ms = sess.created_at.elapsed().as_millis() as u64;
                 let summary = sess.tile_grid.update_rgba(fw, fh, &rgba, &[], now_ms);
                 sess.frame_w = fw;
                 sess.frame_h = fh;
                 sess.latest_rgba = rgba;
-                full_reset = summary.full_reset;
-                if summary.full_reset && fw > 0 && fh > 0 {
+                full_reset = summary.full_reset || bounds_changed;
+                if bounds_changed {
+                    sess.text_map = ScreenTextMap::new();
+                    sess.last_ocr_frame_seq = 0;
+                }
+                if full_reset && fw > 0 && fh > 0 {
                     sess.ocr_dirty_bbox = Some(ScreenRect::new(0, 0, fw, fh));
                 } else if let Some(b) = summary.signal_changed_bbox {
                     sess.ocr_dirty_bbox = union_opt_rect(sess.ocr_dirty_bbox, Some(b));
@@ -763,18 +821,25 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let (mut nodes, has_sheet) = match self.backend.scan_ax_nodes(
             sess.window.pid,
             sess.window.window_id,
-            sess.window.bounds,
+            sess.effective_bounds(),
             interactive_only,
             DESKTOP_AX_SCAN_TIMEOUT_MS,
         ) {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                sess.last_ax_warning = None;
+                pair
+            }
             // When OCR is requested (e.g. zero-AX surfaces or read-only observation without
             // Accessibility TCC), degrade gracefully to ScreenCaptureKit + Dirty-Tile ANE OCR.
             Err(err) if include_ocr => {
+                sess.last_ax_warning = Some(err.clone());
                 ax_error = Some(err);
                 (Vec::new(), false)
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                sess.last_ax_warning = Some(err.clone());
+                return Err(err);
+            }
         };
         sess.last_sheet_present = has_sheet;
 
@@ -887,7 +952,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         }
 
         let prev = std::mem::replace(&mut sess.prev_semantics, cur_map.clone());
-        if delta_since_last && !prev.is_empty() {
+        let mut out = if delta_since_last && !prev.is_empty() {
             let mut added = Vec::new();
             let mut changed = Vec::new();
             let mut removed = Vec::new();
@@ -910,7 +975,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 delta_lines.extend(added.iter().cloned());
                 delta_lines.extend(changed.iter().cloned());
                 delta_lines.extend(removed.iter().cloned());
-                return Ok(serde_json::json!({
+                serde_json::json!({
                     "mode": "delta",
                     "delta": if delta_lines.is_empty() { "(no semantic changes)".to_string() } else { delta_lines.join("\n") },
                     "addedCount": added.len(),
@@ -919,25 +984,30 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     "total": total,
                     "truncated": truncated,
                     "hasSheet": has_sheet,
-                }));
+                })
+            } else {
+                serde_json::json!({
+                    "mode": "snapshot",
+                    "deltaFallback": "high_churn",
+                    "snapshot": lines.join("\n"),
+                    "total": total,
+                    "truncated": truncated,
+                    "hasSheet": has_sheet,
+                })
             }
-            return Ok(serde_json::json!({
+        } else {
+            serde_json::json!({
                 "mode": "snapshot",
-                "deltaFallback": "high_churn",
                 "snapshot": lines.join("\n"),
                 "total": total,
                 "truncated": truncated,
                 "hasSheet": has_sheet,
-            }));
+            })
+        };
+        if let Some(ref warn) = sess.last_ax_warning {
+            out["axWarning"] = serde_json::json!(warn);
         }
-
-        Ok(serde_json::json!({
-            "mode": "snapshot",
-            "snapshot": lines.join("\n"),
-            "total": total,
-            "truncated": truncated,
-            "hasSheet": has_sheet,
-        }))
+        Ok(out)
     }
 
     fn secure_input_error(&self, kind: &str) -> String {
@@ -996,10 +1066,6 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let deadline = started_at + Duration::from_millis(MAX_DESKTOP_BATCH_BUDGET_MS);
         let total_steps = steps.len();
 
-        // Snapshot pre-batch TileGrid hashes for exact Net-Diff foveation & `visualUnchanged`.
-        let _ = self.refresh_frame(&mut sess, false);
-        sess.tile_grid.reset_accumulated_bbox();
-
         let initial_window_id = sess.window.window_id;
         let mut known_pid_windows: HashSet<u32> = self
             .backend
@@ -1010,6 +1076,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             .map(|w| w.window_id)
             .collect();
         known_pid_windows.insert(initial_window_id);
+
+        // Sync raw window bounds FIRST so moving/resizing across displays invalidates stale
+        // `capture_bounds` before `refresh_frame` captures the fresh composited bounds.
+        let _ = self.sync_or_rebind_window(&mut sess, &mut known_pid_windows, false);
+
+        // Snapshot pre-batch TileGrid hashes for exact Net-Diff foveation & `visualUnchanged`.
+        let _ = self.refresh_frame(&mut sess, false);
+        sess.tile_grid.reset_accumulated_bbox();
 
         let mut queue: VecDeque<(usize, DesktopBatchStep)> =
             steps.into_iter().enumerate().collect();
@@ -1287,10 +1361,15 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             found = true;
                             break;
                         }
+                        self.sync_before_foreground_pointer(
+                            &mut sess,
+                            &mut known_pid_windows,
+                            allow_foreground,
+                        );
                         if let Ok(plane) = self.backend.ax_scroll(
                             sess.window.pid,
                             sess.window.window_id,
-                            sess.window.bounds,
+                            sess.effective_bounds(),
                             dir,
                             amt,
                             allow_foreground,
@@ -1491,9 +1570,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             label: icon_label,
                             signature: lm.signature,
                         });
+                        self.sync_before_foreground_pointer(
+                            &mut sess,
+                            &mut known_pid_windows,
+                            allow_foreground,
+                        );
                         match self.backend.post_targeted_click(
                             sess.window.pid,
-                            sess.window.bounds,
+                            sess.effective_bounds(),
                             lx,
                             ly,
                             btn,
@@ -1546,9 +1630,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             (px, py)
                         };
                         last_clicked_point = Some((fx, fy));
+                        self.sync_before_foreground_pointer(
+                            &mut sess,
+                            &mut known_pid_windows,
+                            allow_foreground,
+                        );
                         match self.backend.post_targeted_click(
                             sess.window.pid,
-                            sess.window.bounds,
+                            sess.effective_bounds(),
                             fx,
                             fy,
                             btn,
@@ -1602,9 +1691,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                                     }
                                     DesktopExecutionPlane::ShadowAx
                                 } else {
+                                    self.sync_before_foreground_pointer(
+                                        &mut sess,
+                                        &mut known_pid_windows,
+                                        allow_foreground,
+                                    );
                                     match self.backend.post_targeted_click(
                                         sess.window.pid,
-                                        sess.window.bounds,
+                                        sess.effective_bounds(),
                                         cx,
                                         cy,
                                         btn,
@@ -1689,9 +1783,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                                 DesktopExecutionPlane::ShadowAx
                             } else {
                                 let (cx, cy) = node.rect.center();
+                                self.sync_before_foreground_pointer(
+                                    &mut sess,
+                                    &mut known_pid_windows,
+                                    allow_foreground,
+                                );
                                 let p1 = self.backend.post_targeted_click(
                                     sess.window.pid,
-                                    sess.window.bounds,
+                                    sess.effective_bounds(),
                                     cx,
                                     cy,
                                     PreviewMouseButton::Left,
@@ -1775,9 +1874,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                         ) {
                             Ok((node, _)) => {
                                 let (cx, cy) = node.rect.center();
+                                self.sync_before_foreground_pointer(
+                                    &mut sess,
+                                    &mut known_pid_windows,
+                                    allow_foreground,
+                                );
                                 match self.backend.post_targeted_click(
                                     sess.window.pid,
-                                    sess.window.bounds,
+                                    sess.effective_bounds(),
                                     cx,
                                     cy,
                                     PreviewMouseButton::Left,
@@ -1850,9 +1954,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                         ) {
                             Ok((node, _)) => {
                                 let (cx, cy) = node.rect.center();
+                                self.sync_before_foreground_pointer(
+                                    &mut sess,
+                                    &mut known_pid_windows,
+                                    allow_foreground,
+                                );
                                 match self.backend.post_targeted_click(
                                     sess.window.pid,
-                                    sess.window.bounds,
+                                    sess.effective_bounds(),
                                     cx,
                                     cy,
                                     PreviewMouseButton::Left,
@@ -1910,10 +2019,15 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 } => {
                     let dir = direction.unwrap_or(PreviewScrollDirection::Down);
                     let amt = amount.unwrap_or(400);
+                    self.sync_before_foreground_pointer(
+                        &mut sess,
+                        &mut known_pid_windows,
+                        allow_foreground,
+                    );
                     match self.backend.ax_scroll(
                         sess.window.pid,
                         sess.window.window_id,
-                        sess.window.bounds,
+                        sess.effective_bounds(),
                         dir,
                         amt,
                         allow_foreground,
@@ -1947,9 +2061,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     steps: drag_steps,
                     ..
                 } => {
+                    self.sync_before_foreground_pointer(
+                        &mut sess,
+                        &mut known_pid_windows,
+                        allow_foreground,
+                    );
                     match self.backend.post_drag(
                         sess.window.pid,
-                        sess.window.bounds,
+                        sess.effective_bounds(),
                         from_x,
                         from_y,
                         to_x,
@@ -2101,7 +2220,8 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let _ = self.sync_or_rebind_window(&mut sess, &mut known_pid_windows, true);
 
         // Final observation (semantic ax_delta + Net-Diff foveated crop + `visualUnchanged`).
-        let final_frame_ok = self.refresh_frame(&mut sess, false).is_ok();
+        let final_frame_res = self.refresh_frame(&mut sess, false);
+        let final_frame_ok = final_frame_res.is_ok();
         let (lw, lh) = sess.logical_size();
         let net_decision = sess.tile_grid.plan_net_foveated_crop(lw, lh);
         let foveated_crop = if aborted_reason == Some(ComputerBatchAbortReason::AmbiguousTarget)
@@ -2163,7 +2283,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             payload["reboundWindow"] = serde_json::json!({
                 "windowId": sess.window.window_id,
                 "title": sess.window.title,
-                "bounds": sess.window.bounds,
+                "bounds": sess.effective_bounds(),
             });
         }
         if observe.wants_foveated() || observe.wants_screenshot() || foveated_crop.is_some() {
@@ -2184,6 +2304,11 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     | ComputerBatchAbortReason::AssertionFailed
             )
         ) && foveated_crop.is_some();
+        if let Err(ref cap_err) = final_frame_res
+            && (observe.wants_screenshot() || wants_ambiguous_crop)
+        {
+            payload["screenshotError"] = serde_json::json!(cap_err);
+        }
         if ((observe.wants_screenshot() && !visual_unchanged) || wants_ambiguous_crop)
             && final_frame_ok
             && !sess.latest_rgba.is_empty()

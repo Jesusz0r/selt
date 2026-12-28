@@ -202,6 +202,152 @@ impl DesktopToolRequest {
     }
 }
 
+fn desktop_batch_step_schema() -> Value {
+    let mut step_props = Map::new();
+    let base_fields = json!({
+        "action": {
+            "type": "string",
+            "enum": [
+                "command",
+                "click",
+                "fill",
+                "type",
+                "press",
+                "scroll",
+                "drag",
+                "wait",
+                "if_present",
+                "scroll_until",
+                "assert",
+                "learn_icon"
+            ],
+            "description": "Step action name (string, never nested object). Use 'command' for menu_graph items, 'click'/'fill'/'type'/'press'/'scroll'/'drag' for interaction, 'wait'/'if_present'/'scroll_until'/'assert' for local control flow."
+        },
+        "command": {
+            "type": "string",
+            "description": "Menu command title or path from menu_graph (action='command', e.g. 'Export as PDF...' or 'View > Developer > Allow JavaScript from Apple Events')."
+        },
+        "menu": {
+            "type": "string",
+            "description": "Optional top-level menu filter for action='command'."
+        },
+        "shortcut": {
+            "type": "string",
+            "description": "Optional menu shortcut hint for action='command' (e.g. 'Cmd+Shift+E')."
+        },
+        "selector": {
+            "type": "string",
+            "description": "Snapshot target ref or AX selector (e.g. '@d1', '@ocr5', 'ax:0.1.2'). Do NOT pass plain labels here; use 'intent' for semantic matching."
+        },
+        "intent": {
+            "type": "object",
+            "description": "Semantic target query resolved locally over AX/OCR nodes.",
+            "properties": {
+                "role": { "type": "string", "description": "Optional role filter (e.g. 'button', 'textbox', 'link', 'tab', 'menuitem')." },
+                "name": { "type": "string", "description": "Accessible label or button name." },
+                "text": { "type": "string", "description": "Visible text substring." },
+                "inside": { "type": "string", "description": "Optional ancestor container/section name." },
+                "index": { "type": "integer", "minimum": 0, "description": "Optional 0-based disambiguation index." }
+            }
+        },
+        "icon": {
+            "type": "string",
+            "description": "Learned IconHash label (action='click', previously registered via 'learn_icon')."
+        },
+        "x": {
+            "type": "integer",
+            "description": "Window-relative logical X coordinate (0..logicalWidth) for action='click'."
+        },
+        "y": {
+            "type": "integer",
+            "description": "Window-relative logical Y coordinate (0..logicalHeight) for action='click'."
+        },
+        "button": {
+            "type": "string",
+            "enum": ["left", "middle", "right"],
+            "description": "Mouse button (action='click', default 'left')."
+        },
+        "clicks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3,
+            "description": "Click count (action='click', default 1)."
+        },
+        "snap": {
+            "type": "boolean",
+            "description": "Enable 12px magnetic snap to nearby AX/OCR target (action='click', default true; set false for raw pixel clicks)."
+        }
+    });
+    let extra_fields = json!({
+        "text": {
+            "type": "string",
+            "description": "Text to set/type (fill/type) or match (if_present/scroll_until/assert)."
+        },
+        "key": {
+            "type": "string",
+            "description": "Key or chord for action='press' (e.g. 'Enter', 'Escape', 'Tab', 'Cmd+L', 'Cmd+Shift+S')."
+        },
+        "direction": {
+            "type": "string",
+            "enum": ["up", "down", "left", "right", "top", "bottom"],
+            "description": "Scroll direction (scroll/scroll_until)."
+        },
+        "amount": {
+            "type": "integer",
+            "description": "Scroll pixel delta (scroll/scroll_until)."
+        },
+        "from_x": { "type": "integer", "description": "Drag start logical X (action='drag')." },
+        "from_y": { "type": "integer", "description": "Drag start logical Y (action='drag')." },
+        "to_x": { "type": "integer", "description": "Drag end logical X (action='drag')." },
+        "to_y": { "type": "integer", "description": "Drag end logical Y (action='drag')." },
+        "steps": { "type": "integer", "minimum": 2, "maximum": 30, "description": "Drag interpolation steps (action='drag')." },
+        "ms": { "type": "integer", "minimum": 1, "description": "Fixed wait duration in milliseconds (action='wait')." },
+        "text_contains": { "type": "string", "description": "Wait until visible text contains substring (action='wait')." },
+        "title_contains": { "type": "string", "description": "Wait/assert window title contains substring (wait/assert)." },
+        "visual_stable_ms": { "type": "integer", "minimum": 1, "description": "Wait until frame tiles stay unchanged for N ms (action='wait')." },
+        "timeout_ms": { "type": "integer", "minimum": 1, "description": "Maximum wait duration in ms (action='wait')." },
+        "max_scrolls": { "type": "integer", "minimum": 1, "description": "Maximum scroll iterations (action='scroll_until')." },
+        "absent": { "type": "boolean", "description": "Assert target is absent instead of present (action='assert')." },
+        "then": {
+            "type": "array",
+            "items": { "type": "object", "required": ["action"] },
+            "description": "Nested steps to run when target is present (action='if_present')."
+        },
+        "label": { "type": "string", "description": "Label to assign to learned icon (action='learn_icon')." },
+        "rect": {
+            "type": "object",
+            "description": "Logical bounding box {x, y, width, height} (action='learn_icon').",
+            "properties": {
+                "x": { "type": "integer" },
+                "y": { "type": "integer" },
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 }
+            }
+        },
+        "expect": {
+            "type": "object",
+            "description": "Optional local postcondition object verified immediately after the step.",
+            "properties": {
+                "textContains": { "type": "string", "description": "Assert visible AX/OCR text contains substring." },
+                "titleContains": { "type": "string", "description": "Assert window title contains substring." },
+                "sheetOpened": { "type": "boolean", "description": "Assert whether a modal sheet opened." },
+                "visualChanged": { "type": "boolean", "description": "Assert whether the window pixels changed." }
+            }
+        }
+    });
+    if let Value::Object(m) = base_fields {
+        step_props.extend(m);
+    }
+    if let Value::Object(m) = extra_fields {
+        step_props.extend(m);
+    }
+    json!({
+        "type": "object",
+        "required": ["action"],
+        "properties": Value::Object(step_props)
+    })
+}
+
 /// Canonical JSON Schema for the `desktop` tool. Split into sub-maps to keep `json!`
 /// well under the default Rust macro recursion limit.
 pub(crate) fn desktop_input_schema() -> Value {
@@ -246,16 +392,14 @@ pub(crate) fn desktop_input_schema() -> Value {
             "description": "Return semantic delta since previous snapshot when churn <= 40% (snapshot, default false)."
         }
     });
+    let step_item_schema = desktop_batch_step_schema();
     let batch_props = json!({
         "steps": {
             "type": "array",
             "minItems": 1,
             "maxItems": MAX_COMPUTER_BATCH_STEPS,
-            "description": "Compiled DesktopBatch steps (command, click, fill, type [selector/intent optional to type at current focus], press, scroll, drag, wait, if_present, scroll_until, assert, learn_icon) with optional local `expect` postconditions. All x/y coordinates are window-relative logical points (0..logicalWidth, 0..logicalHeight), NOT Retina imageWidth/imageHeight pixels.",
-            "items": {
-                "type": "object",
-                "required": ["action"]
-            }
+            "description": "Compiled DesktopBatch steps. Each item is a flat object with string 'action' (command, click, fill, type, press, scroll, drag, wait, if_present, scroll_until, assert, learn_icon). Use 'command' for menu_graph items, 'intent' object {role, name, text, inside} for semantic targeting, 'expect' object {textContains, titleContains, sheetOpened, visualChanged} for postconditions. All x/y coordinates are window-relative logical points (0..logicalWidth, 0..logicalHeight), NOT Retina imageWidth/imageHeight pixels.",
+            "items": step_item_schema
         },
         "observe": {
             "type": "string",
@@ -1043,5 +1187,18 @@ mod tests {
         assert!(!result.is_error);
         assert!(result.images.is_empty());
         assert_eq!(result.content, "{\"windows\":[]}");
+    }
+
+    #[test]
+    fn desktop_schema_documents_batch_step_fields_intent_and_expect() {
+        let schema = desktop_input_schema();
+        let step_props = &schema["properties"]["steps"]["items"]["properties"];
+        assert!(step_props["action"]["enum"].is_array());
+        assert!(step_props["command"]["type"] == "string");
+        assert!(step_props["intent"]["properties"]["name"]["type"] == "string");
+        assert!(step_props["intent"]["properties"]["role"]["type"] == "string");
+        assert!(step_props["expect"]["properties"]["textContains"]["type"] == "string");
+        assert!(step_props["expect"]["properties"]["titleContains"]["type"] == "string");
+        assert!(step_props["expect"]["properties"]["visualChanged"]["type"] == "boolean");
     }
 }

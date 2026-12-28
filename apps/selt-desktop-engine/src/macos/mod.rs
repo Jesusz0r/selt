@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn selt_mac_is_secure_input_enabled() -> c_int;
     fn selt_mac_secure_input_holder() -> *mut c_char;
     fn selt_mac_launch_or_activate_app(app_name: *const c_char, bundle_id: *const c_char) -> c_int;
+    fn selt_mac_wait_window_settled(pid: i32, window_id: u32);
     fn selt_mac_frontmost_bundle_id() -> *mut c_char;
     fn selt_mac_list_windows_json() -> *mut c_char;
     fn selt_mac_extract_menu_graph_json(pid: i32, bundle_id: *const c_char) -> *mut c_char;
@@ -31,7 +32,16 @@ unsafe extern "C" {
     ) -> *mut c_char;
     fn selt_mac_ax_press(pid: i32, ax_selector: *const c_char) -> c_int;
     fn selt_mac_ax_set_value(pid: i32, ax_selector: *const c_char, value: *const c_char) -> c_int;
-    fn selt_mac_capture_window_rgba(window_id: u32, out_w: *mut u32, out_h: *mut u32) -> *mut u8;
+    fn selt_mac_capture_window_rgba(
+        window_id: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_lx: *mut i32,
+        out_ly: *mut i32,
+        out_lw: *mut u32,
+        out_lh: *mut u32,
+        out_err: *mut *mut c_char,
+    ) -> *mut u8;
     fn selt_mac_ocr_rgba_region_json(
         rgba: *const u8,
         frame_w: u32,
@@ -77,7 +87,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-use crate::backend::DesktopBackend;
+use crate::backend::{CapturedWindowFrame, DesktopBackend};
 
 fn take_c_string(ptr: *mut c_char) -> Option<String> {
     if ptr.is_null() {
@@ -93,6 +103,10 @@ fn plane_from_code(code: c_int) -> Result<DesktopExecutionPlane, String> {
     match code {
         2 => Ok(DesktopExecutionPlane::TargetedPid),
         3 => Ok(DesktopExecutionPlane::MicroLeaseTeleport),
+        -2 => Err(
+            "Target pointer coordinate is outside all active displays (window may be off-screen or mid-Space-switch)"
+                .into(),
+        ),
         _ => Err("macOS CGEvent dispatch failed (check Accessibility permission)".into()),
     }
 }
@@ -293,6 +307,10 @@ impl DesktopBackend for MacosDesktopBackend {
         Ok(unsafe { selt_mac_launch_or_activate_app(app_ptr, bid_ptr) != 0 })
     }
 
+    fn wait_window_settled(&mut self, pid: i32, window_id: u32) {
+        unsafe { selt_mac_wait_window_settled(pid, window_id) };
+    }
+
     fn is_secure_input_enabled(&self) -> bool {
         unsafe { selt_mac_is_secure_input_enabled() != 0 }
     }
@@ -408,21 +426,52 @@ impl DesktopBackend for MacosDesktopBackend {
         plane_from_code(code)
     }
 
-    fn capture_window_rgba(&mut self, window_id: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    fn capture_window_rgba(&mut self, window_id: u32) -> Result<CapturedWindowFrame, String> {
         let mut w = 0u32;
         let mut h = 0u32;
-        let ptr = unsafe { selt_mac_capture_window_rgba(window_id, &mut w, &mut h) };
+        let mut lx = 0i32;
+        let mut ly = 0i32;
+        let mut lw = 0u32;
+        let mut lh = 0u32;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe {
+            selt_mac_capture_window_rgba(
+                window_id,
+                &mut w,
+                &mut h,
+                &mut lx,
+                &mut ly,
+                &mut lw,
+                &mut lh,
+                &mut err_ptr,
+            )
+        };
+        let err_detail = take_c_string(err_ptr);
         if ptr.is_null() || w == 0 || h == 0 {
-            return Err(
-                "ScreenCaptureKit capture failed (check Screen Recording permission for Selt)"
+            let msg = match err_detail {
+                Some(detail) if !detail.trim().is_empty() => format!(
+                    "ScreenCaptureKit capture failed: {detail} (verify Screen Recording permission for Selt if persistent)"
+                ),
+                _ => "ScreenCaptureKit capture failed (check Screen Recording permission for Selt)"
                     .into(),
-            );
+            };
+            return Err(msg);
         }
         let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         // SAFETY: `ptr` was allocated with `calloc(1, w * h * 4)` in `bridge.m`.
         let rgba = unsafe { std::slice::from_raw_parts(ptr, byte_len).to_vec() };
         unsafe { selt_mac_free(ptr.cast()) };
-        Ok((w, h, rgba))
+        let logical_bounds = if lw > 0 && lh > 0 {
+            Some(ScreenRect::new(lx, ly, lw, lh))
+        } else {
+            None
+        };
+        Ok(CapturedWindowFrame {
+            width: w,
+            height: h,
+            rgba,
+            logical_bounds,
+        })
     }
 
     fn ocr_rgba_region(

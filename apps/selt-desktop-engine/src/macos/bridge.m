@@ -156,6 +156,135 @@ char *selt_mac_frontmost_bundle_id(void) {
     }
 }
 
+static CGFloat backing_scale_for_quartz_rect(CGRect quartzRect) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    CGFloat primaryH = screens.firstObject ? screens.firstObject.frame.size.height : 0.0;
+    CGFloat bestScale = [NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 2.0;
+    double bestArea = 0.0;
+    for (NSScreen *scr in screens) {
+        NSRect sf = scr.frame;
+        CGRect qf = CGRectMake(
+            sf.origin.x,
+            primaryH - (sf.origin.y + sf.size.height),
+            sf.size.width,
+            sf.size.height
+        );
+        CGRect inter = CGRectIntersection(quartzRect, qf);
+        if (!CGRectIsNull(inter)) {
+            double area = inter.size.width * inter.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                bestScale = scr.backingScaleFactor;
+            }
+        }
+    }
+    if (bestScale < 1.0) bestScale = 1.0;
+    if (bestScale > 3.0) bestScale = 3.0;
+    return bestScale;
+}
+
+static BOOL point_is_on_active_display(CGPoint pt) {
+    CGDirectDisplayID disp = 0;
+    uint32_t count = 0;
+    CGError err = CGGetDisplaysWithPoint(pt, 1, &disp, &count);
+    return (err == kCGErrorSuccess && count > 0);
+}
+
+// Thread-safe CoreGraphics check for whether `bottomY` sits flush with the bottom of the
+// display containing `rect` (used to distinguish fullscreen/maximized windows from floating
+// windows when deriving screen-space capture origin on a background SCK queue).
+static BOOL rect_bottom_is_flush_with_display(CGRect rect) {
+    CGDirectDisplayID disp = 0;
+    uint32_t count = 0;
+    CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    if (CGGetDisplaysWithPoint(center, 1, &disp, &count) != kCGErrorSuccess || count == 0) {
+        return NO;
+    }
+    CGRect dispBounds = CGDisplayBounds(disp);
+    return fabs(CGRectGetMaxY(rect) - CGRectGetMaxY(dispBounds)) <= 8.0;
+}
+
+static BOOL query_window_rect(int32_t pid, uint32_t window_id, CGRect *outRect, BOOL *outOnScreen) {
+    if (window_id != 0) {
+        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id);
+        if (!list) return NO;
+        NSArray *wins = (__bridge_transfer NSArray *)list;
+        NSDictionary *info = wins.firstObject;
+        if (![info isKindOfClass:[NSDictionary class]]) return NO;
+        CGRect b = CGRectZero;
+        CFDictionaryRef bdict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+        if (bdict) CGRectMakeWithDictionaryRepresentation(bdict, &b);
+        if (outRect) *outRect = b;
+        if (outOnScreen) *outOnScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+        return YES;
+    }
+    if (pid <= 0) return NO;
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!list) return NO;
+    NSArray *wins = (__bridge_transfer NSArray *)list;
+    BOOL found = NO;
+    double bestArea = 0.0;
+    CGRect bestRect = CGRectZero;
+    for (NSDictionary *info in wins) {
+        NSNumber *ownerPid = info[(id)kCGWindowOwnerPID];
+        if (!ownerPid || ownerPid.intValue != pid) continue;
+        NSNumber *layer = info[(id)kCGWindowLayer];
+        if (layer && layer.intValue != 0) continue;
+        CGRect b = CGRectZero;
+        CFDictionaryRef bdict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+        if (bdict) CGRectMakeWithDictionaryRepresentation(bdict, &b);
+        if (b.size.width < 120.0 || b.size.height < 120.0) continue;
+        double area = b.size.width * b.size.height;
+        if (area > bestArea) {
+            bestArea = area;
+            bestRect = b;
+            found = YES;
+        }
+    }
+    if (found) {
+        if (outRect) *outRect = bestRect;
+        if (outOnScreen) *outOnScreen = YES;
+    }
+    return found;
+}
+
+// Waits for a window to become on-screen and stop moving (e.g. macOS Space-slide animation).
+// Same-Space switches finish in ~25ms; cross-Space slides settle cleanly in ~400-500ms.
+void selt_mac_wait_window_settled(int32_t pid, uint32_t window_id) {
+    @autoreleasepool {
+        BOOL havePrev = NO;
+        CGRect prevRect = CGRectZero;
+        for (int i = 0; i < 24; i++) {
+            CGRect cur = CGRectZero;
+            BOOL onScreen = NO;
+            if (query_window_rect(pid, window_id, &cur, &onScreen) && onScreen
+                && cur.size.width >= 40.0 && cur.size.height >= 40.0) {
+                CGPoint center = CGPointMake(
+                    cur.origin.x + cur.size.width * 0.5,
+                    cur.origin.y + cur.size.height * 0.5
+                );
+                if (point_is_on_active_display(center)) {
+                    if (havePrev
+                        && fabs(cur.origin.x - prevRect.origin.x) <= 1.0
+                        && fabs(cur.origin.y - prevRect.origin.y) <= 1.0) {
+                        return;
+                    }
+                    prevRect = cur;
+                    havePrev = YES;
+                } else {
+                    havePrev = NO;
+                }
+            } else {
+                havePrev = NO;
+            }
+            usleep(25000);
+        }
+    }
+}
+
 char *selt_mac_list_windows_json(void) {
     @autoreleasepool {
         // Use OptionAll so windows on inactive macOS Spaces remain discoverable and attachable.
@@ -167,7 +296,6 @@ char *selt_mac_list_windows_json(void) {
         NSArray *windows = (__bridge_transfer NSArray *)list;
         NSMutableArray *out = [NSMutableArray arrayWithCapacity:windows.count];
         NSMutableDictionary<NSNumber *, NSRunningApplication *> *appCache = [NSMutableDictionary dictionary];
-        CGFloat mainScale = [NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 2.0;
 
         for (NSDictionary *info in windows) {
             NSNumber *layer = info[(id)kCGWindowLayer];
@@ -198,6 +326,7 @@ char *selt_mac_list_windows_json(void) {
             NSString *appName = info[(id)kCGWindowOwnerName] ?: (app.localizedName ?: @"");
             NSString *title = info[(id)kCGWindowName] ?: @"";
             BOOL isMinimized = (app && app.isHidden && !onScreen);
+            CGFloat winScale = backing_scale_for_quartz_rect(bounds);
 
             [out addObject:@{
                 @"windowId": wid,
@@ -211,7 +340,7 @@ char *selt_mac_list_windows_json(void) {
                     @"width": @((uint32_t)llround(fmax(0.0, bounds.size.width))),
                     @"height": @((uint32_t)llround(fmax(0.0, bounds.size.height))),
                 },
-                @"scaleFactor": @(mainScale),
+                @"scaleFactor": @(winScale),
                 @"isOnScreen": onScreen ? @YES : @NO,
                 @"isMinimized": isMinimized ? @YES : @NO,
             }];
@@ -388,7 +517,10 @@ static NSString *canonical_ax_role(NSString *axRole, NSString *subrole) {
     if ([axRole isEqualToString:@"AXButton"]) return @"button";
     if ([axRole isEqualToString:@"AXCheckBox"]) return @"checkbox";
     if ([axRole isEqualToString:@"AXRadioButton"]) return @"radio";
-    if ([axRole isEqualToString:@"AXTextField"] || [axRole isEqualToString:@"AXTextArea"] || [axRole isEqualToString:@"AXComboBox"]) return @"textbox";
+    if ([axRole isEqualToString:@"AXTextField"] || [axRole isEqualToString:@"AXTextArea"]
+        || [axRole isEqualToString:@"AXComboBox"] || [axRole isEqualToString:@"AXSearchField"]) {
+        return @"textbox";
+    }
     if ([axRole isEqualToString:@"AXPopUpButton"] || [axRole isEqualToString:@"AXMenuButton"]) return @"combobox";
     if ([axRole isEqualToString:@"AXLink"]) return @"link";
     if ([axRole isEqualToString:@"AXSlider"]) return @"slider";
@@ -404,12 +536,20 @@ static BOOL is_interactive_ax_role(NSString *axRole) {
     dispatch_once(&once, ^{
         roles = [NSSet setWithArray:@[
             @"AXButton", @"AXCheckBox", @"AXRadioButton", @"AXTextField", @"AXTextArea",
-            @"AXComboBox", @"AXPopUpButton", @"AXMenuButton", @"AXLink", @"AXSlider",
-            @"AXMenuItem", @"AXDisclosureTriangle", @"AXIncrementor", @"AXTab",
+            @"AXSearchField", @"AXComboBox", @"AXPopUpButton", @"AXMenuButton", @"AXLink",
+            @"AXSlider", @"AXMenuItem", @"AXDisclosureTriangle", @"AXIncrementor", @"AXTab",
             @"AXSegmentedControl", @"AXSwitch", @"AXColorWell", @"AXRow", @"AXCell"
         ]];
     });
     return [roles containsObject:axRole];
+}
+
+static BOOL is_priority_ax_container_role(NSString *axRole) {
+    return [axRole isEqualToString:@"AXWebArea"]
+        || [axRole isEqualToString:@"AXScrollArea"]
+        || [axRole isEqualToString:@"AXSheet"]
+        || [axRole isEqualToString:@"AXDialog"]
+        || [axRole isEqualToString:@"AXSplitGroup"];
 }
 
 static BOOL extract_ax_point(id val, CGPoint *outPt) {
@@ -457,6 +597,185 @@ static AXUIElementRef find_target_ax_window(AXUIElementRef app, CGRect targetBou
     return NULL;
 }
 
+static NSMutableArray *scan_ax_window_once(
+    AXUIElementRef win,
+    NSUInteger winIdx,
+    CGRect winBounds,
+    uint32_t win_w,
+    uint32_t win_h,
+    int interactive_only,
+    uint64_t budgetNs,
+    BOOL *outHasSheet
+) {
+    BOOL hasSheet = NO;
+    CFTypeRef sheetsRef = NULL;
+    if (AXUIElementCopyAttributeValue(win, CFSTR("AXSheets"), &sheetsRef) == kAXErrorSuccess && sheetsRef) {
+        NSArray *sheets = (__bridge_transfer NSArray *)sheetsRef;
+        hasSheet = sheets.count > 0;
+    }
+    if (outHasSheet) *outHasSheet = hasSheet;
+
+    CFArrayRef attrNames = (__bridge CFArrayRef)@[
+        (__bridge NSString *)kAXRoleAttribute,
+        (__bridge NSString *)kAXSubroleAttribute,
+        (__bridge NSString *)kAXTitleAttribute,
+        (__bridge NSString *)kAXDescriptionAttribute,
+        (__bridge NSString *)kAXValueAttribute,
+        (__bridge NSString *)kAXEnabledAttribute,
+        (__bridge NSString *)kAXPositionAttribute,
+        (__bridge NSString *)kAXSizeAttribute,
+        (__bridge NSString *)kAXChildrenAttribute,
+        (__bridge NSString *)kAXHelpAttribute,
+    ];
+
+    NSMutableArray *outNodes = [NSMutableArray array];
+    // Two-tier worklist: priority containers (AXWebArea / AXScrollArea / AXSheet / AXDialog)
+    // and their entire subtrees are drained ahead of browser tab strips so 25+ tabs never starve
+    // page DOM controls. Tuple: [AXUIElementRef, pathString, depth, ancestorLabel, inPriority]
+    NSMutableArray *priorityQueue = [NSMutableArray array];
+    NSMutableArray *normalQueue = [NSMutableArray array];
+    [priorityQueue addObject:@[(__bridge id)win, [NSString stringWithFormat:@"%lu", (unsigned long)winIdx], @0, @"", @NO]];
+
+    uint64_t startNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSUInteger pHead = 0;
+    NSUInteger nHead = 0;
+    NSUInteger refCounter = 1;
+
+    while ((pHead < priorityQueue.count || nHead < normalQueue.count) && outNodes.count < 250) {
+        if ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - startNs) >= budgetNs) break;
+        NSArray *item = (pHead < priorityQueue.count)
+            ? priorityQueue[pHead++]
+            : normalQueue[nHead++];
+        AXUIElementRef el = (__bridge AXUIElementRef)item[0];
+        NSString *pathStr = item[1];
+        int depth = [item[2] intValue];
+        NSString *anc = item[3];
+        BOOL inPriority = [item[4] boolValue];
+        if (depth > 28) continue;
+
+        NSString *role = @"";
+        NSString *subrole = @"";
+        NSString *title = @"";
+        NSString *desc = @"";
+        NSString *help = @"";
+        id rawVal = nil;
+        BOOL enabled = YES;
+        CGPoint pt = CGPointZero;
+        CGSize sz = CGSizeZero;
+        BOOL hasPos = NO;
+        BOOL hasSz = NO;
+        NSArray *children = nil;
+
+        CFArrayRef valuesRef = NULL;
+        if (AXUIElementCopyMultipleAttributeValues(el, attrNames, 0, &valuesRef) == kAXErrorSuccess && valuesRef) {
+            NSArray *vals = (__bridge_transfer NSArray *)valuesRef;
+            role = (vals.count > 0 && [vals[0] isKindOfClass:[NSString class]]) ? vals[0] : @"";
+            subrole = (vals.count > 1 && [vals[1] isKindOfClass:[NSString class]]) ? vals[1] : @"";
+            title = (vals.count > 2 && [vals[2] isKindOfClass:[NSString class]]) ? vals[2] : @"";
+            desc = (vals.count > 3 && [vals[3] isKindOfClass:[NSString class]]) ? vals[3] : @"";
+            rawVal = (vals.count > 4) ? vals[4] : nil;
+            enabled = (vals.count > 5 && [vals[5] isKindOfClass:[NSNumber class]]) ? [vals[5] boolValue] : YES;
+            hasPos = (vals.count > 6) && extract_ax_point(vals[6], &pt);
+            hasSz = (vals.count > 7) && extract_ax_size(vals[7], &sz);
+            children = (vals.count > 8 && [vals[8] isKindOfClass:[NSArray class]]) ? vals[8] : nil;
+            help = (vals.count > 9 && [vals[9] isKindOfClass:[NSString class]]) ? vals[9] : @"";
+        } else {
+            // Fallback when an app rejects batched reads on a container (e.g. Chrome AXWindow/AXWebArea):
+            // read role + children individually so traversal never stops at depth 0.
+            CFTypeRef roleRef = NULL;
+            if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &roleRef) == kAXErrorSuccess && roleRef) {
+                id rObj = (__bridge_transfer id)roleRef;
+                if ([rObj isKindOfClass:[NSString class]]) role = rObj;
+            }
+            CFTypeRef chRef = NULL;
+            if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &chRef) == kAXErrorSuccess && chRef) {
+                id cObj = (__bridge_transfer id)chRef;
+                if ([cObj isKindOfClass:[NSArray class]]) children = cObj;
+            }
+            if (role.length == 0 && children.count == 0) continue;
+        }
+
+        BOOL isSecure = [subrole isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXSecureTextField"];
+        NSString *valStr = @"";
+        if (isSecure) {
+            valStr = @"[redacted]";
+        } else if ([rawVal isKindOfClass:[NSString class]]) {
+            valStr = rawVal;
+            if (valStr.length > 160) {
+                NSRange r = [valStr rangeOfComposedCharacterSequenceAtIndex:160];
+                valStr = [valStr substringToIndex:r.location];
+            }
+        } else if ([rawVal isKindOfClass:[NSNumber class]]) {
+            valStr = [rawVal stringValue];
+        }
+
+        NSString *name = title.length > 0
+            ? title
+            : (desc.length > 0
+                ? desc
+                : (help.length > 0 ? help : ([role isEqualToString:@"AXStaticText"] ? valStr : @"")));
+        BOOL interactive = is_interactive_ax_role(role);
+        BOOL include = interactive || (!interactive_only && [role isEqualToString:@"AXStaticText"] && name.length > 0);
+
+        BOOL insideViewport = YES;
+        if (hasPos && hasSz && sz.width > 1 && sz.height > 1) {
+            int relX = (int)llround(pt.x - winBounds.origin.x);
+            int relY = (int)llround(pt.y - winBounds.origin.y);
+            uint32_t rw = (uint32_t)llround(sz.width);
+            uint32_t rh = (uint32_t)llround(sz.height);
+            insideViewport = (relX + (int)rw > 0 && relY + (int)rh > 0 && relX < (int)win_w && relY < (int)win_h);
+            if (include && insideViewport) {
+                NSString *refId = [NSString stringWithFormat:@"@d%lu", (unsigned long)(refCounter++)];
+                [outNodes addObject:@{
+                    @"ref": refId,
+                    @"role": canonical_ax_role(role, subrole),
+                    @"tag": role,
+                    @"name": name,
+                    @"text": valStr.length > 0 ? valStr : name,
+                    @"selector": [NSString stringWithFormat:@"ax:%@", pathStr],
+                    @"rect": @{
+                        @"x": @(relX),
+                        @"y": @(relY),
+                        @"width": @(rw),
+                        @"height": @(rh),
+                    },
+                    @"interactive": interactive ? @YES : @NO,
+                    @"disabled": (!enabled) ? @YES : @NO,
+                    @"ancestorText": anc,
+                }];
+            }
+        }
+
+        // Skip walking subtrees of off-viewport containers (except root/scroll/web containers whose
+        // virtual bounds can exceed or sit offset from the visible window rect).
+        BOOL keepChildren = insideViewport
+            || depth <= 3
+            || [role isEqualToString:@"AXWindow"]
+            || is_priority_ax_container_role(role)
+            || [role isEqualToString:@"AXGroup"];
+
+        NSString *nextAnc = anc;
+        if (([role isEqualToString:@"AXSheet"] || [role isEqualToString:@"AXDialog"] || [role isEqualToString:@"AXGroup"] || [role isEqualToString:@"AXRow"]) && name.length > 0) {
+            nextAnc = name;
+        }
+        if (keepChildren && children.count > 0) {
+            NSUInteger limit = children.count > 120 ? 120 : children.count;
+            BOOL childPriority = inPriority || is_priority_ax_container_role(role);
+            for (NSUInteger ci = 0; ci < limit; ci++) {
+                NSString *cpath = [NSString stringWithFormat:@"%@.%lu", pathStr, (unsigned long)ci];
+                NSArray *entry = @[children[ci], cpath, @(depth + 1), nextAnc, childPriority ? @YES : @NO];
+                if (childPriority) {
+                    [priorityQueue addObject:entry];
+                } else {
+                    [normalQueue addObject:entry];
+                }
+            }
+        }
+    }
+
+    return outNodes;
+}
+
 char *selt_mac_scan_ax_nodes_json(
     int32_t pid,
     uint32_t window_id,
@@ -471,131 +790,57 @@ char *selt_mac_scan_ax_nodes_json(
     @autoreleasepool {
         AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
         if (!app) return NULL;
-        // Enable Chromium/Electron accessibility lazily without global AXEnhancedUserInterface.
+        // Cap individual AX IPC waits so unresponsive renderers never stall for macOS's 6s default.
+        AXUIElementSetMessagingTimeout(app, 0.25f);
+
+        static NSMutableSet<NSNumber *> *wokenPids = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            wokenPids = [NSMutableSet set];
+        });
+        BOOL firstWake = NO;
+        @synchronized(wokenPids) {
+            NSNumber *pidKey = @(pid);
+            if (![wokenPids containsObject:pidKey]) {
+                [wokenPids addObject:pidKey];
+                firstWake = YES;
+            }
+        }
+        // Enable accessibility lazily on the attached app only:
+        // - AXManualAccessibility wakes Electron apps
+        // - AXEnhancedUserInterface wakes Google Chrome / Chromium / Safari AXWebArea renderers
         AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+        AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
 
         CGRect winBounds = CGRectMake(win_x, win_y, win_w, win_h);
         NSUInteger winIdx = 0;
         AXUIElementRef win = find_target_ax_window(app, winBounds, &winIdx);
-        CFRelease(app);
         if (!win) {
+            CFRelease(app);
             return copy_json_cstr(@{ @"nodes": @[], @"hasSheet": @NO });
         }
 
+        uint64_t budgetNs = (timeout_ms > 0 ? timeout_ms : 350) * 1000000ULL;
         BOOL hasSheet = NO;
-        CFTypeRef sheetsRef = NULL;
-        if (AXUIElementCopyAttributeValue(win, CFSTR("AXSheets"), &sheetsRef) == kAXErrorSuccess && sheetsRef) {
-            NSArray *sheets = (__bridge_transfer NSArray *)sheetsRef;
-            hasSheet = sheets.count > 0;
-        }
+        NSMutableArray *outNodes = scan_ax_window_once(
+            win, winIdx, winBounds, win_w, win_h, interactive_only, budgetNs, &hasSheet
+        );
 
-        CFArrayRef attrNames = (__bridge CFArrayRef)@[
-            (__bridge NSString *)kAXRoleAttribute,
-            (__bridge NSString *)kAXSubroleAttribute,
-            (__bridge NSString *)kAXTitleAttribute,
-            (__bridge NSString *)kAXDescriptionAttribute,
-            (__bridge NSString *)kAXValueAttribute,
-            (__bridge NSString *)kAXEnabledAttribute,
-            (__bridge NSString *)kAXPositionAttribute,
-            (__bridge NSString *)kAXSizeAttribute,
-            (__bridge NSString *)kAXChildrenAttribute,
-        ];
-
-        NSMutableArray *outNodes = [NSMutableArray array];
-        // Iterative BFS queue: [AXUIElementRef, pathString, depth, ancestorLabel]
-        NSMutableArray *queue = [NSMutableArray array];
-        [queue addObject:@[(__bridge id)win, [NSString stringWithFormat:@"%lu", (unsigned long)winIdx], @0, @""]];
-        CFRelease(win);
-
-        uint64_t startNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        uint64_t budgetNs = (timeout_ms > 0 ? timeout_ms : 150) * 1000000ULL;
-        NSUInteger qHead = 0;
-        NSUInteger refCounter = 1;
-
-        while (qHead < queue.count && outNodes.count < 250) {
-            if ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - startNs) >= budgetNs) break;
-            NSArray *item = queue[qHead++];
-            AXUIElementRef el = (__bridge AXUIElementRef)item[0];
-            NSString *pathStr = item[1];
-            int depth = [item[2] intValue];
-            NSString *anc = item[3];
-            if (depth > 14) continue;
-
-            CFArrayRef valuesRef = NULL;
-            if (AXUIElementCopyMultipleAttributeValues(el, attrNames, 0, &valuesRef) != kAXErrorSuccess || !valuesRef) {
-                continue;
-            }
-            NSArray *vals = (__bridge_transfer NSArray *)valuesRef;
-            NSString *role = (vals.count > 0 && [vals[0] isKindOfClass:[NSString class]]) ? vals[0] : @"";
-            NSString *subrole = (vals.count > 1 && [vals[1] isKindOfClass:[NSString class]]) ? vals[1] : @"";
-            NSString *title = (vals.count > 2 && [vals[2] isKindOfClass:[NSString class]]) ? vals[2] : @"";
-            NSString *desc = (vals.count > 3 && [vals[3] isKindOfClass:[NSString class]]) ? vals[3] : @"";
-            id rawVal = (vals.count > 4) ? vals[4] : nil;
-            BOOL enabled = (vals.count > 5 && [vals[5] isKindOfClass:[NSNumber class]]) ? [vals[5] boolValue] : YES;
-            CGPoint pt = CGPointZero;
-            CGSize sz = CGSizeZero;
-            BOOL hasPos = (vals.count > 6) && extract_ax_point(vals[6], &pt);
-            BOOL hasSz = (vals.count > 7) && extract_ax_size(vals[7], &sz);
-            NSArray *children = (vals.count > 8 && [vals[8] isKindOfClass:[NSArray class]]) ? vals[8] : nil;
-
-            BOOL isSecure = [subrole isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXSecureTextField"];
-            NSString *valStr = @"";
-            if (isSecure) {
-                valStr = @"[redacted]";
-            } else if ([rawVal isKindOfClass:[NSString class]]) {
-                valStr = rawVal;
-                if (valStr.length > 160) {
-                    NSRange r = [valStr rangeOfComposedCharacterSequenceAtIndex:160];
-                    valStr = [valStr substringToIndex:r.location];
-                }
-            } else if ([rawVal isKindOfClass:[NSNumber class]]) {
-                valStr = [rawVal stringValue];
-            }
-
-            NSString *name = title.length > 0 ? title : (desc.length > 0 ? desc : ([role isEqualToString:@"AXStaticText"] ? valStr : @""));
-            BOOL interactive = is_interactive_ax_role(role);
-            BOOL include = interactive || (!interactive_only && [role isEqualToString:@"AXStaticText"] && name.length > 0);
-
-            if (include && hasPos && hasSz && sz.width > 1 && sz.height > 1) {
-                int relX = (int)llround(pt.x - winBounds.origin.x);
-                int relY = (int)llround(pt.y - winBounds.origin.y);
-                uint32_t rw = (uint32_t)llround(sz.width);
-                uint32_t rh = (uint32_t)llround(sz.height);
-                if (relX + (int)rw > 0 && relY + (int)rh > 0 && relX < (int)win_w && relY < (int)win_h) {
-                    NSString *refId = [NSString stringWithFormat:@"@d%lu", (unsigned long)(refCounter++)];
-                    [outNodes addObject:@{
-                        @"ref": refId,
-                        @"role": canonical_ax_role(role, subrole),
-                        @"tag": role,
-                        @"name": name,
-                        @"text": valStr.length > 0 ? valStr : name,
-                        @"selector": [NSString stringWithFormat:@"ax:%@", pathStr],
-                        @"rect": @{
-                            @"x": @(relX),
-                            @"y": @(relY),
-                            @"width": @(rw),
-                            @"height": @(rh),
-                        },
-                        @"interactive": interactive ? @YES : @NO,
-                        @"disabled": (!enabled) ? @YES : @NO,
-                        @"ancestorText": anc,
-                    }];
-                }
-            }
-
-            NSString *nextAnc = anc;
-            if (([role isEqualToString:@"AXSheet"] || [role isEqualToString:@"AXDialog"] || [role isEqualToString:@"AXGroup"] || [role isEqualToString:@"AXRow"]) && name.length > 0) {
-                nextAnc = name;
-            }
-            if (children.count > 0) {
-                NSUInteger limit = children.count > 120 ? 120 : children.count;
-                for (NSUInteger ci = 0; ci < limit; ci++) {
-                    NSString *cpath = [NSString stringWithFormat:@"%@.%lu", pathStr, (unsigned long)ci];
-                    [queue addObject:@[children[ci], cpath, @(depth + 1), nextAnc]];
-                }
+        // Chromium materializes its AXWebArea tree asynchronously right after first wake.
+        // Give it one brief 120ms settle and rescan when the initial wake yields < 2 nodes.
+        if (firstWake && outNodes.count < 2) {
+            CFRelease(win);
+            usleep(120000);
+            win = find_target_ax_window(app, winBounds, &winIdx);
+            if (win) {
+                outNodes = scan_ax_window_once(
+                    win, winIdx, winBounds, win_w, win_h, interactive_only, budgetNs, &hasSheet
+                );
             }
         }
 
+        if (win) CFRelease(win);
+        CFRelease(app);
         return copy_json_cstr(@{
             @"nodes": outNodes,
             @"hasSheet": hasSheet ? @YES : @NO,
@@ -689,20 +934,46 @@ int selt_mac_ax_set_value(int32_t pid, const char *ax_selector, const char *valu
 // ScreenCaptureKit In-Place Window Capture (macOS 14+ SCScreenshotManager)
 // -----------------------------------------------------------------------------
 
-uint8_t *selt_mac_capture_window_rgba(uint32_t window_id, uint32_t *out_w, uint32_t *out_h) {
+uint8_t *selt_mac_capture_window_rgba(
+    uint32_t window_id,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    int32_t *out_lx,
+    int32_t *out_ly,
+    uint32_t *out_lw,
+    uint32_t *out_lh,
+    char **out_err
+) {
     @autoreleasepool {
         *out_w = 0;
         *out_h = 0;
+        if (out_lx) *out_lx = 0;
+        if (out_ly) *out_ly = 0;
+        if (out_lw) *out_lw = 0;
+        if (out_lh) *out_lh = 0;
+        if (out_err) *out_err = NULL;
+
         if (@available(macOS 14.0, *)) {
+            // Capture AppKit main-screen fallback scale on the caller thread before entering
+            // ScreenCaptureKit's background completion queue.
+            CGFloat mainFallbackScale = [NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 2.0;
             NSLock *lock = [[NSLock alloc] init];
             __block BOOL timedOut = NO;
             __block CGImageRef captured = NULL;
+            __block NSString *errMsg = nil;
+            __block CGRect capturedLogicalRect = CGRectZero;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
             [SCShareableContent getShareableContentExcludingDesktopWindows:YES
                                                        onScreenWindowsOnly:NO
                                                          completionHandler:^(SCShareableContent *content, NSError *err) {
                 if (err || !content) {
+                    [lock lock];
+                    if (!timedOut) {
+                        errMsg = err ? [NSString stringWithFormat:@"SCShareableContent failed: %@", err.localizedDescription]
+                                     : @"SCShareableContent returned nil";
+                    }
+                    [lock unlock];
                     dispatch_semaphore_signal(sem);
                     return;
                 }
@@ -714,57 +985,146 @@ uint8_t *selt_mac_capture_window_rgba(uint32_t window_id, uint32_t *out_w, uint3
                     }
                 }
                 if (!target) {
+                    [lock lock];
+                    if (!timedOut) {
+                        errMsg = [NSString stringWithFormat:@"Window %u not found in SCShareableContent", window_id];
+                    }
+                    [lock unlock];
                     dispatch_semaphore_signal(sem);
                     return;
                 }
+
                 SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
-                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-                CGFloat scale = [NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 2.0;
+                CGRect targetFrame = target.frame;
+                CGRect contentRect = filter.contentRect;
+                double captureW = (contentRect.size.width >= 1.0) ? contentRect.size.width : targetFrame.size.width;
+                double captureH = (contentRect.size.height >= 1.0) ? contentRect.size.height : targetFrame.size.height;
+
+                // Resolve exact screen-space origin of the composited capture across any display
+                // size, multi-monitor offset, and macOS Immersive Fullscreen chrome stack.
+                double originX = targetFrame.origin.x;
+                double originY = targetFrame.origin.y;
+                BOOL contentHasScreenOrigin =
+                    contentRect.size.width >= 1.0 && contentRect.size.height >= 1.0
+                    && contentRect.origin.x <= targetFrame.origin.x + 2.0
+                    && contentRect.origin.y <= targetFrame.origin.y + 2.0
+                    && CGRectGetMaxX(contentRect) >= CGRectGetMaxX(targetFrame) - 2.0
+                    && CGRectGetMaxY(contentRect) >= CGRectGetMaxY(targetFrame) - 2.0
+                    && (fabs(contentRect.origin.x) > 0.5 || fabs(contentRect.origin.y) > 0.5
+                        || (fabs(targetFrame.origin.x) <= 2.0 && fabs(targetFrame.origin.y) <= 2.0));
+                if (contentHasScreenOrigin) {
+                    originX = contentRect.origin.x;
+                    originY = contentRect.origin.y;
+                } else {
+                    double dw = captureW - targetFrame.size.width;
+                    double dh = captureH - targetFrame.size.height;
+                    if (fabs(dw) > 2.0) {
+                        originX = targetFrame.origin.x - dw * 0.5;
+                    }
+                    if (dh > 2.0) {
+                        // Prefer exact top of same-PID fullscreen header strips stacked directly
+                        // above targetFrame; fall back to bottom-aligned screen coordinates.
+                        pid_t ownerPid = target.owningApplication ? target.owningApplication.processID : 0;
+                        double minTopY = targetFrame.origin.y;
+                        BOOL foundStrip = NO;
+                        if (ownerPid > 0) {
+                            for (SCWindow *w in content.windows) {
+                                if (w.windowID == target.windowID) continue;
+                                if (!w.owningApplication || w.owningApplication.processID != ownerPid) continue;
+                                CGRect wf = w.frame;
+                                if (wf.size.height < 16.0 || wf.size.height > 220.0) continue;
+                                if (fabs(wf.origin.x - targetFrame.origin.x) > 4.0) continue;
+                                if (fabs(wf.size.width - targetFrame.size.width) > 4.0) continue;
+                                if (wf.origin.y < targetFrame.origin.y && CGRectGetMaxY(wf) <= targetFrame.origin.y + 4.0) {
+                                    if (wf.origin.y < minTopY) {
+                                        minTopY = wf.origin.y;
+                                        foundStrip = YES;
+                                    }
+                                }
+                            }
+                        }
+                        double bottomY = CGRectGetMaxY(targetFrame);
+                        if (foundStrip && fabs((bottomY - minTopY) - captureH) <= 6.0) {
+                            originY = minTopY;
+                        } else if (rect_bottom_is_flush_with_display(targetFrame)) {
+                            originY = bottomY - captureH;
+                        }
+                    }
+                }
+                CGRect resolvedLogical = CGRectMake(originX, originY, captureW, captureH);
+
+                // Use the target window's actual display pixel scale (handles mixed-DPI monitors)
+                // without touching AppKit NSScreen on ScreenCaptureKit's background queue.
+                CGFloat scale = (CGFloat)filter.pointPixelScale;
+                if (scale < 0.5) {
+                    scale = mainFallbackScale;
+                }
                 if (scale < 1.0) scale = 1.0;
-                if (scale > 2.0) scale = 2.0;
-                double rawW = fmax(1.0, target.frame.size.width * scale);
-                double rawH = fmax(1.0, target.frame.size.height * scale);
+                if (scale > 3.0) scale = 3.0;
+
+                // Size the output buffer to the exact aspect ratio of `captureW x captureH` so
+                // SCScreenshotManager never inserts black pillarbox/letterbox bars at any display size.
+                double rawW = fmax(1.0, captureW * scale);
+                double rawH = fmax(1.0, captureH * scale);
                 double maxDim = fmax(rawW, rawH);
                 if (maxDim > 3840.0) {
                     double ratio = 3840.0 / maxDim;
                     rawW = fmax(1.0, rawW * ratio);
                     rawH = fmax(1.0, rawH * ratio);
                 }
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
                 cfg.width = (size_t)llround(rawW);
                 cfg.height = (size_t)llround(rawH);
+                cfg.preservesAspectRatio = YES;
+                cfg.ignoreShadowsSingleWindow = YES;
                 cfg.showsCursor = NO;
                 [SCScreenshotManager captureImageWithFilter:filter
                                               configuration:cfg
                                           completionHandler:^(CGImageRef image, NSError *capErr) {
                     [lock lock];
-                    if (!timedOut && image && !capErr) {
-                        captured = CGImageRetain(image);
+                    if (!timedOut) {
+                        if (image && !capErr) {
+                            captured = CGImageRetain(image);
+                            capturedLogicalRect = resolvedLogical;
+                        } else if (capErr) {
+                            errMsg = [NSString stringWithFormat:@"SCScreenshotManager failed: %@", capErr.localizedDescription];
+                        } else {
+                            errMsg = @"SCScreenshotManager returned empty image";
+                        }
                     }
                     [lock unlock];
                     dispatch_semaphore_signal(sem);
                 }];
             }];
 
-            long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+            long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)));
             [lock lock];
             if (waited != 0) {
                 timedOut = YES;
+                if (!errMsg) errMsg = @"ScreenCaptureKit timed out after 4s";
             }
             CGImageRef img = captured;
             captured = NULL;
+            CGRect logicalRect = capturedLogicalRect;
+            NSString *finalErr = errMsg;
             [lock unlock];
-            if (!img) return NULL;
+            if (!img) {
+                if (out_err && finalErr) *out_err = copy_nsstring_cstr(finalErr);
+                return NULL;
+            }
 
             size_t w = CGImageGetWidth(img);
             size_t h = CGImageGetHeight(img);
             if (w == 0 || h == 0 || w > 8192 || h > 8192) {
                 CGImageRelease(img);
+                if (out_err) *out_err = copy_nsstring_cstr(@"ScreenCaptureKit returned invalid frame dimensions");
                 return NULL;
             }
             size_t byteCount = w * h * 4;
             uint8_t *buf = (uint8_t *)calloc(1, byteCount);
             if (!buf) {
                 CGImageRelease(img);
+                if (out_err) *out_err = copy_nsstring_cstr(@"Failed to allocate RGBA capture buffer");
                 return NULL;
             }
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -781,6 +1141,7 @@ uint8_t *selt_mac_capture_window_rgba(uint32_t window_id, uint32_t *out_w, uint3
             if (!ctx) {
                 free(buf);
                 CGImageRelease(img);
+                if (out_err) *out_err = copy_nsstring_cstr(@"Failed to create CGBitmapContext for capture");
                 return NULL;
             }
             CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
@@ -789,8 +1150,15 @@ uint8_t *selt_mac_capture_window_rgba(uint32_t window_id, uint32_t *out_w, uint3
 
             *out_w = (uint32_t)w;
             *out_h = (uint32_t)h;
+            if (logicalRect.size.width >= 1.0 && logicalRect.size.height >= 1.0) {
+                if (out_lx) *out_lx = (int32_t)llround(logicalRect.origin.x);
+                if (out_ly) *out_ly = (int32_t)llround(logicalRect.origin.y);
+                if (out_lw) *out_lw = (uint32_t)llround(fmax(1.0, logicalRect.size.width));
+                if (out_lh) *out_lh = (uint32_t)llround(fmax(1.0, logicalRect.size.height));
+            }
             return buf;
         }
+        if (out_err) *out_err = copy_nsstring_cstr(@"ScreenCaptureKit requires macOS 14.0 or later");
         return NULL;
     }
 }
@@ -913,6 +1281,8 @@ static void activate_pid_if_needed(int32_t pid) {
             NSRunningApplication *nowFront = [[NSWorkspace sharedWorkspace] frontmostApplication];
             if (nowFront && nowFront.processIdentifier == (pid_t)pid) break;
         }
+        // If activating triggered a macOS Space slide, wait until the window settles on-screen.
+        selt_mac_wait_window_settled(pid, 0);
     }
 }
 
@@ -1009,8 +1379,12 @@ int selt_mac_post_click(
             return 2; // TargetedPid
         }
 
-        // Plane 3: Sub-40ms Micro-Lease Cursor Teleport with 250ms user-idle courtesy wait.
+        // Plane 3: Sub-50ms Micro-Lease Cursor Teleport with 250ms user-idle courtesy wait.
         activate_pid_if_needed(pid);
+        if (!point_is_on_active_display(target)) {
+            if (src) CFRelease(src);
+            return -2; // Target point is off every active display (would silently clamp to edge).
+        }
         for (int wait_i = 0; wait_i < 8; wait_i++) {
             CFTimeInterval idle = CGEventSourceSecondsSinceLastEventType(
                 kCGEventSourceStateHIDSystemState,
@@ -1023,28 +1397,36 @@ int selt_mac_post_click(
         CGPoint savedPos = curEv ? CGEventGetLocation(curEv) : target;
         if (curEv) CFRelease(curEv);
 
+        // Move hardware cursor + post hover event with brief pacing so Chromium/AppKit registers
+        // hit-testing before mousedown and delivers mouseup before cursor warps back.
+        CGWarpMouseCursorPosition(target);
+        CGEventRef move = CGEventCreateMouseEvent(src, kCGEventMouseMoved, target, cgBtn);
+        if (move) {
+            CGEventSetFlags(move, 0);
+            CGEventPost(kCGHIDEventTap, move);
+            CFRelease(move);
+        }
+        usleep(12000);
+
         for (uint32_t c = 1; c <= clicks; c++) {
-            CGEventRef move = CGEventCreateMouseEvent(src, kCGEventMouseMoved, target, cgBtn);
             CGEventRef down = CGEventCreateMouseEvent(src, downType, target, cgBtn);
             CGEventRef up = CGEventCreateMouseEvent(src, upType, target, cgBtn);
-            if (move) {
-                CGEventSetFlags(move, 0);
-                CGEventPost(kCGHIDEventTap, move);
-                CFRelease(move);
-            }
             if (down) {
                 CGEventSetFlags(down, 0);
                 CGEventSetIntegerValueField(down, kCGMouseEventClickState, (int64_t)c);
                 CGEventPost(kCGHIDEventTap, down);
                 CFRelease(down);
             }
+            usleep(14000);
             if (up) {
                 CGEventSetFlags(up, 0);
                 CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)c);
                 CGEventPost(kCGHIDEventTap, up);
                 CFRelease(up);
             }
+            if (c < clicks) usleep(25000);
         }
+        usleep(18000);
         if (src) CFRelease(src);
         // Teleport cursor right back so user never loses pointer position.
         CGWarpMouseCursorPosition(savedPos);
@@ -1225,16 +1607,26 @@ int selt_mac_post_key(int32_t pid, uint16_t keycode, uint64_t flags, int allow_f
 }
 
 int selt_mac_post_scroll(int32_t pid, int32_t screen_x, int32_t screen_y, int32_t dx, int32_t dy, int allow_foreground) {
-    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
-    if (!ev) return 0;
-    CGEventSetLocation(ev, CGPointMake(screen_x, screen_y));
+    CGPoint pt = CGPointMake(screen_x, screen_y);
     if (allow_foreground) {
         activate_pid_if_needed(pid);
+        if (!point_is_on_active_display(pt)) return -2;
+    }
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGEventRef ev = CGEventCreateScrollWheelEvent(src, kCGScrollEventUnitPixel, 2, dy, dx);
+    if (!ev) {
+        if (src) CFRelease(src);
+        return 0;
+    }
+    CGEventSetFlags(ev, 0);
+    CGEventSetLocation(ev, pt);
+    if (allow_foreground) {
         CGEventPost(kCGHIDEventTap, ev);
     } else {
         CGEventPostToPid((pid_t)pid, ev);
     }
     CFRelease(ev);
+    if (src) CFRelease(src);
     return allow_foreground ? 3 : 2;
 }
 
@@ -1247,16 +1639,24 @@ int selt_mac_post_drag(
     uint8_t steps,
     int allow_foreground
 ) {
+    CGPoint start = CGPointMake(from_x, from_y);
+    CGPoint end = CGPointMake(to_x, to_y);
     if (allow_foreground) {
         activate_pid_if_needed(pid);
+        if (!point_is_on_active_display(start) || !point_is_on_active_display(end)) return -2;
     }
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     CGEventRef curEv = CGEventCreate(NULL);
-    CGPoint savedPos = curEv ? CGEventGetLocation(curEv) : CGPointMake(from_x, from_y);
+    CGPoint savedPos = curEv ? CGEventGetLocation(curEv) : start;
     if (curEv) CFRelease(curEv);
 
-    CGPoint start = CGPointMake(from_x, from_y);
-    CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, start, kCGMouseButtonLeft);
+    if (allow_foreground) {
+        CGWarpMouseCursorPosition(start);
+        usleep(10000);
+    }
+    CGEventRef down = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, start, kCGMouseButtonLeft);
     if (down) {
+        CGEventSetFlags(down, 0);
         if (allow_foreground) CGEventPost(kCGHIDEventTap, down);
         else CGEventPostToPid((pid_t)pid, down);
         CFRelease(down);
@@ -1265,23 +1665,26 @@ int selt_mac_post_drag(
     for (uint8_t i = 1; i <= n; i++) {
         double t = (double)i / (double)n;
         CGPoint p = CGPointMake(from_x + (to_x - from_x) * t, from_y + (to_y - from_y) * t);
-        CGEventRef drag = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, p, kCGMouseButtonLeft);
+        CGEventRef drag = CGEventCreateMouseEvent(src, kCGEventLeftMouseDragged, p, kCGMouseButtonLeft);
         if (drag) {
+            CGEventSetFlags(drag, 0);
             if (allow_foreground) CGEventPost(kCGHIDEventTap, drag);
             else CGEventPostToPid((pid_t)pid, drag);
             CFRelease(drag);
         }
         usleep(12000);
     }
-    CGPoint end = CGPointMake(to_x, to_y);
-    CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, end, kCGMouseButtonLeft);
+    CGEventRef up = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, end, kCGMouseButtonLeft);
     if (up) {
+        CGEventSetFlags(up, 0);
         if (allow_foreground) CGEventPost(kCGHIDEventTap, up);
         else CGEventPostToPid((pid_t)pid, up);
         CFRelease(up);
     }
     if (allow_foreground) {
+        usleep(15000);
         CGWarpMouseCursorPosition(savedPos);
     }
+    if (src) CFRelease(src);
     return allow_foreground ? 3 : 2;
 }

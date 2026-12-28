@@ -14,7 +14,7 @@ use crate::web_preview::{PreviewMouseButton, PreviewScrollDirection};
 
 pub const DESKTOP_SNAPSHOT_MAX_BYTES: usize = 24 * 1024;
 pub const DESKTOP_SNAPSHOT_MAX_NODES: usize = 250;
-pub const DESKTOP_AX_SCAN_TIMEOUT_MS: u64 = 150;
+pub const DESKTOP_AX_SCAN_TIMEOUT_MS: u64 = 350;
 pub const DESKTOP_APP_MISMATCH_PREFIX: &str = "Desktop target app mismatch: ";
 
 /// Execution plane used to satisfy a desktop action, ordered from zero-interference to foreground.
