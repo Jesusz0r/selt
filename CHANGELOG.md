@@ -7,6 +7,16 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.42] - 2026-12-28
+
+### Improved
+- **Desktop Computer Use Chrome accessibility & `batch` schema**: Enabled Chrome/Electron accessibility trees (`AXEnhancedUserInterface` / `AXManualAccessibility`) with prioritized `AXWebArea` traversal, added macOS Space-switch settle detection and natural click pacing, surfaced ScreenCaptureKit capture retries and explicit `screenshotError` feedback, and documented all `desktop` `batch` step fields in the tool schema.
+
+### Fixed
+- **Thread-exhaustion crash during heavy file activity**: Replaced per-event background thread spawning for Change Review, Explorer tree, Palette search, and Explorer content search with single named workers using latest-wins coalescing, preventing `pthread_create` `EAGAIN` crashes during rapid file-watcher or agent-edit bursts.
+- **Contextual `Cmd+F` focus routing**: Pressing `Cmd+F` now synchronizes focus with the active pane (Editor, Shell, Preview, Review, Checks, Plan Board, Worldlines, Schedules, and Editor Diff) instead of stealing focus to the Agents panel when searching from the code editor or another right-hand pane.
+- **Multi-display and macOS fullscreen coordinate drift**: Aligned Desktop Computer Use captures with ScreenCaptureKit `contentRect` and display `pointPixelScale` (disabling single-window shadow padding) and guarded clicks across all active displays so fullscreen Chrome and multi-monitor windows no longer suffer pillarboxed coordinate offsets.
+
 ## [v0.3.41] - 2026-12-27
 
 ### Added
