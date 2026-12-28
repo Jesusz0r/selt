@@ -140,6 +140,8 @@ pub struct TerminalHooks<S: 'static> {
     pub on_drop_hover: TerminalArgHook<S, bool>,
     pub on_drop_files: TerminalArgHook<S, Vec<std::path::PathBuf>>,
     pub on_context_menu: TerminalMenuHook<S>,
+    pub is_expanded: Rc<dyn Fn(&S) -> bool>,
+    pub on_toggle_expand: TerminalTxHook<S>,
     pub on_minimize: TerminalTxHook<S>,
 }
 
@@ -375,6 +377,7 @@ fn tab_shell_badge(kind: &TerminalTabKind) -> Option<String> {
 
 fn tab_bar<S: 'static>(
     mgr: &TerminalManager,
+    expanded: bool,
     p: SeltPalette,
     hooks: &TerminalHooks<S>,
     key_prefix: &str,
@@ -626,9 +629,28 @@ fn tab_bar<S: 'static>(
     }
 
     let on_new = hooks.on_new_tab.clone();
+    let on_expand = hooks.on_toggle_expand.clone();
     let on_min = hooks.on_minimize.clone();
     let on_tab_drop_hover = hooks.on_drop_hover.clone();
     let on_tab_drop_files = hooks.on_drop_files.clone();
+    let expand_label = if expanded {
+        "Restore split view"
+    } else if key_prefix.is_empty() {
+        "Maximize terminal"
+    } else {
+        "Expand terminal"
+    };
+    let expand_help = if expanded {
+        if key_prefix.is_empty() {
+            "Exit terminal fullscreen"
+        } else {
+            "Restore agent panel"
+        }
+    } else if key_prefix.is_empty() {
+        "Maximize terminal (fullscreen)"
+    } else {
+        "Expand terminal (hide agent panel)"
+    };
 
     let list_scroll = row()
         .key(prefixed_key(key_prefix, "terminal-tab-scroll"))
@@ -675,6 +697,17 @@ fn tab_bar<S: 'static>(
                     p,
                     on_new,
                 ))
+                .child(
+                    icon_btn(
+                        prefixed_key(key_prefix, "terminal-expand-toggle"),
+                        if expanded { "⤡" } else { "⤢" },
+                        expand_label,
+                        expanded,
+                        p,
+                        on_expand,
+                    )
+                    .help(expand_help),
+                )
                 .child(icon_btn(
                     prefixed_key(key_prefix, "terminal-minimize"),
                     if key_prefix.is_empty() { "‹" } else { "×" },
@@ -745,6 +778,7 @@ pub fn terminal_pane_with_prefix<S: 'static>(
 ) -> El {
     let p = palette(theme);
     let mgr = (hooks.get)(s);
+    let expanded = (hooks.is_expanded)(s);
 
     let mut root = col()
         .key(prefixed_key(key_prefix, "terminal-pane"))
@@ -757,7 +791,7 @@ pub fn terminal_pane_with_prefix<S: 'static>(
         .clip_rounded(radius::LG)
         .fill(p.bg)
         .border(1.0, p.border)
-        .child(tab_bar(mgr, p, hooks, key_prefix));
+        .child(tab_bar(mgr, expanded, p, hooks, key_prefix));
 
     let Some(tab) = mgr.active_tab() else {
         return root.child(empty_placeholder(
@@ -1269,6 +1303,8 @@ mod tests {
             on_drop_hover: Rc::new(|_, _, _| {}),
             on_drop_files: Rc::new(|_, _, _| {}),
             on_context_menu: Rc::new(|_, _, _| {}),
+            is_expanded: Rc::new(|_| false),
+            on_toggle_expand: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }

@@ -32,7 +32,7 @@ pub(crate) struct ProjectUiState {
     pub(crate) preview_errors_note_input: TextEdit,
     pub(crate) preview_errors_open: bool,
     pub(crate) preview_drawer_filter: TextEdit,
-    pub(crate) preview_expanded_hid_terminal: bool,
+    pub(crate) right_pane_expanded_hid_terminal: bool,
 }
 
 impl Default for ProjectUiState {
@@ -50,7 +50,7 @@ impl Default for ProjectUiState {
             preview_errors_note_input: TextEdit::new(""),
             preview_errors_open: false,
             preview_drawer_filter: TextEdit::new(""),
-            preview_expanded_hid_terminal: false,
+            right_pane_expanded_hid_terminal: false,
         }
     }
 }
@@ -155,7 +155,7 @@ impl AppState {
         self.shells.cancel_tab_rename();
         if !self.show_terminal && !self.terminal_fullscreen {
             self.show_terminal = true;
-            self.preview_expanded_hid_terminal = false;
+            self.right_pane_expanded_hid_terminal = false;
             self.save_layout_prefs();
         }
         self.focus_terminal_if_visible(tx);
@@ -322,8 +322,8 @@ impl AppState {
         let next_ui = self.project_ui.remove(&next_key).unwrap_or_default();
         self.schedules_ui.blur_inputs();
         let prev_hid_terminal = std::mem::replace(
-            &mut self.preview_expanded_hid_terminal,
-            next_ui.preview_expanded_hid_terminal,
+            &mut self.right_pane_expanded_hid_terminal,
+            next_ui.right_pane_expanded_hid_terminal,
         );
         let prev_ui = ProjectUiState {
             show_explorer: std::mem::replace(&mut self.show_explorer, next_ui.show_explorer),
@@ -359,7 +359,7 @@ impl AppState {
                 &mut self.preview_drawer_filter,
                 next_ui.preview_drawer_filter,
             ),
-            preview_expanded_hid_terminal: prev_hid_terminal,
+            right_pane_expanded_hid_terminal: prev_hid_terminal,
         };
         if !discard_prev {
             self.project_ui.insert(prev_key, prev_ui);
@@ -367,10 +367,15 @@ impl AppState {
         if prev_hid_terminal {
             self.show_terminal = true;
         }
-        if self.preview_expanded_hid_terminal && self.right_pane == RightPane::Preview {
+        if self.right_pane_expanded_hid_terminal
+            && matches!(
+                self.right_pane,
+                RightPane::Preview | RightPane::Editor | RightPane::Shell
+            )
+        {
             self.show_terminal = false;
         } else {
-            self.preview_expanded_hid_terminal = false;
+            self.right_pane_expanded_hid_terminal = false;
         }
         self.review_ui.terminal_id = None;
         self.review_ui.active_path = None;
@@ -982,7 +987,7 @@ impl AppState {
                 self.editor = EditorState::default();
                 self.show_explorer = false;
                 self.right_pane = RightPane::None;
-                self.preview_expanded_hid_terminal = false;
+                self.right_pane_expanded_hid_terminal = false;
                 self.schedules_ui.blur_inputs();
                 self.expanded_dirs.clear();
                 self.explorer_scroll_y = 0.0;

@@ -187,7 +187,7 @@ fn preview_expand_hides_agent_panel_and_restores_on_toggle_or_pane_switch() {
     rt.click("preview-expand-toggle");
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.show_terminal);
-    assert!(rt.state.preview_expanded_hid_terminal);
+    assert!(rt.state.right_pane_expanded_hid_terminal);
     assert!(rt.find("terminal-pane").is_none());
     assert!(rt.presented("web-preview-pane").is_some());
     assert_eq!(rt.state.terminals.tabs.len(), initial_agent_tabs);
@@ -195,7 +195,7 @@ fn preview_expand_hides_agent_panel_and_restores_on_toggle_or_pane_switch() {
     rt.click("preview-expand-toggle");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.show_terminal);
-    assert!(!rt.state.preview_expanded_hid_terminal);
+    assert!(!rt.state.right_pane_expanded_hid_terminal);
     assert!(rt.presented("terminal-pane").is_some());
 
     rt.click("preview-expand-toggle");
@@ -205,7 +205,79 @@ fn preview_expand_hides_agent_panel_and_restores_on_toggle_or_pane_switch() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.right_pane, RightPane::Editor);
     assert!(rt.state.show_terminal);
-    assert!(!rt.state.preview_expanded_hid_terminal);
+    assert!(!rt.state.right_pane_expanded_hid_terminal);
+}
+
+#[test]
+fn editor_and_terminal_expand_buttons_maximize_and_restore_panes() {
+    let mut rt = test_runtime_all_panes();
+
+    // 1. Editor expand button hides Agents panel and restores on second click or pane switch.
+    assert_eq!(rt.state.right_pane, RightPane::Editor);
+    assert!(rt.state.show_terminal);
+    assert!(rt.presented("editor-expand-toggle").is_some());
+
+    rt.click("editor-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.show_terminal);
+    assert!(rt.state.right_pane_expanded_hid_terminal);
+    assert_eq!(rt.state.active_pane, ActivePane::Editor);
+    assert!(rt.find("terminal-pane").is_none());
+    assert!(rt.presented("editor-pane").is_some());
+    assert!(rt.presented("restore-terminal").is_some());
+
+    rt.click("editor-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.show_terminal);
+    assert!(!rt.state.right_pane_expanded_hid_terminal);
+    assert!(rt.presented("terminal-pane").is_some());
+
+    // Switching away from expanded Editor restores the Agents panel.
+    rt.click("editor-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.show_terminal);
+    rt.click("right-rail-review");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_pane, RightPane::Review);
+    assert!(rt.state.show_terminal);
+    assert!(!rt.state.right_pane_expanded_hid_terminal);
+
+    // 2. Right-hand Shell terminal expand button hides Agents panel and restores on second click.
+    rt.update(|s, _| s.set_right_pane(RightPane::Shell));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("shell-terminal-expand-toggle").is_some());
+
+    rt.click("shell-terminal-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.show_terminal);
+    assert!(rt.state.right_pane_expanded_hid_terminal);
+    assert_eq!(rt.state.active_pane, ActivePane::Shell);
+    assert!(rt.find("terminal-pane").is_none());
+    assert!(rt.presented("shell-terminal-pane").is_some());
+
+    rt.click("shell-terminal-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.show_terminal);
+    assert!(!rt.state.right_pane_expanded_hid_terminal);
+    assert!(rt.presented("terminal-pane").is_some());
+
+    // 3. Left-hand Agents terminal maximize button toggles fullscreen and restores panes.
+    assert!(rt.presented("terminal-expand-toggle").is_some());
+    rt.click("terminal-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.terminal_fullscreen);
+    assert!(rt.presented("terminal-pane").is_some());
+    assert!(rt.find("project-rail").is_none());
+    assert!(rt.find("files-panel").is_none());
+    assert!(rt.find("shell-terminal-pane").is_none());
+    assert!(rt.presented("restore-fullscreen").is_some());
+
+    rt.click("terminal-expand-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.terminal_fullscreen);
+    assert!(rt.presented("project-rail").is_some());
+    assert!(rt.presented("files-panel").is_some());
+    assert!(rt.presented("shell-terminal-pane").is_some());
 }
 
 #[test]
@@ -990,15 +1062,15 @@ fn close_project_does_not_reinsert_and_preview_expand_is_per_project() {
     let key_a = state.active_editor_key();
     state.open_file("shared.rs", false);
     state.set_right_pane(RightPane::Preview);
-    state.toggle_preview_expand();
+    state.toggle_right_pane_expand();
     assert!(!state.show_terminal);
-    assert!(state.preview_expanded_hid_terminal);
+    assert!(state.right_pane_expanded_hid_terminal);
 
     // Switching to project B restores terminal visibility instead of leaking A's expanded Preview.
     state.open_project_dir(&proj_b).unwrap();
     let key_b = state.active_editor_key();
     assert!(state.show_terminal);
-    assert!(!state.preview_expanded_hid_terminal);
+    assert!(!state.right_pane_expanded_hid_terminal);
     state.open_file("shared.rs", false);
 
     // Primary editor guard ignores writes targeting a different root (e.g. a Worldline candidate).
@@ -1025,7 +1097,7 @@ fn close_project_does_not_reinsert_and_preview_expand_is_per_project() {
     // Switching back to A restores A's expanded Preview state cleanly.
     assert_eq!(state.active_editor_key(), key_a);
     assert_eq!(state.right_pane, RightPane::Preview);
-    assert!(state.preview_expanded_hid_terminal);
+    assert!(state.right_pane_expanded_hid_terminal);
     assert!(!state.show_terminal);
 
     let _ = fs::remove_dir_all(&data_dir);

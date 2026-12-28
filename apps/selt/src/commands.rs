@@ -97,7 +97,7 @@ impl AppState {
         let next = !self.terminal_fullscreen;
         if next {
             self.show_terminal = true;
-            self.preview_expanded_hid_terminal = false;
+            self.right_pane_expanded_hid_terminal = false;
             self.active_pane = ActivePane::Terminal;
             if matches!(
                 self.active_modal,
@@ -119,10 +119,10 @@ impl AppState {
         if !self.has_right_pane_open() {
             self.set_right_pane(RightPane::Editor);
         }
-        self.active_pane = if self.right_pane == RightPane::Preview {
-            ActivePane::Preview
-        } else {
-            ActivePane::Editor
+        self.active_pane = match self.right_pane {
+            RightPane::Preview => ActivePane::Preview,
+            RightPane::Shell => ActivePane::Shell,
+            _ => ActivePane::Editor,
         };
         self.save_layout_prefs();
     }
@@ -145,6 +145,10 @@ impl AppState {
 
     pub(crate) fn set_right_pane(&mut self, pane: RightPane) {
         if self.right_pane != pane {
+            if self.right_pane_expanded_hid_terminal {
+                self.show_terminal = true;
+                self.right_pane_expanded_hid_terminal = false;
+            }
             match self.right_pane {
                 RightPane::Schedules => self.schedules_ui.blur_inputs(),
                 RightPane::Preview => {
@@ -154,10 +158,6 @@ impl AppState {
                     self.preview_drawer_filter.focused = false;
                     self.preview_confirm_clear_site = None;
                     self.preview_inspect_drag = None;
-                    if self.preview_expanded_hid_terminal {
-                        self.show_terminal = true;
-                        self.preview_expanded_hid_terminal = false;
-                    }
                 }
                 RightPane::Checks => {
                     self.checks_ui.custom_command.focused = false;
@@ -306,7 +306,7 @@ impl AppState {
     /// Snapshot, Schedules, Preview, or Editor), leaving the terminal visible and active.
     pub(crate) fn close_right_pane_completely(&mut self) {
         self.set_right_pane(RightPane::None);
-        self.preview_expanded_hid_terminal = false;
+        self.right_pane_expanded_hid_terminal = false;
         self.review_ui.snapshot_view = None;
         self.review_ui.cached_hunks.clear();
         self.review_ui.cached_error = None;
@@ -316,14 +316,18 @@ impl AppState {
         self.active_pane = ActivePane::Terminal;
     }
 
-    pub(crate) fn toggle_preview_expand(&mut self) {
+    pub(crate) fn toggle_right_pane_expand(&mut self) {
         if self.show_terminal {
             self.show_terminal = false;
-            self.preview_expanded_hid_terminal = true;
-            self.active_pane = ActivePane::Preview;
+            self.right_pane_expanded_hid_terminal = true;
+            self.active_pane = match self.right_pane {
+                RightPane::Preview => ActivePane::Preview,
+                RightPane::Shell => ActivePane::Shell,
+                _ => ActivePane::Editor,
+            };
         } else {
             self.show_terminal = true;
-            self.preview_expanded_hid_terminal = false;
+            self.right_pane_expanded_hid_terminal = false;
         }
         self.save_layout_prefs();
     }

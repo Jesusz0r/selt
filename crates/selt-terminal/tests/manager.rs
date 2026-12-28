@@ -209,6 +209,8 @@ fn terminal_view_publishes_ime_cursor_and_renders_preedit_overlay() {
             on_drop_hover: Rc::new(|_, _, _| {}),
             on_drop_files: Rc::new(|_, _, _| {}),
             on_context_menu: Rc::new(|_, _, _| {}),
+            is_expanded: Rc::new(|_| false),
+            on_toggle_expand: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }
@@ -448,6 +450,8 @@ fn agent_alt_screen_plain_click_opens_osc8_file_link_and_ignores_composer_band()
             on_drop_hover: Rc::new(|_, _, _| {}),
             on_drop_files: Rc::new(|_, _, _| {}),
             on_context_menu: Rc::new(|_, _, _| {}),
+            is_expanded: Rc::new(|_| false),
+            on_toggle_expand: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }
@@ -751,6 +755,8 @@ fn ime_clearing_preedit_keeps_pending_commit_active_until_commit_or_cancel() {
             on_drop_hover: Rc::new(|_, _, _| {}),
             on_drop_files: Rc::new(|_, _, _| {}),
             on_context_menu: Rc::new(|_, _, _| {}),
+            is_expanded: Rc::new(|_| false),
+            on_toggle_expand: Rc::new(|_, _| {}),
             on_minimize: Rc::new(|_, _| {}),
         }
     }

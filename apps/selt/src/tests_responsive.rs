@@ -304,6 +304,7 @@ fn remaining_right_panels_keep_controls_in_bounds_when_narrow() {
     rt.update(|s, _| s.open_file("main.rs", false));
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
+    assert_in_pane_x(&rt, "editor-pane", "editor-expand-toggle");
     assert_in_pane_x(&rt, "editor-pane", "editor-minimize");
     assert_in_pane_x(&rt, "editor-pane", "editor-compact-actions");
     assert_in_pane_x(&rt, "editor-pane", "editor-save");
@@ -312,6 +313,7 @@ fn remaining_right_panels_keep_controls_in_bounds_when_narrow() {
     rt.update(|s, _| s.set_right_pane(RightPane::Shell));
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
+    assert_in_pane_x(&rt, "shell-terminal-pane", "shell-terminal-expand-toggle");
     assert_in_pane_x(&rt, "shell-terminal-pane", "shell-terminal-minimize");
 
     let _ = fs::remove_dir_all(&data_dir);

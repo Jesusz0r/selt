@@ -50,6 +50,8 @@ fn test_hooks() -> EditorHooks<EditorState> {
             s.word_wrap = !s.word_wrap;
         }),
         on_open_preview: Rc::new(|_, _| {}),
+        is_expanded: Rc::new(|_| false),
+        on_toggle_expand: Rc::new(|_, _| {}),
         on_minimize: Rc::new(|_, _| {}),
     }
 }

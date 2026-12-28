@@ -203,6 +203,8 @@ pub(crate) fn editor_hooks() -> EditorHooks<AppState> {
         }),
         on_toggle_wrap: Rc::new(|s, _| s.update_prefs(|p| p.word_wrap = !p.word_wrap)),
         on_open_preview: Rc::new(|s, tx| s.run_command("open-web-preview", tx)),
+        is_expanded: Rc::new(|s| !s.show_terminal),
+        on_toggle_expand: Rc::new(|s, _| s.toggle_right_pane_expand()),
         on_minimize: Rc::new(|s, tx| {
             s.minimize_editor();
             s.focus_terminal_if_visible(tx);
@@ -440,6 +442,11 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
                 press.y,
             ));
         }),
+        is_expanded: Rc::new(|s| s.terminal_fullscreen),
+        on_toggle_expand: Rc::new(|s, tx| {
+            s.toggle_terminal_fullscreen();
+            s.focus_terminal_if_visible(tx);
+        }),
         on_minimize: Rc::new(|s, _| s.minimize_terminal()),
     }
 }
@@ -648,6 +655,13 @@ pub(crate) fn shell_hooks() -> TerminalHooks<AppState> {
             tx.focus_when_shown("shell-terminal-viewport", false);
         }),
         on_context_menu: Rc::new(|_, _, _| {}),
+        is_expanded: Rc::new(|s| !s.show_terminal),
+        on_toggle_expand: Rc::new(|s, tx| {
+            s.toggle_right_pane_expand();
+            if !s.show_terminal {
+                tx.focus_when_shown("shell-terminal-viewport", false);
+            }
+        }),
         on_minimize: Rc::new(|s, tx| {
             s.close_right_pane_completely();
             s.save_layout_prefs();
@@ -754,7 +768,7 @@ pub(crate) fn preview_hooks() -> PreviewHooks<AppState> {
                 tx.scroll_into_view_in("preview-tabs-scroll", format!("preview-tab-{idx}"));
             }
         }),
-        on_toggle_expand: Rc::new(|s, _| s.toggle_preview_expand()),
+        on_toggle_expand: Rc::new(|s, _| s.toggle_right_pane_expand()),
         on_minimize: Rc::new(|s, tx| {
             s.minimize_editor();
             s.previews.sync_tab_visibility(false);

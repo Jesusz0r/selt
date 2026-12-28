@@ -41,6 +41,8 @@ fn demo_hooks() -> EditorHooks<DemoApp> {
         on_open_preview: Rc::new(|s, _| {
             s.preview_opened = true;
         }),
+        is_expanded: Rc::new(|_| false),
+        on_toggle_expand: Rc::new(|_, _| {}),
         on_minimize: Rc::new(|_, _| {}),
     }
 }

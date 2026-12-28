@@ -35,6 +35,8 @@ pub struct EditorHooks<S: 'static> {
     pub on_code_context_menu: EditorMenuHook<S>,
     pub on_toggle_wrap: EditorTxHook<S>,
     pub on_open_preview: EditorTxHook<S>,
+    pub is_expanded: Rc<dyn Fn(&S) -> bool>,
+    pub on_toggle_expand: EditorTxHook<S>,
     pub on_minimize: EditorTxHook<S>,
 }
 
@@ -176,6 +178,7 @@ fn editor_code_actions<S: 'static>(
 fn tab_bar<S: 'static>(
     state: &EditorState,
     compact: bool,
+    expanded: bool,
     p: SeltPalette,
     hooks: &EditorHooks<S>,
 ) -> El {
@@ -318,6 +321,7 @@ fn tab_bar<S: 'static>(
         editor_code_actions(state, false, p, hooks)
     };
     let on_open_preview = hooks.on_open_preview.clone();
+    let on_expand = hooks.on_toggle_expand.clone();
     let on_min = hooks.on_minimize.clone();
     actions = actions
         .child(
@@ -334,6 +338,40 @@ fn tab_bar<S: 'static>(
                 .hover(p.bg_hover)
                 .on_press(move |s: &mut S, tx: &mut Tx| on_open_preview(s, tx))
                 .child(icon(&BROWSER_ICON, 14.0).color(p.text_dim).a11y_hidden()),
+        )
+        .child(
+            el().key("editor-expand-toggle")
+                .role("button")
+                .label(if expanded {
+                    "Restore split view"
+                } else {
+                    "Expand editor"
+                })
+                .help(if expanded {
+                    "Restore agent panel"
+                } else {
+                    "Expand editor (hide agent panel)"
+                })
+                .checked(expanded)
+                .focusable(true)
+                .size(26.0, 26.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
+                .fill(if expanded {
+                    p.bg_raised
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(p.bg_hover)
+                .on_press(move |s: &mut S, tx: &mut Tx| on_expand(s, tx))
+                .child(
+                    text(if expanded { "⤡" } else { "⤢" })
+                        .font(TextStyle::new(13.5, 500.0))
+                        .color(if expanded { p.accent } else { p.text_dim })
+                        .a11y_hidden(),
+                ),
         )
         .child(toolbar_button_ex(
             "editor-minimize",
@@ -1027,6 +1065,7 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
     let p = palette(theme);
     let state = (hooks.get)(s);
     let compact = editor_is_compact(state.pane_width);
+    let expanded = (hooks.is_expanded)(s);
     let get_mut_layout = hooks.get_mut.clone();
 
     let mut root = col()
@@ -1048,7 +1087,7 @@ pub fn editor_pane<S: 'static>(s: &S, theme: ThemeId, hooks: &EditorHooks<S>) ->
                 tx.live_only();
             }
         })
-        .child(tab_bar(state, compact, p, hooks));
+        .child(tab_bar(state, compact, expanded, p, hooks));
 
     if compact && state.active_tab().is_some_and(EditorTab::is_code) {
         root = root.child(
