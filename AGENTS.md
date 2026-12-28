@@ -31,6 +31,8 @@ One responsibility → one owner. Reuse, extend, or replace — never add a para
 - `apps/selt` — Rune desktop shell (`#![forbid(unsafe_code)]`), layout composition, explorer rail, command palette, Change Review, Checks, Worldlines, and Plan Board panes. Only UI crates (`apps/selt`, `crates/selt-editor`, `crates/selt-terminal`) may depend on `rune*`.
   - `apps/selt/src/copy_button.rs` (`copy_icon_button`, `copy_text_button`) — every user-facing error surface (toasts, banners, overlay cards, modals) must reuse these helpers rather than shipping uncopyable error text or duplicate copy buttons.
   - Working-tree state (e.g. Change Review) is owned once per working tree via `ReviewScope` (`Project(key)` vs `Terminal(tid)` for isolated Worldline candidates), never merged ad hoc across per-terminal maps. Resolve Worldline candidate roots from `tab.cwd` / `review_root_for_scope`, not `active_root()`.
+  - Event-driven background work (watcher refreshes, Git review/tree scans, searches) must use `LatestJobWorker` in `apps/selt/src/bg_ops.rs` (single lazily-spawned named thread with latest-wins coalescing and non-panicking `Builder::spawn`), never bare per-event `std::thread::spawn` that can pile up behind `selt-core::DISPATCH_LOCK` and hit OS thread limits (`EAGAIN`).
+  - Pane-contextual global shortcuts (such as `Cmd+F`) must call `AppState::sync_active_pane_from_focus()` first, guard input `.focused` checks with their active/open flags (`find_open`, `tab_rename.is_open()`), and never fall through from non-searchable right panes (`Review`, `Checks`, `Preview`, `Worldlines`, `PlanBoard`, `Schedules`, or Editor Diff) to the Agents panel; non-text editor surfaces (`editor-diff`, `editor-image-view`, `editor-pdf-view`) must wire `.focusable(true).focus_on_press()`.
 - `apps/selt-browser-engine` — lazy out-of-process CEF (`cef-rs`) sidecar for isolated Web Preview (`#![cfg_attr(not(feature = "cef"), forbid(unsafe_code))]`).
 - `apps/selt-desktop-engine` — out-of-process Desktop Computer Use sidecar speaking NDJSON over stdio (`#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]`); native macOS FFI stays strictly inside `src/macos/`.
 
@@ -72,7 +74,7 @@ Include the relevant documentation URLs in the change summary; if docs are unava
 
 ## Key references & skills
 
-- **Workspace skills:** `.agents/skills/selt-review-and-release` (static review, release tagging, isolated dev app launch), `.agents/skills/selt-cef-preview-debugging` (out-of-process CEF sidecar & preview bridge), `.agents/skills/multi-agent-coordination` (Plan Board contracts & subagent/session coordination).
+- **Workspace skills:** `.agents/skills/selt-review-and-release` (static review, release tagging, isolated dev app launch), `.agents/skills/selt-cef-preview-debugging` (out-of-process CEF sidecar & preview bridge), `.agents/skills/selt-desktop-computer-use` (macOS Desktop Computer Use engine, ScreenCaptureKit coordinates, Chrome AX, Carbon layouts, Vision OCR, and session auditing), `.agents/skills/multi-agent-coordination` (Plan Board contracts & subagent/session coordination).
 - **Reference docs:** `docs/reference/AGENT-CORE.md`, `docs/reference/EXTERNAL-AGENT-CLI-EVENTS.md` (hooks/activity parity across external CLIs), `docs/reference/UI-DESIGN-SYSTEM.md`, `docs/reference/WORLDLINES.md`, `docs/reference/SESSION-CONCURRENCY.md`.
 
 ## Glossary

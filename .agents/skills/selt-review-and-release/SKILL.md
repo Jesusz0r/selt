@@ -38,6 +38,11 @@ When local compilation is skipped per `AGENTS.md`:
 8. In Rune `Runtime` UI tests, call `rt.click(...)` on every new interactive
    control (not just `rt.presented(...)` and bounds asserts) so lifecycle bugs
    like passive callbacks unmounting the element are caught immediately.
+9. In headless Rune `Runtime` tests that assert on `terminal-find-bar` or
+   `shell-terminal-find-bar` (or any viewport-hosted terminal widget), call
+   `set_active_project(...)` and `seed_demo_tab(...)` on `state.terminals` /
+   `state.shells` first — empty terminal managers render the empty state instead
+   of the viewport and find bar.
 
 ## 2. Local Non-Compiling Validation
 
