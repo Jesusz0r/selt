@@ -232,14 +232,23 @@ wrap_app! {
                 // runtime feature name as `"MacAppCodeSignClone"` (without the leading `k`).
                 // Disabling it stops `CodeSignCloneManager` from APFS-cloning
                 // `SeltBrowserEngine.app` into `/private/var/folders/.../X/com.selt.browser-engine.code_sign_clone/`.
+                //
+                // Disabling `FedCm` (verified lowercase `m` in Chromium's `BASE_FEATURE(kFedCm, ...)`
+                // and Blink's `RuntimeEnabledFeatures`) and `WebIdentityDigitalCredentials*` stops
+                // `IdentityDialogController` from dereferencing a null `Browser*` (`0x8`) in CEF
+                // windowless/OSR mode when sites invoke Google One Tap / FedCM on page load; sites
+                // cleanly fall back to standard non-FedCM OAuth sign-in flows.
                 #[cfg(target_os = "macos")]
-                const DISABLED_FEATURES: &str =
-                    "HistoryManipulationIntervention,MacAppCodeSignClone";
+                const DISABLED_FEATURES: &str = "HistoryManipulationIntervention,MacAppCodeSignClone,FedCm,WebIdentityDigitalCredentials,WebIdentityDigitalCredentialsCreation";
                 #[cfg(not(target_os = "macos"))]
-                const DISABLED_FEATURES: &str = "HistoryManipulationIntervention";
+                const DISABLED_FEATURES: &str = "HistoryManipulationIntervention,FedCm,WebIdentityDigitalCredentials,WebIdentityDigitalCredentialsCreation";
                 cmd.append_switch_with_value(
                     Some(&cef::CefString::from("disable-features")),
                     Some(&cef::CefString::from(DISABLED_FEATURES)),
+                );
+                cmd.append_switch_with_value(
+                    Some(&cef::CefString::from("disable-blink-features")),
+                    Some(&cef::CefString::from("FedCm")),
                 );
                 cmd.append_switch_with_value(
                     Some(&cef::CefString::from("autoplay-policy")),

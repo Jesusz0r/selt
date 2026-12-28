@@ -71,7 +71,7 @@ fn toolbar_button_ex<S: 'static>(
         .label(a11y_label)
         .checked(active)
         .h(26.0)
-        .px(space::S2)
+        .px(6.0)
         .shrink_by(0.0)
         .center()
         .radius(6.0)
@@ -102,7 +102,7 @@ fn toolbar_button_ex<S: 'static>(
     btn
 }
 
-const EDITOR_COMPACT_BREAKPOINT: f32 = 520.0;
+const EDITOR_COMPACT_BREAKPOINT: f32 = 640.0;
 
 fn editor_is_compact(pane_width: f32) -> bool {
     pane_width > 0.0 && pane_width < EDITOR_COMPACT_BREAKPOINT
@@ -323,65 +323,70 @@ fn tab_bar<S: 'static>(
     let on_open_preview = hooks.on_open_preview.clone();
     let on_expand = hooks.on_toggle_expand.clone();
     let on_min = hooks.on_minimize.clone();
-    actions = actions
-        .child(
-            el().key("editor-open-preview")
-                .role("button")
-                .label("Open Web Preview")
-                .focusable(true)
-                .size(26.0, 26.0)
-                .shrink_by(0.0)
-                .center()
-                .radius(6.0)
-                .cursor(Cursor::Pointer)
-                .fill(Color::TRANSPARENT)
-                .hover(p.bg_hover)
-                .on_press(move |s: &mut S, tx: &mut Tx| on_open_preview(s, tx))
-                .child(icon(&BROWSER_ICON, 14.0).color(p.text_dim).a11y_hidden()),
-        )
-        .child(
-            el().key("editor-expand-toggle")
-                .role("button")
-                .label(if expanded {
-                    "Restore split view"
-                } else {
-                    "Expand editor"
-                })
-                .help(if expanded {
-                    "Restore agent panel"
-                } else {
-                    "Expand editor (hide agent panel)"
-                })
-                .checked(expanded)
-                .focusable(true)
-                .size(26.0, 26.0)
-                .shrink_by(0.0)
-                .center()
-                .radius(6.0)
-                .cursor(Cursor::Pointer)
-                .fill(if expanded {
-                    p.bg_raised
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(p.bg_hover)
-                .on_press(move |s: &mut S, tx: &mut Tx| on_expand(s, tx))
-                .child(
-                    text(if expanded { "⤡" } else { "⤢" })
-                        .font(TextStyle::new(13.5, 500.0))
-                        .color(if expanded { p.accent } else { p.text_dim })
-                        .a11y_hidden(),
-                ),
-        )
-        .child(toolbar_button_ex(
-            "editor-minimize",
-            "–",
-            "Minimize editor",
-            false,
-            false,
-            p,
-            move |s: &mut S, tx: &mut Tx| on_min(s, tx),
-        ));
+    actions = actions.child(
+        row()
+            .center_y()
+            .gap(2.0)
+            .shrink_by(0.0)
+            .child(
+                el().key("editor-open-preview")
+                    .role("button")
+                    .label("Open Web Preview")
+                    .focusable(true)
+                    .size(26.0, 26.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .radius(6.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(Color::TRANSPARENT)
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut S, tx: &mut Tx| on_open_preview(s, tx))
+                    .child(icon(&BROWSER_ICON, 14.0).color(p.text_dim).a11y_hidden()),
+            )
+            .child(
+                el().key("editor-expand-toggle")
+                    .role("button")
+                    .label(if expanded {
+                        "Restore split view"
+                    } else {
+                        "Expand editor"
+                    })
+                    .help(if expanded {
+                        "Restore agent panel"
+                    } else {
+                        "Expand editor (hide agent panel)"
+                    })
+                    .checked(expanded)
+                    .focusable(true)
+                    .size(26.0, 26.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .radius(6.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(if expanded {
+                        p.bg_raised
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(p.bg_hover)
+                    .on_press(move |s: &mut S, tx: &mut Tx| on_expand(s, tx))
+                    .child(
+                        text(if expanded { "⤡" } else { "⤢" })
+                            .font(TextStyle::new(13.5, 500.0))
+                            .color(if expanded { p.accent } else { p.text_dim })
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(toolbar_button_ex(
+                "editor-minimize",
+                "–",
+                "Minimize editor",
+                false,
+                false,
+                p,
+                move |s: &mut S, tx: &mut Tx| on_min(s, tx),
+            )),
+    );
 
     let tabs_scroll = row()
         .grow(1.0)

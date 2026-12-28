@@ -91,6 +91,7 @@ fn editor_and_terminal_tab_drag_reorder_and_double_click_pin() {
     state.terminals.activate_tab(0);
 
     let mut rt = test_runtime_with(state);
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.editor.tabs.len(), 3);
     assert!(rt.state.editor.tabs[2].is_preview);
 
