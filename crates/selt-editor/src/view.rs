@@ -521,8 +521,17 @@ fn code_body<S: 'static>(
                 .active_diff_state_mut()
                 .expect("active diff state")
         });
+        let get_focus = hooks.get.clone();
+        let on_focus = hooks.on_activate_tab.clone();
         return col()
             .key("editor-diff")
+            .focusable(true)
+            .focus_on_press()
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                if let Some(idx) = get_focus(s).active {
+                    on_focus(s, idx, tx);
+                }
+            })
             .grow(1.0)
             .min_h(0.0)
             .w_full()

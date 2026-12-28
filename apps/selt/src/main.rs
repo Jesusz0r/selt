@@ -434,6 +434,7 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
     {
         return shortcuts::handle_shortcut_record_key(state, event);
     }
+    state.sync_active_pane_from_focus();
     if state.active_modal == ActiveModal::Github {
         if matches!(event.key, Key::Escape) {
             state.close_github_modal();

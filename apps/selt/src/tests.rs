@@ -713,6 +713,108 @@ fn editor_find_tab_context_menu_and_edit_commands() {
 }
 
 #[test]
+fn cmd_f_routes_to_active_pane_without_stealing_focus_to_agents() {
+    use selt_editor::model::EditorContent;
+
+    let data_dir = temp_dir("cmd-f-routing-data");
+    let proj = temp_dir("cmd-f-routing-proj");
+    fs::write(proj.join("lib.rs"), "pub fn target() {}\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.show_terminal = true;
+    state.open_project_dir(&proj).unwrap();
+    state.open_file("lib.rs", false);
+    let mut rt = test_runtime_with(state);
+
+    let mut cmd_f = KeyEvent::from(Key::Command('f'));
+    cmd_f.mods = Mods {
+        cmd: true,
+        ..Default::default()
+    };
+
+    // 1. Clicking inside CodeEditor focuses its TextEdit even if active_pane was still Terminal.
+    //    Cmd+F must sync active_pane to Editor and open the editor find bar, never Agents.
+    rt.update(|s, tx| {
+        s.active_pane = ActivePane::Terminal;
+        s.right_pane = RightPane::Editor;
+        s.editor.active_text_edit_any_mut().unwrap().focused = true;
+        assert!(handle_global_key(s, &cmd_f, tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_pane, ActivePane::Editor);
+    assert!(rt.state.editor.find_open);
+    assert!(!rt.state.terminals.find.open);
+    assert!(rt.presented("editor-find-bar").is_some());
+    assert!(rt.find("terminal-find-bar").is_none());
+
+    // 2. Editor Diff mode has no inline find bar: Cmd+F must stay a no-op without stealing to Agents.
+    rt.update(|s, tx| {
+        s.editor.close_find();
+        if let EditorContent::Code {
+            show_diff, edit, ..
+        } = &mut s.editor.tabs[0].content
+        {
+            *show_diff = true;
+            edit.focused = false;
+        }
+        s.active_pane = ActivePane::Editor;
+        assert!(handle_global_key(s, &cmd_f, tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.editor.find_open);
+    assert!(!rt.state.terminals.find.open);
+
+    // 3. Non-searchable right panes (Review, Checks with focused input, Preview) must not steal to Agents.
+    rt.update(|s, tx| {
+        s.set_right_pane(RightPane::Review);
+        s.active_pane = ActivePane::Editor;
+        assert!(handle_global_key(s, &cmd_f, tx));
+    });
+    assert!(!rt.state.terminals.find.open);
+
+    rt.update(|s, tx| {
+        s.set_right_pane(RightPane::Checks);
+        s.active_pane = ActivePane::Terminal;
+        s.checks_ui.custom_command.focused = true;
+        assert!(handle_global_key(s, &cmd_f, tx));
+    });
+    assert_eq!(rt.state.active_pane, ActivePane::Editor);
+    assert!(!rt.state.terminals.find.open);
+
+    rt.update(|s, tx| {
+        s.set_right_pane(RightPane::Preview);
+        s.active_pane = ActivePane::Preview;
+        assert!(handle_global_key(s, &cmd_f, tx));
+    });
+    assert!(!rt.state.terminals.find.open);
+
+    // 4. Right-hand Shell pane opens its own shell find bar, not Agents.
+    rt.update(|s, tx| {
+        s.set_right_pane(RightPane::Shell);
+        s.active_pane = ActivePane::Shell;
+        assert!(handle_global_key(s, &cmd_f, tx));
+    });
+    assert!(rt.state.shells.find.open);
+    assert!(!rt.state.terminals.find.open);
+    assert!(!rt.state.editor.find_open);
+
+    // 5. Agents pane active opens the Agents terminal find bar.
+    rt.update(|s, tx| {
+        s.shells.close_find();
+        s.set_right_pane(RightPane::Editor);
+        s.active_pane = ActivePane::Terminal;
+        assert!(handle_global_key(s, &cmd_f, tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.terminals.find.open);
+    assert!(!rt.state.editor.find_open);
+    assert!(rt.find("terminal-find-bar").is_some());
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj);
+}
+
+#[test]
 fn preview_canvas_context_menu_and_focus_routing() {
     let mut state = AppState::with_data_dir(temp_dir("preview-ctx"));
     state.seed_preview_scene();

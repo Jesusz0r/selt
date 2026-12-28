@@ -497,13 +497,7 @@ pub(crate) fn dispatch_custom_shortcuts(
             if agent_terminal_focused && is_tui_owned_chord(&chord) {
                 return false;
             }
-            let resolved_cmd = if cmd == "terminal-find"
-                && matches!(state.active_pane, ActivePane::Editor | ActivePane::Shell)
-            {
-                "find"
-            } else {
-                cmd
-            };
+            let resolved_cmd = if cmd == "terminal-find" { "find" } else { cmd };
             state.run_command(resolved_cmd, tx);
             return true;
         }

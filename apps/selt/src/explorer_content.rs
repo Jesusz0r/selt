@@ -2,21 +2,39 @@
 //!
 //! 1:1 port of `v0.1.80:src/components/explorer-content.ts`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use rune::tok::{TextStyle, radius, space};
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use selt_runtime::search::{ContentMatch, content_search};
 
+use crate::bg_ops::LatestJobWorker;
 use crate::theme::SeltPalette;
 
 pub const MAX_EXPLORER_CONTENT_HITS: usize = 200;
 
 type BgContentSearchMsg = (u64, String, bool, Result<Vec<ContentMatch>, String>);
 
-#[derive(Debug, Default)]
+struct ExplorerContentJob {
+    generation: u64,
+    root: PathBuf,
+    pattern: String,
+    use_regex: bool,
+}
+
+fn run_explorer_content_job(job: ExplorerContentJob) -> BgContentSearchMsg {
+    let res = content_search(
+        &job.root,
+        &job.pattern,
+        job.use_regex,
+        MAX_EXPLORER_CONTENT_HITS + 1,
+    );
+    (job.generation, job.pattern, job.use_regex, res)
+}
+
+#[derive(Debug)]
 pub(crate) struct ExplorerContentState {
     pub(crate) pattern: String,
     pub(crate) use_regex: bool,
@@ -26,7 +44,23 @@ pub(crate) struct ExplorerContentState {
     pub(crate) selected_hit: usize,
     pub(crate) generation: u64,
     pub(crate) searching: bool,
-    bg_rx: Option<mpsc::Receiver<BgContentSearchMsg>>,
+    bg_worker: LatestJobWorker<ExplorerContentJob, BgContentSearchMsg>,
+}
+
+impl Default for ExplorerContentState {
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            use_regex: false,
+            hits: Vec::new(),
+            truncated: false,
+            error: None,
+            selected_hit: 0,
+            generation: 0,
+            searching: false,
+            bg_worker: LatestJobWorker::new("selt-bg-explorer-search", run_explorer_content_job),
+        }
+    }
 }
 
 impl ExplorerContentState {
@@ -59,7 +93,7 @@ impl ExplorerContentState {
         self.error = None;
         self.selected_hit = 0;
         self.searching = false;
-        self.bg_rx = None;
+        self.bg_worker.cancel();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -76,20 +110,15 @@ impl ExplorerContentState {
         if let Some(wake) = waker {
             self.generation = self.generation.wrapping_add(1);
             let generation = self.generation;
-            let (tx, rx) = mpsc::channel();
-            self.bg_rx = Some(rx);
-            self.searching = true;
-            let root_buf = root.to_path_buf();
-            std::thread::spawn(move || {
-                let res = content_search(
-                    &root_buf,
-                    &pattern,
+            self.searching = self.bg_worker.submit(
+                ExplorerContentJob {
+                    generation,
+                    root: root.to_path_buf(),
+                    pattern,
                     use_regex,
-                    MAX_EXPLORER_CONTENT_HITS + 1,
-                );
-                let _ = tx.send((generation, pattern, use_regex, res));
-                wake();
-            });
+                },
+                wake,
+            );
             return;
         }
         match content_search(root, &pattern, use_regex, MAX_EXPLORER_CONTENT_HITS + 1) {
@@ -107,31 +136,16 @@ impl ExplorerContentState {
     }
 
     pub(crate) fn poll_bg(&mut self) -> bool {
-        let Some(rx) = &self.bg_rx else {
-            return false;
-        };
         let mut latest = None;
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok(msg) => {
-                    if msg.0 == self.generation {
-                        latest = Some(msg);
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
+        for msg in self.bg_worker.drain() {
+            if msg.0 == self.generation {
+                latest = Some(msg);
             }
         }
-        if disconnected {
-            self.bg_rx = None;
+        if !self.bg_worker.is_active() {
             self.searching = false;
         }
         if let Some((_, pattern, use_regex, res)) = latest {
-            self.bg_rx = None;
             match res {
                 Ok(mut matches) => {
                     let truncated = matches.len() > MAX_EXPLORER_CONTENT_HITS;

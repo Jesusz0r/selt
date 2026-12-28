@@ -6,8 +6,9 @@
 //! (`bg_wake == None`) to stay deterministic and synchronous.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::drafts::DraftStore;
@@ -18,6 +19,151 @@ use selt_runtime::session_search::{SessionHit, search_sessions};
 use selt_runtime::timeline::{GitReviewSnapshot, ReviewScope, scan_git_review_status};
 use selt_runtime::workspace::{TreeNode, scan_tree};
 use selt_shared::web_preview::PreviewGetProperty;
+
+struct LatestWorkerState<J> {
+    pending: Option<(J, Arc<dyn Fn() + Send + Sync>)>,
+    closed: bool,
+}
+
+/// Single lazily-spawned named background worker with latest-wins coalescing.
+///
+/// Rapid dispatches (e.g. bursts of filesystem watcher events or keystrokes) overwrite the
+/// single pending job slot instead of spawning unbounded OS threads, preventing
+/// `pthread_create` `EAGAIN` crashes and skipping superseded scans.
+pub(crate) struct LatestJobWorker<J, R> {
+    state: Arc<(Mutex<LatestWorkerState<J>>, Condvar)>,
+    rx: Option<mpsc::Receiver<R>>,
+    thread_name: &'static str,
+    run: fn(J) -> R,
+}
+
+impl<J, R> fmt::Debug for LatestJobWorker<J, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LatestJobWorker")
+            .field("thread_name", &self.thread_name)
+            .field("active", &self.rx.is_some())
+            .finish()
+    }
+}
+
+impl<J: Send + 'static, R: Send + 'static> LatestJobWorker<J, R> {
+    pub(crate) fn new(thread_name: &'static str, run: fn(J) -> R) -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(LatestWorkerState {
+                    pending: None,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            rx: None,
+            thread_name,
+            run,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    pub(crate) fn submit(&mut self, job: J, waker: Arc<dyn Fn() + Send + Sync>) -> bool {
+        if self.rx.is_none() {
+            let (tx, rx) = mpsc::channel::<R>();
+            let state = Arc::clone(&self.state);
+            let run = self.run;
+            let spawn_res = std::thread::Builder::new()
+                .name(self.thread_name.to_string())
+                .spawn(move || {
+                    loop {
+                        let next_item = {
+                            let (lock, cvar) = &*state;
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            while guard.pending.is_none() && !guard.closed {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
+                            if guard.closed {
+                                break;
+                            }
+                            guard.pending.take()
+                        };
+                        let Some((next_job, next_waker)) = next_item else {
+                            continue;
+                        };
+                        let result = run(next_job);
+                        if tx.send(result).is_err() {
+                            break;
+                        }
+                        next_waker();
+                    }
+                });
+            match spawn_res {
+                Ok(_) => self.rx = Some(rx),
+                Err(_) => return false,
+            }
+        }
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.closed {
+            return false;
+        }
+        guard.pending = Some((job, waker));
+        cvar.notify_one();
+        true
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        let (lock, _) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.pending = None;
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<R> {
+        let Some(rx) = &self.rx else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => out.push(msg),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.rx = None;
+        }
+        out
+    }
+}
+
+impl<J, R> Drop for LatestJobWorker<J, R> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.pending = None;
+        guard.closed = true;
+        cvar.notify_one();
+    }
+}
 
 pub(crate) enum BgSearchResult {
     ProjectFiles {
@@ -36,17 +182,79 @@ pub(crate) enum BgSearchResult {
     Retention(RetentionReport),
 }
 
-#[derive(Default)]
+enum SearchJob {
+    ProjectFiles {
+        generation: u64,
+        root: PathBuf,
+        max_files: usize,
+    },
+    Content {
+        generation: u64,
+        root: PathBuf,
+        query: String,
+        max_results: usize,
+    },
+    Sessions {
+        generation: u64,
+        sessions_root: PathBuf,
+        query: String,
+    },
+}
+
+fn run_search_job(job: SearchJob) -> BgSearchResult {
+    match job {
+        SearchJob::ProjectFiles {
+            generation,
+            root,
+            max_files,
+        } => {
+            let files = list_project_files(&root, max_files);
+            BgSearchResult::ProjectFiles {
+                generation,
+                root,
+                files,
+            }
+        }
+        SearchJob::Content {
+            generation,
+            root,
+            query,
+            max_results,
+        } => {
+            let result = content_search(&root, &query, true, max_results);
+            BgSearchResult::Content { generation, result }
+        }
+        SearchJob::Sessions {
+            generation,
+            sessions_root,
+            query,
+        } => {
+            let hits = search_sessions(&sessions_root, &query);
+            BgSearchResult::Sessions { generation, hits }
+        }
+    }
+}
+
 pub(crate) struct AsyncSearchHub {
     generation: u64,
-    rx: Option<mpsc::Receiver<BgSearchResult>>,
+    worker: LatestJobWorker<SearchJob, BgSearchResult>,
     pub(crate) searching: bool,
+}
+
+impl Default for AsyncSearchHub {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            worker: LatestJobWorker::new("selt-bg-search", run_search_job),
+            searching: false,
+        }
+    }
 }
 
 impl AsyncSearchHub {
     pub(crate) fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.rx = None;
+        self.worker.cancel();
         self.searching = false;
     }
 
@@ -58,18 +266,14 @@ impl AsyncSearchHub {
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.searching = true;
-        std::thread::spawn(move || {
-            let files = list_project_files(&root, max_files);
-            let _ = tx.send(BgSearchResult::ProjectFiles {
+        self.searching = self.worker.submit(
+            SearchJob::ProjectFiles {
                 generation,
                 root,
-                files,
-            });
-            waker();
-        });
+                max_files,
+            },
+            waker,
+        );
     }
 
     pub(crate) fn dispatch_content_search(
@@ -81,14 +285,15 @@ impl AsyncSearchHub {
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.searching = true;
-        std::thread::spawn(move || {
-            let result = content_search(&root, &query, true, max_results);
-            let _ = tx.send(BgSearchResult::Content { generation, result });
-            waker();
-        });
+        self.searching = self.worker.submit(
+            SearchJob::Content {
+                generation,
+                root,
+                query,
+                max_results,
+            },
+            waker,
+        );
     }
 
     pub(crate) fn dispatch_session_search(
@@ -99,14 +304,14 @@ impl AsyncSearchHub {
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.searching = true;
-        std::thread::spawn(move || {
-            let hits = search_sessions(&sessions_root, &query);
-            let _ = tx.send(BgSearchResult::Sessions { generation, hits });
-            waker();
-        });
+        self.searching = self.worker.submit(
+            SearchJob::Sessions {
+                generation,
+                sessions_root,
+                query,
+            },
+            waker,
+        );
     }
 
     pub(crate) fn dispatch_retention_prune(
@@ -117,65 +322,80 @@ impl AsyncSearchHub {
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> mpsc::Receiver<BgSearchResult> {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let report =
-                SessionRetentionOwner::new(sessions_root).prune(&active_ids, &policy, now_ms);
-            let _ = tx.send(BgSearchResult::Retention(report));
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        let _ = std::thread::Builder::new()
+            .name("selt-session-retention".into())
+            .spawn(move || {
+                let report =
+                    SessionRetentionOwner::new(sessions_root).prune(&active_ids, &policy, now_ms);
+                let _ = tx.send(BgSearchResult::Retention(report));
+                if let Some(w) = waker {
+                    w();
+                }
+            });
         rx
     }
 
     pub(crate) fn poll(&mut self) -> Vec<BgSearchResult> {
-        let Some(rx) = &self.rx else {
-            return Vec::new();
-        };
         let mut ready = Vec::new();
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok(msg) => {
-                    let stale = match &msg {
-                        BgSearchResult::ProjectFiles { generation, .. }
-                        | BgSearchResult::Content { generation, .. }
-                        | BgSearchResult::Sessions { generation, .. } => {
-                            *generation != self.generation
-                        }
-                        BgSearchResult::Retention(_) => false,
-                    };
-                    if !stale {
-                        self.searching = false;
-                        ready.push(msg);
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
+        for msg in self.worker.drain() {
+            let stale = match &msg {
+                BgSearchResult::ProjectFiles { generation, .. }
+                | BgSearchResult::Content { generation, .. }
+                | BgSearchResult::Sessions { generation, .. } => *generation != self.generation,
+                BgSearchResult::Retention(_) => false,
+            };
+            if !stale {
+                self.searching = false;
+                ready.push(msg);
             }
         }
-        if disconnected {
-            self.rx = None;
+        if !self.worker.is_active() {
             self.searching = false;
         }
         ready
     }
 }
 
-/// Off-UI-thread directory tree scanner with monotonic generation filtering.
-#[derive(Default)]
+struct TreeJob {
+    generation: u64,
+    project_key: String,
+    root: PathBuf,
+    filter: String,
+    expanded: HashSet<String>,
+    mine_paths: BTreeSet<String>,
+    max_entries: usize,
+}
+
+fn run_tree_job(job: TreeJob) -> (u64, String, Vec<TreeNode>) {
+    let nodes = scan_tree(
+        &job.root,
+        &job.filter,
+        &job.expanded,
+        &job.mine_paths,
+        job.max_entries,
+    );
+    (job.generation, job.project_key, nodes)
+}
+
+/// Off-UI-thread directory tree scanner with single-worker coalescing and monotonic generation filtering.
 pub(crate) struct AsyncTreeHub {
     generation: u64,
-    rx: Option<mpsc::Receiver<(u64, String, Vec<TreeNode>)>>,
+    worker: LatestJobWorker<TreeJob, (u64, String, Vec<TreeNode>)>,
+}
+
+impl Default for AsyncTreeHub {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            worker: LatestJobWorker::new("selt-bg-tree", run_tree_job),
+        }
+    }
 }
 
 impl AsyncTreeHub {
     pub(crate) fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.rx = None;
+        self.worker.cancel();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -191,51 +411,62 @@ impl AsyncTreeHub {
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        std::thread::spawn(move || {
-            let nodes = scan_tree(&root, &filter, &expanded, &mine_paths, max_entries);
-            let _ = tx.send((generation, project_key, nodes));
-            waker();
-        });
+        self.worker.submit(
+            TreeJob {
+                generation,
+                project_key,
+                root,
+                filter,
+                expanded,
+                mine_paths,
+                max_entries,
+            },
+            waker,
+        );
     }
 
     pub(crate) fn poll(&mut self) -> Option<(String, Vec<TreeNode>)> {
-        let rx = self.rx.as_ref()?;
         let mut latest = None;
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok((gen_id, key, nodes)) => {
-                    if gen_id == self.generation {
-                        latest = Some((key, nodes));
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
+        for (gen_id, key, nodes) in self.worker.drain() {
+            if gen_id == self.generation {
+                latest = Some((key, nodes));
             }
-        }
-        if disconnected {
-            self.rx = None;
         }
         latest
     }
 }
 
-/// Off-UI-thread Git working-tree review scanner with monotonic generation filtering.
-#[derive(Default)]
+struct ReviewJob {
+    generation: u64,
+    scope: ReviewScope,
+    root: PathBuf,
+}
+
+fn run_review_job(job: ReviewJob) -> (u64, ReviewScope, PathBuf, GitReviewSnapshot) {
+    let snapshot = scan_git_review_status(&job.root);
+    (job.generation, job.scope, job.root, snapshot)
+}
+
+/// Off-UI-thread Git working-tree review scanner with single-worker coalescing and
+/// monotonic generation filtering (prevents piling up threads behind `selt-core::DISPATCH_LOCK`).
 pub(crate) struct AsyncReviewHub {
     generation: u64,
-    rx: Option<mpsc::Receiver<(u64, ReviewScope, PathBuf, GitReviewSnapshot)>>,
+    worker: LatestJobWorker<ReviewJob, (u64, ReviewScope, PathBuf, GitReviewSnapshot)>,
+}
+
+impl Default for AsyncReviewHub {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            worker: LatestJobWorker::new("selt-bg-review", run_review_job),
+        }
+    }
 }
 
 impl AsyncReviewHub {
     pub(crate) fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.rx = None;
+        self.worker.cancel();
     }
 
     pub(crate) fn dispatch(
@@ -246,35 +477,22 @@ impl AsyncReviewHub {
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        std::thread::spawn(move || {
-            let snapshot = scan_git_review_status(&root);
-            let _ = tx.send((generation, scope, root, snapshot));
-            waker();
-        });
+        self.worker.submit(
+            ReviewJob {
+                generation,
+                scope,
+                root,
+            },
+            waker,
+        );
     }
 
     pub(crate) fn poll(&mut self) -> Option<(ReviewScope, PathBuf, GitReviewSnapshot)> {
-        let rx = self.rx.as_ref()?;
         let mut latest = None;
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok((gen_id, scope, root, snapshot)) => {
-                    if gen_id == self.generation {
-                        latest = Some((scope, root, snapshot));
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
+        for (gen_id, scope, root, snapshot) in self.worker.drain() {
+            if gen_id == self.generation {
+                latest = Some((scope, root, snapshot));
             }
-        }
-        if disconnected {
-            self.rx = None;
         }
         latest
     }
@@ -304,32 +522,35 @@ impl BgDraftWriter {
     pub(crate) fn spawn(data_dir: PathBuf, waker: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (tx, rx) = mpsc::channel::<DraftJob>();
         let (err_tx, err_rx) = mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            let store = DraftStore::new(data_dir);
-            while let Ok(job) = rx.recv() {
-                match job {
-                    DraftJob::Save {
-                        storage_key,
-                        rel_path,
-                        body,
-                    } => {
-                        if let Err(err) = store.save_draft(&storage_key, &rel_path, &body) {
-                            let _ = err_tx.send(format!("Draft save failed ({rel_path}): {err}"));
-                            waker();
+        let _ = std::thread::Builder::new()
+            .name("selt-bg-draft-writer".into())
+            .spawn(move || {
+                let store = DraftStore::new(data_dir);
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        DraftJob::Save {
+                            storage_key,
+                            rel_path,
+                            body,
+                        } => {
+                            if let Err(err) = store.save_draft(&storage_key, &rel_path, &body) {
+                                let _ =
+                                    err_tx.send(format!("Draft save failed ({rel_path}): {err}"));
+                                waker();
+                            }
+                        }
+                        DraftJob::Clear {
+                            storage_key,
+                            rel_path,
+                        } => {
+                            let _ = store.clear_draft(&storage_key, &rel_path);
+                        }
+                        DraftJob::Flush(ack) => {
+                            let _ = ack.send(());
                         }
                     }
-                    DraftJob::Clear {
-                        storage_key,
-                        rel_path,
-                    } => {
-                        let _ = store.clear_draft(&storage_key, &rel_path);
-                    }
-                    DraftJob::Flush(ack) => {
-                        let _ = ack.send(());
-                    }
                 }
-            }
-        });
+            });
         Self { tx, err_rx }
     }
 
@@ -554,5 +775,105 @@ mod tests {
         let remaining = table.remove(AsyncPreviewRpcId(3));
         assert!(remaining.is_some());
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn latest_job_worker_coalesces_burst_onto_single_thread_and_skips_superseded_jobs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let run_count = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let seen_threads = Arc::new(Mutex::new(HashSet::new()));
+        let wakes = Arc::new(AtomicUsize::new(0));
+
+        struct BurstJob {
+            id: usize,
+            block_first: bool,
+            run_count: Arc<AtomicUsize>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            seen_threads: Arc<Mutex<HashSet<std::thread::ThreadId>>>,
+        }
+
+        fn exec_burst(job: BurstJob) -> usize {
+            job.seen_threads
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id());
+            job.run_count.fetch_add(1, Ordering::SeqCst);
+            if job.block_first {
+                let (lock, cvar) = &*job.gate;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cvar.wait(ready).unwrap();
+                }
+            }
+            job.id
+        }
+
+        let mut worker: LatestJobWorker<BurstJob, usize> =
+            LatestJobWorker::new("selt-test-coalesce", exec_burst);
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = {
+            let w = Arc::clone(&wakes);
+            Arc::new(move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+
+        // Submit job 0 which blocks until released, then flood 200 superseded jobs.
+        assert!(worker.submit(
+            BurstJob {
+                id: 0,
+                block_first: true,
+                run_count: Arc::clone(&run_count),
+                gate: Arc::clone(&gate),
+                seen_threads: Arc::clone(&seen_threads),
+            },
+            Arc::clone(&wake_cb),
+        ));
+        let start = Instant::now();
+        while run_count.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(run_count.load(Ordering::SeqCst), 1);
+
+        for id in 1..=200 {
+            assert!(worker.submit(
+                BurstJob {
+                    id,
+                    block_first: false,
+                    run_count: Arc::clone(&run_count),
+                    gate: Arc::clone(&gate),
+                    seen_threads: Arc::clone(&seen_threads),
+                },
+                Arc::clone(&wake_cb),
+            ));
+        }
+
+        // Release job 0; only the latest job (200) should execute next.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        let mut results = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !results.contains(&200) && Instant::now() < deadline {
+            results.extend(worker.drain());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(results.last(), Some(&200));
+        assert_eq!(
+            seen_threads.lock().unwrap().len(),
+            1,
+            "all 201 dispatches must execute on a single worker thread"
+        );
+        assert!(
+            run_count.load(Ordering::SeqCst) <= 3,
+            "superseded jobs must be coalesced, ran {}",
+            run_count.load(Ordering::SeqCst)
+        );
+        assert!(wakes.load(Ordering::SeqCst) >= 2);
     }
 }

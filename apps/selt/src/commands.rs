@@ -1325,47 +1325,142 @@ impl AppState {
         }
     }
 
+    /// Synchronizes `active_pane` with whichever pane currently holds text/code focus
+    /// (e.g. clicking directly inside `CodeEditor` focuses its `TextEdit` without
+    /// firing tab-bar callbacks).
+    pub(crate) fn sync_active_pane_from_focus(&mut self) {
+        if self.terminal_fullscreen || self.active_modal != ActiveModal::None || self.palette.open {
+            return;
+        }
+        if self.show_terminal
+            && ((self.terminals.find.open && self.terminals.find.query.focused)
+                || (self.terminals.tab_rename.is_open() && self.terminals.tab_rename.edit.focused))
+        {
+            self.active_pane = ActivePane::Terminal;
+            return;
+        }
+        match self.right_pane {
+            RightPane::Editor => {
+                if self
+                    .editor
+                    .active_text_edit_any_mut()
+                    .is_some_and(|e| e.focused)
+                    || (self.editor.find_open && self.editor.find_input.focused)
+                {
+                    self.active_pane = ActivePane::Editor;
+                }
+            }
+            RightPane::Shell => {
+                if (self.shells.find.open && self.shells.find.query.focused)
+                    || (self.shells.tab_rename.is_open() && self.shells.tab_rename.edit.focused)
+                {
+                    self.active_pane = ActivePane::Shell;
+                }
+            }
+            RightPane::Preview => {
+                if self.preview_url_input.focused
+                    || self.preview_note_input.focused
+                    || (self.preview_errors_open && self.preview_errors_note_input.focused)
+                    || (self.preview_errors_open && self.preview_drawer_filter.focused)
+                {
+                    self.active_pane = ActivePane::Preview;
+                }
+            }
+            RightPane::Checks => {
+                if self.checks_ui.custom_command.focused {
+                    self.active_pane = ActivePane::Editor;
+                }
+            }
+            RightPane::PlanBoard => {
+                if self.plan_board_ui.new_task_input.focused
+                    || self.plan_board_ui.new_note_topic_input.focused
+                    || self.plan_board_ui.new_note_input.focused
+                {
+                    self.active_pane = ActivePane::Editor;
+                }
+            }
+            RightPane::Schedules => {
+                if self.schedules_ui.has_focused_input(true) {
+                    self.active_pane = ActivePane::Editor;
+                }
+            }
+            RightPane::Worldlines => {
+                if self.worldlines_ui.challenge_input.focused {
+                    self.active_pane = ActivePane::Editor;
+                }
+            }
+            RightPane::None | RightPane::Review => {}
+        }
+    }
+
     pub(crate) fn dispatch_edit_command(&mut self, cmd: &str, tx: &mut Tx) {
+        self.sync_active_pane_from_focus();
+
         if cmd == "find" {
             if self.active_modal == ActiveModal::Settings {
                 tx.focus("settings-nav-search", false);
                 return;
             }
-            if self.active_modal != ActiveModal::None {
+            if self.active_modal != ActiveModal::None || self.palette.open {
                 return;
             }
-            if self.active_pane == ActivePane::Preview
-                && self.right_pane == RightPane::Preview
-                && !self.terminal_fullscreen
-            {
+            let explorer_open = self.show_explorer && !self.terminal_fullscreen;
+            let explorer_input_focused = explorer_open
+                && (self.explorer_filter.focused
+                    || (self.new_entry_kind.is_some() && self.new_entry_input.focused)
+                    || (self.rename_target.is_some() && self.rename_input.focused));
+            if explorer_input_focused {
                 return;
             }
-            if self.active_pane == ActivePane::Shell
-                && self.right_pane == RightPane::Shell
-                && !self.terminal_fullscreen
-            {
-                self.shells.open_find();
-                tx.focus("shell-terminal-find-input", false);
-                return;
+            let editor_searchable = self.editor.active_tab().is_some_and(|t| {
+                matches!(
+                    t.content,
+                    EditorContent::Code {
+                        show_diff: false,
+                        ..
+                    }
+                )
+            });
+            if !self.terminal_fullscreen {
+                let editor_focused = self.right_pane == RightPane::Editor
+                    && (self
+                        .editor
+                        .active_text_edit_any_mut()
+                        .is_some_and(|e| e.focused)
+                        || (self.editor.find_open && self.editor.find_input.focused));
+                if (editor_focused || self.active_pane == ActivePane::Editor)
+                    && self.right_pane == RightPane::Editor
+                {
+                    self.active_pane = ActivePane::Editor;
+                    if editor_searchable {
+                        self.editor.open_find();
+                        tx.focus("editor-find-input", false);
+                    }
+                    return;
+                }
+                if self.active_pane == ActivePane::Shell && self.right_pane == RightPane::Shell {
+                    self.shells.open_find();
+                    tx.focus("shell-terminal-find-input", false);
+                    return;
+                }
+                // Any other active right-hand pane (Preview, Review, Checks, Worldlines,
+                // PlanBoard, Schedules) must NOT steal focus to the Agents panel on Cmd+F.
+                if self.active_pane != ActivePane::Terminal && self.right_pane != RightPane::None {
+                    return;
+                }
             }
-            let editor_focused = self
-                .editor
-                .active_text_edit_any_mut()
-                .is_some_and(|e| e.focused)
-                || self.editor.find_input.focused;
-            if (editor_focused || self.active_pane == ActivePane::Editor)
-                && self.right_pane == RightPane::Editor
-                && !self.terminal_fullscreen
-            {
-                self.editor.open_find();
-                tx.focus("editor-find-input", false);
-            } else if self.show_terminal || self.terminal_fullscreen {
+            if self.show_terminal || self.terminal_fullscreen {
                 self.show_terminal = true;
                 self.terminals.open_find();
                 tx.focus("terminal-find-input", false);
-            } else if self.right_pane == RightPane::Editor {
+            } else if self.right_pane == RightPane::Editor && editor_searchable {
+                self.active_pane = ActivePane::Editor;
                 self.editor.open_find();
                 tx.focus("editor-find-input", false);
+            } else if self.right_pane == RightPane::Shell {
+                self.active_pane = ActivePane::Shell;
+                self.shells.open_find();
+                tx.focus("shell-terminal-find-input", false);
             }
             return;
         }
