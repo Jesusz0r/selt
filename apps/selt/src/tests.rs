@@ -723,6 +723,11 @@ fn cmd_f_routes_to_active_pane_without_stealing_focus_to_agents() {
     let mut state = AppState::with_data_dir(data_dir.clone());
     state.show_terminal = true;
     state.open_project_dir(&proj).unwrap();
+    let proj_key = state.active_project_key();
+    state.terminals.set_active_project(proj_key.clone());
+    state.terminals.seed_demo_tab("Agent", b"ready\r\n");
+    state.shells.set_active_project(proj_key);
+    state.shells.seed_demo_tab("zsh", b"$ \r\n");
     state.open_file("lib.rs", false);
     let mut rt = test_runtime_with(state);
 
@@ -794,7 +799,9 @@ fn cmd_f_routes_to_active_pane_without_stealing_focus_to_agents() {
         s.active_pane = ActivePane::Shell;
         assert!(handle_global_key(s, &cmd_f, tx));
     });
+    rt.frame(1.0 / 60.0);
     assert!(rt.state.shells.find.open);
+    assert!(rt.find("shell-terminal-find-bar").is_some());
     assert!(!rt.state.terminals.find.open);
     assert!(!rt.state.editor.find_open);
 
