@@ -19,6 +19,14 @@ static SIGWINCH_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
 #[cfg(unix)]
 static SIGWINCH_INIT_LOCK: Mutex<()> = Mutex::new(());
 
+static TERMINATE_RECEIVED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static TERMINATE_PIPE_READ: AtomicI32 = AtomicI32::new(-1);
+#[cfg(unix)]
+static TERMINATE_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+#[cfg(unix)]
+static TERMINATE_INIT_LOCK: Mutex<()> = Mutex::new(());
+
 /// Query the attached terminal dimensions as `(cols, rows)` via `ioctl(TIOCGWINSZ)`.
 ///
 /// Returns `None` when no standard stream is connected to a TTY or dimensions are zero.
@@ -269,6 +277,129 @@ pub fn wait_for_sigwinch_blocking() -> bool {
 
 #[cfg(not(unix))]
 pub fn wait_for_sigwinch_blocking() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn ensure_terminate_pipe() -> io::Result<()> {
+    if TERMINATE_PIPE_READ.load(Ordering::Acquire) >= 0 {
+        return Ok(());
+    }
+    let _guard = TERMINATE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if TERMINATE_PIPE_READ.load(Ordering::Acquire) >= 0 {
+        return Ok(());
+    }
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` points to a 2-element `c_int` array for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Err(err) = set_fd_nonblock_cloexec(fds[0]).and_then(|()| set_fd_nonblock_cloexec(fds[1]))
+    {
+        // SAFETY: Both descriptors were just created by `pipe(2)`.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(err);
+    }
+    TERMINATE_PIPE_WRITE.store(fds[1], Ordering::Release);
+    TERMINATE_PIPE_READ.store(fds[0], Ordering::Release);
+    Ok(())
+}
+
+#[cfg(unix)]
+extern "C" fn handle_terminate_signal(_sig: libc::c_int) {
+    TERMINATE_RECEIVED.store(true, Ordering::Release);
+    let write_fd = TERMINATE_PIPE_WRITE.load(Ordering::Acquire);
+    if write_fd >= 0 {
+        // SAFETY: Preserving `errno` around an async-signal-safe `write(2)` to
+        // a non-blocking pipe keeps interrupted syscalls' `errno` intact.
+        unsafe {
+            let saved_errno = *errno_ptr();
+            let byte: u8 = 1;
+            let _ = libc::write(write_fd, (&byte as *const u8).cast(), 1);
+            *errno_ptr() = saved_errno;
+        }
+    }
+}
+
+/// Install an async-signal-safe `SIGTERM` and `SIGHUP` handler backed by an
+/// internal `O_NONBLOCK | O_CLOEXEC` self-pipe so agents can cleanly reap
+/// detached background process groups before exiting.
+#[cfg(unix)]
+pub fn install_termination_signal_handler() -> io::Result<()> {
+    ensure_terminate_pipe()?;
+    // SAFETY: `sigaction` is zero-initialized with an async-signal-safe handler.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_terminate_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGTERM, libc::SIGHUP] {
+            if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn install_termination_signal_handler() -> io::Result<()> {
+    Ok(())
+}
+
+/// Returns `true` once `SIGTERM` or `SIGHUP` has been received.
+pub fn termination_signal_received() -> bool {
+    TERMINATE_RECEIVED.load(Ordering::Acquire)
+}
+
+/// Blocks until `SIGTERM` or `SIGHUP` arrives on the termination self-pipe.
+///
+/// Uses level-triggered `poll(2)` without draining the one-shot self-pipe byte so
+/// multiple watchers (e.g., both the background-job reaper and the TUI event loop)
+/// wake up simultaneously in 0ms.
+#[cfg(unix)]
+pub fn wait_for_termination_signal_blocking() -> bool {
+    if TERMINATE_RECEIVED.load(Ordering::Acquire) {
+        return true;
+    }
+    let read_fd = TERMINATE_PIPE_READ.load(Ordering::Acquire);
+    if read_fd < 0 {
+        return false;
+    }
+    loop {
+        if TERMINATE_RECEIVED.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut pfd = libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid `libc::pollfd` for `read_fd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return TERMINATE_RECEIVED.load(Ordering::Acquire);
+        }
+        if TERMINATE_RECEIVED.load(Ordering::Acquire) || (pfd.revents & libc::POLLIN) != 0 {
+            return true;
+        }
+        if (pfd.revents & (libc::POLLNVAL | libc::POLLERR | libc::POLLHUP)) != 0 {
+            return TERMINATE_RECEIVED.load(Ordering::Acquire);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn wait_for_termination_signal_blocking() -> bool {
     false
 }
 

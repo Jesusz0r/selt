@@ -494,6 +494,9 @@ fn run_interactive(args: &[String]) -> ExitCode {
     if is_temp {
         let _ = std::fs::remove_dir_all(&session_bundle_dir);
     }
+    if selt_shared::tty::termination_signal_received() {
+        return ExitCode::from(143);
+    }
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -955,7 +958,30 @@ struct BackgroundJobReaper;
 
 impl Drop for BackgroundJobReaper {
     fn drop(&mut self) {
-        selt_agent::tools::bash::reap_background_bash_jobs();
+        if selt_shared::tty::termination_signal_received() {
+            selt_agent::tools::bash::reap_background_bash_jobs_for_exit();
+        } else {
+            selt_agent::tools::bash::reap_background_bash_jobs();
+        }
+    }
+}
+
+fn spawn_termination_reaper(grace_for_tui: bool) {
+    if selt_shared::tty::install_termination_signal_handler().is_ok() {
+        let _ = std::thread::Builder::new()
+            .name("selt-sigterm-reaper".into())
+            .spawn(move || {
+                if selt_shared::tty::wait_for_termination_signal_blocking() {
+                    selt_agent::tools::bash::reap_background_bash_jobs_for_exit();
+                    if grace_for_tui {
+                        // Normal TUI shutdown wakes immediately on `LoopEvent::Terminate`,
+                        // restores ANSI/termios, cleans temp dirs, and returns from `main()`.
+                        // Keep a hard-exit backstop inside the host's 450ms SIGKILL window.
+                        std::thread::sleep(std::time::Duration::from_millis(220));
+                    }
+                    std::process::exit(143);
+                }
+            });
     }
 }
 
@@ -968,13 +994,16 @@ fn main() -> ExitCode {
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
     if let Some(pos) = args.iter().position(|a| a == "--subagent-task") {
+        spawn_termination_reaper(false);
         let path = args.get(pos + 1).map(String::as_str).unwrap_or("");
         return run_subagent_task(path);
     }
     if args.iter().any(|a| a == "--complete") {
+        spawn_termination_reaper(false);
         return run_complete(&args);
     }
     if args.iter().any(|a| a == "-p" || a == "--print") {
+        spawn_termination_reaper(false);
         return run_print_prompt(&args);
     }
     match args.first().map(String::as_str) {
@@ -1002,6 +1031,9 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
-        _ => run_interactive(&args),
+        _ => {
+            spawn_termination_reaper(true);
+            run_interactive(&args)
+        }
     }
 }

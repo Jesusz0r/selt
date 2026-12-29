@@ -626,7 +626,7 @@ impl Drop for PtySession {
             .name("selt-pty-reap".to_string())
             .spawn(move || {
                 drop(master);
-                let deadline = Instant::now() + Duration::from_millis(150);
+                let deadline = Instant::now() + Duration::from_millis(450);
                 while !exited.load(Ordering::Acquire) && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(10));
                 }

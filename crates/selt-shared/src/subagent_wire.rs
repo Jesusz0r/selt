@@ -411,8 +411,8 @@ pub fn open_regular_readonly_nofollow(path: &Path) -> std::io::Result<fs::File> 
     Ok(file)
 }
 
-/// Append a single line to a regular `0o600` file without following symlinks or blocking on FIFOs.
-pub fn append_line_0600_nofollow(path: &Path, line: &[u8]) -> std::io::Result<()> {
+/// Open (or create) a regular `0o600` file for appending without following symlinks or blocking on FIFOs.
+pub fn open_append_0600_nofollow(path: &Path) -> std::io::Result<fs::File> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -426,7 +426,7 @@ pub fn append_line_0600_nofollow(path: &Path, line: &[u8]) -> std::io::Result<()
         opts.mode(0o600);
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = opts.open(path)?;
+    let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -434,6 +434,12 @@ pub fn append_line_0600_nofollow(path: &Path, line: &[u8]) -> std::io::Result<()
             "not a regular file",
         ));
     }
+    Ok(file)
+}
+
+/// Append a single line to a regular `0o600` file without following symlinks or blocking on FIFOs.
+pub fn append_line_0600_nofollow(path: &Path, line: &[u8]) -> std::io::Result<()> {
+    let mut file = open_append_0600_nofollow(path)?;
     file.write_all(line)
 }
 
@@ -899,6 +905,8 @@ pub fn clear_terminal_events_artifacts(events_dir: &Path, terminal_id: &str) {
     {
         let _ = fs::remove_dir_all(inbox_dir);
     }
+
+    crate::bg_jobs::clear_terminal_bg_jobs(events_dir, terminal_id);
 }
 
 /// Write a run-scoped cancel marker tagged with `created_at` so stale cancellations from

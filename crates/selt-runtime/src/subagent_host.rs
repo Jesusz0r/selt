@@ -497,7 +497,7 @@ impl SubagentHost {
             if std::thread::Builder::new()
                 .name("selt-subagent-kill-escalate".into())
                 .spawn(move || {
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(450));
                     if let Ok(g) = pid_arc_escalate.lock()
                         && *g == Some(pid)
                     {

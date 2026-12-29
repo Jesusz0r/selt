@@ -1,6 +1,7 @@
 //! Shared contracts, validation, preferences, and crash-durability helpers
 //! for Selt. Pure Rust with zero UI framework dependencies.
 
+pub mod bg_jobs;
 pub mod commands;
 pub mod crash_log;
 pub mod desktop_use;
@@ -422,6 +423,70 @@ pub fn is_pid_alive(pid: u32) -> bool {
     {
         let _ = pid;
         true
+    }
+}
+
+/// Returns `true` if any process currently belongs to Unix process group `pgid`.
+pub fn is_process_group_alive(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(p) = libc::pid_t::try_from(pgid) else {
+            return false;
+        };
+        if p <= 1 {
+            return false;
+        }
+        // SAFETY: `p > 1`, so `-p < -1` probes process group `p` without sending a signal.
+        let rc = unsafe { libc::kill(-p, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
+/// Non-reaping Unix exit probe (`waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)`).
+///
+/// Returns `true` when direct child `pid` has exited (or is already reaped / `ECHILD`),
+/// while keeping the zombie unreaped so the OS cannot recycle `pid` before group signals finish.
+pub fn child_exited_unreaped(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return true;
+        }
+        let id = libc::id_t::from(pid);
+        // SAFETY: `siginfo_t` is POD; POSIX `waitid` requires zeroing so `si_pid == 0` when running.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: Peeks exit status of direct child `pid` without reaping it.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: `si_pid()` reads the populated `siginfo_t` union field after `waitid == 0`.
+            let si_pid = unsafe { info.si_pid() };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let si_pid = info.si_pid;
+            si_pid != 0
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 

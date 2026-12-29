@@ -225,6 +225,14 @@ fn run_tui_loop(
             }
         }
     });
+    let term_tx = loop_tx.clone();
+    let _ = std::thread::Builder::new()
+        .name("selt-tui-term-watch".into())
+        .spawn(move || {
+            if selt_shared::tty::wait_for_termination_signal_blocking() {
+                let _ = term_tx.send(LoopEvent::Terminate);
+            }
+        });
 
     let bg_tx = BgSender::new(loop_tx);
     let inbox_stop = Arc::new(AtomicBool::new(false));
@@ -331,6 +339,12 @@ fn run_tui_loop(
     }
 
     loop {
+        if selt_shared::tty::termination_signal_received() {
+            inbox_stop.store(true, Ordering::Relaxed);
+            cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
+            engine_actor.request_shutdown_nonblocking();
+            return Ok(());
+        }
         if needs_redraw {
             let (cols, rows) = last_size;
             if clear_screen {
@@ -381,6 +395,12 @@ fn run_tui_loop(
                     inbox_stop.store(true, Ordering::Relaxed);
                     cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
                     engine_actor.shutdown();
+                    return Ok(());
+                }
+                LoopEvent::Terminate => {
+                    inbox_stop.store(true, Ordering::Relaxed);
+                    cleanup_on_exit(&mut active_cancel, &mut pending_bash_replies, sidecar);
+                    engine_actor.request_shutdown_nonblocking();
                     return Ok(());
                 }
                 LoopEvent::Resize => {
@@ -993,6 +1013,7 @@ fn run_tui_loop(
                             sidecar.emit_session_title(&title, custom);
                         }
                         SlashOutcome::ClearSession => {
+                            crate::tools::bash::reap_background_bash_jobs();
                             crate::tools::preview::clear_session_approved_origins(Some(
                                 &opts.session_id,
                             ));

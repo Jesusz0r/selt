@@ -1,13 +1,22 @@
 //! Interruptible bash tool with process-group ownership, bounded output, and timeout/cancel kill.
 
 use std::fs::OpenOptions;
-use std::io::Read as _;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use selt_shared::bg_jobs::{
+    BG_JOB_DETAIL_TAIL_BYTES, BG_JOB_SUMMARY_TAIL_BYTES, BG_JOB_VERSION, BgJobDetail,
+    BgJobManifest, BgJobStatus, BgJobSummary, MAX_BG_JOB_COMMAND_CHARS, MAX_BG_JOB_LOG_BYTES,
+    bg_job_log_path, bg_job_manifest_path, bg_job_number, bg_job_stop_path, bg_job_stop_requested,
+    ensure_private_bg_jobs_dir, last_non_empty_line_excerpt, read_bg_log_tail,
+    update_bg_job_manifest_if_present, write_bg_job_manifest,
+};
+use selt_shared::durable_write::atomic_write_no_sync;
+use selt_shared::subagent_wire::{open_append_0600_nofollow, open_regular_readonly_nofollow};
 use serde_json::Value;
 
 use crate::permissions::{
@@ -30,47 +39,386 @@ const BASH_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const BASH_LIVE_PREVIEW_CHARS: usize = 160;
 const BASH_BG_STARTUP_PROBE_MS: u64 = 300;
 const BASH_BG_INITIAL_LOG_BYTES: usize = 4 * 1024;
-static BG_LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+const BASH_BG_GRACE_STOP_MS: u64 = 250;
+const BASH_BG_SIGTERM_GRACE_MS: u64 = 120;
+const BASH_BG_LOG_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+static BG_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct BoundedBgLog {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    bytes_written: usize,
+    last_error_at: Option<Instant>,
+}
+
+impl BoundedBgLog {
+    fn create(path: PathBuf) -> std::io::Result<Self> {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true).read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            bytes_written: 0,
+            last_error_at: None,
+        })
+    }
+
+    fn in_error_backoff(&self) -> bool {
+        self.last_error_at
+            .is_some_and(|t| t.elapsed() < BASH_BG_LOG_RETRY_BACKOFF)
+    }
+
+    fn append(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.bytes_written.saturating_add(chunk.len()) > MAX_BG_JOB_LOG_BYTES {
+            if !self.in_error_backoff() {
+                self.compact_and_append(chunk);
+            }
+            return;
+        }
+        if self.file.is_none() {
+            if self.in_error_backoff() {
+                return;
+            }
+            match open_append_0600_nofollow(&self.path) {
+                Ok(f) => {
+                    self.file = Some(f);
+                    self.last_error_at = None;
+                }
+                Err(_) => {
+                    self.last_error_at = Some(Instant::now());
+                    return;
+                }
+            }
+        }
+        if let Some(ref mut f) = self.file {
+            if f.write_all(chunk).is_ok() {
+                self.bytes_written = self.bytes_written.saturating_add(chunk.len());
+                self.last_error_at = None;
+            } else {
+                self.file = None;
+                self.last_error_at = Some(Instant::now());
+            }
+        }
+    }
+
+    fn compact_and_append(&mut self, chunk: &[u8]) {
+        let keep_target = (MAX_BG_JOB_LOG_BYTES / 2).max(4096);
+        let max_tail = keep_target.saturating_sub(chunk.len().min(keep_target));
+        let (tail_str, _, _) = if max_tail > 0 {
+            read_bg_log_tail(&self.path, max_tail)
+        } else {
+            (String::new(), true, 0)
+        };
+        let mut merged = tail_str.into_bytes();
+        let append_slice = if chunk.len() > MAX_BG_JOB_LOG_BYTES {
+            &chunk[chunk.len() - MAX_BG_JOB_LOG_BYTES..]
+        } else {
+            chunk
+        };
+        merged.extend_from_slice(append_slice);
+        if merged.len() > MAX_BG_JOB_LOG_BYTES {
+            let drop_n = merged.len() - MAX_BG_JOB_LOG_BYTES;
+            merged.drain(..drop_n);
+            let mut skip = 0usize;
+            while skip < 3 && skip < merged.len() && (merged[skip] & 0b1100_0000) == 0b1000_0000 {
+                skip += 1;
+            }
+            if skip > 0 {
+                merged.drain(..skip);
+            }
+        }
+        self.file = None;
+        if atomic_write_no_sync(&self.path, &merged).is_ok() {
+            self.bytes_written = merged.len();
+            match open_append_0600_nofollow(&self.path) {
+                Ok(f) => {
+                    self.file = Some(f);
+                    self.last_error_at = None;
+                }
+                Err(_) => {
+                    self.last_error_at = Some(Instant::now());
+                }
+            }
+        } else {
+            self.last_error_at = Some(Instant::now());
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(ref mut f) = self.file {
+            let _ = f.flush();
+        }
+    }
+}
+
+struct BgJobHandle {
+    job_id: String,
+    pgid: u32,
+    events_dir: Option<PathBuf>,
+    terminal_id: Option<String>,
+    log_path: PathBuf,
+    cleanup_standalone_log: bool,
+    manifest: Mutex<BgJobManifest>,
+    stop_requested: AtomicBool,
+    fast_stop: AtomicBool,
+    group_terminated: AtomicBool,
+    finished: AtomicBool,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
+}
+
+impl BgJobHandle {
+    fn request_stop(&self) {
+        self.request_stop_with_mode(false);
+    }
+
+    fn request_stop_with_mode(&self, fast: bool) {
+        if fast {
+            self.fast_stop.store(true, Ordering::Release);
+        }
+        self.stop_requested.store(true, Ordering::Release);
+        if let Ok(_g) = self.wake_lock.lock() {
+            self.wake_cv.notify_all();
+        }
+    }
+
+    fn wait_until_finished(&self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        if let Ok(mut guard) = self.wake_lock.lock() {
+            while !self.finished.load(Ordering::Acquire) {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let Ok((g, res)) = self.wake_cv.wait_timeout(guard, rem) else {
+                    break;
+                };
+                guard = g;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn persist_initial_manifest(&self) {
+        if let (Some(dir), Some(_)) = (self.events_dir.as_deref(), self.terminal_id.as_deref())
+            && let Ok(m) = self.manifest.lock()
+        {
+            let _ = write_bg_job_manifest(dir, &m);
+        }
+    }
+
+    fn persist_terminal_manifest(&self) {
+        if let (Some(dir), Some(_)) = (self.events_dir.as_deref(), self.terminal_id.as_deref())
+            && let Ok(m) = self.manifest.lock()
+        {
+            let _ = update_bg_job_manifest_if_present(dir, &m);
+        }
+    }
+
+    fn mark_finished(&self, status: BgJobStatus, exit_code: Option<i32>) {
+        if let Ok(mut m) = self.manifest.lock() {
+            m.status = status;
+            m.exit_code = exit_code;
+            m.ended_at = Some(selt_shared::now_ms());
+        }
+        self.persist_terminal_manifest();
+        self.finished.store(true, Ordering::Release);
+        if let Ok(_g) = self.wake_lock.lock() {
+            self.wake_cv.notify_all();
+        }
+    }
+}
 
 struct BgRegistry {
-    pids: Mutex<Vec<u32>>,
-    logs: Mutex<Vec<PathBuf>>,
+    jobs: Mutex<Vec<Arc<BgJobHandle>>>,
+    shutting_down: AtomicBool,
 }
 
 impl BgRegistry {
     fn new() -> Self {
         Self {
-            pids: Mutex::new(Vec::new()),
-            logs: Mutex::new(Vec::new()),
+            jobs: Mutex::new(Vec::new()),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
-    fn track(&self, pid: u32, log_path: PathBuf) {
-        if pid > 1
-            && let Ok(mut guard) = self.pids.lock()
-        {
-            guard.push(pid);
+    fn register(&self, handle: Arc<BgJobHandle>) {
+        let stop_immediately = self.shutting_down.load(Ordering::Acquire)
+            || selt_shared::tty::termination_signal_received();
+        if stop_immediately {
+            handle.request_stop_with_mode(true);
         }
-        if let Ok(mut guard) = self.logs.lock() {
-            guard.push(log_path);
-        }
-    }
-
-    fn untrack_pid(&self, pid: u32) {
-        if let Ok(mut guard) = self.pids.lock() {
-            guard.retain(|&p| p != pid);
-        }
-    }
-
-    fn reap_all(&self) {
-        if let Ok(mut guard) = self.pids.lock() {
-            for pid in guard.drain(..) {
-                let _ = selt_shared::kill_process_group(pid, true);
+        if let Ok(mut guard) = self.jobs.lock() {
+            guard.push(handle);
+            // Retain up to 64 historical completed jobs in memory while keeping every active job.
+            let finished_count = guard
+                .iter()
+                .filter(|j| j.finished.load(Ordering::Acquire))
+                .count();
+            if finished_count > 64 {
+                let mut to_drop = finished_count - 64;
+                guard.retain(|j| {
+                    if to_drop > 0 && j.finished.load(Ordering::Acquire) {
+                        to_drop -= 1;
+                        if j.cleanup_standalone_log {
+                            let _ = std::fs::remove_file(&j.log_path);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
-        if let Ok(mut guard) = self.logs.lock() {
-            for path in guard.drain(..) {
-                let _ = std::fs::remove_file(path);
+    }
+
+    fn snapshot_handles(&self) -> Vec<Arc<BgJobHandle>> {
+        self.jobs.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn stop_job(&self, job_id: &str) -> bool {
+        let found = self
+            .snapshot_handles()
+            .into_iter()
+            .find(|h| h.job_id == job_id);
+        let Some(handle) = found else {
+            return false;
+        };
+        if handle.finished.load(Ordering::Acquire) {
+            return false;
+        }
+        handle.request_stop();
+        true
+    }
+
+    fn active_count(&self) -> usize {
+        self.snapshot_handles()
+            .into_iter()
+            .filter(|h| !h.finished.load(Ordering::Acquire))
+            .count()
+    }
+
+    fn list_summaries(&self) -> Vec<BgJobSummary> {
+        let mut out: Vec<BgJobSummary> = self
+            .snapshot_handles()
+            .into_iter()
+            .filter_map(|h| {
+                let manifest = h.manifest.lock().ok()?.clone();
+                let (tail, _, log_bytes) = read_bg_log_tail(&h.log_path, BG_JOB_SUMMARY_TAIL_BYTES);
+                let latest_output = last_non_empty_line_excerpt(&tail, 96);
+                Some(BgJobSummary {
+                    manifest,
+                    latest_output,
+                    log_bytes,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.manifest
+                .status
+                .is_active()
+                .cmp(&a.manifest.status.is_active())
+                .then_with(|| b.manifest.started_at.cmp(&a.manifest.started_at))
+                .then_with(|| {
+                    bg_job_number(&b.manifest.job_id).cmp(&bg_job_number(&a.manifest.job_id))
+                })
+        });
+        out
+    }
+
+    fn load_detail(&self, job_id: &str) -> Result<BgJobDetail, String> {
+        let handle = self
+            .snapshot_handles()
+            .into_iter()
+            .find(|h| h.job_id == job_id)
+            .ok_or_else(|| format!("background command '{job_id}' not found"))?;
+        let manifest = handle
+            .manifest
+            .lock()
+            .map_err(|_| "background job state unavailable".to_string())?
+            .clone();
+        let (output, truncated, log_bytes) =
+            read_bg_log_tail(&handle.log_path, BG_JOB_DETAIL_TAIL_BYTES);
+        let latest_output = last_non_empty_line_excerpt(&output, 96);
+        Ok(BgJobDetail {
+            summary: BgJobSummary {
+                manifest,
+                latest_output,
+                log_bytes,
+            },
+            output,
+            truncated,
+            log_path: Some(handle.log_path.display().to_string()),
+        })
+    }
+
+    fn reap_all_with_mode(&self, for_exit: bool) {
+        if for_exit {
+            self.shutting_down.store(true, Ordering::Release);
+        }
+        let max_passes = if for_exit { 4 } else { 1 };
+        for _ in 0..max_passes {
+            let handles = self.snapshot_handles();
+            if handles.is_empty() {
+                break;
+            }
+            for h in &handles {
+                if !h.finished.load(Ordering::Acquire) {
+                    h.request_stop_with_mode(for_exit);
+                }
+            }
+            let wait_ms = if for_exit {
+                BASH_BG_SIGTERM_GRACE_MS + 90
+            } else {
+                BASH_BG_GRACE_STOP_MS + 180
+            };
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            for h in &handles {
+                if !h.finished.load(Ordering::Acquire) {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        h.wait_until_finished(rem);
+                    }
+                }
+            }
+            // Force-kill any stubborn process group whose monitor did not finish within budget
+            // (and has not already terminated & reaped the PGID).
+            for h in &handles {
+                if !h.finished.load(Ordering::Acquire)
+                    && !h.group_terminated.load(Ordering::Acquire)
+                {
+                    let _ = selt_shared::kill_process_group(h.pgid, true);
+                }
+            }
+            let processed: Vec<usize> = handles.iter().map(|h| Arc::as_ptr(h) as usize).collect();
+            if let Ok(mut guard) = self.jobs.lock() {
+                guard.retain(|j| {
+                    let ptr = Arc::as_ptr(j) as usize;
+                    let was_processed = processed.contains(&ptr);
+                    let drop_entry =
+                        was_processed && (for_exit || j.finished.load(Ordering::Acquire));
+                    if drop_entry {
+                        if j.cleanup_standalone_log {
+                            let _ = std::fs::remove_file(&j.log_path);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
     }
@@ -83,27 +431,133 @@ fn bg_registry() -> &'static BgRegistry {
 
 /// Terminate any background `bash(background=true)` process groups still alive in this agent.
 pub fn reap_background_bash_jobs() {
-    bg_registry().reap_all();
+    bg_registry().reap_all_with_mode(false);
 }
 
-fn create_private_bg_log() -> Result<(PathBuf, std::fs::File), String> {
-    let seq = BG_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("selt-bash-bg-{}-{seq}.log", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true).read(true);
-    #[cfg(unix)]
+/// Fast-path termination reaper invoked on `SIGTERM`/`SIGHUP` so stubborn process groups
+/// escalate to `SIGKILL` well inside the host PTY/subagent force-kill deadline.
+pub fn reap_background_bash_jobs_for_exit() {
+    bg_registry().reap_all_with_mode(true);
+}
+
+/// Stop one specific in-process background `bash(background=true)` job by `job_id`.
+pub fn stop_background_bash_job(job_id: &str) -> bool {
+    bg_registry().stop_job(job_id)
+}
+
+/// Number of currently active `bash(background=true)` commands in this agent process.
+pub fn active_background_bash_count() -> usize {
+    bg_registry().active_count()
+}
+
+/// List background `bash(background=true)` commands tracked by this agent process
+/// (works in both Desktop-hosted and standalone TUI sessions).
+pub fn list_local_bg_jobs() -> Vec<BgJobSummary> {
+    bg_registry().list_summaries()
+}
+
+/// Load bounded live log output and metadata for a local background `bash` command.
+pub fn load_local_bg_job_detail(job_id: &str) -> Result<BgJobDetail, String> {
+    bg_registry().load_detail(job_id)
+}
+
+fn bg_job_scope(ctx: &ToolContext) -> (Option<PathBuf>, Option<String>, Option<String>) {
+    if let Some((ref dir, ref tid, ref run_id)) = ctx.subagent_claims_ctx
+        && selt_shared::subagent_wire::is_valid_terminal_id(tid)
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+        return (Some(dir.clone()), Some(tid.clone()), run_id.clone());
     }
-    let file = opts
-        .open(&path)
-        .map_err(|e| format!("failed to create background log {}: {e}", path.display()))?;
-    Ok((path, file))
+    let env_dir = std::env::var_os("SELT_EVENTS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let env_tid = std::env::var("SELT_TERMINAL_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| selt_shared::subagent_wire::is_valid_terminal_id(s));
+    if let (Some(dir), Some(tid)) = (env_dir, env_tid) {
+        (Some(dir), Some(tid), None)
+    } else {
+        (None, None, None)
+    }
 }
 
-fn read_bg_log_preview(path: &std::path::Path) -> String {
-    let Ok(file) = std::fs::File::open(path) else {
+fn highest_existing_bg_job_seq(term_dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(term_dir) else {
+        return 0;
+    };
+    let mut max_seq = 0u64;
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let stem = name
+            .strip_suffix(".json")
+            .or_else(|| name.strip_suffix(".log"))
+            .or_else(|| name.strip_suffix(".stop"));
+        if let Some(job_id) = stem
+            && selt_shared::bg_jobs::is_valid_bg_job_id(job_id)
+        {
+            max_seq = max_seq.max(bg_job_number(job_id));
+        }
+    }
+    max_seq
+}
+
+/// Atomically allocate a collision-free `bgcmd-<seq>` ID and its private `0o600` log file
+/// across parent agent, sibling subagents, and restarted sessions sharing `<events_dir>/bg-jobs/<tid>/`.
+fn allocate_bg_job_and_log(
+    events_dir: Option<&Path>,
+    terminal_id: Option<&str>,
+) -> Result<(u64, String, BoundedBgLog, bool), String> {
+    if let (Some(dir), Some(tid)) = (events_dir, terminal_id)
+        && let Ok(term_dir) = ensure_private_bg_jobs_dir(dir, tid)
+    {
+        let existing_max = highest_existing_bg_job_seq(&term_dir);
+        if existing_max > 0 {
+            BG_JOB_SEQ.fetch_max(existing_max.saturating_add(1), Ordering::Relaxed);
+        }
+        for _ in 0..256 {
+            let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+            let job_id = format!("bgcmd-{seq}");
+            if bg_job_manifest_path(dir, tid, &job_id)
+                .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
+                || bg_job_stop_path(dir, tid, &job_id)
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
+            {
+                continue;
+            }
+            let Some(path) = bg_job_log_path(dir, tid, &job_id) else {
+                return Err("invalid background job path".to_string());
+            };
+            match BoundedBgLog::create(path.clone()) {
+                Ok(log) => return Ok((seq, job_id, log, false)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create background log {}: {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        return Err("failed to allocate unique background job id".to_string());
+    }
+    // Standalone fallback without `SELT_EVENTS_DIR`: unpredictable UUID filename, mode `0o600`.
+    let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let job_id = format!("bgcmd-{seq}");
+    let path = std::env::temp_dir().join(format!(
+        "selt-bash-bg-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let log = BoundedBgLog::create(path.clone())
+        .map_err(|e| format!("failed to create background log {}: {e}", path.display()))?;
+    Ok((seq, job_id, log, true))
+}
+
+fn read_bg_log_preview(path: &Path) -> String {
+    let Ok(file) = open_regular_readonly_nofollow(path) else {
         return String::new();
     };
     let mut buf = Vec::new();
@@ -112,7 +566,8 @@ fn read_bg_log_preview(path: &std::path::Path) -> String {
         .read_to_end(&mut buf);
     let truncated = buf.len() > BASH_BG_INITIAL_LOG_BYTES;
     if truncated {
-        buf.truncate(BASH_BG_INITIAL_LOG_BYTES);
+        let cut = selt_shared::utf8_truncation_boundary(&buf, BASH_BG_INITIAL_LOG_BYTES);
+        buf.truncate(cut);
     }
     let text = String::from_utf8_lossy(&buf).trim().to_string();
     if truncated {
@@ -122,22 +577,143 @@ fn read_bg_log_preview(path: &std::path::Path) -> String {
     }
 }
 
+fn spawn_bg_log_pipe_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    sink: Arc<Mutex<BoundedBgLog>>,
+    signal: Arc<PipeDrainSignal>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let signal_for_thread = Arc::clone(&signal);
+    match std::thread::Builder::new()
+        .name("selt-bash-bg-log".into())
+        .spawn(move || {
+            let _done = signal_for_thread.guard();
+            let mut tmp = [0u8; 8 * 1024];
+            loop {
+                match reader.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = sink.lock() {
+                            guard.append(&tmp[..n]);
+                            guard.flush();
+                        }
+                    }
+                }
+            }
+        }) {
+        Ok(h) => Some(h),
+        Err(_) => {
+            signal.notify_done();
+            None
+        }
+    }
+}
+
+fn terminate_bg_child_and_group(
+    child: &mut Child,
+    pgid: u32,
+    child_reaped: &mut bool,
+    pipe_signal: &PipeDrainSignal,
+    fast: bool,
+) {
+    let grace_ms = if fast {
+        BASH_BG_SIGTERM_GRACE_MS
+    } else {
+        BASH_BG_GRACE_STOP_MS
+    };
+    let grandchild_ms = if fast { 40 } else { 120 };
+    if !*child_reaped {
+        let _ = selt_shared::kill_process_group(pgid, false);
+        let deadline = Instant::now() + Duration::from_millis(grace_ms);
+        #[cfg(unix)]
+        let mut child_exited = false;
+        while Instant::now() < deadline {
+            #[cfg(unix)]
+            {
+                // Keep direct child as an unreaped zombie so the OS cannot recycle
+                // `pgid` while we finish signaling any surviving grandchildren.
+                if selt_shared::child_exited_unreaped(pgid) {
+                    child_exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            #[cfg(not(unix))]
+            {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        *child_reaped = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(12)),
+                    Err(_) => break,
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            if child_exited && !pipe_signal.is_drained() {
+                let gc_deadline = Instant::now() + Duration::from_millis(grandchild_ms);
+                while Instant::now() < gc_deadline && !pipe_signal.is_drained() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // Guarantee zero surviving grandchildren in `-pgid` before `child.wait()`
+            // reaps the zombie and releases `pgid` back to the OS.
+            let _ = selt_shared::kill_process_group(pgid, true);
+            let _ = child.kill();
+            let _ = child.wait();
+            *child_reaped = true;
+        }
+        #[cfg(not(unix))]
+        if !*child_reaped {
+            let _ = selt_shared::kill_process_group(pgid, true);
+            let _ = child.kill();
+            let _ = child.wait();
+            *child_reaped = true;
+        }
+        return;
+    }
+    // Direct child was already reaped earlier (surviving grandchild in `-pgid`).
+    // Verify the process group is still live before signaling.
+    let group_alive = if cfg!(unix) {
+        selt_shared::is_process_group_alive(pgid)
+    } else {
+        !pipe_signal.is_drained()
+    };
+    if group_alive {
+        let _ = selt_shared::kill_process_group(pgid, false);
+        let deadline = Instant::now() + Duration::from_millis(grandchild_ms);
+        while Instant::now() < deadline {
+            let still_alive = if cfg!(unix) {
+                selt_shared::is_process_group_alive(pgid)
+            } else {
+                !pipe_signal.is_drained()
+            };
+            if !still_alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        if selt_shared::is_process_group_alive(pgid) {
+            let _ = selt_shared::kill_process_group(pgid, true);
+        }
+    }
+}
+
 fn run_bash_background(
     ctx: &ToolContext,
     command: &str,
     sandbox_profile: Option<&str>,
 ) -> ToolExecResult {
-    let (log_path, log_out) = match create_private_bg_log() {
-        Ok(pair) => pair,
-        Err(err) => return ToolExecResult::err(format!("error: {err}")),
-    };
-    let log_err = match log_out.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return ToolExecResult::err(format!("error: failed to clone log fd: {e}"));
-        }
-    };
+    let (events_dir, terminal_id, run_id) = bg_job_scope(ctx);
+    let (seq, job_id, log, cleanup_standalone_log) =
+        match allocate_bg_job_and_log(events_dir.as_deref(), terminal_id.as_deref()) {
+            Ok(tuple) => tuple,
+            Err(err) => return ToolExecResult::err(format!("error: {err}")),
+        };
+    let log_path = log.path.clone();
+    let log_sink = Arc::new(Mutex::new(log));
+
     let mut cmd = if let Some(profile) = sandbox_profile {
         let mut c = Command::new(SANDBOX_EXEC);
         c.args(["-p", profile, "bash"]);
@@ -150,8 +726,8 @@ fn run_bash_background(
         .current_dir(&ctx.cwd)
         .env("PATH", trusted_path())
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     strip_sensitive_env(&mut cmd);
 
@@ -164,18 +740,40 @@ fn run_bash_background(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            drop(log_sink);
             let _ = std::fs::remove_file(&log_path);
             return ToolExecResult::err(format!("error: failed to spawn bash: {e}"));
         }
     };
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let reader_count = usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
+    let pipe_signal = PipeDrainSignal::new(reader_count);
+    let mut reader_handles = [
+        stdout_pipe.and_then(|out| {
+            spawn_bg_log_pipe_reader(out, Arc::clone(&log_sink), Arc::clone(&pipe_signal))
+        }),
+        stderr_pipe.and_then(|err| {
+            spawn_bg_log_pipe_reader(err, Arc::clone(&log_sink), Arc::clone(&pipe_signal))
+        }),
+    ];
+
     let pid = child.id();
     let probe_deadline = Instant::now() + Duration::from_millis(BASH_BG_STARTUP_PROBE_MS);
     let mut poll_ms = 2u64;
     let early_exit = loop {
-        if ctx.cancel.load(Ordering::Relaxed) {
-            kill_process_group(&mut child);
-            let _ = child.wait();
+        if ctx.cancel.load(Ordering::Relaxed) || selt_shared::tty::termination_signal_received() {
+            let mut reaped = false;
+            terminate_bg_child_and_group(
+                &mut child,
+                pid,
+                &mut reaped,
+                &pipe_signal,
+                selt_shared::tty::termination_signal_received(),
+            );
+            pipe_signal.wait_and_join(&mut reader_handles, Duration::from_millis(120));
+            drop(log_sink);
             let _ = std::fs::remove_file(&log_path);
             return ToolExecResult::err("error: command cancelled");
         }
@@ -192,44 +790,227 @@ fn run_bash_background(
         }
     };
 
-    let preview = read_bg_log_preview(&log_path);
-    if let Some(status) = early_exit {
-        let _ = std::fs::remove_file(&log_path);
-        let ok = status.success();
-        let exit_code = status.code();
-        let body = if preview.is_empty() {
-            if ok {
-                "(no output)".to_string()
-            } else {
-                format!("exit {}", exit_code.unwrap_or(-1))
-            }
-        } else if ok {
-            preview
-        } else {
-            format!("{preview}\n[exit {}]", exit_code.unwrap_or(-1))
-        };
-        return ToolExecResult {
-            content: body,
-            images: Vec::new(),
-            is_error: !ok,
-            executed: true,
-            exit_code,
-            touched_path: None,
-            repro: Some(command.to_string()),
-            secret_approval_refused: false,
-        };
+    if !crate::permissions::is_read_only_bash_command(command) {
+        crate::tools::fs_index::mark_workspace_dirty(&ctx.cwd);
     }
 
-    bg_registry().track(pid, log_path.clone());
-    // Detach reaper thread so the child doesn't linger as a zombie and its PID is
-    // untracked immediately on exit (preventing PID-reuse hazards in long TUI sessions).
-    std::thread::spawn(move || {
-        let _ = child.wait();
-        bg_registry().untrack_pid(pid);
+    if let Some(status) = early_exit {
+        pipe_signal.wait_and_join(
+            &mut reader_handles,
+            Duration::from_millis(BASH_PIPE_DRAIN_MS),
+        );
+        // Keep tracking if any descendant remains alive in process group `pid`
+        // (including detached-stdio daemonizers such as `server >/tmp/out 2>&1 &`).
+        let still_alive_in_group = if cfg!(unix) {
+            selt_shared::is_process_group_alive(pid)
+        } else {
+            !pipe_signal.is_drained()
+        };
+        if !still_alive_in_group {
+            if let Ok(mut g) = log_sink.lock() {
+                g.flush();
+            }
+            let preview = read_bg_log_preview(&log_path);
+            drop(log_sink);
+            let _ = std::fs::remove_file(&log_path);
+            let ok = status.success();
+            let exit_code = status.code();
+            let body = if preview.is_empty() {
+                if ok {
+                    "(no output)".to_string()
+                } else {
+                    format!("exit {}", exit_code.unwrap_or(-1))
+                }
+            } else if ok {
+                preview
+            } else {
+                format!("{preview}\n[exit {}]", exit_code.unwrap_or(-1))
+            };
+            return ToolExecResult {
+                content: body,
+                images: Vec::new(),
+                is_error: !ok,
+                executed: true,
+                exit_code,
+                touched_path: None,
+                repro: Some(command.to_string()),
+                secret_approval_refused: false,
+            };
+        }
+    }
+
+    if let Ok(mut g) = log_sink.lock() {
+        g.flush();
+    }
+    let preview = read_bg_log_preview(&log_path);
+
+    let manifest = BgJobManifest {
+        version: BG_JOB_VERSION,
+        job_id: job_id.clone(),
+        terminal_id: terminal_id
+            .clone()
+            .unwrap_or_else(|| format!("local-{}", std::process::id())),
+        run_id,
+        owner_pid: std::process::id(),
+        pid,
+        pgid: pid,
+        command: selt_shared::truncate_utf8(command.trim(), MAX_BG_JOB_COMMAND_CHARS),
+        cwd: ctx.cwd.display().to_string(),
+        started_at: selt_shared::now_ms(),
+        ended_at: None,
+        exit_code: None,
+        status: BgJobStatus::Running,
+    };
+    let handle = Arc::new(BgJobHandle {
+        job_id: job_id.clone(),
+        pgid: pid,
+        events_dir: events_dir.clone(),
+        terminal_id: terminal_id.clone(),
+        log_path: log_path.clone(),
+        cleanup_standalone_log,
+        manifest: Mutex::new(manifest),
+        stop_requested: AtomicBool::new(false),
+        fast_stop: AtomicBool::new(false),
+        group_terminated: AtomicBool::new(false),
+        finished: AtomicBool::new(false),
+        wake_lock: Mutex::new(()),
+        wake_cv: Condvar::new(),
     });
+    handle.persist_initial_manifest();
+    bg_registry().register(Arc::clone(&handle));
+
+    let initial_reaped = early_exit.is_some();
+    let initial_exit_code = early_exit.and_then(|s| s.code());
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let child_slot_mon = Arc::clone(&child_slot);
+    let pipe_signal_mon = Arc::clone(&pipe_signal);
+    let monitor_handle = Arc::clone(&handle);
+    let monitor_spawned = std::thread::Builder::new()
+        .name(format!("selt-bg-mon-{seq}"))
+        .spawn(move || {
+            let Some(mut child) = child_slot_mon.lock().ok().and_then(|mut g| g.take()) else {
+                return;
+            };
+            let mut child_reaped = initial_reaped;
+            let mut saved_exit_code = initial_exit_code;
+            let mut wait_ms = 25u64;
+            loop {
+                let disk_stop = monitor_handle
+                    .events_dir
+                    .as_deref()
+                    .zip(monitor_handle.terminal_id.as_deref())
+                    .is_some_and(|(dir, tid)| {
+                        bg_job_stop_requested(dir, tid, &monitor_handle.job_id)
+                    });
+                if monitor_handle.stop_requested.load(Ordering::Acquire) || disk_stop {
+                    let already_dead = child_reaped
+                        && if cfg!(unix) {
+                            !selt_shared::is_process_group_alive(pid)
+                        } else {
+                            pipe_signal_mon.is_drained()
+                        };
+                    if !already_dead {
+                        let fast = monitor_handle.fast_stop.load(Ordering::Acquire);
+                        terminate_bg_child_and_group(
+                            &mut child,
+                            pid,
+                            &mut child_reaped,
+                            &pipe_signal_mon,
+                            fast,
+                        );
+                    }
+                    monitor_handle
+                        .group_terminated
+                        .store(true, Ordering::Release);
+                    pipe_signal_mon.wait_and_join(&mut reader_handles, Duration::from_millis(120));
+                    if let Ok(mut g) = log_sink.lock() {
+                        g.flush();
+                    }
+                    drop(log_sink);
+                    let final_status = if already_dead {
+                        BgJobStatus::Exited
+                    } else {
+                        BgJobStatus::Stopped
+                    };
+                    monitor_handle.mark_finished(final_status, saved_exit_code);
+                    break;
+                }
+                if !child_reaped {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            child_reaped = true;
+                            saved_exit_code = status.code();
+                            let still_alive = if cfg!(unix) {
+                                selt_shared::is_process_group_alive(pid)
+                            } else {
+                                !pipe_signal_mon.is_drained()
+                            };
+                            if !still_alive {
+                                monitor_handle
+                                    .group_terminated
+                                    .store(true, Ordering::Release);
+                                pipe_signal_mon
+                                    .wait_and_join(&mut reader_handles, Duration::from_millis(150));
+                                if let Ok(mut g) = log_sink.lock() {
+                                    g.flush();
+                                }
+                                drop(log_sink);
+                                monitor_handle.mark_finished(BgJobStatus::Exited, saved_exit_code);
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            monitor_handle.mark_finished(BgJobStatus::Exited, saved_exit_code);
+                            break;
+                        }
+                    }
+                } else {
+                    let still_alive = if cfg!(unix) {
+                        selt_shared::is_process_group_alive(pid)
+                    } else {
+                        !pipe_signal_mon.is_drained()
+                    };
+                    if !still_alive {
+                        monitor_handle
+                            .group_terminated
+                            .store(true, Ordering::Release);
+                        pipe_signal_mon
+                            .wait_and_join(&mut reader_handles, Duration::from_millis(100));
+                        if let Ok(mut g) = log_sink.lock() {
+                            g.flush();
+                        }
+                        drop(log_sink);
+                        monitor_handle.mark_finished(BgJobStatus::Exited, saved_exit_code);
+                        break;
+                    }
+                }
+                if let Ok(guard) = monitor_handle.wake_lock.lock()
+                    && !monitor_handle.stop_requested.load(Ordering::Acquire)
+                {
+                    let _ = monitor_handle
+                        .wake_cv
+                        .wait_timeout(guard, Duration::from_millis(wait_ms));
+                }
+                wait_ms = (wait_ms * 2).min(150);
+            }
+        });
+
+    if monitor_spawned.is_err() {
+        let mut reaped = initial_reaped;
+        if let Ok(mut g) = child_slot.lock()
+            && let Some(mut child) = g.take()
+        {
+            terminate_bg_child_and_group(&mut child, pid, &mut reaped, &pipe_signal, true);
+        } else {
+            let _ = selt_shared::kill_process_group(pid, true);
+        }
+        handle.mark_finished(BgJobStatus::Stopped, initial_exit_code);
+        return ToolExecResult::err("error: failed to spawn background job monitor thread");
+    }
 
     let mut lines = vec![
-        format!("Started background process (pid={pid}, pgid={pid})."),
+        format!("Started background process (job_id={job_id}, pid={pid}, pgid={pid})."),
         format!("Log file: {}", log_path.display()),
         format!("Stop with: kill -- -{pid}"),
     ];
@@ -475,6 +1256,10 @@ impl PipeDrainSignal {
         }
     }
 
+    pub(crate) fn is_drained(&self) -> bool {
+        self.pending.lock().map(|g| *g == 0).unwrap_or(true)
+    }
+
     pub(crate) fn wait_and_join(
         &self,
         handles: &mut [Option<std::thread::JoinHandle<()>>],
@@ -641,10 +1426,6 @@ pub fn run_bash_with_progress(
         None
     };
 
-    if input.get("background").and_then(Value::as_bool) == Some(true) {
-        return run_bash_background(ctx, command, sandbox_profile.as_deref());
-    }
-
     if let Some(redirect) = classify_redundant_edit_or_sessions_bash(command) {
         let is_headless_subagent = ctx
             .subagent_claims_ctx
@@ -654,6 +1435,10 @@ pub fn run_bash_with_progress(
         if !(redirect == NativeToolBashRedirect::SessionsCli && is_headless_subagent) {
             return ToolExecResult::refused(redirect.refusal_message());
         }
+    }
+
+    if input.get("background").and_then(Value::as_bool) == Some(true) {
+        return run_bash_background(ctx, command, sandbox_profile.as_deref());
     }
     let timeout = resolve_bash_timeout_input(input);
     let mut cmd = if let Some(ref profile) = sandbox_profile {
@@ -702,7 +1487,7 @@ pub fn run_bash_with_progress(
     let mut last_progress_at = Instant::now();
     let mut last_progress_bytes = 0usize;
     let exit_status = loop {
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if ctx.cancel.load(Ordering::Relaxed) || selt_shared::tty::termination_signal_received() {
             cancelled = true;
             kill_process_group(&mut child);
             break child.wait().ok();
@@ -891,10 +1676,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static TEST_BG_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn detached_background_and_open_pipe_children_do_not_hang_or_stall() {
+        let _bg_guard = TEST_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
         use std::sync::atomic::AtomicBool;
+
+        let tmp_events = std::env::temp_dir().join(format!(
+            "selt-bash-test-events-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_events).unwrap();
 
         let ctx = ToolContext {
             cwd: std::env::temp_dir(),
@@ -905,7 +1700,7 @@ mod tests {
             permission_rules: ProjectPermissionRules::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             approve_bash: None,
-            subagent_claims_ctx: None,
+            subagent_claims_ctx: Some((tmp_events.clone(), "term-test".into(), None)),
             sessions_root: None,
             current_session_id: None,
             provider: None,
@@ -984,7 +1779,95 @@ mod tests {
         assert!(bg_mode.content.contains("server-ready"));
         assert!(bg_mode.content.contains("Stop with: kill -- -"));
         assert!(t2.elapsed() < Duration::from_millis(1_500));
+
+        // Background job is inspectable locally (list + live log tail) and stoppable by job_id.
+        let jobs = list_local_bg_jobs();
+        let active = jobs
+            .iter()
+            .find(|j| j.manifest.command.contains("server-ready"))
+            .expect("background job should be listed in local registry");
+        assert!(active.manifest.status.is_active());
+        assert!(active_background_bash_count() >= 1);
+        let detail = load_local_bg_job_detail(&active.manifest.job_id).unwrap();
+        assert!(detail.output.contains("server-ready"));
+        assert!(stop_background_bash_job(&active.manifest.job_id));
+
+        // Guard ordering: redundant sessions bash is refused even when `background: true`.
+        let bypassed = run_bash(
+            &ctx,
+            &serde_json::json!({
+                "command": "selt sessions list",
+                "background": true
+            }),
+        );
+        assert!(bypassed.is_error);
+
         reap_background_bash_jobs();
+        let _ = std::fs::remove_dir_all(&tmp_events);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_bash_allocates_disjoint_ids_and_tracks_detached_stdio_daemonizers() {
+        let _bg_guard = TEST_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
+        use std::sync::atomic::AtomicBool;
+
+        let tmp_events = std::env::temp_dir().join(format!(
+            "selt-bash-bg-collision-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let term_dir = ensure_private_bg_jobs_dir(&tmp_events, "term-shared").unwrap();
+        // Pre-seed conflicting files as if a restarted session or sibling subagent used bgcmd-1..2.
+        std::fs::write(term_dir.join("bgcmd-1.log"), b"prior\n").unwrap();
+        std::fs::write(term_dir.join("bgcmd-2.stop"), b"").unwrap();
+
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir(),
+            allow_paths: Default::default(),
+            protected_paths: Default::default(),
+            skills: Vec::new(),
+            permission_mode: AgentPermissionMode::Always,
+            permission_rules: ProjectPermissionRules::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            approve_bash: None,
+            subagent_claims_ctx: Some((tmp_events.clone(), "term-shared".into(), None)),
+            sessions_root: None,
+            current_session_id: None,
+            provider: None,
+            worldline_candidate: false,
+            project_key: None,
+            memory_root: None,
+        };
+
+        // Detached-stdio daemonizer exits its initial shell quickly while leaving a PGID grandchild.
+        let daemon = run_bash(
+            &ctx,
+            &serde_json::json!({
+                "command": "sleep 10 >/dev/null 2>&1 &",
+                "background": true
+            }),
+        );
+        assert!(!daemon.is_error, "unexpected error: {}", daemon.content);
+        assert!(
+            daemon.content.contains("Started background process"),
+            "detached daemonizer must stay tracked: {}",
+            daemon.content
+        );
+        let jobs = selt_shared::bg_jobs::list_bg_jobs(&tmp_events, Some("term-shared"));
+        assert_eq!(jobs.len(), 1);
+        assert!(
+            bg_job_number(&jobs[0].manifest.job_id) >= 3,
+            "allocator must skip pre-existing bgcmd-1/bgcmd-2, got {}",
+            jobs[0].manifest.job_id
+        );
+        assert!(jobs[0].manifest.status.is_active());
+
+        reap_background_bash_jobs();
+        let after = selt_shared::bg_jobs::list_bg_jobs(&tmp_events, Some("term-shared"));
+        assert_eq!(after.len(), 1);
+        assert!(!after[0].manifest.status.is_active());
+        let _ = std::fs::remove_dir_all(&tmp_events);
     }
 
     #[test]

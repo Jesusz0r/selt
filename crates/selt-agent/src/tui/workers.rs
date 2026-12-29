@@ -53,6 +53,7 @@ pub(super) enum LoopEvent {
     StdinEof,
     #[allow(dead_code)]
     Resize,
+    Terminate,
     Bg(Box<BgWorkerMsg>),
 }
 
@@ -293,6 +294,14 @@ impl EngineActorHandle {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+
+    /// Signal the engine actor to shut down without blocking the TUI exit path on
+    /// an in-flight network request (used on `SIGTERM`/`SIGHUP` so ANSI/termios
+    /// teardown runs immediately).
+    pub(super) fn request_shutdown_nonblocking(&mut self) {
+        let _ = self.cmd_tx.send(EngineCmd::Shutdown);
+        let _ = self.handle.take();
     }
 }
 
