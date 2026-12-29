@@ -1823,9 +1823,7 @@ pub(crate) fn jump_to_tab_and_close(state: &mut AppState, terminal_id: &str, tx:
 }
 
 pub(crate) fn next_subagent_inspector_wake_delay(state: &AppState) -> Option<Duration> {
-    if state.bg_wake.is_none() {
-        return None;
-    }
+    state.bg_wake.as_ref()?;
     if state.subagent_inspector.open {
         if state.subagent_inspector.list_loading || state.subagent_inspector.detail_loading {
             return None;
