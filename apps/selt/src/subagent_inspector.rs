@@ -908,7 +908,6 @@ fn rebuild_inspector_items(state: &mut AppState) {
                 usize::from(active_tid.as_deref() != Some(summary.parent_terminal_id.as_str())),
                 0usize,
                 std::cmp::Reverse(summary.created_at),
-                it.key.as_str(),
             ),
             InspectorItemKind::ExternalSubagent { terminal_id, .. } => (
                 1usize,
@@ -916,11 +915,10 @@ fn rebuild_inspector_items(state: &mut AppState) {
                 usize::from(active_tid.as_deref() != Some(terminal_id.as_str())),
                 1usize,
                 std::cmp::Reverse(0),
-                it.key.as_str(),
             ),
-            _ => (1, 2, 1, 2, std::cmp::Reverse(0), it.key.as_str()),
+            _ => (1, 2, 1, 2, std::cmp::Reverse(0)),
         };
-        rank(a).cmp(&rank(b))
+        rank(a).cmp(&rank(b)).then_with(|| a.key.cmp(&b.key))
     });
 
     // Background shell commands (`bash(background=true)`) scoped to `allowed_tids`.
@@ -960,17 +958,10 @@ fn rebuild_inspector_items(state: &mut AppState) {
                 usize::from(active_tid.as_deref() != Some(summary.manifest.terminal_id.as_str())),
                 std::cmp::Reverse(summary.manifest.started_at),
                 std::cmp::Reverse(bg_job_number(&summary.manifest.job_id)),
-                it.key.as_str(),
             ),
-            _ => (
-                1,
-                1,
-                std::cmp::Reverse(0),
-                std::cmp::Reverse(0),
-                it.key.as_str(),
-            ),
+            _ => (1, 1, std::cmp::Reverse(0), std::cmp::Reverse(0)),
         };
-        rank(a).cmp(&rank(b))
+        rank(a).cmp(&rank(b)).then_with(|| a.key.cmp(&b.key))
     });
 
     // Active or recent Verify runs scoped to `allowed_tids`.
@@ -1005,11 +996,10 @@ fn rebuild_inspector_items(state: &mut AppState) {
                     info.state,
                     VerifyState::Fail | VerifyState::Timeout
                 )),
-                it.key.as_str(),
             ),
-            _ => (1, 1, 1, it.key.as_str()),
+            _ => (1, 1, 1),
         };
-        rank(a).cmp(&rank(b))
+        rank(a).cmp(&rank(b)).then_with(|| a.key.cmp(&b.key))
     });
 
     // Delegated child & sibling CLI / Agent tabs within the active project & Worldline scope.
