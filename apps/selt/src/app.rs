@@ -1382,6 +1382,7 @@ impl AppState {
             let active_root = self.active_root();
             let mut mutated = false;
             let mut any_settled = false;
+            let mut bash_finished = false;
             let mut dirty_rosters: HashSet<String> = HashSet::new();
             let sidecar_events = self.terminals.take_sidecar_events();
             for ev in &sidecar_events {
@@ -1390,6 +1391,13 @@ impl AppState {
                     selt_runtime::sidecar::SidecarEventKind::AgentSettled { .. }
                 ) {
                     any_settled = true;
+                }
+                if matches!(
+                    ev.kind,
+                    selt_runtime::sidecar::SidecarEventKind::ToolEnd { ref name, .. }
+                        if name == "bash"
+                ) {
+                    bash_finished = true;
                 }
                 if let selt_runtime::sidecar::SidecarEventKind::SessionTitle { ref title, custom } =
                     ev.kind
@@ -1474,6 +1482,13 @@ impl AppState {
             }
             if mutated {
                 self.refresh_review_hunks();
+            }
+            if bash_finished || any_settled {
+                if self.subagent_inspector.open {
+                    crate::subagent_inspector::refresh_inspector_list(self);
+                } else {
+                    crate::subagent_inspector::refresh_active_bg_job_counts(self);
+                }
             }
             self.poll_exited_handoff_children();
             self.sync_attention_and_notifications();

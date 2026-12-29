@@ -90,6 +90,8 @@ mod tests_review;
 #[cfg(test)]
 mod tests_sessions;
 #[cfg(test)]
+mod tests_subagent_inspector;
+#[cfg(test)]
 mod tests_worldlines;
 
 use rune::{App, AppSpec, Cx, El, Ime, Key, KeyEvent, QuitResponse, Titlebar, Tx, Waker, col, row};
@@ -862,6 +864,7 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     } else if std::mem::take(&mut state.subagent_inspector_wake_armed) {
         tx.cancel_wake(rune::WakeKey::new(8));
     }
+    subagent_inspector::flush_pending_detail_scroll(state, tx);
     changed
 }
 

@@ -3,6 +3,8 @@
 
 use rune::tok::TextStyle;
 use rune::{Cursor, El, Tx, col, el, row, spacer, text};
+use selt_runtime::plan_board::PlanTaskState;
+use selt_runtime::verify::VerifyState;
 
 use crate::app::AppState;
 use crate::review_panel::{ButtonStyle, action_pill};
@@ -186,45 +188,112 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
         .filter(|t| t.exited_code.is_none())
         .map(|t| t.active_subagent_ids.len())
         .unwrap_or(0);
-    let direct_children = if active_is_worldline {
-        0
-    } else {
-        state
-            .terminals
-            .tabs
-            .iter()
-            .filter(|t| {
-                t.project_key == active_proj
+    let active_bg_cmds = state.subagent_inspector.active_bg_job_count_for(&tid);
+    let verify_running = state.verify.info_for(&tid).state == VerifyState::Running;
+    let mut direct_children = 0usize;
+    let mut active_direct_children = 0usize;
+    let mut direct_child_tids = std::collections::HashSet::new();
+    if !active_is_worldline {
+        for tab in &state.terminals.tabs {
+            if tab.project_key == active_proj
+                && !state.worldlines.is_candidate_terminal(&tab.id)
+                && tab
+                    .handoff_parent
+                    .as_ref()
+                    .is_some_and(|hp| hp.terminal_id == tid)
+            {
+                direct_children += 1;
+                direct_child_tids.insert(tab.id.as_str());
+                if tab.exited_code.is_none()
+                    && state
+                        .terminals
+                        .activity
+                        .activity_for(&tab.id)
+                        .is_some_and(|a| a.run_active)
+                {
+                    active_direct_children += 1;
+                }
+            }
+        }
+    }
+    let mut extra_reviewers = 0usize;
+    let mut active_reviewers = 0usize;
+    if !active_is_worldline {
+        let mut seen_reviewers = std::collections::HashSet::new();
+        for task in state.tasks_for_project(&active_proj) {
+            if task.state == PlanTaskState::Done {
+                continue;
+            }
+            let Some(rtid) = task.reviewer_terminal_id.as_deref() else {
+                continue;
+            };
+            if rtid == tid || direct_child_tids.contains(rtid) || !seen_reviewers.insert(rtid) {
+                continue;
+            }
+            if let Some(tab) = state.terminals.tabs.iter().find(|t| {
+                t.id == rtid
+                    && t.project_key == active_proj
+                    && t.exited_code.is_none()
                     && !state.worldlines.is_candidate_terminal(&t.id)
-                    && t.handoff_parent
-                        .as_ref()
-                        .is_some_and(|hp| hp.terminal_id == tid)
-            })
-            .count()
-    };
+            }) {
+                extra_reviewers += 1;
+                if state
+                    .terminals
+                    .activity
+                    .activity_for(&tab.id)
+                    .is_some_and(|a| a.run_active)
+                {
+                    active_reviewers += 1;
+                }
+            }
+        }
+    }
     let active_sub_total = active_bg_subs + active_ext_subs;
+    let has_live_activity = active_sub_total > 0
+        || active_bg_cmds > 0
+        || verify_running
+        || active_direct_children > 0
+        || active_reviewers > 0;
 
-    let subagent_bar = (active_sub_total > 0 || direct_children > 0).then(|| {
-        let mut parts = Vec::new();
-        if active_sub_total > 0 {
-            parts.push(if active_sub_total == 1 {
-                "1 active subagent".to_string()
-            } else {
-                format!("{active_sub_total} active subagents")
-            });
-        }
-        if direct_children > 0 {
-            parts.push(if direct_children == 1 {
-                "1 child session".to_string()
-            } else {
-                format!("{direct_children} child sessions")
-            });
-        }
+    let mut parts = Vec::new();
+    if active_sub_total > 0 {
+        parts.push(if active_sub_total == 1 {
+            "1 active subagent".to_string()
+        } else {
+            format!("{active_sub_total} active subagents")
+        });
+    }
+    if active_bg_cmds > 0 {
+        parts.push(if active_bg_cmds == 1 {
+            "1 background command".to_string()
+        } else {
+            format!("{active_bg_cmds} background commands")
+        });
+    }
+    if verify_running {
+        parts.push("Verify running".to_string());
+    }
+    if direct_children > 0 {
+        parts.push(if direct_children == 1 {
+            "1 child session".to_string()
+        } else {
+            format!("{direct_children} child sessions")
+        });
+    }
+    if extra_reviewers > 0 {
+        parts.push(if extra_reviewers == 1 {
+            "1 reviewer".to_string()
+        } else {
+            format!("{extra_reviewers} reviewers")
+        });
+    }
+
+    let subagent_bar = (!parts.is_empty()).then(|| {
         let summary = parts.join(" · ");
         let shortcut = crate::shortcuts::format_platform_shortcut(
             crate::shortcuts::effective_shortcut(&state.prefs, "inspect-subagents"),
         );
-        row()
+        let mut strip = row()
             .key("activity-subagent-strip")
             .role("button")
             .label(format!("Inspect {summary}"))
@@ -240,18 +309,20 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             .border_sides([1.0, 0.0, 0.0, 0.0], p.border.alpha(0.55))
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.open_subagent_inspector(tx);
-            })
-            .child(
-                el().size(6.0, 6.0)
+            });
+        // Interface Craft Rule #14 ("No fake live dots"): only render a live dot when
+        // real activity is currently in progress.
+        if has_live_activity {
+            strip = strip.child(
+                el().key("activity-subagent-strip-live-dot")
+                    .size(6.0, 6.0)
                     .radius(3.0)
                     .shrink_by(0.0)
-                    .fill(if active_sub_total > 0 {
-                        p.accent
-                    } else {
-                        p.purple
-                    })
+                    .fill(p.accent)
                     .a11y_hidden(),
-            )
+            );
+        }
+        strip
             .child(
                 text(summary)
                     .font(TextStyle::new(11.5, 500.0))

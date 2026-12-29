@@ -523,6 +523,8 @@ impl AppState {
         }
         if self.subagent_inspector.open {
             crate::subagent_inspector::refresh_inspector_list(self);
+        } else {
+            crate::subagent_inspector::refresh_active_bg_job_counts(self);
         }
     }
 
@@ -533,6 +535,7 @@ impl AppState {
         notify_handoff_parent: bool,
     ) -> bool {
         let tid = &info.tid;
+        self.subagent_inspector.remove_terminal_bg_job_count(tid);
         let claim_info = info.session_id.as_ref().and_then(|sid| {
             self.session_claim_root(info.session_file.as_deref())
                 .map(|root| (root, sid.clone()))

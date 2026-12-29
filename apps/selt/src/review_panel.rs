@@ -606,7 +606,7 @@ pub(crate) fn hairline_container(p: SeltPalette) -> El {
 
 /// Shared calm empty-state card used across right-side panes.
 pub(crate) fn empty_card(title: &str, subtitle: &str, p: SeltPalette) -> El {
-    col()
+    let mut card = col()
         .w_full()
         .min_w(0.0)
         .px(16.0)
@@ -624,15 +624,18 @@ pub(crate) fn empty_card(title: &str, subtitle: &str, p: SeltPalette) -> El {
                 .max_w_full()
                 .min_w(0.0)
                 .wrap(),
-        )
-        .child(
+        );
+    if !subtitle.is_empty() {
+        card = card.child(
             text(subtitle)
                 .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_dim.alpha(0.65))
                 .max_w_full()
                 .min_w(0.0)
                 .wrap(),
-        )
+        );
+    }
+    card
 }
 
 /// Compact `×` close button shared by closeable right-pane panels

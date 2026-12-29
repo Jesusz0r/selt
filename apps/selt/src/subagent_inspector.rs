@@ -11,7 +11,7 @@
 //! - Zero blocking FS I/O on the Rune UI thread (`LatestJobWorker` with synchronous
 //!   fallback when `bg_wake.is_none()` for deterministic headless Rune tests).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,13 +23,19 @@ use selt_runtime::external_cli::transcript::{
     allowed_transcript_roots_for_cli, format_vt_fallback_session_read,
     read_external_transcript_session,
 };
+use selt_runtime::plan_board::{BoardSessionStatus, PlanTaskState};
 use selt_runtime::secret_vault::SecretRedactor;
-use selt_shared::bg_jobs::{BgJobSummary, list_bg_jobs_for_terminals};
+use selt_runtime::verify::{VerifyInfo, VerifyState};
+use selt_shared::bg_jobs::{
+    BgJobDetail, BgJobStatus, BgJobSummary, bg_job_number, list_bg_jobs_for_terminals,
+    load_bg_job_detail, request_bg_job_stop,
+};
 use selt_shared::subagent_inspector::{
     SubagentInspectDetail, SubagentInspectStatus, SubagentInspectSummary, SubagentTraceKind,
     list_subagent_runs_for_terminals, load_subagent_detail,
 };
 use selt_shared::subagent_wire::write_subagent_cancel_marker;
+use selt_shared::usage::UsageTotals;
 use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
@@ -38,12 +44,13 @@ use crate::copy_button::copy_text_button;
 use crate::notifications::ToastTone;
 use crate::plan_board_panel::format_elapsed_ago;
 use crate::review_panel::{
-    ButtonStyle, action_pill, empty_card, hairline_container, section_label,
+    ButtonStyle, action_pill_sized, empty_card, hairline_container, section_label,
 };
 use crate::schedules_runner::now_epoch_ms;
 use crate::theme::SeltPalette;
 
 const INSPECTOR_AUTO_REFRESH_MS: u64 = 900;
+const BG_JOB_STRIP_REFRESH_MS: u64 = 2_500;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SubagentInspectorMode {
@@ -52,11 +59,20 @@ pub(crate) enum SubagentInspectorMode {
     Detail,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectorSection {
+    Subagents,
+    BgJobs,
+    Verify,
+    ChildSessions,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InspectorItemKind {
     BackgroundSubagent {
         summary: SubagentInspectSummary,
         parent_title: String,
+        has_pending_approval: bool,
     },
     ExternalSubagent {
         terminal_id: String,
@@ -67,6 +83,16 @@ pub(crate) enum InspectorItemKind {
         description: Option<String>,
         transcript_path: Option<PathBuf>,
     },
+    BgJob {
+        summary: BgJobSummary,
+        parent_title: String,
+    },
+    VerifyRun {
+        terminal_id: String,
+        generation: u64,
+        parent_title: String,
+        info: VerifyInfo,
+    },
     ChildSession {
         terminal_id: String,
         session_id: Option<String>,
@@ -76,6 +102,12 @@ pub(crate) enum InspectorItemKind {
         model: Option<String>,
         busy: bool,
         exited: bool,
+        standby: bool,
+        waiting_on_tasks: Vec<String>,
+        blocked_reason: Option<String>,
+        review_tasks: Vec<String>,
+        scheduled_title: Option<String>,
+        active_bg_jobs: usize,
         is_direct_child: bool,
         is_parent: bool,
     },
@@ -92,23 +124,49 @@ impl InspectorItem {
         match &self.kind {
             InspectorItemKind::BackgroundSubagent { summary, .. } => summary.status.is_active(),
             InspectorItemKind::ExternalSubagent { .. } => true,
+            InspectorItemKind::BgJob { summary, .. } => summary.manifest.status.is_active(),
+            InspectorItemKind::VerifyRun { info, .. } => info.state == VerifyState::Running,
             InspectorItemKind::ChildSession { busy, exited, .. } => *busy && !*exited,
         }
     }
 
-    pub(crate) fn is_subagent_section(&self) -> bool {
-        matches!(
-            self.kind,
+    fn section(&self) -> InspectorSection {
+        match self.kind {
             InspectorItemKind::BackgroundSubagent { .. }
-                | InspectorItemKind::ExternalSubagent { .. }
-        )
+            | InspectorItemKind::ExternalSubagent { .. } => InspectorSection::Subagents,
+            InspectorItemKind::BgJob { .. } => InspectorSection::BgJobs,
+            InspectorItemKind::VerifyRun { .. } => InspectorSection::Verify,
+            InspectorItemKind::ChildSession { .. } => InspectorSection::ChildSessions,
+        }
     }
 
     pub(crate) fn live_tab_id(&self) -> Option<&str> {
         match &self.kind {
             InspectorItemKind::ChildSession { terminal_id, .. }
             | InspectorItemKind::ExternalSubagent { terminal_id, .. } => Some(terminal_id.as_str()),
-            InspectorItemKind::BackgroundSubagent { .. } => None,
+            InspectorItemKind::BackgroundSubagent { .. }
+            | InspectorItemKind::BgJob { .. }
+            | InspectorItemKind::VerifyRun { .. } => None,
+        }
+    }
+
+    pub(crate) fn verify_tab_id(&self) -> Option<&str> {
+        match &self.kind {
+            InspectorItemKind::VerifyRun { terminal_id, .. } => Some(terminal_id.as_str()),
+            _ => None,
+        }
+    }
+
+    fn can_stop(&self, stop_requested: &BTreeSet<String>) -> bool {
+        match &self.kind {
+            InspectorItemKind::BackgroundSubagent { summary, .. } => summary.status.is_active(),
+            InspectorItemKind::BgJob { summary, .. } => {
+                summary.manifest.status.is_active() && !stop_requested.contains(&self.key)
+            }
+            InspectorItemKind::VerifyRun { info, .. } => info.state == VerifyState::Running,
+            InspectorItemKind::ExternalSubagent { .. } | InspectorItemKind::ChildSession { .. } => {
+                false
+            }
         }
     }
 }
@@ -116,6 +174,12 @@ impl InspectorItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InspectorDetailPayload {
     Subagent(Box<SubagentInspectDetail>),
+    BgJob(Box<BgJobDetail>),
+    Verify {
+        info: Box<VerifyInfo>,
+        lines: Vec<String>,
+        raw_text: String,
+    },
     Transcript {
         header: String,
         lines: Vec<String>,
@@ -132,8 +196,21 @@ struct InspectorListJob {
 
 struct InspectorListResult {
     generation: u64,
+    allowed_tids: BTreeSet<String>,
     runs: Vec<SubagentInspectSummary>,
     bg_jobs: Vec<BgJobSummary>,
+}
+
+struct BgJobsProbeJob {
+    generation: u64,
+    events_dir: PathBuf,
+    terminal_id: String,
+}
+
+struct BgJobsProbeResult {
+    generation: u64,
+    terminal_id: String,
+    active_count: usize,
 }
 
 enum InspectorDetailJob {
@@ -143,6 +220,14 @@ enum InspectorDetailJob {
         events_dir: PathBuf,
         parent_tid: String,
         run_id: String,
+        redactor: SecretRedactor,
+    },
+    BgJob {
+        generation: u64,
+        item_key: String,
+        events_dir: PathBuf,
+        terminal_id: String,
+        job_id: String,
         redactor: SecretRedactor,
     },
     AgentSession {
@@ -213,9 +298,46 @@ fn run_inspector_list_job(job: InspectorListJob) -> InspectorListResult {
         .collect();
     InspectorListResult {
         generation: job.generation,
+        allowed_tids: job.allowed_tids,
         runs,
         bg_jobs,
     }
+}
+
+fn run_bg_jobs_probe_job(job: BgJobsProbeJob) -> BgJobsProbeResult {
+    let mut set = BTreeSet::new();
+    set.insert(job.terminal_id.clone());
+    let active_count = list_bg_jobs_for_terminals(&job.events_dir, Some(&set))
+        .into_iter()
+        .filter(|j| j.manifest.status.is_active())
+        .count();
+    BgJobsProbeResult {
+        generation: job.generation,
+        terminal_id: job.terminal_id,
+        active_count,
+    }
+}
+
+fn redact_bg_job_detail(mut detail: BgJobDetail, redactor: &SecretRedactor) -> BgJobDetail {
+    detail.summary = redact_bg_job_summary(detail.summary, redactor);
+    detail.output = redactor.redact_str(&detail.output);
+    if let Some(ref lp) = detail.log_path {
+        detail.log_path = Some(redactor.redact_str(lp));
+    }
+    detail
+}
+
+fn redact_verify_info(mut info: VerifyInfo, redactor: &SecretRedactor) -> VerifyInfo {
+    if let Some(ref cmd) = info.command {
+        info.command = Some(redactor.redact_str(cmd));
+    }
+    if let Some(ref summary) = info.summary {
+        info.summary = Some(redactor.redact_str(summary));
+    }
+    if let Some(ref reason) = info.stale_reason {
+        info.stale_reason = Some(redactor.redact_str(reason));
+    }
+    info
 }
 
 fn redact_subagent_detail(
@@ -253,6 +375,25 @@ fn run_inspector_detail_job(job: InspectorDetailJob) -> InspectorDetailResult {
             let result = load_subagent_detail(&events_dir, &parent_tid, &run_id)
                 .map(|d| {
                     InspectorDetailPayload::Subagent(Box::new(redact_subagent_detail(d, &redactor)))
+                })
+                .map_err(|err| redactor.redact_str(&err));
+            InspectorDetailResult {
+                generation,
+                item_key,
+                result,
+            }
+        }
+        InspectorDetailJob::BgJob {
+            generation,
+            item_key,
+            events_dir,
+            terminal_id,
+            job_id,
+            redactor,
+        } => {
+            let result = load_bg_job_detail(&events_dir, &terminal_id, &job_id)
+                .map(|d| {
+                    InspectorDetailPayload::BgJob(Box::new(redact_bg_job_detail(d, &redactor)))
                 })
                 .map_err(|err| redactor.redact_str(&err));
             InspectorDetailResult {
@@ -423,6 +564,8 @@ pub(crate) struct SubagentInspectorState {
     pub(crate) items: Vec<InspectorItem>,
     pub(crate) cached_runs: Vec<SubagentInspectSummary>,
     pub(crate) cached_bg_jobs: Vec<BgJobSummary>,
+    pub(crate) active_bg_jobs_by_tid: BTreeMap<String, usize>,
+    pub(crate) stop_requested_bg_keys: BTreeSet<String>,
     pub(crate) selected: usize,
     pub(crate) user_navigated: bool,
     pub(crate) list_loading: bool,
@@ -432,11 +575,17 @@ pub(crate) struct SubagentInspectorState {
     pub(crate) detail_loading: bool,
     pub(crate) detail_error: Option<String>,
     pub(crate) detail_line_cursor: usize,
+    pub(crate) detail_follow: bool,
+    pending_detail_scroll_line: Option<usize>,
     pub(crate) last_refresh_at: Option<Instant>,
+    bg_jobs_probe_loading: bool,
+    bg_jobs_probe_gen: u64,
+    last_bg_jobs_probe_at: Option<Instant>,
     list_gen: u64,
     detail_gen: u64,
     list_worker: LatestJobWorker<InspectorListJob, InspectorListResult>,
     detail_worker: LatestJobWorker<InspectorDetailJob, InspectorDetailResult>,
+    bg_jobs_probe_worker: LatestJobWorker<BgJobsProbeJob, BgJobsProbeResult>,
 }
 
 impl Default for SubagentInspectorState {
@@ -448,6 +597,8 @@ impl Default for SubagentInspectorState {
             items: Vec::new(),
             cached_runs: Vec::new(),
             cached_bg_jobs: Vec::new(),
+            active_bg_jobs_by_tid: BTreeMap::new(),
+            stop_requested_bg_keys: BTreeSet::new(),
             selected: 0,
             user_navigated: false,
             list_loading: false,
@@ -457,11 +608,17 @@ impl Default for SubagentInspectorState {
             detail_loading: false,
             detail_error: None,
             detail_line_cursor: 0,
+            detail_follow: false,
+            pending_detail_scroll_line: None,
             last_refresh_at: None,
+            bg_jobs_probe_loading: false,
+            bg_jobs_probe_gen: 0,
+            last_bg_jobs_probe_at: None,
             list_gen: 0,
             detail_gen: 0,
             list_worker: LatestJobWorker::new("selt-subagent-list", run_inspector_list_job),
             detail_worker: LatestJobWorker::new("selt-subagent-detail", run_inspector_detail_job),
+            bg_jobs_probe_worker: LatestJobWorker::new("selt-bg-jobs-probe", run_bg_jobs_probe_job),
         }
     }
 }
@@ -482,17 +639,34 @@ impl SubagentInspectorState {
         self.items.clear();
         self.cached_runs.clear();
         self.cached_bg_jobs.clear();
+        self.stop_requested_bg_keys.clear();
         self.selected = 0;
         self.detail_item_key = None;
         self.detail_item_snapshot = None;
         self.detail = None;
         self.detail_error = None;
         self.detail_line_cursor = 0;
+        self.detail_follow = false;
+        self.pending_detail_scroll_line = None;
         self.last_refresh_at = None;
         self.list_gen = self.list_gen.wrapping_add(1);
         self.detail_gen = self.detail_gen.wrapping_add(1);
         self.list_worker.cancel();
         self.detail_worker.cancel();
+    }
+
+    pub(crate) fn active_bg_job_count_for(&self, terminal_id: &str) -> usize {
+        self.active_bg_jobs_by_tid
+            .get(terminal_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn remove_terminal_bg_job_count(&mut self, terminal_id: &str) {
+        self.active_bg_jobs_by_tid.remove(terminal_id);
+        self.bg_jobs_probe_gen = self.bg_jobs_probe_gen.wrapping_add(1);
+        self.bg_jobs_probe_loading = false;
+        self.bg_jobs_probe_worker.cancel();
     }
 
     pub(crate) fn move_selection(&mut self, delta: isize) {
@@ -531,12 +705,14 @@ impl SubagentInspectorState {
     fn detail_line_count(&self) -> usize {
         match &self.detail {
             Some(InspectorDetailPayload::Subagent(d)) => {
-                // Task block + events + optional result/error lines.
+                // Task block + events + optional result/error cards.
                 1 + d.events.len()
                     + usize::from(d.result.is_some())
                     + usize::from(d.error.is_some())
             }
-            Some(InspectorDetailPayload::Transcript { lines, .. }) => lines.len(),
+            Some(InspectorDetailPayload::BgJob(d)) => 1 + d.output.lines().count().max(1),
+            Some(InspectorDetailPayload::Verify { lines, .. })
+            | Some(InspectorDetailPayload::Transcript { lines, .. }) => lines.len().max(1),
             None => 0,
         }
     }
@@ -639,7 +815,7 @@ fn rebuild_inspector_items(state: &mut AppState) {
     } else {
         None
     };
-    let (_active_proj, active_tid, _active_is_worldline, allowed_tids) = scoped_terminal_ids(state);
+    let (active_proj, active_tid, active_is_worldline, allowed_tids) = scoped_terminal_ids(state);
     let active_parent_tid = state
         .terminals
         .active_tab()
@@ -657,11 +833,17 @@ fn rebuild_inspector_items(state: &mut AppState) {
             .find(|t| t.id == run.parent_terminal_id)
             .map(|t| state.secret_vault.redact_str(&t.title))
             .unwrap_or_else(|| "Agent".to_string());
+        let has_pending_approval = state
+            .plan_board_ui
+            .pending_approvals
+            .iter()
+            .any(|r| r.parent_terminal_id == run.parent_terminal_id && r.run_id == run.run_id);
         subagent_items.push(InspectorItem {
             key: format!("sub-{}-{}", run.parent_terminal_id, run.run_id),
             kind: InspectorItemKind::BackgroundSubagent {
                 summary: run.clone(),
                 parent_title,
+                has_pending_approval,
             },
         });
     }
@@ -712,11 +894,16 @@ fn rebuild_inspector_items(state: &mut AppState) {
         }
     }
 
-    // Sort: active terminal's active runs & external subagents first, then other active runs,
-    // then finished runs ordered by newest created_at.
+    // Sort: pending approvals first, then active terminal's active runs & external subagents,
+    // then other active runs, then finished runs ordered by newest created_at.
     subagent_items.sort_by(|a, b| {
         let rank = |it: &InspectorItem| match &it.kind {
-            InspectorItemKind::BackgroundSubagent { summary, .. } => (
+            InspectorItemKind::BackgroundSubagent {
+                summary,
+                has_pending_approval,
+                ..
+            } => (
+                usize::from(!*has_pending_approval),
                 usize::from(!summary.status.is_active()),
                 usize::from(active_tid.as_deref() != Some(summary.parent_terminal_id.as_str())),
                 0usize,
@@ -724,18 +911,113 @@ fn rebuild_inspector_items(state: &mut AppState) {
                 it.key.as_str(),
             ),
             InspectorItemKind::ExternalSubagent { terminal_id, .. } => (
+                1usize,
                 0usize,
                 usize::from(active_tid.as_deref() != Some(terminal_id.as_str())),
                 1usize,
                 std::cmp::Reverse(0),
                 it.key.as_str(),
             ),
-            _ => (2, 1, 2, std::cmp::Reverse(0), it.key.as_str()),
+            _ => (1, 2, 1, 2, std::cmp::Reverse(0), it.key.as_str()),
+        };
+        rank(a).cmp(&rank(b))
+    });
+
+    // Background shell commands (`bash(background=true)`) scoped to `allowed_tids`.
+    let mut live_bg_keys: BTreeSet<String> = BTreeSet::new();
+    let mut bg_job_items: Vec<InspectorItem> = Vec::new();
+    for job in &state.subagent_inspector.cached_bg_jobs {
+        if !allowed_tids.contains(&job.manifest.terminal_id) {
+            continue;
+        }
+        let key = format!("bg-{}-{}", job.manifest.terminal_id, job.manifest.job_id);
+        if job.manifest.status.is_active() {
+            live_bg_keys.insert(key.clone());
+        }
+        let parent_title = state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == job.manifest.terminal_id)
+            .map(|t| state.secret_vault.redact_str(&t.title))
+            .unwrap_or_else(|| "Agent".to_string());
+        bg_job_items.push(InspectorItem {
+            key,
+            kind: InspectorItemKind::BgJob {
+                summary: job.clone(),
+                parent_title,
+            },
+        });
+    }
+    state
+        .subagent_inspector
+        .stop_requested_bg_keys
+        .retain(|k| live_bg_keys.contains(k));
+    bg_job_items.sort_by(|a, b| {
+        let rank = |it: &InspectorItem| match &it.kind {
+            InspectorItemKind::BgJob { summary, .. } => (
+                usize::from(!summary.manifest.status.is_active()),
+                usize::from(active_tid.as_deref() != Some(summary.manifest.terminal_id.as_str())),
+                std::cmp::Reverse(summary.manifest.started_at),
+                std::cmp::Reverse(bg_job_number(&summary.manifest.job_id)),
+                it.key.as_str(),
+            ),
+            _ => (
+                1,
+                1,
+                std::cmp::Reverse(0),
+                std::cmp::Reverse(0),
+                it.key.as_str(),
+            ),
+        };
+        rank(a).cmp(&rank(b))
+    });
+
+    // Active or recent Verify runs scoped to `allowed_tids`.
+    let redactor = state.secret_vault.redactor();
+    let mut verify_items: Vec<InspectorItem> = Vec::new();
+    for tab in &state.terminals.tabs {
+        if !allowed_tids.contains(&tab.id) {
+            continue;
+        }
+        let info = state.verify.info_for(&tab.id);
+        if info.state == VerifyState::Untested {
+            continue;
+        }
+        verify_items.push(InspectorItem {
+            key: format!("verify-{}", tab.id),
+            kind: InspectorItemKind::VerifyRun {
+                terminal_id: tab.id.clone(),
+                generation: tab.generation,
+                parent_title: redactor.redact_str(&tab.title),
+                info: redact_verify_info(info, &redactor),
+            },
+        });
+    }
+    verify_items.sort_by(|a, b| {
+        let rank = |it: &InspectorItem| match &it.kind {
+            InspectorItemKind::VerifyRun {
+                terminal_id, info, ..
+            } => (
+                usize::from(info.state != VerifyState::Running),
+                usize::from(active_tid.as_deref() != Some(terminal_id.as_str())),
+                usize::from(!matches!(
+                    info.state,
+                    VerifyState::Fail | VerifyState::Timeout
+                )),
+                it.key.as_str(),
+            ),
+            _ => (1, 1, 1, it.key.as_str()),
         };
         rank(a).cmp(&rank(b))
     });
 
     // Delegated child & sibling CLI / Agent tabs within the active project & Worldline scope.
+    let project_tasks = if active_is_worldline {
+        &[][..]
+    } else {
+        state.tasks_for_project(&active_proj)
+    };
     let mut session_items: Vec<InspectorItem> = Vec::new();
     for tab in &state.terminals.tabs {
         if !allowed_tids.contains(&tab.id) {
@@ -759,20 +1041,100 @@ fn rebuild_inspector_items(state: &mut AppState) {
         let act = state.terminals.activity.activity_for(&tab.id);
         let busy = act.is_some_and(|a| a.run_active);
         let model = act.and_then(|a| a.model.clone());
+        let exited = tab.exited_code.is_some();
         let is_direct_child = active_tid.as_deref().is_some()
             && tab.handoff_parent.as_ref().map(|p| p.terminal_id.as_str()) == active_tid.as_deref();
         let is_parent = active_parent_tid.as_deref() == Some(tab.id.as_str());
+        let board_entry = if active_is_worldline {
+            None
+        } else {
+            state
+                .plan_board_ui
+                .board_sessions
+                .iter()
+                .find(|s| s.project_key == active_proj && s.terminal_id == tab.id)
+        };
+        let waiting_on_tasks: Vec<String> = board_entry
+            .map(|s| {
+                s.waiting_on_tasks
+                    .iter()
+                    .map(|id| redactor.redact_str(id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let standby = !exited
+            && board_entry.is_some_and(|s| {
+                s.status == BoardSessionStatus::StandBy || !s.waiting_on_tasks.is_empty()
+            });
+        let blocked_reason = if exited {
+            None
+        } else {
+            project_tasks
+                .iter()
+                .find(|t| {
+                    t.owner_terminal_id.as_deref() == Some(tab.id.as_str())
+                        && t.state != PlanTaskState::Done
+                        && t.blocked_reason.is_some()
+                })
+                .and_then(|t| t.blocked_reason.as_deref())
+                .map(|r| redactor.redact_str(r))
+        };
+        let review_tasks: Vec<String> = project_tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.reviewer_terminal_id.as_deref() == Some(tab.id.as_str())
+                    && t.state != PlanTaskState::Done
+            })
+            .map(|(idx, t)| {
+                let id =
+                    t.id.as_deref()
+                        .map(|raw| redactor.redact_str(raw))
+                        .unwrap_or_else(|| format!("T{}", idx + 1));
+                if t.review_round > 1 {
+                    format!("Review {id} R{}", t.review_round)
+                } else {
+                    format!("Review {id}")
+                }
+            })
+            .collect();
+        let scheduled_title = if active_is_worldline {
+            None
+        } else {
+            state
+                .schedules_ui
+                .store
+                .tasks()
+                .iter()
+                .find(|t| {
+                    t.project_key == active_proj
+                        && t.last_run_terminal_id.as_deref() == Some(tab.id.as_str())
+                })
+                .map(|t| redactor.redact_str(&t.title))
+        };
+        let active_bg_jobs = state
+            .subagent_inspector
+            .cached_bg_jobs
+            .iter()
+            .filter(|j| j.manifest.terminal_id == tab.id && j.manifest.status.is_active())
+            .count();
         session_items.push(InspectorItem {
             key: format!("tab-{}", tab.id),
             kind: InspectorItemKind::ChildSession {
                 terminal_id: tab.id.clone(),
                 session_id,
-                title: state.secret_vault.redact_str(&tab.title),
+                title: redactor.redact_str(&tab.title),
                 cli_label,
                 cli_id,
                 model,
                 busy,
-                exited: tab.exited_code.is_some(),
+                exited,
+                standby,
+                waiting_on_tasks,
+                blocked_reason,
+                review_tasks,
+                scheduled_title,
+                active_bg_jobs,
                 is_direct_child,
                 is_parent,
             },
@@ -782,22 +1144,31 @@ fn rebuild_inspector_items(state: &mut AppState) {
         let rank = |it: &InspectorItem| match &it.kind {
             InspectorItemKind::ChildSession {
                 is_direct_child,
+                review_tasks,
+                blocked_reason,
+                standby,
                 busy,
                 exited,
                 title,
                 ..
             } => (
-                usize::from(!*is_direct_child),
-                usize::from(!(*busy && !*exited)),
+                usize::from(!*is_direct_child && review_tasks.is_empty()),
+                usize::from(*exited),
+                usize::from(blocked_reason.is_none()),
+                usize::from(!(*busy || *standby)),
                 title.clone(),
             ),
-            _ => (1, 1, String::new()),
+            _ => (1, 1, 1, 1, String::new()),
         };
         rank(a).cmp(&rank(b))
     });
 
-    let mut all = Vec::with_capacity(subagent_items.len() + session_items.len());
+    let mut all = Vec::with_capacity(
+        subagent_items.len() + bg_job_items.len() + verify_items.len() + session_items.len(),
+    );
     all.extend(subagent_items);
+    all.extend(bg_job_items);
+    all.extend(verify_items);
     all.extend(session_items);
 
     state.subagent_inspector.items = all;
@@ -825,6 +1196,68 @@ fn rebuild_inspector_items(state: &mut AppState) {
     }
 }
 
+fn sync_bg_job_counts_from_list(
+    inspector: &mut SubagentInspectorState,
+    live_tids: &BTreeSet<String>,
+    scanned_tids: &BTreeSet<String>,
+    bg_jobs: &[BgJobSummary],
+) {
+    for tid in scanned_tids {
+        inspector.active_bg_jobs_by_tid.remove(tid);
+    }
+    for job in bg_jobs {
+        if job.manifest.status.is_active() && live_tids.contains(&job.manifest.terminal_id) {
+            *inspector
+                .active_bg_jobs_by_tid
+                .entry(job.manifest.terminal_id.clone())
+                .or_insert(0) += 1;
+        }
+    }
+}
+
+pub(crate) fn refresh_active_bg_job_counts(state: &mut AppState) {
+    let Some(events_dir) = state.terminals.events_dir().cloned() else {
+        state.subagent_inspector.bg_jobs_probe_loading = false;
+        return;
+    };
+    let Some(active_tid) = state.terminals.active_tab().map(|t| t.id.clone()) else {
+        state.subagent_inspector.bg_jobs_probe_loading = false;
+        return;
+    };
+    state.subagent_inspector.last_bg_jobs_probe_at = Some(Instant::now());
+    state.subagent_inspector.bg_jobs_probe_gen =
+        state.subagent_inspector.bg_jobs_probe_gen.wrapping_add(1);
+    let job = BgJobsProbeJob {
+        generation: state.subagent_inspector.bg_jobs_probe_gen,
+        events_dir,
+        terminal_id: active_tid,
+    };
+    if let Some(wake) = state.bg_wake.clone() {
+        state.subagent_inspector.bg_jobs_probe_loading = true;
+        if !state
+            .subagent_inspector
+            .bg_jobs_probe_worker
+            .submit(job, wake)
+        {
+            state.subagent_inspector.bg_jobs_probe_loading = false;
+        }
+    } else {
+        let res = run_bg_jobs_probe_job(job);
+        if res.active_count > 0 {
+            state
+                .subagent_inspector
+                .active_bg_jobs_by_tid
+                .insert(res.terminal_id, res.active_count);
+        } else {
+            state
+                .subagent_inspector
+                .active_bg_jobs_by_tid
+                .remove(&res.terminal_id);
+        }
+        state.subagent_inspector.bg_jobs_probe_loading = false;
+    }
+}
+
 pub(crate) fn refresh_inspector_list(state: &mut AppState) {
     state.subagent_inspector.last_refresh_at = Some(Instant::now());
     rebuild_inspector_items(state);
@@ -847,6 +1280,14 @@ pub(crate) fn refresh_inspector_list(state: &mut AppState) {
         }
     } else {
         let res = run_inspector_list_job(job);
+        let live_tids: BTreeSet<String> =
+            state.terminals.tabs.iter().map(|t| t.id.clone()).collect();
+        sync_bg_job_counts_from_list(
+            &mut state.subagent_inspector,
+            &live_tids,
+            &res.allowed_tids,
+            &res.bg_jobs,
+        );
         state.subagent_inspector.cached_runs = res.runs;
         state.subagent_inspector.cached_bg_jobs = res.bg_jobs;
         state.subagent_inspector.list_loading = false;
@@ -865,7 +1306,10 @@ pub(crate) fn enter_selected_inspector_detail(state: &mut AppState, tx: &mut Tx)
     state.subagent_inspector.detail = None;
     state.subagent_inspector.detail_error = None;
     state.subagent_inspector.detail_line_cursor = 0;
+    state.subagent_inspector.detail_follow = item.is_active();
+    state.subagent_inspector.pending_detail_scroll_line = None;
     load_detail_for_item(state, &item);
+    flush_pending_detail_scroll(state, tx);
     tx.focus("subagent-inspector", false);
 }
 
@@ -877,6 +1321,8 @@ fn return_to_inspector_list(state: &mut AppState, tx: &mut Tx) {
     state.subagent_inspector.detail_error = None;
     state.subagent_inspector.detail_loading = false;
     state.subagent_inspector.detail_line_cursor = 0;
+    state.subagent_inspector.detail_follow = false;
+    state.subagent_inspector.pending_detail_scroll_line = None;
     state.subagent_inspector.detail_gen = state.subagent_inspector.detail_gen.wrapping_add(1);
     state.subagent_inspector.detail_worker.cancel();
     refresh_inspector_list(state);
@@ -943,6 +1389,105 @@ fn stop_subagent_from_inspector(
     }
 }
 
+fn stop_bg_job_from_inspector(
+    state: &mut AppState,
+    item_key: &str,
+    terminal_id: &str,
+    job_id: &str,
+) {
+    if !state
+        .subagent_inspector
+        .stop_requested_bg_keys
+        .insert(item_key.to_string())
+    {
+        return;
+    }
+    let Some(events_dir) = state.terminals.events_dir().cloned() else {
+        state
+            .subagent_inspector
+            .stop_requested_bg_keys
+            .remove(item_key);
+        state.push_toast(
+            ToastTone::Info,
+            "Background command directory is unavailable.".to_string(),
+        );
+        return;
+    };
+    let tid = terminal_id.to_string();
+    let jid = job_id.to_string();
+    if let Some(wake) = state.bg_wake.clone() {
+        if std::thread::Builder::new()
+            .name("selt-bg-job-stop".into())
+            .spawn(move || {
+                let _ = request_bg_job_stop(&events_dir, &tid, &jid);
+                wake();
+            })
+            .is_err()
+        {
+            state
+                .subagent_inspector
+                .stop_requested_bg_keys
+                .remove(item_key);
+            state.push_toast(
+                ToastTone::Warning,
+                format!("Could not stop background command {job_id}."),
+            );
+        }
+    } else if !request_bg_job_stop(&events_dir, &tid, &jid) {
+        state
+            .subagent_inspector
+            .stop_requested_bg_keys
+            .remove(item_key);
+        state.push_toast(
+            ToastTone::Info,
+            format!("Background command {job_id} has already ended."),
+        );
+    }
+    refresh_inspector_list(state);
+    if state.subagent_inspector.mode == SubagentInspectorMode::Detail
+        && let Some(item) = state.subagent_inspector.detail_item().cloned()
+    {
+        load_detail_for_item(state, &item);
+    }
+}
+
+fn cancel_verify_from_inspector(state: &mut AppState, terminal_id: &str) {
+    state.verify.cancel_verify(terminal_id);
+    refresh_inspector_list(state);
+    if state.subagent_inspector.mode == SubagentInspectorMode::Detail
+        && let Some(item) = state.subagent_inspector.detail_item().cloned()
+    {
+        load_detail_for_item(state, &item);
+    }
+}
+
+fn stop_active_item_from_inspector(state: &mut AppState, item: &InspectorItem) {
+    match &item.kind {
+        InspectorItemKind::BackgroundSubagent { summary, .. } if summary.status.is_active() => {
+            stop_subagent_from_inspector(
+                state,
+                &summary.parent_terminal_id,
+                &summary.run_id,
+                summary.created_at,
+            );
+        }
+        InspectorItemKind::BgJob { summary, .. } if summary.manifest.status.is_active() => {
+            stop_bg_job_from_inspector(
+                state,
+                &item.key,
+                &summary.manifest.terminal_id,
+                &summary.manifest.job_id,
+            );
+        }
+        InspectorItemKind::VerifyRun {
+            terminal_id, info, ..
+        } if info.state == VerifyState::Running => {
+            cancel_verify_from_inspector(state, terminal_id);
+        }
+        _ => {}
+    }
+}
+
 fn load_detail_for_item(state: &mut AppState, item: &InspectorItem) {
     state.subagent_inspector.last_refresh_at = Some(Instant::now());
     state.subagent_inspector.detail_gen = state.subagent_inspector.detail_gen.wrapping_add(1);
@@ -966,6 +1511,66 @@ fn load_detail_for_item(state: &mut AppState, item: &InspectorItem) {
                 run_id: summary.run_id.clone(),
                 redactor,
             }
+        }
+        InspectorItemKind::BgJob { summary, .. } => {
+            let Some(events_dir) = state.terminals.events_dir().cloned() else {
+                state.subagent_inspector.detail_loading = false;
+                state.subagent_inspector.detail_error =
+                    Some("Background command directory is unavailable.".to_string());
+                return;
+            };
+            InspectorDetailJob::BgJob {
+                generation,
+                item_key: item.key.clone(),
+                events_dir,
+                terminal_id: summary.manifest.terminal_id.clone(),
+                job_id: summary.manifest.job_id.clone(),
+                redactor,
+            }
+        }
+        InspectorItemKind::VerifyRun {
+            terminal_id,
+            generation: tab_gen,
+            info,
+            ..
+        } => {
+            let live_info = state.verify.info_for(terminal_id);
+            let chosen = if live_info.state != VerifyState::Untested {
+                redact_verify_info(live_info, &redactor)
+            } else {
+                redact_verify_info(info.clone(), &redactor)
+            };
+            let raw_text = state
+                .verify
+                .report_for(terminal_id, *tab_gen)
+                .map(|r| redactor.redact_str(&r))
+                .unwrap_or_else(|| {
+                    let mut fallback = vec![format!("State: {}", chosen.state.label())];
+                    if let Some(ref cmd) = chosen.command {
+                        fallback.push(format!("Command: {cmd}"));
+                    }
+                    if let Some(ref sum) = chosen.summary {
+                        fallback.push(sum.clone());
+                    }
+                    if let Some(ref stale) = chosen.stale_reason {
+                        fallback.push(format!("Outdated: {stale}"));
+                    }
+                    fallback.join("\n")
+                });
+            let lines: Vec<String> = raw_text.lines().map(ToString::to_string).collect();
+            apply_detail_result(
+                state,
+                InspectorDetailResult {
+                    generation,
+                    item_key: item.key.clone(),
+                    result: Ok(InspectorDetailPayload::Verify {
+                        info: Box::new(chosen),
+                        lines,
+                        raw_text,
+                    }),
+                },
+            );
+            return;
         }
         InspectorItemKind::ExternalSubagent {
             terminal_id,
@@ -1077,21 +1682,126 @@ fn apply_detail_result(state: &mut AppState, res: InspectorDetailResult) {
     }
     match res.result {
         Ok(payload) => {
-            if let InspectorDetailPayload::Subagent(ref d) = payload {
-                if let Some(cached) = state.subagent_inspector.cached_runs.iter_mut().find(|r| {
-                    r.parent_terminal_id == d.summary.parent_terminal_id
-                        && r.run_id == d.summary.run_id
-                }) {
-                    *cached = d.summary.clone();
+            match &payload {
+                InspectorDetailPayload::Subagent(d) => {
+                    if let Some(cached) =
+                        state.subagent_inspector.cached_runs.iter_mut().find(|r| {
+                            r.parent_terminal_id == d.summary.parent_terminal_id
+                                && r.run_id == d.summary.run_id
+                        })
+                    {
+                        *cached = d.summary.clone();
+                    }
+                    rebuild_inspector_items(state);
                 }
-                rebuild_inspector_items(state);
+                InspectorDetailPayload::BgJob(d) => {
+                    if let Some(cached) =
+                        state
+                            .subagent_inspector
+                            .cached_bg_jobs
+                            .iter_mut()
+                            .find(|j| {
+                                j.manifest.terminal_id == d.summary.manifest.terminal_id
+                                    && j.manifest.job_id == d.summary.manifest.job_id
+                            })
+                    {
+                        *cached = d.summary.clone();
+                    }
+                    let active_for_tid = state
+                        .subagent_inspector
+                        .cached_bg_jobs
+                        .iter()
+                        .filter(|j| {
+                            j.manifest.terminal_id == d.summary.manifest.terminal_id
+                                && j.manifest.status.is_active()
+                        })
+                        .count();
+                    if active_for_tid > 0 {
+                        state
+                            .subagent_inspector
+                            .active_bg_jobs_by_tid
+                            .insert(d.summary.manifest.terminal_id.clone(), active_for_tid);
+                    } else {
+                        state
+                            .subagent_inspector
+                            .active_bg_jobs_by_tid
+                            .remove(&d.summary.manifest.terminal_id);
+                    }
+                    rebuild_inspector_items(state);
+                }
+                InspectorDetailPayload::Verify { .. }
+                | InspectorDetailPayload::Transcript { .. } => {}
             }
+            let payload_changed = state.subagent_inspector.detail.as_ref() != Some(&payload);
             state.subagent_inspector.detail = Some(payload);
             state.subagent_inspector.detail_error = None;
+            let total = state.subagent_inspector.detail_line_count();
+            if total > 0 && state.subagent_inspector.detail_follow {
+                if payload_changed {
+                    let last = total - 1;
+                    state.subagent_inspector.detail_line_cursor = last;
+                    state.subagent_inspector.pending_detail_scroll_line = Some(last);
+                } else {
+                    state.subagent_inspector.detail_line_cursor =
+                        state.subagent_inspector.detail_line_cursor.min(total - 1);
+                }
+            } else if total > 0 {
+                state.subagent_inspector.detail_line_cursor =
+                    state.subagent_inspector.detail_line_cursor.min(total - 1);
+            } else {
+                state.subagent_inspector.detail_line_cursor = 0;
+            }
         }
         Err(err) => {
             state.subagent_inspector.detail_error = Some(err);
         }
+    }
+}
+
+pub(crate) fn flush_pending_detail_scroll(state: &mut AppState, tx: &mut Tx) {
+    if state.subagent_inspector.open
+        && state.subagent_inspector.mode == SubagentInspectorMode::Detail
+        && let Some(line) = state.subagent_inspector.pending_detail_scroll_line.take()
+    {
+        tx.scroll_into_view_in(
+            "subagent-inspector-detail-scroll",
+            format!("subagent-inspector-detail-line-{line}"),
+        );
+    } else {
+        state.subagent_inspector.pending_detail_scroll_line = None;
+    }
+}
+
+pub(crate) fn open_checks_for_verify_and_close(
+    state: &mut AppState,
+    terminal_id: &str,
+    tx: &mut Tx,
+) {
+    let (_, _, _, allowed_tids) = scoped_terminal_ids(state);
+    if allowed_tids.contains(terminal_id)
+        && let Some(idx) = state
+            .terminals
+            .tabs
+            .iter()
+            .position(|t| t.id == terminal_id)
+    {
+        state.subagent_inspector.close();
+        if std::mem::take(&mut state.subagent_inspector_wake_armed) {
+            tx.cancel_wake(rune::WakeKey::new(8));
+        }
+        if state.active_modal == ActiveModal::SubagentInspector {
+            state.active_modal = ActiveModal::None;
+        }
+        if state.terminals.active_tab().map(|t| t.id.as_str()) != Some(terminal_id) {
+            state.activate_terminal_tab(idx);
+        }
+        state.open_checks_panel();
+    } else {
+        state.push_toast(
+            ToastTone::Info,
+            "That session tab is no longer open.".to_string(),
+        );
+        refresh_inspector_list(state);
     }
 }
 
@@ -1123,24 +1833,46 @@ pub(crate) fn jump_to_tab_and_close(state: &mut AppState, terminal_id: &str, tx:
 }
 
 pub(crate) fn next_subagent_inspector_wake_delay(state: &AppState) -> Option<Duration> {
-    if !state.subagent_inspector.open
-        || state.bg_wake.is_none()
-        || state.subagent_inspector.list_loading
-        || state.subagent_inspector.detail_loading
+    if state.bg_wake.is_none() {
+        return None;
+    }
+    if state.subagent_inspector.open {
+        if state.subagent_inspector.list_loading || state.subagent_inspector.detail_loading {
+            return None;
+        }
+        let interval = Duration::from_millis(INSPECTOR_AUTO_REFRESH_MS);
+        return match state.subagent_inspector.last_refresh_at {
+            Some(last) => {
+                let elapsed = last.elapsed();
+                if elapsed >= interval {
+                    Some(Duration::from_millis(50))
+                } else {
+                    Some(interval - elapsed)
+                }
+            }
+            None => Some(Duration::from_millis(50)),
+        };
+    }
+
+    // When the inspector is closed, only keep a gentle probe armed if the active tab
+    // has running background commands so the footer strip self-clears when they exit.
+    let active_tid = state.terminals.active_tab()?.id.as_str();
+    if state.subagent_inspector.active_bg_job_count_for(active_tid) == 0
+        || state.subagent_inspector.bg_jobs_probe_loading
     {
         return None;
     }
-    let interval = Duration::from_millis(INSPECTOR_AUTO_REFRESH_MS);
-    match state.subagent_inspector.last_refresh_at {
+    let interval = Duration::from_millis(BG_JOB_STRIP_REFRESH_MS);
+    match state.subagent_inspector.last_bg_jobs_probe_at {
         Some(last) => {
             let elapsed = last.elapsed();
             if elapsed >= interval {
-                Some(Duration::from_millis(50))
+                Some(Duration::from_millis(100))
             } else {
                 Some(interval - elapsed)
             }
         }
-        None => Some(Duration::from_millis(50)),
+        None => Some(Duration::from_millis(100)),
     }
 }
 
@@ -1148,6 +1880,14 @@ pub(crate) fn poll_subagent_inspector(state: &mut AppState) -> bool {
     let mut changed = false;
     for res in state.subagent_inspector.list_worker.drain() {
         if res.generation == state.subagent_inspector.list_gen {
+            let live_tids: BTreeSet<String> =
+                state.terminals.tabs.iter().map(|t| t.id.clone()).collect();
+            sync_bg_job_counts_from_list(
+                &mut state.subagent_inspector,
+                &live_tids,
+                &res.allowed_tids,
+                &res.bg_jobs,
+            );
             state.subagent_inspector.cached_runs = res.runs;
             state.subagent_inspector.cached_bg_jobs = res.bg_jobs;
             state.subagent_inspector.list_loading = false;
@@ -1161,6 +1901,31 @@ pub(crate) fn poll_subagent_inspector(state: &mut AppState) -> bool {
             state.subagent_inspector.last_refresh_at = Some(Instant::now());
             apply_detail_result(state, res);
             changed = true;
+        }
+    }
+    for res in state.subagent_inspector.bg_jobs_probe_worker.drain() {
+        if res.generation == state.subagent_inspector.bg_jobs_probe_gen {
+            let prev = state
+                .subagent_inspector
+                .active_bg_job_count_for(&res.terminal_id);
+            let tab_still_open = state.terminals.tabs.iter().any(|t| t.id == res.terminal_id);
+            let next_count = if tab_still_open { res.active_count } else { 0 };
+            if next_count > 0 {
+                state
+                    .subagent_inspector
+                    .active_bg_jobs_by_tid
+                    .insert(res.terminal_id, next_count);
+            } else {
+                state
+                    .subagent_inspector
+                    .active_bg_jobs_by_tid
+                    .remove(&res.terminal_id);
+            }
+            state.subagent_inspector.bg_jobs_probe_loading = false;
+            state.subagent_inspector.last_bg_jobs_probe_at = Some(Instant::now());
+            if prev != next_count {
+                changed = true;
+            }
         }
     }
 
@@ -1183,6 +1948,19 @@ pub(crate) fn poll_subagent_inspector(state: &mut AppState) -> bool {
                 }
             }
         }
+    } else if !state.subagent_inspector.open
+        && state.bg_wake.is_some()
+        && !state.subagent_inspector.bg_jobs_probe_loading
+        && state
+            .terminals
+            .active_tab()
+            .is_some_and(|t| state.subagent_inspector.active_bg_job_count_for(&t.id) > 0)
+        && state
+            .subagent_inspector
+            .last_bg_jobs_probe_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(BG_JOB_STRIP_REFRESH_MS))
+    {
+        refresh_active_bg_job_counts(state);
     }
     changed
 }
@@ -1280,14 +2058,10 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
                 enter_selected_inspector_detail(state, tx);
             }
             Key::Text(s) if s.eq_ignore_ascii_case("x") => {
-                if let Some(InspectorItemKind::BackgroundSubagent { summary, .. }) =
-                    state.subagent_inspector.selected_item().map(|i| &i.kind)
-                    && summary.status.is_active()
+                if let Some(item) = state.subagent_inspector.selected_item().cloned()
+                    && item.can_stop(&state.subagent_inspector.stop_requested_bg_keys)
                 {
-                    let ptid = summary.parent_terminal_id.clone();
-                    let rid = summary.run_id.clone();
-                    let created_at = summary.created_at;
-                    stop_subagent_from_inspector(state, &ptid, &rid, created_at);
+                    stop_active_item_from_inspector(state, &item);
                 }
             }
             Key::Text(s) if s.eq_ignore_ascii_case("r") => {
@@ -1340,24 +2114,34 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
                 }
             }
             Key::Down => {
-                step_detail_scroll(state, 3, tx);
+                let step = detail_scroll_step(state, false);
+                step_detail_scroll(state, step, tx);
             }
             Key::Up => {
-                step_detail_scroll(state, -3, tx);
+                state.subagent_inspector.detail_follow = false;
+                let step = detail_scroll_step(state, false);
+                step_detail_scroll(state, -step, tx);
             }
             Key::Text(s) if s == "j" => {
-                step_detail_scroll(state, 3, tx);
+                let step = detail_scroll_step(state, false);
+                step_detail_scroll(state, step, tx);
             }
             Key::Text(s) if s == "k" => {
-                step_detail_scroll(state, -3, tx);
+                state.subagent_inspector.detail_follow = false;
+                let step = detail_scroll_step(state, false);
+                step_detail_scroll(state, -step, tx);
             }
             Key::PageDown => {
-                step_detail_scroll(state, 12, tx);
+                let step = detail_scroll_step(state, true);
+                step_detail_scroll(state, step, tx);
             }
             Key::PageUp => {
-                step_detail_scroll(state, -12, tx);
+                state.subagent_inspector.detail_follow = false;
+                let step = detail_scroll_step(state, true);
+                step_detail_scroll(state, -step, tx);
             }
             Key::Home => {
+                state.subagent_inspector.detail_follow = false;
                 let total = state.subagent_inspector.detail_line_count();
                 if total > 0 {
                     state.subagent_inspector.detail_line_cursor = 0;
@@ -1368,6 +2152,10 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
                 }
             }
             Key::End => {
+                state.subagent_inspector.detail_follow = state
+                    .subagent_inspector
+                    .detail_item()
+                    .is_some_and(InspectorItem::is_active);
                 let total = state.subagent_inspector.detail_line_count();
                 if total > 0 {
                     let last = total - 1;
@@ -1378,6 +2166,29 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
                     );
                 }
             }
+            Key::Text(s) if s.eq_ignore_ascii_case("f") => {
+                if state
+                    .subagent_inspector
+                    .detail_item()
+                    .is_some_and(InspectorItem::is_active)
+                {
+                    let next_follow = !state.subagent_inspector.detail_follow;
+                    state.subagent_inspector.detail_follow = next_follow;
+                    if next_follow {
+                        let total = state.subagent_inspector.detail_line_count();
+                        if total > 0 {
+                            let last = total - 1;
+                            state.subagent_inspector.detail_line_cursor = last;
+                            tx.scroll_into_view_in(
+                                "subagent-inspector-detail-scroll",
+                                format!("subagent-inspector-detail-line-{last}"),
+                            );
+                        }
+                    }
+                } else {
+                    state.subagent_inspector.detail_follow = false;
+                }
+            }
             Key::Enter => {
                 if let Some(tid) = state
                     .subagent_inspector
@@ -1386,17 +2197,20 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
                     .map(ToString::to_string)
                 {
                     jump_to_tab_and_close(state, &tid, tx);
+                } else if let Some(tid) = state
+                    .subagent_inspector
+                    .detail_item()
+                    .and_then(|it| it.verify_tab_id())
+                    .map(ToString::to_string)
+                {
+                    open_checks_for_verify_and_close(state, &tid, tx);
                 }
             }
             Key::Text(s) if s.eq_ignore_ascii_case("x") => {
-                if let Some(InspectorItemKind::BackgroundSubagent { summary, .. }) =
-                    state.subagent_inspector.detail_item().map(|i| &i.kind)
-                    && summary.status.is_active()
+                if let Some(item) = state.subagent_inspector.detail_item().cloned()
+                    && item.can_stop(&state.subagent_inspector.stop_requested_bg_keys)
                 {
-                    let ptid = summary.parent_terminal_id.clone();
-                    let rid = summary.run_id.clone();
-                    let created_at = summary.created_at;
-                    stop_subagent_from_inspector(state, &ptid, &rid, created_at);
+                    stop_active_item_from_inspector(state, &item);
                 }
             }
             Key::Text(s) if s.eq_ignore_ascii_case("r") => {
@@ -1411,6 +2225,19 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
     true
 }
 
+fn detail_scroll_step(state: &AppState, page: bool) -> isize {
+    let is_card_view = matches!(
+        state.subagent_inspector.detail,
+        Some(InspectorDetailPayload::Subagent(_))
+    );
+    match (is_card_view, page) {
+        (true, false) => 1,
+        (true, true) => 6,
+        (false, false) => 3,
+        (false, true) => 12,
+    }
+}
+
 fn step_detail_scroll(state: &mut AppState, delta: isize, tx: &mut Tx) {
     let total = state.subagent_inspector.detail_line_count();
     if total == 0 {
@@ -1419,10 +2246,77 @@ fn step_detail_scroll(state: &mut AppState, delta: isize, tx: &mut Tx) {
     let next = (state.subagent_inspector.detail_line_cursor as isize + delta)
         .clamp(0, (total - 1) as isize) as usize;
     state.subagent_inspector.detail_line_cursor = next;
+    if next + 1 < total && delta < 0 {
+        state.subagent_inspector.detail_follow = false;
+    }
     tx.scroll_into_view_in(
         "subagent-inspector-detail-scroll",
         format!("subagent-inspector-detail-line-{next}"),
     );
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", (bytes as f64) / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_token_count(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", (tokens as f64) / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", (tokens as f64) / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_usage_summary(usage: &UsageTotals) -> Option<String> {
+    if usage.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let total_in = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    if total_in > 0 || usage.output_tokens > 0 {
+        parts.push(format!(
+            "{} in / {} out",
+            format_token_count(total_in),
+            format_token_count(usage.output_tokens)
+        ));
+    }
+    if usage.turns > 0 {
+        parts.push(if usage.turns == 1 {
+            "1 turn".to_string()
+        } else {
+            format!("{} turns", usage.turns)
+        });
+    }
+    if let Some(cost) = usage.format_cost_label() {
+        parts.push(cost);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", (ms as f64) / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
 }
 
 fn status_colors(status: SubagentInspectStatus, p: SeltPalette) -> (&'static str, Color, Color) {
@@ -1435,30 +2329,90 @@ fn status_colors(status: SubagentInspectStatus, p: SeltPalette) -> (&'static str
     }
 }
 
+fn bg_job_status_colors(
+    summary: &BgJobSummary,
+    stopping: bool,
+    p: SeltPalette,
+) -> (String, Color, Color) {
+    if stopping && summary.manifest.status.is_active() {
+        return ("Stopping…".to_string(), p.yellow, p.yellow.alpha(0.14));
+    }
+    match summary.manifest.status {
+        BgJobStatus::Running => ("Running".to_string(), p.accent, p.accent.alpha(0.14)),
+        BgJobStatus::Stopped => ("Stopped".to_string(), p.text_dim, p.bg_raised),
+        BgJobStatus::Exited => match summary.manifest.exit_code {
+            Some(code) if code != 0 => (format!("Exit {code}"), p.red, p.red.alpha(0.14)),
+            _ => ("Exited".to_string(), p.green, p.green.alpha(0.12)),
+        },
+    }
+}
+
+fn verify_status_colors(state: VerifyState, p: SeltPalette) -> (&'static str, Color, Color) {
+    match state {
+        VerifyState::Running => ("Running", p.accent, p.accent.alpha(0.14)),
+        VerifyState::Pass => ("Passed", p.green, p.green.alpha(0.12)),
+        VerifyState::Fail => ("Failed", p.red, p.red.alpha(0.14)),
+        VerifyState::Timeout => ("Timed out", p.red, p.red.alpha(0.14)),
+        VerifyState::Cancelled => ("Cancelled", p.text_dim, p.bg_raised),
+        VerifyState::Stale => ("Outdated", p.yellow, p.yellow.alpha(0.14)),
+        VerifyState::Untested => ("Not run", p.text_dim, p.bg_raised),
+    }
+}
+
+fn soft_tag(label: String, fg: Color, bg: Color) -> El {
+    el().h(18.0)
+        .px(6.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(4.0)
+        .fill(bg)
+        .child(
+            text(label)
+                .font(TextStyle::new(10.5, 600.0).mono())
+                .color(fg)
+                .a11y_hidden(),
+        )
+}
+
+fn status_pill(label: String, fg: Color, bg: Color) -> El {
+    el().h(18.0)
+        .px(7.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(999.0)
+        .fill(bg)
+        .child(
+            text(label)
+                .font(TextStyle::new(10.5, 500.0))
+                .color(fg)
+                .a11y_hidden(),
+        )
+}
+
 fn list_row(
-    idx: usize,
     item: &InspectorItem,
     is_selected: bool,
+    stopping: bool,
     now_ms: u64,
     p: SeltPalette,
 ) -> El {
-    let (
-        title,
-        subtitle,
-        kind_badge,
-        kind_fg,
-        kind_bg,
-        status_label,
-        status_fg,
-        status_bg,
-        is_live,
-        age,
-    ) = match &item.kind {
+    let mut extra_tags: Vec<(String, Color, Color)> = Vec::new();
+    let mut plain_status: Option<(String, Color)> = None;
+    let mut status_badge: Option<(String, Color, Color)> = None;
+    let mut mono_metric: Option<String> = None;
+
+    let (title, subtitle, kind_badge, kind_fg, kind_bg, is_live, age) = match &item.kind {
         InspectorItemKind::BackgroundSubagent {
             summary,
             parent_title,
+            has_pending_approval,
         } => {
-            let (st_lbl, st_fg, st_bg) = status_colors(summary.status, p);
+            if *has_pending_approval {
+                status_badge = Some(("Approval".to_string(), p.yellow, p.yellow.alpha(0.14)));
+            } else {
+                let (st_lbl, st_fg, st_bg) = status_colors(summary.status, p);
+                status_badge = Some((st_lbl.to_string(), st_fg, st_bg));
+            }
             let sub = summary
                 .latest_activity
                 .as_deref()
@@ -1477,9 +2431,6 @@ fn list_row(
                 kind_lbl.to_string(),
                 p.accent,
                 p.accent.alpha(0.12),
-                st_lbl.to_string(),
-                st_fg,
-                st_bg,
                 summary.status.is_active(),
                 age,
             )
@@ -1492,6 +2443,7 @@ fn list_row(
             description,
             ..
         } => {
+            status_badge = Some(("Running".to_string(), p.accent, p.accent.alpha(0.14)));
             let title = match agent_type.as_deref() {
                 Some(kind) if kind != subagent_id => format!("{kind} ({subagent_id})"),
                 _ => subagent_id.clone(),
@@ -1506,11 +2458,69 @@ fn list_row(
                 cli_label.clone(),
                 p.purple,
                 p.purple.alpha(0.14),
-                "Running".to_string(),
-                p.accent,
-                p.accent.alpha(0.14),
                 true,
                 None,
+            )
+        }
+        InspectorItemKind::BgJob {
+            summary,
+            parent_title,
+        } => {
+            status_badge = Some(bg_job_status_colors(summary, stopping, p));
+            if summary.log_bytes > 0 {
+                mono_metric = Some(format_byte_size(summary.log_bytes));
+            }
+            if let Some(ref rid) = summary.manifest.run_id {
+                extra_tags.push((rid.clone(), p.accent, p.accent.alpha(0.12)));
+            }
+            let detail_line = summary
+                .latest_output
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(summary.manifest.cwd.as_str());
+            let age = (summary.manifest.started_at > 0)
+                .then(|| format_elapsed_ago(summary.manifest.started_at, now_ms));
+            (
+                format!("{} · {}", summary.manifest.job_id, summary.manifest.command),
+                format!("{parent_title} · {detail_line}"),
+                "Background".to_string(),
+                p.text_dim,
+                p.bg_raised,
+                summary.manifest.status.is_active(),
+                age,
+            )
+        }
+        InspectorItemKind::VerifyRun {
+            parent_title, info, ..
+        } => {
+            let (st_lbl, st_fg, st_bg) = verify_status_colors(info.state, p);
+            status_badge = Some((st_lbl.to_string(), st_fg, st_bg));
+            let cmd_label = info
+                .command
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Project tests");
+            let sub = info
+                .stale_reason
+                .as_deref()
+                .or(info.summary.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{parent_title} · {s}"))
+                .unwrap_or_else(|| parent_title.clone());
+            let age = info
+                .result
+                .as_ref()
+                .map(|r| r.finished_at_ms.max(r.started_at_ms))
+                .filter(|&ts| ts > 0)
+                .map(|ts| format_elapsed_ago(ts, now_ms));
+            (
+                format!("Verify · {cmd_label}"),
+                sub,
+                "Checks".to_string(),
+                p.text_dim,
+                p.bg_raised,
+                info.state == VerifyState::Running,
+                age,
             )
         }
         InspectorItemKind::ChildSession {
@@ -1519,37 +2529,76 @@ fn list_row(
             model,
             busy,
             exited,
+            standby,
+            waiting_on_tasks,
+            blocked_reason,
+            review_tasks,
+            scheduled_title,
+            active_bg_jobs,
             is_direct_child,
             is_parent,
             ..
         } => {
-            let (st_lbl, st_fg, st_bg) = if *exited {
-                ("Exited", p.text_dim, p.bg_raised)
+            // Craft Rule #6 ("Badges are for exceptions"): reserve pills for attention/active states
+            // and render normal expected states ("Idle", "Exited") as quiet plain text.
+            if *exited {
+                plain_status = Some(("Exited".to_string(), p.text_dim.alpha(0.75)));
+            } else if blocked_reason.is_some() {
+                status_badge = Some(("Blocked".to_string(), p.red, p.red.alpha(0.14)));
+            } else if *standby {
+                status_badge = Some(("StandBy".to_string(), p.yellow, p.yellow.alpha(0.14)));
             } else if *busy {
-                ("Working", p.accent, p.accent.alpha(0.14))
+                status_badge = Some(("Working".to_string(), p.accent, p.accent.alpha(0.14)));
             } else {
-                ("Idle", p.green, p.green.alpha(0.12))
-            };
-            let rel = if *is_direct_child {
+                plain_status = Some(("Idle".to_string(), p.text_dim.alpha(0.8)));
+            }
+            if !review_tasks.is_empty() {
+                let label = if review_tasks.len() == 1 {
+                    review_tasks[0].clone()
+                } else {
+                    format!("{} +{}", review_tasks[0], review_tasks.len() - 1)
+                };
+                extra_tags.push((label, p.purple, p.purple.alpha(0.14)));
+            }
+            if scheduled_title.is_some() {
+                extra_tags.push(("Scheduled".to_string(), p.text_dim, p.bg_raised));
+            }
+            if *active_bg_jobs > 0 {
+                extra_tags.push((
+                    format!("+{active_bg_jobs} bg"),
+                    p.accent,
+                    p.accent.alpha(0.12),
+                ));
+            }
+
+            let rel = if !review_tasks.is_empty() {
+                "Reviewer"
+            } else if scheduled_title.is_some() {
+                "Scheduled run"
+            } else if *is_direct_child {
                 "Delegated child"
             } else if *is_parent {
                 "Parent session"
             } else {
                 "Project session"
             };
-            let sub = match model.as_deref() {
-                Some(m) => format!("{rel} · {m}"),
-                None => rel.to_string(),
-            };
+            let mut sub_parts = vec![rel.to_string()];
+            if let Some(m) = model.as_deref().filter(|s| !s.is_empty()) {
+                sub_parts.push(m.to_string());
+            }
+            if let Some(reason) = blocked_reason.as_deref().filter(|s| !s.is_empty()) {
+                sub_parts.push(reason.to_string());
+            } else if *standby && !waiting_on_tasks.is_empty() {
+                sub_parts.push(format!("Waiting on {}", waiting_on_tasks.join(", ")));
+            } else if let Some(sched) = scheduled_title.as_deref().filter(|s| !s.is_empty()) {
+                sub_parts.push(sched.to_string());
+            }
             (
                 title.clone(),
-                sub,
+                sub_parts.join(" · "),
                 cli_label.clone(),
                 p.purple,
                 p.purple.alpha(0.14),
-                st_lbl.to_string(),
-                st_fg,
-                st_bg,
                 *busy && !*exited,
                 None,
             )
@@ -1557,6 +2606,15 @@ fn list_row(
     };
 
     let mut meta_right = row().shrink_by(0.0).center_y().gap(6.0);
+    if let Some(metric) = mono_metric {
+        meta_right = meta_right.child(
+            text(metric)
+                .font(TextStyle::new(11.0, 400.0).mono())
+                .color(p.text_dim.alpha(0.75))
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        );
+    }
     if let Some(age_str) = age {
         meta_right = meta_right.child(
             text(age_str)
@@ -1566,35 +2624,21 @@ fn list_row(
                 .a11y_hidden(),
         );
     }
-    meta_right = meta_right
-        .child(
-            el().h(18.0)
-                .px(6.0)
+    for (lbl, fg, bg) in extra_tags {
+        meta_right = meta_right.child(soft_tag(lbl, fg, bg));
+    }
+    meta_right = meta_right.child(soft_tag(kind_badge, kind_fg, kind_bg));
+    if let Some((st_lbl, st_fg, st_bg)) = status_badge {
+        meta_right = meta_right.child(status_pill(st_lbl, st_fg, st_bg));
+    } else if let Some((st_lbl, st_fg)) = plain_status {
+        meta_right = meta_right.child(
+            text(st_lbl)
+                .font(TextStyle::new(11.0, 400.0))
+                .color(st_fg)
                 .shrink_by(0.0)
-                .center()
-                .radius(4.0)
-                .fill(kind_bg)
-                .child(
-                    text(kind_badge)
-                        .font(TextStyle::new(10.5, 600.0).mono())
-                        .color(kind_fg)
-                        .a11y_hidden(),
-                ),
-        )
-        .child(
-            el().h(18.0)
-                .px(7.0)
-                .shrink_by(0.0)
-                .center()
-                .radius(999.0)
-                .fill(status_bg)
-                .child(
-                    text(status_label)
-                        .font(TextStyle::new(10.5, 500.0))
-                        .color(status_fg)
-                        .a11y_hidden(),
-                ),
+                .a11y_hidden(),
         );
+    }
 
     let mut lead = row().grow(1.0).min_w(0.0).center_y().gap(10.0);
     if is_live {
@@ -1632,6 +2676,7 @@ fn list_row(
             ),
     );
 
+    let click_key = item.key.clone();
     let mut r = row()
         .key(format!("subagent-inspector-item-{}", item.key))
         .role("menuitem")
@@ -1646,11 +2691,22 @@ fn list_row(
         .justify_between()
         .gap(10.0)
         .cursor(Cursor::Pointer)
-        .hover(p.bg_hover)
+        .hover(if is_selected {
+            p.accent.alpha(0.14)
+        } else {
+            p.bg_hover.alpha(0.65)
+        })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            s.subagent_inspector.selected = idx;
-            s.subagent_inspector.user_navigated = true;
-            enter_selected_inspector_detail(s, tx);
+            if let Some(pos) = s
+                .subagent_inspector
+                .items
+                .iter()
+                .position(|it| it.key == click_key)
+            {
+                s.subagent_inspector.selected = pos;
+                s.subagent_inspector.user_navigated = true;
+                enter_selected_inspector_detail(s, tx);
+            }
         })
         .child(lead)
         .child(meta_right);
@@ -1665,10 +2721,11 @@ fn inspector_section(
     section_key: &'static str,
     heading: &'static str,
     rows: &[(usize, &InspectorItem)],
-    selected: usize,
+    state: &AppState,
     now_ms: u64,
     p: SeltPalette,
 ) -> El {
+    let selected = state.subagent_inspector.selected;
     let mut group = hairline_container(p);
     for (pos, (idx, item)) in rows.iter().enumerate() {
         if pos > 0 {
@@ -1679,7 +2736,11 @@ fn inspector_section(
                     .fill(p.border.alpha(0.45)),
             );
         }
-        group = group.child(list_row(*idx, item, *idx == selected, now_ms, p));
+        let stopping = state
+            .subagent_inspector
+            .stop_requested_bg_keys
+            .contains(&item.key);
+        group = group.child(list_row(item, *idx == selected, stopping, now_ms, p));
     }
     col()
         .key(section_key)
@@ -1700,8 +2761,11 @@ fn build_copy_text(detail: &InspectorDetailPayload) -> String {
                     d.summary.status.as_str()
                 ),
                 format!("Model: {}/{}", d.summary.provider, d.summary.model),
-                format!("Task:\n{}", d.brief),
             ];
+            if let Some(usage_str) = d.usage.as_ref().and_then(format_usage_summary) {
+                parts.push(format!("Usage: {usage_str}"));
+            }
+            parts.push(format!("Task:\n{}", d.brief));
             if !d.touched.is_empty() {
                 parts.push(format!("Touched: {}", d.touched.join(", ")));
             }
@@ -1724,7 +2788,26 @@ fn build_copy_text(detail: &InspectorDetailPayload) -> String {
             }
             parts.join("\n\n")
         }
-        InspectorDetailPayload::Transcript { raw_text, .. } => raw_text.clone(),
+        InspectorDetailPayload::BgJob(d) => {
+            let mut parts = vec![
+                format!(
+                    "Background {} ({})",
+                    d.summary.manifest.job_id,
+                    d.summary.manifest.status.as_str()
+                ),
+                format!("Command: {}", d.summary.manifest.command),
+                format!("Directory: {}", d.summary.manifest.cwd),
+            ];
+            if let Some(code) = d.summary.manifest.exit_code {
+                parts.push(format!("Exit code: {code}"));
+            }
+            if !d.output.is_empty() {
+                parts.push(format!("Output:\n{}", d.output));
+            }
+            parts.join("\n\n")
+        }
+        InspectorDetailPayload::Verify { raw_text, .. }
+        | InspectorDetailPayload::Transcript { raw_text, .. } => raw_text.clone(),
     }
 }
 
@@ -1773,23 +2856,29 @@ fn detail_body_view(state: &AppState, p: SeltPalette) -> El {
     }
 
     let Some(ref payload) = state.subagent_inspector.detail else {
-        let msg = if state.subagent_inspector.detail_loading {
-            "Loading live output…"
+        let (msg, sub) = if state.subagent_inspector.detail_loading {
+            ("Loading live output…", "")
         } else {
-            "No output captured yet."
+            ("No output captured yet.", "Press r to refresh.")
         };
-        return body.child(empty_card(msg, "Press r to refresh.", p));
+        return body.child(empty_card(msg, sub, p));
     };
 
     match payload {
         InspectorDetailPayload::Subagent(d) => {
             let mut line_idx = 0usize;
+            let (st_lbl, st_fg, st_bg) = status_colors(d.summary.status, p);
             let mut meta = row().w_full().min_w(0.0).center_y().gap(8.0).flex_wrap();
-            meta = meta.child(
-                text(format!("{}/{}", d.summary.provider, d.summary.model))
-                    .font(mono)
-                    .color(p.text_dim),
-            );
+            meta = meta
+                .child(
+                    status_pill(st_lbl.to_string(), st_fg, st_bg)
+                        .key("subagent-inspector-detail-status"),
+                )
+                .child(
+                    text(format!("{}/{}", d.summary.provider, d.summary.model))
+                        .font(mono)
+                        .color(p.text_dim),
+                );
             if !d.summary.effort.is_empty() {
                 meta = meta.child(
                     text(format!("· effort {}", d.summary.effort))
@@ -1798,20 +2887,95 @@ fn detail_body_view(state: &AppState, p: SeltPalette) -> El {
                 );
             }
             if d.summary.read_only {
+                meta = meta.child(soft_tag("Read-only".to_string(), p.text_dim, p.bg_raised));
+            }
+            if let Some(usage_str) = d.usage.as_ref().and_then(format_usage_summary) {
                 meta = meta.child(
-                    el().h(18.0)
-                        .px(6.0)
-                        .center()
-                        .radius(4.0)
-                        .fill(p.bg_raised)
-                        .child(
-                            text("Read-only")
-                                .font(TextStyle::new(10.5, 500.0))
-                                .color(p.text_dim),
-                        ),
+                    text(format!("· {usage_str}"))
+                        .key("subagent-inspector-usage")
+                        .font(mono)
+                        .color(p.text_dim),
                 );
             }
             body = body.child(meta);
+
+            // Inline pending command approvals for this subagent (no nested modal; quiet alert card).
+            for req in state.plan_board_ui.pending_approvals.iter().filter(|r| {
+                r.parent_terminal_id == d.summary.parent_terminal_id && r.run_id == d.summary.run_id
+            }) {
+                let req_id_approve = req.request_id.clone();
+                let req_id_deny = req.request_id.clone();
+                let cmd_text = state.secret_vault.redact_str(&req.command);
+                let reason_text = state.secret_vault.redact_str(&req.reason);
+                let mut card = col()
+                    .key(format!("subagent-inspector-approval-{}", req.request_id))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(8.0)
+                    .radius(radius::MD)
+                    .continuous_corners()
+                    .clip_rounded(radius::MD)
+                    .fill(p.yellow.alpha(0.08))
+                    .border(1.0, p.yellow.alpha(0.35))
+                    .child(
+                        text("APPROVAL REQUIRED")
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(p.yellow),
+                    )
+                    .child(
+                        text(cmd_text)
+                            .font(mono)
+                            .color(p.text)
+                            .w_full()
+                            .wrap_anywhere(),
+                    );
+                if !reason_text.trim().is_empty() {
+                    card = card.child(
+                        text(reason_text)
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(p.text_dim)
+                            .w_full()
+                            .wrap_anywhere(),
+                    );
+                }
+                card = card.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(action_pill_sized(
+                            format!("subagent-inspector-approve-{}", req.request_id),
+                            "Approve command",
+                            26.0,
+                            ButtonStyle::Tinted(p.green),
+                            p,
+                            move |s| {
+                                s.decide_subagent_approval_by_id(&req_id_approve, true);
+                                refresh_inspector_list(s);
+                                if let Some(item) = s.subagent_inspector.detail_item().cloned() {
+                                    load_detail_for_item(s, &item);
+                                }
+                            },
+                        ))
+                        .child(action_pill_sized(
+                            format!("subagent-inspector-deny-{}", req.request_id),
+                            "Deny",
+                            26.0,
+                            ButtonStyle::Tinted(p.red),
+                            p,
+                            move |s| {
+                                s.decide_subagent_approval_by_id(&req_id_deny, false);
+                                refresh_inspector_list(s);
+                                if let Some(item) = s.subagent_inspector.detail_item().cloned() {
+                                    load_detail_for_item(s, &item);
+                                }
+                            },
+                        )),
+                );
+                body = body.child(card);
+            }
 
             if !d.summary.paths.is_empty() || !d.touched.is_empty() {
                 let mut paths_col = col().w_full().min_w(0.0).gap(4.0);
@@ -1989,9 +3153,205 @@ fn detail_body_view(state: &AppState, p: SeltPalette) -> El {
                                 .color(p.red)
                                 .w_full()
                                 .wrap_anywhere(),
-                        ),
+                        )
+                        .child(copy_text_button::<AppState>(
+                            "subagent-inspector-copy-subagent-error",
+                            "Copy error",
+                            "Copy subagent error message",
+                            err.clone(),
+                            p,
+                        )),
                 );
             }
+        }
+        InspectorDetailPayload::BgJob(d) => {
+            let stopping = state
+                .subagent_inspector
+                .detail_item_key
+                .as_deref()
+                .is_some_and(|k| state.subagent_inspector.stop_requested_bg_keys.contains(k));
+            let (st_lbl, st_fg, st_bg) = bg_job_status_colors(&d.summary, stopping, p);
+            let mut meta = row().w_full().min_w(0.0).center_y().gap(8.0).flex_wrap();
+            meta = meta
+                .child(status_pill(st_lbl, st_fg, st_bg).key("subagent-inspector-detail-status"))
+                .child(
+                    text(d.summary.manifest.cwd.clone())
+                        .font(mono)
+                        .color(p.text_dim)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if d.summary.log_bytes > 0 {
+                meta = meta.child(
+                    text(format!("· {}", format_byte_size(d.summary.log_bytes)))
+                        .font(mono)
+                        .color(p.text_dim.alpha(0.75)),
+                );
+            }
+            if let Some(ref rid) = d.summary.manifest.run_id {
+                meta = meta.child(soft_tag(
+                    format!("Subagent {rid}"),
+                    p.accent,
+                    p.accent.alpha(0.12),
+                ));
+            }
+            if d.truncated {
+                meta = meta.child(
+                    text("· showing latest 64 KiB")
+                        .font(mono)
+                        .color(p.text_dim.alpha(0.7)),
+                );
+            }
+            body = body.child(meta);
+
+            // Command card (line 0)
+            body = body.child(
+                col()
+                    .key("subagent-inspector-detail-line-0")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(6.0)
+                    .radius(radius::MD)
+                    .continuous_corners()
+                    .clip_rounded(radius::MD)
+                    .fill(p.bg_panel)
+                    .border(1.0, p.border.alpha(0.55))
+                    .child(section_label("COMMAND", p))
+                    .child(
+                        text(d.summary.manifest.command.clone())
+                            .font(mono)
+                            .color(p.text)
+                            .w_full()
+                            .wrap_anywhere(),
+                    ),
+            );
+
+            // Live output box (lines 1..)
+            body = body.child(section_label("OUTPUT", p));
+            let mut out_box = col()
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(12.0)
+                .gap(3.0)
+                .radius(radius::MD)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, p.border.alpha(0.55));
+            let lines: Vec<&str> = d.output.lines().collect();
+            if lines.is_empty() {
+                out_box = out_box.child(
+                    text("No output written yet.")
+                        .key("subagent-inspector-detail-line-1")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.text_dim.alpha(0.75)),
+                );
+            } else {
+                for (idx, line) in lines.iter().enumerate() {
+                    out_box = out_box.child(
+                        text(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            (*line).to_string()
+                        })
+                        .key(format!("subagent-inspector-detail-line-{}", idx + 1))
+                        .font(mono)
+                        .color(p.text.alpha(0.92))
+                        .w_full()
+                        .wrap_anywhere(),
+                    );
+                }
+            }
+            body = body.child(out_box);
+        }
+        InspectorDetailPayload::Verify {
+            info,
+            lines,
+            raw_text: _,
+        } => {
+            let (st_lbl, st_fg, st_bg) = verify_status_colors(info.state, p);
+            let mut meta = row().w_full().min_w(0.0).center_y().gap(8.0).flex_wrap();
+            meta = meta.child(
+                status_pill(st_lbl.to_string(), st_fg, st_bg)
+                    .key("subagent-inspector-detail-status"),
+            );
+            if let Some(ref cmd) = info.command {
+                meta = meta.child(
+                    text(cmd.clone())
+                        .font(mono)
+                        .color(p.text_dim)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            if let Some(ref res) = info.result {
+                if let Some(code) = res.exit_code {
+                    meta = meta.child(
+                        text(format!("· exit {code}"))
+                            .font(mono)
+                            .color(if code == 0 { p.green } else { p.red }),
+                    );
+                }
+                let dur = res.finished_at_ms.saturating_sub(res.started_at_ms);
+                if dur > 0 {
+                    meta = meta.child(
+                        text(format!("· {}", format_duration_ms(dur)))
+                            .font(mono)
+                            .color(p.text_dim.alpha(0.75)),
+                    );
+                }
+            }
+            body = body.child(meta);
+
+            if let Some(ref reason) = info.stale_reason {
+                body = body.child(
+                    text(reason.clone())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.yellow)
+                        .w_full()
+                        .wrap_anywhere(),
+                );
+            }
+
+            body = body.child(section_label("VERIFICATION OUTPUT", p));
+            let mut report_box = col()
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(12.0)
+                .gap(3.0)
+                .radius(radius::MD)
+                .continuous_corners()
+                .clip_rounded(radius::MD)
+                .fill(p.bg_panel)
+                .border(1.0, p.border.alpha(0.55));
+            if lines.is_empty() {
+                report_box = report_box.child(
+                    text("No verification output captured yet.")
+                        .key("subagent-inspector-detail-line-0")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.text_dim.alpha(0.75)),
+                );
+            } else {
+                for (idx, line) in lines.iter().enumerate() {
+                    report_box = report_box.child(
+                        text(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.clone()
+                        })
+                        .key(format!("subagent-inspector-detail-line-{idx}"))
+                        .font(mono)
+                        .color(p.text.alpha(0.92))
+                        .w_full()
+                        .wrap_anywhere(),
+                    );
+                }
+            }
+            body = body.child(report_box);
         }
         InspectorDetailPayload::Transcript {
             header,
@@ -2010,25 +3370,55 @@ fn detail_body_view(state: &AppState, p: SeltPalette) -> El {
                 .clip_rounded(radius::MD)
                 .fill(p.bg_panel)
                 .border(1.0, p.border.alpha(0.55));
-            for (idx, line) in lines.iter().enumerate() {
+            if lines.is_empty() {
                 transcript_box = transcript_box.child(
-                    text(if line.is_empty() {
-                        " ".to_string()
-                    } else {
-                        line.clone()
-                    })
-                    .key(format!("subagent-inspector-detail-line-{idx}"))
-                    .font(mono)
-                    .color(p.text.alpha(0.92))
-                    .w_full()
-                    .wrap_anywhere(),
+                    text("No transcript lines captured yet.")
+                        .key("subagent-inspector-detail-line-0")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.text_dim.alpha(0.75)),
                 );
+            } else {
+                for (idx, line) in lines.iter().enumerate() {
+                    transcript_box = transcript_box.child(
+                        text(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.clone()
+                        })
+                        .key(format!("subagent-inspector-detail-line-{idx}"))
+                        .font(mono)
+                        .color(p.text.alpha(0.92))
+                        .w_full()
+                        .wrap_anywhere(),
+                    );
+                }
             }
             body = body.child(transcript_box);
         }
     }
 
     body
+}
+
+enum DetailStopAction {
+    Subagent {
+        parent_tid: String,
+        run_id: String,
+        created_at: u64,
+    },
+    BgJob {
+        item_key: String,
+        terminal_id: String,
+        job_id: String,
+    },
+    Verify {
+        terminal_id: String,
+    },
+}
+
+enum DetailPrimaryAction {
+    OpenTab(String),
+    OpenChecks(String),
 }
 
 pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Option<El> {
@@ -2069,7 +3459,7 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                         .center_y()
                         .gap(8.0)
                         .child(
-                            text("Subagents & Child Sessions")
+                            text("Subagents & Sessions")
                                 .font(TextStyle::new(13.0, 600.0))
                                 .color(p.text)
                                 .shrink_by(0.0),
@@ -2093,8 +3483,8 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                         .role("button")
                         .label("Close subagent inspector")
                         .focusable(true)
-                        .h(22.0)
-                        .px(7.0)
+                        .h(26.0)
+                        .px(8.0)
                         .shrink_by(0.0)
                         .center()
                         .radius(radius::SM)
@@ -2116,38 +3506,79 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
             let live_item = state.subagent_inspector.detail_item();
             let item_gone = live_item.is_none();
             let pinned = live_item.or(state.subagent_inspector.detail_item_snapshot.as_ref());
-            let (title, stop_target, open_tab_target) = match pinned.map(|s| &s.kind) {
-                Some(InspectorItemKind::BackgroundSubagent { summary, .. }) => {
-                    let stop = (!item_gone && summary.status.is_active()).then(|| {
+            let (title, stop_action, primary_action, is_bg_stopping) = match pinned {
+                Some(it) => match &it.kind {
+                    InspectorItemKind::BackgroundSubagent { summary, .. } => {
+                        let stop = (!item_gone && summary.status.is_active()).then(|| {
+                            DetailStopAction::Subagent {
+                                parent_tid: summary.parent_terminal_id.clone(),
+                                run_id: summary.run_id.clone(),
+                                created_at: summary.created_at,
+                            }
+                        });
+                        (format!("Subagent {}", summary.run_id), stop, None, false)
+                    }
+                    InspectorItemKind::ExternalSubagent {
+                        terminal_id,
+                        subagent_id,
+                        cli_label,
+                        ..
+                    } => (
+                        format!("{cli_label} · {subagent_id}"),
+                        None,
+                        (!item_gone).then(|| DetailPrimaryAction::OpenTab(terminal_id.clone())),
+                        false,
+                    ),
+                    InspectorItemKind::BgJob { summary, .. } => {
+                        let stopping = state
+                            .subagent_inspector
+                            .stop_requested_bg_keys
+                            .contains(&it.key);
+                        let stop = (!item_gone && summary.manifest.status.is_active() && !stopping)
+                            .then(|| DetailStopAction::BgJob {
+                                item_key: it.key.clone(),
+                                terminal_id: summary.manifest.terminal_id.clone(),
+                                job_id: summary.manifest.job_id.clone(),
+                            });
                         (
-                            summary.parent_terminal_id.clone(),
-                            summary.run_id.clone(),
-                            summary.created_at,
+                            format!("Background {}", summary.manifest.job_id),
+                            stop,
+                            None,
+                            stopping && summary.manifest.status.is_active(),
                         )
-                    });
-                    (format!("Subagent {}", summary.run_id), stop, None)
-                }
-                Some(InspectorItemKind::ExternalSubagent {
-                    terminal_id,
-                    subagent_id,
-                    cli_label,
-                    ..
-                }) => (
-                    format!("{cli_label} · {subagent_id}"),
-                    None,
-                    (!item_gone).then(|| terminal_id.clone()),
-                ),
-                Some(InspectorItemKind::ChildSession {
-                    terminal_id,
-                    title,
-                    cli_label,
-                    ..
-                }) => (
-                    format!("{title} · {cli_label}"),
-                    None,
-                    (!item_gone).then(|| terminal_id.clone()),
-                ),
-                None => ("Inspector".to_string(), None, None),
+                    }
+                    InspectorItemKind::VerifyRun {
+                        terminal_id,
+                        parent_title,
+                        info,
+                        ..
+                    } => {
+                        let stop = (!item_gone && info.state == VerifyState::Running).then(|| {
+                            DetailStopAction::Verify {
+                                terminal_id: terminal_id.clone(),
+                            }
+                        });
+                        (
+                            format!("Verify · {parent_title}"),
+                            stop,
+                            (!item_gone)
+                                .then(|| DetailPrimaryAction::OpenChecks(terminal_id.clone())),
+                            false,
+                        )
+                    }
+                    InspectorItemKind::ChildSession {
+                        terminal_id,
+                        title,
+                        cli_label,
+                        ..
+                    } => (
+                        format!("{title} · {cli_label}"),
+                        None,
+                        (!item_gone).then(|| DetailPrimaryAction::OpenTab(terminal_id.clone())),
+                        false,
+                    ),
+                },
+                None => ("Inspector".to_string(), None, None, false),
             };
 
             let mut actions = row().shrink_by(0.0).center_y().gap(6.0);
@@ -2155,11 +3586,11 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                 actions = actions.child(
                     row()
                         .key("subagent-inspector-ended-pill")
-                        .h(22.0)
+                        .h(24.0)
                         .px(8.0)
                         .shrink_by(0.0)
                         .center_y()
-                        .radius(radius::SM)
+                        .radius(999.0)
                         .fill(p.bg_raised)
                         .child(
                             text("Ended / Closed")
@@ -2167,6 +3598,20 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                                 .color(p.text_dim),
                         ),
                 );
+            } else if state.subagent_inspector.detail_follow
+                && pinned.is_some_and(InspectorItem::is_active)
+            {
+                actions = actions.child(
+                    status_pill("Following".to_string(), p.accent, p.accent.alpha(0.14))
+                        .key("subagent-inspector-following-pill"),
+                );
+            }
+            if is_bg_stopping {
+                actions = actions.child(status_pill(
+                    "Stopping…".to_string(),
+                    p.yellow,
+                    p.yellow.alpha(0.14),
+                ));
             }
             if let Some(ref payload) = state.subagent_inspector.detail {
                 actions = actions.child(copy_text_button::<AppState>(
@@ -2177,25 +3622,52 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                     p,
                 ));
             }
-            if let Some((parent_tid, run_id, created_at)) = stop_target {
-                actions = actions.child(action_pill(
+            if let Some(stop) = stop_action {
+                let label = match &stop {
+                    DetailStopAction::Verify { .. } => "Cancel",
+                    _ => "Stop",
+                };
+                actions = actions.child(action_pill_sized(
                     "subagent-inspector-stop",
-                    "Stop",
+                    label,
+                    28.0,
                     ButtonStyle::Tinted(p.red),
                     p,
-                    move |s| {
-                        stop_subagent_from_inspector(s, &parent_tid, &run_id, created_at);
+                    move |s| match &stop {
+                        DetailStopAction::Subagent {
+                            parent_tid,
+                            run_id,
+                            created_at,
+                        } => stop_subagent_from_inspector(s, parent_tid, run_id, *created_at),
+                        DetailStopAction::BgJob {
+                            item_key,
+                            terminal_id,
+                            job_id,
+                        } => stop_bg_job_from_inspector(s, item_key, terminal_id, job_id),
+                        DetailStopAction::Verify { terminal_id } => {
+                            cancel_verify_from_inspector(s, terminal_id)
+                        }
                     },
                 ));
             }
-            if let Some(tab_tid) = open_tab_target {
+            if let Some(primary) = primary_action {
+                let (btn_key, btn_label, a11y_label) = match &primary {
+                    DetailPrimaryAction::OpenTab(_) => {
+                        ("subagent-inspector-open-tab", "Open Tab", "Open tab")
+                    }
+                    DetailPrimaryAction::OpenChecks(_) => (
+                        "subagent-inspector-open-checks",
+                        "Open Checks",
+                        "Open Checks panel",
+                    ),
+                };
                 actions = actions.child(
                     row()
-                        .key("subagent-inspector-open-tab")
+                        .key(btn_key)
                         .role("button")
-                        .label("Open tab")
+                        .label(a11y_label)
                         .focusable(true)
-                        .h(26.0)
+                        .h(28.0)
                         .px(10.0)
                         .shrink_by(0.0)
                         .center_y()
@@ -2203,13 +3675,16 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                         .cursor(Cursor::Pointer)
                         .fill(p.accent)
                         .hover(p.accent.alpha(0.88))
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            jump_to_tab_and_close(s, &tab_tid, tx);
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| match &primary {
+                            DetailPrimaryAction::OpenTab(tid) => jump_to_tab_and_close(s, tid, tx),
+                            DetailPrimaryAction::OpenChecks(tid) => {
+                                open_checks_for_verify_and_close(s, tid, tx)
+                            }
                         })
                         .child(
-                            text("Open Tab")
+                            text(btn_label)
                                 .font(TextStyle::new(11.5, 600.0))
-                                .color(p.bg)
+                                .color(p.on_accent)
                                 .a11y_hidden(),
                         ),
                 );
@@ -2218,7 +3693,7 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
             row()
                 .w_full()
                 .h(42.0)
-                .px(14.0)
+                .px(16.0)
                 .center_y()
                 .gap(8.0)
                 .fill(p.bg_panel)
@@ -2228,7 +3703,7 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                         .role("button")
                         .label("Back to list")
                         .focusable(true)
-                        .h(24.0)
+                        .h(28.0)
                         .px(8.0)
                         .shrink_by(0.0)
                         .center()
@@ -2261,12 +3736,15 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
     let content = match state.subagent_inspector.mode {
         SubagentInspectorMode::List => {
             let mut sub_rows: Vec<(usize, &InspectorItem)> = Vec::new();
+            let mut bg_rows: Vec<(usize, &InspectorItem)> = Vec::new();
+            let mut verify_rows: Vec<(usize, &InspectorItem)> = Vec::new();
             let mut cli_rows: Vec<(usize, &InspectorItem)> = Vec::new();
             for (idx, item) in state.subagent_inspector.items.iter().enumerate() {
-                if item.is_subagent_section() {
-                    sub_rows.push((idx, item));
-                } else {
-                    cli_rows.push((idx, item));
+                match item.section() {
+                    InspectorSection::Subagents => sub_rows.push((idx, item)),
+                    InspectorSection::BgJobs => bg_rows.push((idx, item)),
+                    InspectorSection::Verify => verify_rows.push((idx, item)),
+                    InspectorSection::ChildSessions => cli_rows.push((idx, item)),
                 }
             }
             let mut list = col()
@@ -2275,15 +3753,19 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .padding(14.0)
+                .padding(16.0)
                 .gap(14.0)
                 .instant_changes()
                 .scroll(ScrollSpec::default());
-            if sub_rows.is_empty() && cli_rows.is_empty() {
+            if sub_rows.is_empty()
+                && bg_rows.is_empty()
+                && verify_rows.is_empty()
+                && cli_rows.is_empty()
+            {
                 list = list.child(
                     empty_card(
-                        "No subagents or child sessions",
-                        "Background subagents and delegated CLI tabs in this project appear here.",
+                        "No subagents, commands, or sessions",
+                        "Background subagents, commands, checks, and delegated CLI sessions in this project appear here.",
                         p,
                     )
                     .key("subagent-inspector-empty"),
@@ -2294,7 +3776,27 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                         "subagent-inspector-section-subagents",
                         "SUBAGENTS",
                         &sub_rows,
-                        state.subagent_inspector.selected,
+                        state,
+                        now_ms,
+                        p,
+                    ));
+                }
+                if !bg_rows.is_empty() {
+                    list = list.child(inspector_section(
+                        "subagent-inspector-section-bg-jobs",
+                        "BACKGROUND COMMANDS",
+                        &bg_rows,
+                        state,
+                        now_ms,
+                        p,
+                    ));
+                }
+                if !verify_rows.is_empty() {
+                    list = list.child(inspector_section(
+                        "subagent-inspector-section-verify",
+                        "VERIFICATION",
+                        &verify_rows,
+                        state,
                         now_ms,
                         p,
                     ));
@@ -2304,7 +3806,7 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                         "subagent-inspector-section-clis",
                         "CHILD & DELEGATED CLIS",
                         &cli_rows,
-                        state.subagent_inspector.selected,
+                        state,
                         now_ms,
                         p,
                     ));
@@ -2317,30 +3819,40 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
 
     let hint_text = match state.subagent_inspector.mode {
         SubagentInspectorMode::List => {
-            if matches!(
-                state.subagent_inspector.selected_item().map(|i| &i.kind),
-                Some(InspectorItemKind::BackgroundSubagent { summary, .. })
-                    if summary.status.is_active()
-            ) {
-                "Up/Down Select  ·  Enter Inspect  ·  x Stop  ·  r Refresh  ·  Esc Close"
+            if let Some(sel) = state.subagent_inspector.selected_item()
+                && sel.can_stop(&state.subagent_inspector.stop_requested_bg_keys)
+            {
+                if sel.verify_tab_id().is_some() {
+                    "Up/Down Select  ·  Enter Inspect  ·  x Cancel  ·  r Refresh  ·  Esc Close"
+                } else {
+                    "Up/Down Select  ·  Enter Inspect  ·  x Stop  ·  r Refresh  ·  Esc Close"
+                }
             } else {
                 "Up/Down Select  ·  Enter Inspect  ·  r Refresh  ·  Esc Close"
             }
         }
         SubagentInspectorMode::Detail => {
-            if state
-                .subagent_inspector
-                .detail_item()
-                .and_then(|it| it.live_tab_id())
-                .is_some()
-            {
-                "Up/Down Scroll  ·  Left/Right Switch  ·  Enter Open tab  ·  r Refresh  ·  Esc Back"
-            } else if matches!(
-                state.subagent_inspector.detail_item().map(|i| &i.kind),
-                Some(InspectorItemKind::BackgroundSubagent { summary, .. })
-                    if summary.status.is_active()
-            ) {
-                "Up/Down Scroll  ·  Left/Right Switch  ·  x Stop  ·  r Refresh  ·  Esc Back"
+            if let Some(it) = state.subagent_inspector.detail_item() {
+                let active = it.is_active();
+                if it.live_tab_id().is_some() {
+                    if active {
+                        "Up/Down Scroll  ·  Left/Right Switch  ·  Enter Open tab  ·  f Follow  ·  r Refresh  ·  Esc Back"
+                    } else {
+                        "Up/Down Scroll  ·  Left/Right Switch  ·  Enter Open tab  ·  r Refresh  ·  Esc Back"
+                    }
+                } else if it.verify_tab_id().is_some() {
+                    if it.can_stop(&state.subagent_inspector.stop_requested_bg_keys) {
+                        "Up/Down Scroll  ·  Left/Right Switch  ·  Enter Open checks  ·  x Cancel  ·  f Follow  ·  Esc Back"
+                    } else {
+                        "Up/Down Scroll  ·  Left/Right Switch  ·  Enter Open checks  ·  r Refresh  ·  Esc Back"
+                    }
+                } else if it.can_stop(&state.subagent_inspector.stop_requested_bg_keys) {
+                    "Up/Down Scroll  ·  Left/Right Switch  ·  x Stop  ·  f Follow  ·  r Refresh  ·  Esc Back"
+                } else if active {
+                    "Up/Down Scroll  ·  Left/Right Switch  ·  f Follow  ·  r Refresh  ·  Esc Back"
+                } else {
+                    "Up/Down Scroll  ·  Left/Right Switch  ·  r Refresh  ·  Esc Back"
+                }
             } else {
                 "Up/Down Scroll  ·  Left/Right Switch  ·  r Refresh  ·  Esc Back"
             }
@@ -2362,13 +3874,13 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
         )
         .child(spacer());
 
-    let modal_w = (state.window_span[0] - 80.0).clamp(440.0, 720.0);
+    let modal_w = (state.window_span[0] - 80.0).clamp(440.0, 740.0);
     let modal_h = (state.window_span[1] - 120.0).clamp(320.0, 580.0);
 
     let card = col()
         .key("subagent-inspector")
         .role("dialog")
-        .label("Subagents and child sessions inspector")
+        .label("Subagents and sessions inspector")
         .focusable(true)
         .autofocus()
         .modal_tx(true, |s: &mut AppState, tx: &mut Tx| {
@@ -2396,7 +3908,7 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
             .w_full()
             .h_full()
             .center()
-            .fill(Color::srgba(0x0000_0078))
+            .fill(p.bg.alpha(0.65))
             .child(card),
     )
 }

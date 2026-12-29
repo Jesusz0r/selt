@@ -116,6 +116,7 @@ impl AppState {
             self.terminals.set_active_project(key.clone());
             self.shells.set_active_project(key);
         }
+        crate::subagent_inspector::refresh_active_bg_job_counts(self);
         self.refresh_review_hunks();
         if self.right_pane == RightPane::PlanBoard && self.plan_board_ui.tasks.is_empty() {
             self.refresh_plan_board();

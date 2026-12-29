@@ -581,6 +581,7 @@ impl AppState {
             .plan_board_ui
             .subagent_host
             .drain_settled_notifications();
+        let any_subagent_settled = !settled.is_empty();
         for (parent_tid, res) in settled {
             let recorded_edits = self.record_settled_subagent_timeline_edits(&parent_tid, &res);
             if !res.touched.is_empty() || recorded_edits {
@@ -643,6 +644,13 @@ impl AppState {
                 Instant::now(),
             ));
             changed = true;
+        }
+        if any_subagent_settled {
+            if self.subagent_inspector.open {
+                crate::subagent_inspector::refresh_inspector_list(self);
+            } else {
+                crate::subagent_inspector::refresh_active_bg_job_counts(self);
+            }
         }
 
         let exited_claim_owners: Vec<String> = self
