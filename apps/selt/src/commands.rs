@@ -101,7 +101,7 @@ impl AppState {
             self.active_pane = ActivePane::Terminal;
             if matches!(
                 self.active_modal,
-                ActiveModal::Attention | ActiveModal::Settings
+                ActiveModal::Attention | ActiveModal::Settings | ActiveModal::SubagentInspector
             ) {
                 self.close_active_modal();
             }
@@ -247,16 +247,10 @@ impl AppState {
         if self.active_modal == ActiveModal::SubagentInspector && self.subagent_inspector.open {
             crate::subagent_inspector::close_inspector_and_restore_focus(self, tx);
         } else {
+            self.sync_active_pane_from_focus();
             let origin = self.active_pane;
             self.set_active_modal(ActiveModal::SubagentInspector);
-            self.subagent_inspector.origin_pane = origin;
-            self.subagent_inspector.open = true;
-            self.subagent_inspector.mode = crate::subagent_inspector::SubagentInspectorMode::List;
-            self.subagent_inspector.items.clear();
-            self.subagent_inspector.selected = 0;
-            self.subagent_inspector.user_navigated = false;
-            self.subagent_inspector.detail = None;
-            self.subagent_inspector.detail_error = None;
+            self.subagent_inspector.open_fresh(origin);
             crate::subagent_inspector::refresh_inspector_list(self);
             tx.focus("subagent-inspector", false);
         }
@@ -526,6 +520,9 @@ impl AppState {
         self.refresh_detected_verify_command();
         if self.right_pane == RightPane::Review {
             self.refresh_review_hunks();
+        }
+        if self.subagent_inspector.open {
+            crate::subagent_inspector::refresh_inspector_list(self);
         }
     }
 
@@ -815,6 +812,9 @@ impl AppState {
             crate::terminal_chooser::save_active_roster(self);
         }
         self.sync_attention_and_notifications();
+        if self.subagent_inspector.open {
+            crate::subagent_inspector::refresh_inspector_list(self);
+        }
     }
 
     pub(crate) fn run_command(&mut self, cmd: &str, tx: &mut Tx) {
@@ -822,6 +822,17 @@ impl AppState {
             self.close_active_modal();
         } else {
             self.palette.close();
+        }
+        if cmd != "inspect-subagents"
+            && (self.active_modal == ActiveModal::SubagentInspector || self.subagent_inspector.open)
+        {
+            self.subagent_inspector.close();
+            if std::mem::take(&mut self.subagent_inspector_wake_armed) {
+                tx.cancel_wake(rune::WakeKey::new(8));
+            }
+            if self.active_modal == ActiveModal::SubagentInspector {
+                self.active_modal = ActiveModal::None;
+            }
         }
         if let Some(num) = cmd.strip_prefix("project-")
             && let Ok(n) = num.parse::<usize>()

@@ -247,10 +247,10 @@ pub(crate) fn restore_default_shortcuts(state: &mut AppState) {
 }
 
 fn is_tui_owned_chord(chord: &str) -> bool {
-    if !cfg!(target_os = "macos") && chord == "mod+p" {
+    if !cfg!(target_os = "macos") && matches!(chord, "mod+p" | "mod+o") {
         return true;
     }
-    matches!(chord, "ctrl+r" | "ctrl+p" | "ctrl+l")
+    matches!(chord, "ctrl+r" | "ctrl+p" | "ctrl+l" | "ctrl+o")
 }
 
 /// Returns `true` when `event` matches a default shortcut that the user explicitly
@@ -429,12 +429,12 @@ pub(crate) fn dispatch_custom_shortcuts(
     }
     if matches!(
         state.active_modal,
-        ActiveModal::Settings | ActiveModal::Attention
+        ActiveModal::Settings | ActiveModal::Attention | ActiveModal::SubagentInspector
     ) {
-        let allowed = if state.active_modal == ActiveModal::Settings {
-            "open-settings"
-        } else {
-            "attention"
+        let allowed = match state.active_modal {
+            ActiveModal::Settings => "open-settings",
+            ActiveModal::SubagentInspector => "inspect-subagents",
+            _ => "attention",
         };
         if let Some(chord) = electron_to_rune_chord(effective_shortcut(&state.prefs, allowed))
             && matches_chord(&chord, event, tx)
@@ -486,7 +486,7 @@ pub(crate) fn dispatch_custom_shortcuts(
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let agent_terminal_focused = state.active_pane == ActivePane::Terminal
-        && state.show_terminal
+        && (state.show_terminal || state.terminal_fullscreen)
         && state
             .terminals
             .active_tab()

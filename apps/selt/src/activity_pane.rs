@@ -173,6 +173,8 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
             ))
     });
 
+    let active_proj = state.active_project_key();
+    let active_is_worldline = state.worldlines.is_candidate_terminal(&tid);
     let active_bg_subs = state
         .plan_board_ui
         .subagent_host
@@ -181,18 +183,25 @@ pub(crate) fn activity_pane(state: &AppState, p: SeltPalette) -> Option<El> {
     let active_ext_subs = state
         .terminals
         .active_tab()
+        .filter(|t| t.exited_code.is_none())
         .map(|t| t.active_subagent_ids.len())
         .unwrap_or(0);
-    let direct_children = state
-        .terminals
-        .tabs
-        .iter()
-        .filter(|t| {
-            t.handoff_parent
-                .as_ref()
-                .is_some_and(|hp| hp.terminal_id == tid)
-        })
-        .count();
+    let direct_children = if active_is_worldline {
+        0
+    } else {
+        state
+            .terminals
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.project_key == active_proj
+                    && !state.worldlines.is_candidate_terminal(&t.id)
+                    && t.handoff_parent
+                        .as_ref()
+                        .is_some_and(|hp| hp.terminal_id == tid)
+            })
+            .count()
+    };
     let active_sub_total = active_bg_subs + active_ext_subs;
 
     let subagent_bar = (active_sub_total > 0 || direct_children > 0).then(|| {

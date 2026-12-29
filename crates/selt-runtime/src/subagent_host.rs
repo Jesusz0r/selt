@@ -523,6 +523,83 @@ impl SubagentHost {
         true
     }
 
+    /// UI-thread-safe async variant of [`kill_run`]: checks whether the run is active
+    /// and marks `killed = true` immediately under lock, then performs marker writes,
+    /// `SIGTERM`, and `450ms` `SIGKILL` escalation on a background thread.
+    pub fn kill_run_async(&self, parent_tid: &str, run_id: &str, reason: &str) -> bool {
+        let key = format!("{parent_tid}/{run_id}");
+        let (killed, kill_reason, pid_arc, events_dir) = {
+            let Ok(st) = self.state.lock() else {
+                return false;
+            };
+            let Some(run) = st.runs.get(&key) else {
+                return false;
+            };
+            (
+                Arc::clone(&run.killed),
+                Arc::clone(&run.kill_reason),
+                Arc::clone(&run.child_pid),
+                run.events_dir.clone(),
+            )
+        };
+        if let Ok(mut r) = kill_reason.lock() {
+            *r = Some(reason.to_string());
+        }
+        if killed.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        let parent_owned = parent_tid.to_string();
+        let run_owned = run_id.to_string();
+        let execute = move || {
+            #[cfg(unix)]
+            let signaled_pid = if let Ok(g) = pid_arc.lock() {
+                if let Some(pid) = *g {
+                    // Only write `.settling` while holding `pid_arc` for a live, unreaped
+                    // child so a completed run's cleanup cannot be raced into leaving a
+                    // stale `.settling` marker behind.
+                    write_subagent_marker(
+                        &events_dir,
+                        subagent_settling_file_name(&parent_owned, &run_owned).as_deref(),
+                    );
+                    let _ = selt_shared::kill_process_group(pid, false);
+                    Some(pid)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(unix)]
+            if let Some(pid) = signaled_pid {
+                std::thread::sleep(Duration::from_millis(450));
+                if let Ok(g) = pid_arc.lock()
+                    && *g == Some(pid)
+                {
+                    let _ = selt_shared::kill_process_group(pid, true);
+                }
+            }
+            #[cfg(not(unix))]
+            if let Ok(g) = pid_arc.lock()
+                && let Some(pid) = *g
+            {
+                write_subagent_marker(
+                    &events_dir,
+                    subagent_settling_file_name(&parent_owned, &run_owned).as_deref(),
+                );
+                let _ = selt_shared::kill_process_group(pid, true);
+            }
+        };
+        if std::thread::Builder::new()
+            .name("selt-subagent-kill".into())
+            .spawn(execute)
+            .is_err()
+        {
+            // Fallback inline if OS thread spawn failed so cancellation still completes.
+            return self.kill_run(parent_tid, run_id, reason);
+        }
+        true
+    }
+
     pub fn kill_owner_runs(&self, parent_tid: &str, reason: &str) -> usize {
         let ids = self.active_runs_for(parent_tid);
         ids.into_iter()

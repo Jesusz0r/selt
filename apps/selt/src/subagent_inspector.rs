@@ -11,28 +11,31 @@
 //! - Zero blocking FS I/O on the Rune UI thread (`LatestJobWorker` with synchronous
 //!   fallback when `bg_wake.is_none()` for deterministic headless Rune tests).
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Component, PathBuf};
 use std::time::{Duration, Instant};
 
 use rune::tok::{TextStyle, radius};
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, spacer, text};
+use selt_editor::model::EditorContent;
 use selt_runtime::external_cli::ExternalCli;
 use selt_runtime::external_cli::transcript::{
     allowed_transcript_roots_for_cli, format_vt_fallback_session_read,
     read_external_transcript_session,
 };
 use selt_runtime::secret_vault::SecretRedactor;
-use selt_shared::bg_jobs::{BgJobSummary, list_bg_jobs};
+use selt_shared::bg_jobs::{BgJobSummary, list_bg_jobs_for_terminals};
 use selt_shared::subagent_inspector::{
     SubagentInspectDetail, SubagentInspectStatus, SubagentInspectSummary, SubagentTraceKind,
-    list_subagent_runs, load_subagent_detail,
+    list_subagent_runs_for_terminals, load_subagent_detail,
 };
+use selt_shared::subagent_wire::write_subagent_cancel_marker;
 use selt_terminal::state::TerminalTabKind;
 
 use crate::app::{ActiveModal, ActivePane, AppState, RightPane};
 use crate::bg_ops::LatestJobWorker;
 use crate::copy_button::copy_text_button;
+use crate::notifications::ToastTone;
 use crate::plan_board_panel::format_elapsed_ago;
 use crate::review_panel::{
     ButtonStyle, action_pill, empty_card, hairline_container, section_label,
@@ -123,6 +126,7 @@ pub(crate) enum InspectorDetailPayload {
 struct InspectorListJob {
     generation: u64,
     events_dir: PathBuf,
+    allowed_tids: BTreeSet<String>,
     redactor: SecretRedactor,
 }
 
@@ -144,7 +148,10 @@ enum InspectorDetailJob {
     AgentSession {
         generation: u64,
         item_key: String,
-        sessions_root: PathBuf,
+        data_dir: PathBuf,
+        project_key: String,
+        is_worldline: bool,
+        session_file: Option<PathBuf>,
         session_id: String,
         title: String,
         vt_fallback: String,
@@ -196,11 +203,11 @@ fn redact_bg_job_summary(mut summary: BgJobSummary, redactor: &SecretRedactor) -
 }
 
 fn run_inspector_list_job(job: InspectorListJob) -> InspectorListResult {
-    let runs = list_subagent_runs(&job.events_dir, None)
+    let runs = list_subagent_runs_for_terminals(&job.events_dir, Some(&job.allowed_tids))
         .into_iter()
         .map(|s| redact_subagent_summary(s, &job.redactor))
         .collect();
-    let bg_jobs = list_bg_jobs(&job.events_dir, None)
+    let bg_jobs = list_bg_jobs_for_terminals(&job.events_dir, Some(&job.allowed_tids))
         .into_iter()
         .map(|b| redact_bg_job_summary(b, &job.redactor))
         .collect();
@@ -257,20 +264,79 @@ fn run_inspector_detail_job(job: InspectorDetailJob) -> InspectorDetailResult {
         InspectorDetailJob::AgentSession {
             generation,
             item_key,
-            sessions_root,
+            data_dir,
+            project_key,
+            is_worldline,
+            session_file,
             session_id,
             title,
             vt_fallback,
             redactor,
         } => {
             let safe_title = redactor.redact_str(&title);
-            let result = match selt_agent::tools::sessions::read_project_session(
-                &sessions_root,
-                &session_id,
-                None,
-                Some(30),
-                true,
-            ) {
+            let default_sessions_root =
+                crate::commands::resolve_sessions_root_for_project(&data_dir, &project_key);
+            let explicit_root = session_file.as_deref().and_then(|p| {
+                if session_id.trim().is_empty()
+                    || p.components().any(|c| matches!(c, Component::ParentDir))
+                {
+                    return None;
+                }
+                let file_name = p.file_name().and_then(|n| n.to_str())?;
+                let flat_name = format!("{session_id}.jsonl");
+                let candidate = if file_name == "session.jsonl"
+                    && p.parent()
+                        .and_then(|parent| parent.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some("current")
+                    && p.parent()
+                        .and_then(|parent| parent.parent())
+                        .and_then(|bundle| bundle.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some(session_id.as_str())
+                {
+                    p.parent()?.parent()?.parent().map(PathBuf::from)?
+                } else if file_name == flat_name {
+                    p.parent().map(PathBuf::from)?
+                } else {
+                    return None;
+                };
+                let canon_data = std::fs::canonicalize(&data_dir).ok()?;
+                let canon_cand = std::fs::canonicalize(&candidate).ok()?;
+                if !canon_cand.starts_with(&canon_data) {
+                    return None;
+                }
+                if !is_worldline {
+                    let canon_default = std::fs::canonicalize(&default_sessions_root).ok()?;
+                    if canon_cand != canon_default {
+                        return None;
+                    }
+                }
+                Some(canon_cand)
+            });
+            let read_res = explicit_root
+                .as_deref()
+                .and_then(|root| {
+                    selt_agent::tools::sessions::read_project_session(
+                        root,
+                        &session_id,
+                        None,
+                        Some(30),
+                        true,
+                    )
+                    .ok()
+                })
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    selt_agent::tools::sessions::read_project_session(
+                        &default_sessions_root,
+                        &session_id,
+                        None,
+                        Some(30),
+                        true,
+                    )
+                });
+            let result = match read_res {
                 Ok(out) => {
                     let text = redactor.redact_str(&out.text);
                     let lines: Vec<String> = text.lines().map(ToString::to_string).collect();
@@ -361,6 +427,7 @@ pub(crate) struct SubagentInspectorState {
     pub(crate) user_navigated: bool,
     pub(crate) list_loading: bool,
     pub(crate) detail_item_key: Option<String>,
+    pub(crate) detail_item_snapshot: Option<InspectorItem>,
     pub(crate) detail: Option<InspectorDetailPayload>,
     pub(crate) detail_loading: bool,
     pub(crate) detail_error: Option<String>,
@@ -385,6 +452,7 @@ impl Default for SubagentInspectorState {
             user_navigated: false,
             list_loading: false,
             detail_item_key: None,
+            detail_item_snapshot: None,
             detail: None,
             detail_loading: false,
             detail_error: None,
@@ -399,12 +467,30 @@ impl Default for SubagentInspectorState {
 }
 
 impl SubagentInspectorState {
+    pub(crate) fn open_fresh(&mut self, origin: ActivePane) {
+        self.close();
+        self.open = true;
+        self.origin_pane = origin;
+    }
+
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.mode = SubagentInspectorMode::List;
         self.user_navigated = false;
         self.list_loading = false;
         self.detail_loading = false;
+        self.items.clear();
+        self.cached_runs.clear();
+        self.cached_bg_jobs.clear();
+        self.selected = 0;
+        self.detail_item_key = None;
+        self.detail_item_snapshot = None;
+        self.detail = None;
+        self.detail_error = None;
+        self.detail_line_cursor = 0;
+        self.last_refresh_at = None;
+        self.list_gen = self.list_gen.wrapping_add(1);
+        self.detail_gen = self.detail_gen.wrapping_add(1);
         self.list_worker.cancel();
         self.detail_worker.cancel();
     }
@@ -433,6 +519,15 @@ impl SubagentInspectorState {
         self.items.get(self.selected)
     }
 
+    pub(crate) fn detail_item_index(&self) -> Option<usize> {
+        let key = self.detail_item_key.as_deref()?;
+        self.items.iter().position(|it| it.key == key)
+    }
+
+    pub(crate) fn detail_item(&self) -> Option<&InspectorItem> {
+        self.detail_item_index().and_then(|idx| self.items.get(idx))
+    }
+
     fn detail_line_count(&self) -> usize {
         match &self.detail {
             Some(InspectorDetailPayload::Subagent(d)) => {
@@ -453,12 +548,36 @@ fn restore_inspector_focus(state: &mut AppState, origin: ActivePane, tx: &mut Tx
             state.active_pane = ActivePane::Shell;
             tx.focus_when_shown("shell-terminal-viewport", false);
         }
-        ActivePane::Editor
-            if state.right_pane == RightPane::Editor && !state.terminal_fullscreen =>
+        ActivePane::Preview
+            if state.right_pane == RightPane::Preview && !state.terminal_fullscreen =>
         {
-            state.active_pane = ActivePane::Editor;
-            tx.focus_when_shown("editor-code-view", false);
+            state.active_pane = ActivePane::Preview;
+            tx.focus_when_shown("preview-canvas", false);
         }
+        ActivePane::Editor if !state.terminal_fullscreen => match state.right_pane {
+            RightPane::Editor => {
+                state.active_pane = ActivePane::Editor;
+                let key = match state.editor.active_tab().map(|t| &t.content) {
+                    Some(EditorContent::Code {
+                        show_diff: true, ..
+                    }) => "editor-diff",
+                    Some(EditorContent::Image { .. }) => "editor-image-view",
+                    Some(EditorContent::Pdf { .. }) => "editor-pdf-view",
+                    _ => "editor-code-view",
+                };
+                tx.focus_when_shown(key, false);
+            }
+            RightPane::None | RightPane::Shell | RightPane::Preview => {
+                state.focus_terminal_if_visible(tx);
+            }
+            RightPane::Review
+            | RightPane::Checks
+            | RightPane::Worldlines
+            | RightPane::PlanBoard
+            | RightPane::Schedules => {
+                state.active_pane = ActivePane::Editor;
+            }
+        },
         _ => {
             state.focus_terminal_if_visible(tx);
         }
@@ -468,41 +587,67 @@ fn restore_inspector_focus(state: &mut AppState, origin: ActivePane, tx: &mut Tx
 pub(crate) fn close_inspector_and_restore_focus(state: &mut AppState, tx: &mut Tx) {
     let origin = state.subagent_inspector.origin_pane;
     state.subagent_inspector.close();
+    if std::mem::take(&mut state.subagent_inspector_wake_armed) {
+        tx.cancel_wake(rune::WakeKey::new(8));
+    }
     if state.active_modal == ActiveModal::SubagentInspector {
         state.active_modal = ActiveModal::None;
     }
     restore_inspector_focus(state, origin, tx);
 }
 
+fn scoped_terminal_ids(state: &AppState) -> (String, Option<String>, bool, BTreeSet<String>) {
+    let active_proj = state.active_project_key();
+    let active_tid = state.terminals.active_tab().map(|t| t.id.clone());
+    let active_is_worldline = active_tid
+        .as_deref()
+        .is_some_and(|tid| state.worldlines.is_candidate_terminal(tid));
+    let mut allowed_tids = BTreeSet::new();
+    if active_is_worldline {
+        if let Some(ref tid) = active_tid {
+            allowed_tids.insert(tid.clone());
+        }
+    } else {
+        for tab in &state.terminals.tabs {
+            if tab.project_key == active_proj && !state.worldlines.is_candidate_terminal(&tab.id) {
+                allowed_tids.insert(tab.id.clone());
+            }
+        }
+    }
+    (active_proj, active_tid, active_is_worldline, allowed_tids)
+}
+
 fn rebuild_inspector_items(state: &mut AppState) {
     let preserve_selection = state.subagent_inspector.user_navigated
         || state.subagent_inspector.mode == SubagentInspectorMode::Detail;
-    let prev_key = preserve_selection
-        .then(|| {
-            state
-                .subagent_inspector
-                .selected_item()
-                .map(|i| i.key.clone())
-        })
-        .flatten();
-    let active_proj = state.active_project_key();
-    let active_tid = state.terminals.active_tab().map(|t| t.id.clone());
+    let prev_key = if state.subagent_inspector.mode == SubagentInspectorMode::Detail {
+        state
+            .subagent_inspector
+            .detail_item_key
+            .clone()
+            .or_else(|| {
+                state
+                    .subagent_inspector
+                    .selected_item()
+                    .map(|i| i.key.clone())
+            })
+    } else if preserve_selection {
+        state
+            .subagent_inspector
+            .selected_item()
+            .map(|i| i.key.clone())
+    } else {
+        None
+    };
+    let (_active_proj, active_tid, _active_is_worldline, allowed_tids) = scoped_terminal_ids(state);
     let active_parent_tid = state
         .terminals
         .active_tab()
         .and_then(|t| t.handoff_parent.as_ref().map(|p| p.terminal_id.clone()));
 
-    let project_tids: HashSet<String> = state
-        .terminals
-        .tabs
-        .iter()
-        .filter(|t| t.project_key == active_proj)
-        .map(|t| t.id.clone())
-        .collect();
-
     let mut subagent_items: Vec<InspectorItem> = Vec::new();
     for run in &state.subagent_inspector.cached_runs {
-        if !project_tids.is_empty() && !project_tids.contains(&run.parent_terminal_id) {
+        if !allowed_tids.contains(&run.parent_terminal_id) {
             continue;
         }
         let parent_title = state
@@ -520,22 +665,10 @@ fn rebuild_inspector_items(state: &mut AppState) {
             },
         });
     }
-    // Sort: active terminal's runs first, then active status, then newest created_at.
-    subagent_items.sort_by(|a, b| {
-        let rank = |it: &InspectorItem| match &it.kind {
-            InspectorItemKind::BackgroundSubagent { summary, .. } => (
-                usize::from(active_tid.as_deref() != Some(summary.parent_terminal_id.as_str())),
-                usize::from(!summary.status.is_active()),
-                std::cmp::Reverse(summary.created_at),
-            ),
-            _ => (1, 1, std::cmp::Reverse(0)),
-        };
-        rank(a).cmp(&rank(b))
-    });
 
     // External CLI internal subagents from live SubagentStart hooks.
     for tab in &state.terminals.tabs {
-        if tab.project_key != active_proj
+        if !allowed_tids.contains(&tab.id)
             || tab.exited_code.is_some()
             || tab.active_subagent_ids.is_empty()
         {
@@ -579,10 +712,33 @@ fn rebuild_inspector_items(state: &mut AppState) {
         }
     }
 
-    // Delegated child & sibling CLI / Agent tabs in the active project.
+    // Sort: active terminal's active runs & external subagents first, then other active runs,
+    // then finished runs ordered by newest created_at.
+    subagent_items.sort_by(|a, b| {
+        let rank = |it: &InspectorItem| match &it.kind {
+            InspectorItemKind::BackgroundSubagent { summary, .. } => (
+                usize::from(!summary.status.is_active()),
+                usize::from(active_tid.as_deref() != Some(summary.parent_terminal_id.as_str())),
+                0usize,
+                std::cmp::Reverse(summary.created_at),
+                it.key.as_str(),
+            ),
+            InspectorItemKind::ExternalSubagent { terminal_id, .. } => (
+                0usize,
+                usize::from(active_tid.as_deref() != Some(terminal_id.as_str())),
+                1usize,
+                std::cmp::Reverse(0),
+                it.key.as_str(),
+            ),
+            _ => (2, 1, 2, std::cmp::Reverse(0), it.key.as_str()),
+        };
+        rank(a).cmp(&rank(b))
+    });
+
+    // Delegated child & sibling CLI / Agent tabs within the active project & Worldline scope.
     let mut session_items: Vec<InspectorItem> = Vec::new();
     for tab in &state.terminals.tabs {
-        if tab.project_key != active_proj {
+        if !allowed_tids.contains(&tab.id) {
             continue;
         }
         if active_tid.as_deref() == Some(tab.id.as_str()) {
@@ -653,6 +809,12 @@ fn rebuild_inspector_items(state: &mut AppState) {
             .position(|it| it.key == key)
     {
         state.subagent_inspector.selected = pos;
+        if state.subagent_inspector.mode == SubagentInspectorMode::Detail
+            && state.subagent_inspector.detail_item_key.as_deref() == Some(key.as_str())
+        {
+            state.subagent_inspector.detail_item_snapshot =
+                state.subagent_inspector.items.get(pos).cloned();
+        }
     } else if state.subagent_inspector.items.is_empty() {
         state.subagent_inspector.selected = 0;
     } else {
@@ -670,10 +832,12 @@ pub(crate) fn refresh_inspector_list(state: &mut AppState) {
         state.subagent_inspector.list_loading = false;
         return;
     };
+    let (_, _, _, allowed_tids) = scoped_terminal_ids(state);
     state.subagent_inspector.list_gen = state.subagent_inspector.list_gen.wrapping_add(1);
     let job = InspectorListJob {
         generation: state.subagent_inspector.list_gen,
         events_dir,
+        allowed_tids,
         redactor: state.secret_vault.redactor(),
     };
     if let Some(wake) = state.bg_wake.clone() {
@@ -694,8 +858,10 @@ pub(crate) fn enter_selected_inspector_detail(state: &mut AppState, tx: &mut Tx)
     let Some(item) = state.subagent_inspector.selected_item().cloned() else {
         return;
     };
+    state.subagent_inspector.user_navigated = true;
     state.subagent_inspector.mode = SubagentInspectorMode::Detail;
     state.subagent_inspector.detail_item_key = Some(item.key.clone());
+    state.subagent_inspector.detail_item_snapshot = Some(item.clone());
     state.subagent_inspector.detail = None;
     state.subagent_inspector.detail_error = None;
     state.subagent_inspector.detail_line_cursor = 0;
@@ -703,11 +869,86 @@ pub(crate) fn enter_selected_inspector_detail(state: &mut AppState, tx: &mut Tx)
     tx.focus("subagent-inspector", false);
 }
 
+fn return_to_inspector_list(state: &mut AppState, tx: &mut Tx) {
+    state.subagent_inspector.mode = SubagentInspectorMode::List;
+    state.subagent_inspector.detail_item_key = None;
+    state.subagent_inspector.detail_item_snapshot = None;
+    state.subagent_inspector.detail = None;
+    state.subagent_inspector.detail_error = None;
+    state.subagent_inspector.detail_loading = false;
+    state.subagent_inspector.detail_line_cursor = 0;
+    state.subagent_inspector.detail_gen = state.subagent_inspector.detail_gen.wrapping_add(1);
+    state.subagent_inspector.detail_worker.cancel();
+    refresh_inspector_list(state);
+    tx.focus("subagent-inspector", false);
+    if let Some(item) = state.subagent_inspector.selected_item() {
+        tx.scroll_into_view_in(
+            "subagent-inspector-list",
+            format!("subagent-inspector-item-{}", item.key),
+        );
+    }
+}
+
+fn stop_subagent_from_inspector(
+    state: &mut AppState,
+    parent_tid: &str,
+    run_id: &str,
+    created_at: u64,
+) {
+    let stopped = state.plan_board_ui.subagent_host.kill_run_async(
+        parent_tid,
+        run_id,
+        "stopped by user from inspector",
+    );
+    state
+        .plan_board_ui
+        .pending_approvals
+        .retain(|r| !(r.parent_terminal_id == parent_tid && r.run_id == run_id));
+    if let Some(proj_key) = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == parent_tid)
+        .map(|t| t.project_key.clone())
+        && !state.worldlines.is_candidate_terminal(parent_tid)
+    {
+        state.sync_subagent_project_claims(parent_tid, &proj_key);
+    }
+    if !stopped {
+        if let Some(events_dir) = state.terminals.events_dir().cloned() {
+            let ptid = parent_tid.to_string();
+            let rid = run_id.to_string();
+            if let Some(wake) = state.bg_wake.clone() {
+                let _ = std::thread::Builder::new()
+                    .name("selt-subagent-cancel".into())
+                    .spawn(move || {
+                        let _ = write_subagent_cancel_marker(&events_dir, &ptid, &rid, created_at);
+                        wake();
+                    });
+            } else {
+                let _ = write_subagent_cancel_marker(&events_dir, &ptid, &rid, created_at);
+            }
+        } else {
+            state.push_toast(
+                ToastTone::Info,
+                format!("Subagent {run_id} has already ended."),
+            );
+        }
+    }
+    refresh_inspector_list(state);
+    if state.subagent_inspector.mode == SubagentInspectorMode::Detail
+        && let Some(item) = state.subagent_inspector.detail_item().cloned()
+    {
+        load_detail_for_item(state, &item);
+    }
+}
+
 fn load_detail_for_item(state: &mut AppState, item: &InspectorItem) {
     state.subagent_inspector.last_refresh_at = Some(Instant::now());
     state.subagent_inspector.detail_gen = state.subagent_inspector.detail_gen.wrapping_add(1);
     let generation = state.subagent_inspector.detail_gen;
     let redactor = state.secret_vault.redactor();
+    let active_proj = state.active_project_key();
 
     let job = match &item.kind {
         InspectorItemKind::BackgroundSubagent { summary, .. } => {
@@ -771,22 +1012,31 @@ fn load_detail_for_item(state: &mut AppState, item: &InspectorItem) {
                     Some("Session tab is no longer open.".to_string());
                 return;
             };
-            let vt_snapshot = tab.emulator.recent_text(250, 24 * 1024);
             match &tab.kind {
-                TerminalTabKind::Agent { .. } => {
+                TerminalTabKind::Agent { session_file, .. } => {
                     let sid = session_id.clone().unwrap_or_default();
-                    let active_proj = state.active_project_key();
-                    let sessions_root = crate::commands::resolve_sessions_root_for_project(
-                        state.workspace.data_dir(),
-                        &active_proj,
-                    );
+                    let need_vt_fallback = sid.trim().is_empty()
+                        || state.subagent_inspector.detail.is_none()
+                        || matches!(
+                            state.subagent_inspector.detail.as_ref(),
+                            Some(InspectorDetailPayload::Transcript { header, .. })
+                                if header.ends_with("live terminal")
+                        );
+                    let vt_fallback = if need_vt_fallback {
+                        tab.emulator.recent_text(250, 24 * 1024)
+                    } else {
+                        String::new()
+                    };
                     InspectorDetailJob::AgentSession {
                         generation,
                         item_key: item.key.clone(),
-                        sessions_root,
+                        data_dir: state.workspace.data_dir().to_path_buf(),
+                        project_key: active_proj,
+                        is_worldline: state.worldlines.is_candidate_terminal(terminal_id),
+                        session_file: session_file.clone(),
                         session_id: sid,
                         title: title.clone(),
-                        vt_fallback: vt_snapshot,
+                        vt_fallback,
                         redactor,
                     }
                 }
@@ -797,7 +1047,7 @@ fn load_detail_for_item(state: &mut AppState, item: &InspectorItem) {
                     cli_label: cli_label.clone(),
                     session_label: session_id.clone().unwrap_or_else(|| title.clone()),
                     transcript_path: tab.transcript_path.clone(),
-                    vt_snapshot,
+                    vt_snapshot: tab.emulator.recent_text(250, 24 * 1024),
                     data_dir: state.workspace.data_dir().to_path_buf(),
                     redactor,
                 },
@@ -818,14 +1068,24 @@ fn load_detail_for_item(state: &mut AppState, item: &InspectorItem) {
 }
 
 fn apply_detail_result(state: &mut AppState, res: InspectorDetailResult) {
-    if res.generation != state.subagent_inspector.detail_gen
-        || state.subagent_inspector.detail_item_key.as_deref() != Some(res.item_key.as_str())
-    {
+    if res.generation != state.subagent_inspector.detail_gen {
         return;
     }
     state.subagent_inspector.detail_loading = false;
+    if state.subagent_inspector.detail_item_key.as_deref() != Some(res.item_key.as_str()) {
+        return;
+    }
     match res.result {
         Ok(payload) => {
+            if let InspectorDetailPayload::Subagent(ref d) = payload {
+                if let Some(cached) = state.subagent_inspector.cached_runs.iter_mut().find(|r| {
+                    r.parent_terminal_id == d.summary.parent_terminal_id
+                        && r.run_id == d.summary.run_id
+                }) {
+                    *cached = d.summary.clone();
+                }
+                rebuild_inspector_items(state);
+            }
             state.subagent_inspector.detail = Some(payload);
             state.subagent_inspector.detail_error = None;
         }
@@ -836,18 +1096,51 @@ fn apply_detail_result(state: &mut AppState, res: InspectorDetailResult) {
 }
 
 pub(crate) fn jump_to_tab_and_close(state: &mut AppState, terminal_id: &str, tx: &mut Tx) {
-    if let Some(idx) = state
-        .terminals
-        .tabs
-        .iter()
-        .position(|t| t.id == terminal_id)
+    let (_, _, _, allowed_tids) = scoped_terminal_ids(state);
+    if allowed_tids.contains(terminal_id)
+        && let Some(idx) = state
+            .terminals
+            .tabs
+            .iter()
+            .position(|t| t.id == terminal_id)
     {
         state.subagent_inspector.close();
+        if std::mem::take(&mut state.subagent_inspector_wake_armed) {
+            tx.cancel_wake(rune::WakeKey::new(8));
+        }
         if state.active_modal == ActiveModal::SubagentInspector {
             state.active_modal = ActiveModal::None;
         }
         state.activate_terminal_tab(idx);
         state.reveal_and_focus_agent_pane(tx);
+    } else {
+        state.push_toast(
+            ToastTone::Info,
+            "That session tab is no longer open.".to_string(),
+        );
+        refresh_inspector_list(state);
+    }
+}
+
+pub(crate) fn next_subagent_inspector_wake_delay(state: &AppState) -> Option<Duration> {
+    if !state.subagent_inspector.open
+        || state.bg_wake.is_none()
+        || state.subagent_inspector.list_loading
+        || state.subagent_inspector.detail_loading
+    {
+        return None;
+    }
+    let interval = Duration::from_millis(INSPECTOR_AUTO_REFRESH_MS);
+    match state.subagent_inspector.last_refresh_at {
+        Some(last) => {
+            let elapsed = last.elapsed();
+            if elapsed >= interval {
+                Some(Duration::from_millis(50))
+            } else {
+                Some(interval - elapsed)
+            }
+        }
+        None => Some(Duration::from_millis(50)),
     }
 }
 
@@ -858,13 +1151,17 @@ pub(crate) fn poll_subagent_inspector(state: &mut AppState) -> bool {
             state.subagent_inspector.cached_runs = res.runs;
             state.subagent_inspector.cached_bg_jobs = res.bg_jobs;
             state.subagent_inspector.list_loading = false;
+            state.subagent_inspector.last_refresh_at = Some(Instant::now());
             rebuild_inspector_items(state);
             changed = true;
         }
     }
     for res in state.subagent_inspector.detail_worker.drain() {
-        apply_detail_result(state, res);
-        changed = true;
+        if res.generation == state.subagent_inspector.detail_gen {
+            state.subagent_inspector.last_refresh_at = Some(Instant::now());
+            apply_detail_result(state, res);
+            changed = true;
+        }
     }
 
     // Periodic live refresh while inspector is open and a waker is active.
@@ -880,7 +1177,8 @@ pub(crate) fn poll_subagent_inspector(state: &mut AppState) -> bool {
         match state.subagent_inspector.mode {
             SubagentInspectorMode::List => refresh_inspector_list(state),
             SubagentInspectorMode::Detail => {
-                if let Some(item) = state.subagent_inspector.selected_item().cloned() {
+                refresh_inspector_list(state);
+                if let Some(item) = state.subagent_inspector.detail_item().cloned() {
                     load_detail_for_item(state, &item);
                 }
             }
@@ -890,7 +1188,7 @@ pub(crate) fn poll_subagent_inspector(state: &mut AppState) -> bool {
 }
 
 pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if !state.subagent_inspector.open {
+    if !state.subagent_inspector.open && state.active_modal != ActiveModal::SubagentInspector {
         return false;
     }
     if let Some(chord) = crate::shortcuts::electron_to_rune_chord(
@@ -900,8 +1198,36 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
         close_inspector_and_restore_focus(state, tx);
         return true;
     }
-    if event.mods.cmd || event.mods.logo {
+    // Allow macOS application Quit (`Cmd+Q`) to pass to the OS menu bar while sealing
+    // every other shortcut (`Cmd+W`, `Cmd+Shift+W`, `Cmd+.`, `Cmd+Shift+]`, etc.).
+    if cfg!(target_os = "macos")
+        && event.mods.cmd
+        && !event.mods.shift
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && matches!(&event.key, Key::Text(s) if s.eq_ignore_ascii_case("q"))
+    {
         return false;
+    }
+    // Support standard copy chord (`Cmd+C` on macOS, `Ctrl+C` elsewhere) in Detail view.
+    let copy_chord = if cfg!(target_os = "macos") {
+        event.mods.cmd && !event.mods.ctrl && !event.mods.alt && !event.mods.shift
+    } else {
+        event.mods.ctrl && !event.mods.cmd && !event.mods.alt && !event.mods.shift
+    };
+    if copy_chord && matches!(&event.key, Key::Text(s) if s.eq_ignore_ascii_case("c")) {
+        if state.subagent_inspector.mode == SubagentInspectorMode::Detail
+            && let Some(ref payload) = state.subagent_inspector.detail
+        {
+            tx.copy(build_copy_text(payload));
+        }
+        return true;
+    }
+    let no_primary_mods =
+        !event.mods.ctrl && !event.mods.alt && !event.mods.cmd && !event.mods.logo;
+    if !no_primary_mods {
+        // Seal modal: never allow modifier chords to fall through to underlying panes/menus.
+        return true;
     }
 
     let scroll_selected = |state: &AppState, tx: &mut Tx| {
@@ -953,6 +1279,17 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
             Key::Text(s) if s == " " => {
                 enter_selected_inspector_detail(state, tx);
             }
+            Key::Text(s) if s.eq_ignore_ascii_case("x") => {
+                if let Some(InspectorItemKind::BackgroundSubagent { summary, .. }) =
+                    state.subagent_inspector.selected_item().map(|i| &i.kind)
+                    && summary.status.is_active()
+                {
+                    let ptid = summary.parent_terminal_id.clone();
+                    let rid = summary.run_id.clone();
+                    let created_at = summary.created_at;
+                    stop_subagent_from_inspector(state, &ptid, &rid, created_at);
+                }
+            }
             Key::Text(s) if s.eq_ignore_ascii_case("r") => {
                 refresh_inspector_list(state);
             }
@@ -960,33 +1297,46 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
         },
         SubagentInspectorMode::Detail => match &event.key {
             Key::Escape => {
-                state.subagent_inspector.mode = SubagentInspectorMode::List;
-                state.subagent_inspector.detail_loading = false;
-                refresh_inspector_list(state);
-                scroll_selected(state, tx);
+                return_to_inspector_list(state, tx);
             }
-            Key::Left => {
-                if state.subagent_inspector.items.len() > 1 {
-                    state.subagent_inspector.move_selection(-1);
-                    enter_selected_inspector_detail(state, tx);
+            Key::Left | Key::Text(_)
+                if matches!(&event.key, Key::Left)
+                    || matches!(&event.key, Key::Text(s) if s == "[") =>
+            {
+                if !state.subagent_inspector.items.is_empty() {
+                    if let Some(pos) = state.subagent_inspector.detail_item_index() {
+                        if state.subagent_inspector.items.len() > 1 {
+                            state.subagent_inspector.selected = pos;
+                            state.subagent_inspector.move_selection(-1);
+                            enter_selected_inspector_detail(state, tx);
+                        }
+                    } else {
+                        state.subagent_inspector.selected = state
+                            .subagent_inspector
+                            .selected
+                            .min(state.subagent_inspector.items.len() - 1);
+                        enter_selected_inspector_detail(state, tx);
+                    }
                 }
             }
-            Key::Right => {
-                if state.subagent_inspector.items.len() > 1 {
-                    state.subagent_inspector.move_selection(1);
-                    enter_selected_inspector_detail(state, tx);
-                }
-            }
-            Key::Text(s) if s == "[" => {
-                if state.subagent_inspector.items.len() > 1 {
-                    state.subagent_inspector.move_selection(-1);
-                    enter_selected_inspector_detail(state, tx);
-                }
-            }
-            Key::Text(s) if s == "]" => {
-                if state.subagent_inspector.items.len() > 1 {
-                    state.subagent_inspector.move_selection(1);
-                    enter_selected_inspector_detail(state, tx);
+            Key::Right | Key::Text(_)
+                if matches!(&event.key, Key::Right)
+                    || matches!(&event.key, Key::Text(s) if s == "]") =>
+            {
+                if !state.subagent_inspector.items.is_empty() {
+                    if let Some(pos) = state.subagent_inspector.detail_item_index() {
+                        if state.subagent_inspector.items.len() > 1 {
+                            state.subagent_inspector.selected = pos;
+                            state.subagent_inspector.move_selection(1);
+                            enter_selected_inspector_detail(state, tx);
+                        }
+                    } else {
+                        state.subagent_inspector.selected = state
+                            .subagent_inspector
+                            .selected
+                            .min(state.subagent_inspector.items.len() - 1);
+                        enter_selected_inspector_detail(state, tx);
+                    }
                 }
             }
             Key::Down => {
@@ -1031,15 +1381,27 @@ pub(crate) fn handle_inspector_key(state: &mut AppState, event: &KeyEvent, tx: &
             Key::Enter => {
                 if let Some(tid) = state
                     .subagent_inspector
-                    .selected_item()
+                    .detail_item()
                     .and_then(|it| it.live_tab_id())
                     .map(ToString::to_string)
                 {
                     jump_to_tab_and_close(state, &tid, tx);
                 }
             }
+            Key::Text(s) if s.eq_ignore_ascii_case("x") => {
+                if let Some(InspectorItemKind::BackgroundSubagent { summary, .. }) =
+                    state.subagent_inspector.detail_item().map(|i| &i.kind)
+                    && summary.status.is_active()
+                {
+                    let ptid = summary.parent_terminal_id.clone();
+                    let rid = summary.run_id.clone();
+                    let created_at = summary.created_at;
+                    stop_subagent_from_inspector(state, &ptid, &rid, created_at);
+                }
+            }
             Key::Text(s) if s.eq_ignore_ascii_case("r") => {
-                if let Some(item) = state.subagent_inspector.selected_item().cloned() {
+                refresh_inspector_list(state);
+                if let Some(item) = state.subagent_inspector.detail_item().cloned() {
                     load_detail_for_item(state, &item);
                 }
             }
@@ -1751,13 +2113,18 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                 )
         }
         SubagentInspectorMode::Detail => {
-            let selected = state.subagent_inspector.selected_item();
-            let (title, stop_target, open_tab_target) = match selected.map(|s| &s.kind) {
+            let live_item = state.subagent_inspector.detail_item();
+            let item_gone = live_item.is_none();
+            let pinned = live_item.or(state.subagent_inspector.detail_item_snapshot.as_ref());
+            let (title, stop_target, open_tab_target) = match pinned.map(|s| &s.kind) {
                 Some(InspectorItemKind::BackgroundSubagent { summary, .. }) => {
-                    let stop = summary
-                        .status
-                        .is_active()
-                        .then(|| (summary.parent_terminal_id.clone(), summary.run_id.clone()));
+                    let stop = (!item_gone && summary.status.is_active()).then(|| {
+                        (
+                            summary.parent_terminal_id.clone(),
+                            summary.run_id.clone(),
+                            summary.created_at,
+                        )
+                    });
                     (format!("Subagent {}", summary.run_id), stop, None)
                 }
                 Some(InspectorItemKind::ExternalSubagent {
@@ -1768,7 +2135,7 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                 }) => (
                     format!("{cli_label} · {subagent_id}"),
                     None,
-                    Some(terminal_id.clone()),
+                    (!item_gone).then(|| terminal_id.clone()),
                 ),
                 Some(InspectorItemKind::ChildSession {
                     terminal_id,
@@ -1778,12 +2145,29 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                 }) => (
                     format!("{title} · {cli_label}"),
                     None,
-                    Some(terminal_id.clone()),
+                    (!item_gone).then(|| terminal_id.clone()),
                 ),
                 None => ("Inspector".to_string(), None, None),
             };
 
             let mut actions = row().shrink_by(0.0).center_y().gap(6.0);
+            if item_gone {
+                actions = actions.child(
+                    row()
+                        .key("subagent-inspector-ended-pill")
+                        .h(22.0)
+                        .px(8.0)
+                        .shrink_by(0.0)
+                        .center_y()
+                        .radius(radius::SM)
+                        .fill(p.bg_raised)
+                        .child(
+                            text("Ended / Closed")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(p.text_dim),
+                        ),
+                );
+            }
             if let Some(ref payload) = state.subagent_inspector.detail {
                 actions = actions.child(copy_text_button::<AppState>(
                     "subagent-inspector-copy",
@@ -1793,19 +2177,14 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                     p,
                 ));
             }
-            if let Some((parent_tid, run_id)) = stop_target {
+            if let Some((parent_tid, run_id, created_at)) = stop_target {
                 actions = actions.child(action_pill(
                     "subagent-inspector-stop",
                     "Stop",
                     ButtonStyle::Tinted(p.red),
                     p,
                     move |s| {
-                        let _ = s.plan_board_ui.subagent_host.kill_run(
-                            &parent_tid,
-                            &run_id,
-                            "stopped by user from inspector",
-                        );
-                        refresh_inspector_list(s);
+                        stop_subagent_from_inspector(s, &parent_tid, &run_id, created_at);
                     },
                 ));
             }
@@ -1858,10 +2237,7 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
                         .fill(p.bg_raised)
                         .hover(p.bg_hover)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.subagent_inspector.mode = SubagentInspectorMode::List;
-                            s.subagent_inspector.detail_loading = false;
-                            refresh_inspector_list(s);
-                            tx.focus("subagent-inspector", false);
+                            return_to_inspector_list(s, tx);
                         })
                         .child(
                             text("Back · Esc")
@@ -1940,17 +2316,33 @@ pub(crate) fn subagent_inspector_overlay(state: &AppState, p: SeltPalette) -> Op
     };
 
     let hint_text = match state.subagent_inspector.mode {
-        SubagentInspectorMode::List => "↑/↓ Select  ·  Enter Inspect  ·  r Refresh  ·  Esc Close",
+        SubagentInspectorMode::List => {
+            if matches!(
+                state.subagent_inspector.selected_item().map(|i| &i.kind),
+                Some(InspectorItemKind::BackgroundSubagent { summary, .. })
+                    if summary.status.is_active()
+            ) {
+                "Up/Down Select  ·  Enter Inspect  ·  x Stop  ·  r Refresh  ·  Esc Close"
+            } else {
+                "Up/Down Select  ·  Enter Inspect  ·  r Refresh  ·  Esc Close"
+            }
+        }
         SubagentInspectorMode::Detail => {
             if state
                 .subagent_inspector
-                .selected_item()
+                .detail_item()
                 .and_then(|it| it.live_tab_id())
                 .is_some()
             {
-                "↑/↓ Scroll  ·  ←/→ Switch  ·  Enter Open tab  ·  r Refresh  ·  Esc Back"
+                "Up/Down Scroll  ·  Left/Right Switch  ·  Enter Open tab  ·  r Refresh  ·  Esc Back"
+            } else if matches!(
+                state.subagent_inspector.detail_item().map(|i| &i.kind),
+                Some(InspectorItemKind::BackgroundSubagent { summary, .. })
+                    if summary.status.is_active()
+            ) {
+                "Up/Down Scroll  ·  Left/Right Switch  ·  x Stop  ·  r Refresh  ·  Esc Back"
             } else {
-                "↑/↓ Scroll  ·  ←/→ Switch  ·  r Refresh  ·  Esc Back"
+                "Up/Down Scroll  ·  Left/Right Switch  ·  r Refresh  ·  Esc Back"
             }
         }
     };
@@ -2202,6 +2594,158 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&proj_dir);
+        let _ = fs::remove_dir_all(&events_dir);
+    }
+
+    #[test]
+    fn subagent_inspector_seals_shortcuts_pins_ended_detail_and_isolates_projects() {
+        use std::fs;
+        use std::sync::Arc;
+
+        use selt_shared::subagent_wire::{
+            SUBAGENT_TASK_VERSION, SubagentTaskFile, subagent_live_file_name,
+            write_subagent_marker, write_subagent_task_file,
+        };
+        use selt_terminal::state::TerminalTabKind;
+
+        let data_dir = temp_dir("sub-insp-seal-data");
+        let proj_a = temp_dir("sub-insp-seal-proj-a");
+        let proj_b = temp_dir("sub-insp-seal-proj-b");
+        let events_dir = temp_dir("sub-insp-seal-events");
+        fs::create_dir_all(&events_dir).unwrap();
+
+        let mut state = AppState::with_data_dir(data_dir.clone());
+        state.terminals = selt_terminal::state::TerminalManager::new(Some(events_dir.clone()));
+        state.open_project_dir(&proj_a).unwrap();
+        let proj_a_key = state.active_project_key();
+
+        let parent_a = state.terminals.seed_demo_tab("Agent A", b"a\r\n");
+        let child_a1 = state.terminals.seed_demo_tab("Child A1", b"a1 output\r\n");
+        let child_a2 = state.terminals.seed_demo_tab("Child A2", b"a2 output\r\n");
+        for (tid, sid) in [
+            (&parent_a, "sess-a"),
+            (&child_a1, "sess-a1"),
+            (&child_a2, "sess-a2"),
+        ] {
+            if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+                t.project_key = proj_a_key.clone();
+                t.kind = TerminalTabKind::Agent {
+                    session_id: Some(sid.into()),
+                    session_file: None,
+                };
+            }
+        }
+        let parent_idx = state
+            .terminals
+            .tabs
+            .iter()
+            .position(|t| t.id == parent_a)
+            .unwrap();
+        state.terminals.activate_tab(parent_idx);
+
+        write_subagent_task_file(
+            &events_dir,
+            &SubagentTaskFile {
+                version: SUBAGENT_TASK_VERSION,
+                run_id: "bg-a".to_string(),
+                task: "Project A work".to_string(),
+                brief: "Inspect project A".to_string(),
+                resume_run_id: None,
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4-5".to_string(),
+                protocol: "anthropic-messages".to_string(),
+                effort: "medium".to_string(),
+                paths: vec![],
+                permission_mode: "ask".to_string(),
+                read_only: true,
+                parent_terminal_id: parent_a.clone(),
+                cwd: proj_a.to_string_lossy().into_owned(),
+                depth: 1,
+                user_requested: false,
+                created_at: 3_000,
+            },
+        )
+        .unwrap();
+        write_subagent_marker(
+            &events_dir,
+            subagent_live_file_name(&parent_a, "bg-a").as_deref(),
+        );
+
+        let mut rt = test_runtime_with(state);
+        rt.frame(1.0 / 60.0);
+
+        // Open inspector in Project A: while list_loading is in flight WakeKey delay is None
+        // (avoiding a 20 Hz spin), and once loaded it arms the 900 ms refresh cooldown.
+        rt.state.bg_wake = Some(Arc::new(|| {}));
+        rt.update(|s, tx| s.run_command("inspect-subagents", tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.subagent_inspector.list_loading);
+        assert!(next_subagent_inspector_wake_delay(&rt.state).is_none());
+        rt.state.subagent_inspector.list_loading = false;
+        assert!(next_subagent_inspector_wake_delay(&rt.state).is_some());
+        rt.state.bg_wake = None;
+        rt.update(|s, _| refresh_inspector_list(s));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.subagent_inspector.items.len(), 3);
+
+        // Modal seals Cmd+W and Ctrl+R (does not close modal or trigger bare 'r').
+        let list_gen_before = rt.state.subagent_inspector.list_gen;
+        let mut cmd_w = KeyEvent::from(Key::Text("w".into()));
+        cmd_w.mods.cmd = true;
+        rt.key(cmd_w);
+        let mut ctrl_r = KeyEvent::from(Key::Text("r".into()));
+        ctrl_r.mods.ctrl = true;
+        rt.key(ctrl_r);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.subagent_inspector.open);
+        assert_eq!(rt.state.subagent_inspector.list_gen, list_gen_before);
+
+        // Enter Child A1 detail, then remove Child A1 tab; detail must stay pinned as
+        // "Ended / Closed" and Enter must NOT jump to Child A2.
+        rt.key(KeyEvent::from(Key::Down));
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.subagent_inspector.detail_item_key.as_deref(),
+            Some(format!("tab-{child_a1}").as_str())
+        );
+        rt.state.terminals.tabs.retain(|t| t.id != child_a1);
+        rt.update(|s, _| rebuild_inspector_items(s));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("subagent-inspector-ended-pill").is_some());
+        assert!(rt.presented("subagent-inspector-open-tab").is_none());
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.subagent_inspector.open);
+        assert_ne!(
+            rt.state.terminals.active_tab().map(|t| t.id.as_str()),
+            Some(child_a2.as_str())
+        );
+
+        // Matching-generation detail result with mismatched item_key still clears detail_loading.
+        rt.state.subagent_inspector.detail_loading = true;
+        let cur_gen = rt.state.subagent_inspector.detail_gen;
+        apply_detail_result(
+            &mut rt.state,
+            InspectorDetailResult {
+                generation: cur_gen,
+                item_key: "stale-other-key".to_string(),
+                result: Err("stale".to_string()),
+            },
+        );
+        assert!(!rt.state.subagent_inspector.detail_loading);
+
+        // Switching to empty Project B closes inspector and reveals zero Project A runs.
+        rt.state.open_project_dir(&proj_b).unwrap();
+        rt.state.select_project_index(1);
+        assert!(!rt.state.subagent_inspector.open);
+        rt.update(|s, tx| s.run_command("inspect-subagents", tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.subagent_inspector.items.is_empty());
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&proj_a);
+        let _ = fs::remove_dir_all(&proj_b);
         let _ = fs::remove_dir_all(&events_dir);
     }
 }

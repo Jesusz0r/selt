@@ -440,7 +440,7 @@ impl AppState {
             && self.show_terminal
             && !matches!(
                 self.active_modal,
-                ActiveModal::Settings | ActiveModal::Palette
+                ActiveModal::Settings | ActiveModal::Palette | ActiveModal::SubagentInspector
             )
             && !self.palette.open
             && self

@@ -463,7 +463,7 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
     if state.terminal_chooser.open {
         return terminal_chooser::handle_chooser_key(state, event, tx);
     }
-    if state.subagent_inspector.open {
+    if state.subagent_inspector.open || state.active_modal == ActiveModal::SubagentInspector {
         return subagent_inspector::handle_inspector_key(state, event, tx);
     }
     if matches!(event.key, Key::Escape) {
@@ -856,6 +856,12 @@ fn poll_app(state: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
         tx.cancel_wake(rune::WakeKey::new(6));
     }
     sync_external_inbox_wake(state, tx);
+    if let Some(delay) = subagent_inspector::next_subagent_inspector_wake_delay(state) {
+        state.subagent_inspector_wake_armed = true;
+        tx.wake_after_key(rune::WakeKey::new(8), delay);
+    } else if std::mem::take(&mut state.subagent_inspector_wake_armed) {
+        tx.cancel_wake(rune::WakeKey::new(8));
+    }
     changed
 }
 

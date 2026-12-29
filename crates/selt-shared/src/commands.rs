@@ -554,10 +554,10 @@ pub fn default_shortcuts() -> ShortcutMap {
         .collect()
 }
 
-/// True when a resolved shortcut is owned by a focused core TUI (`ctrl+p` / `ctrl+r`).
+/// True when a resolved shortcut is owned by a focused core TUI (`ctrl+p` / `ctrl+r` / `ctrl+o`).
 pub fn is_tui_owned_shortcut(resolved_shortcut: &str) -> bool {
     let chord = resolved_shortcut.to_ascii_lowercase();
-    chord == "ctrl+p" || chord == "ctrl+r"
+    chord == "ctrl+p" || chord == "ctrl+r" || chord == "ctrl+o"
 }
 
 #[cfg(test)]
@@ -589,6 +589,8 @@ mod tests {
         );
         assert!(is_tui_owned_shortcut("Ctrl+P"));
         assert!(is_tui_owned_shortcut("ctrl+r"));
+        assert!(is_tui_owned_shortcut("ctrl+o"));
         assert!(!is_tui_owned_shortcut("Cmd+P"));
+        assert!(!is_tui_owned_shortcut("Cmd+O"));
     }
 }

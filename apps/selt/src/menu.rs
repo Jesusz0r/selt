@@ -205,6 +205,13 @@ pub(crate) fn attach_native_menus(app: App<AppState>) -> App<AppState> {
             Some("mod+shift+h"),
             |s, tx| s.run_command("toggle-thinking", tx),
         ))
+        .menu_item(cmd_item(
+            "menu-inspect-subagents",
+            "Inspect Subagents & Child Sessions",
+            Some("Terminal"),
+            Some("mod+shift+a"),
+            |s, tx| s.run_command("inspect-subagents", tx),
+        ))
         .menu_item(MenuItem::separator().menu("Terminal"))
         .menu_item(cmd_item(
             "menu-find-terminal",

@@ -91,6 +91,12 @@ impl AppState {
     }
 
     pub(crate) fn refresh_after_project_switch(&mut self, restore_roster: bool) {
+        if self.subagent_inspector.open || self.active_modal == ActiveModal::SubagentInspector {
+            self.subagent_inspector.close();
+            if self.active_modal == ActiveModal::SubagentInspector {
+                self.active_modal = ActiveModal::None;
+            }
+        }
         self.sync_terminal_review_scopes();
         self.refresh_detected_verify_command();
         if self.active_root().is_some() {

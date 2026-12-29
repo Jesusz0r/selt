@@ -219,7 +219,19 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         .iter()
         .filter(|s| s.status == BoardSessionStatus::Failed)
         .count();
-    let active_subs = state.plan_board_ui.subagent_host.active_count();
+    let active_subs: usize = state
+        .terminals
+        .tabs
+        .iter()
+        .filter(|t| t.project_key == active_proj && !state.worldlines.is_candidate_terminal(&t.id))
+        .map(|t| {
+            state
+                .plan_board_ui
+                .subagent_host
+                .active_runs_for(&t.id)
+                .len()
+        })
+        .sum();
     let sched_count = state.plan_board_ui.scheduler.scheduled_count();
 
     let active_tab = resolve_tab(
