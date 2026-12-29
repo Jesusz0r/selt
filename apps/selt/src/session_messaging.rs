@@ -50,6 +50,9 @@ use crate::plan_board_panel::{
 };
 use crate::project_claims_ipc::BgReopenNotifyOp;
 
+type PendingPeerEditAck = (String, String, u64);
+type ReviewerSpawnResult = Result<(String, Option<String>, String), String>;
+
 static NEXT_PLAN_WAIT_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct BoardNotePostResult {
@@ -3221,7 +3224,7 @@ impl AppState {
         client_hop: u8,
         action_label: &str,
         hint: &str,
-    ) -> Result<(u8, Option<(String, String, u64)>), String> {
+    ) -> Result<(u8, Option<PendingPeerEditAck>), String> {
         let is_external = self
             .terminals
             .tabs
@@ -5776,7 +5779,7 @@ impl AppState {
             is_external_cli,
         );
 
-        let spawn_res: Result<(String, Option<String>, String), String> = {
+        let spawn_res: ReviewerSpawnResult = {
             #[cfg(test)]
             let test_res =
                 if let Some(mut spawner) = self.plan_board_ui.test_reviewer_spawner.take() {
@@ -5795,7 +5798,7 @@ impl AppState {
                     None
                 };
             #[cfg(not(test))]
-            let test_res: Option<Result<(String, Option<String>, String), String>> = None;
+            let test_res: Option<ReviewerSpawnResult> = None;
 
             if let Some(res) = test_res {
                 res
