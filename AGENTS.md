@@ -74,7 +74,7 @@ Include the relevant documentation URLs in the change summary; if docs are unava
 
 ## Key references & skills
 
-- **Workspace skills:** `.agents/skills/selt-review-and-release` (static review, release tagging, isolated dev app launch), `.agents/skills/selt-cef-preview-debugging` (out-of-process CEF sidecar & preview bridge), `.agents/skills/selt-desktop-computer-use` (macOS Desktop Computer Use engine, ScreenCaptureKit coordinates, Chrome AX, Carbon layouts, Vision OCR, and session auditing), `.agents/skills/multi-agent-coordination` (Plan Board contracts & subagent/session coordination).
+- **Workspace skills:** `.agents/skills/selt-review-and-release` (static review, release tagging, isolated dev app launch), `.agents/skills/selt-cef-preview-debugging` (out-of-process CEF sidecar & preview bridge), `.agents/skills/selt-desktop-computer-use` (macOS Desktop Computer Use engine, ScreenCaptureKit coordinates, Chrome AX, Carbon layouts, Vision OCR, and session auditing). Multi-agent coordination and Selt tool usage live in the single canonical managed skill `selt-tools` (`crates/selt-shared/src/external_tools.rs`), auto-synced to `~/.agents/skills/selt-tools/SKILL.md` (and `~/.claude/skills/selt-tools/SKILL.md` for Claude Code).
 - **Reference docs:** `docs/reference/AGENT-CORE.md`, `docs/reference/EXTERNAL-AGENT-CLI-EVENTS.md` (hooks/activity parity across external CLIs), `docs/reference/UI-DESIGN-SYSTEM.md`, `docs/reference/WORLDLINES.md`, `docs/reference/SESSION-CONCURRENCY.md`.
 
 ## Glossary

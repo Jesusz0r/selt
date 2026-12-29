@@ -17,7 +17,8 @@ use selt_runtime::external_cli::activity::{
 };
 use selt_runtime::external_cli::config::{
     HOOK_SCRIPT_NAME, hook_command, muse_config_dir, muse_managed_hooks_path,
-    muse_mcp_server_defined, prepare_external_cli, resolve_hook_node, write_hook_script,
+    muse_mcp_server_defined, prepare_external_cli, resolve_hook_node, sync_user_skills_on_startup,
+    write_hook_script,
 };
 use selt_runtime::external_cli::server::{HookMessage, HookServer, hook_socket_path};
 use selt_runtime::external_cli::session::{
@@ -576,6 +577,13 @@ pub(crate) fn init_external_hooks(
     let data_dir = state.workspace.data_dir().to_path_buf();
     let script_path = data_dir.join(HOOK_SCRIPT_NAME);
     let _ = write_hook_script(&script_path);
+    if !cfg!(test)
+        && let Some(home_dir) = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+    {
+        let _ = sync_user_skills_on_startup(&home_dir);
+    }
     let sock_path = hook_socket_path(&data_dir, std::process::id());
     let events_dir = state.terminals.events_dir().cloned();
     if let Ok(srv) = HookServer::start(sock_path, events_dir, waker) {

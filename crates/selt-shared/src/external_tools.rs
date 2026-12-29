@@ -239,7 +239,7 @@ pub fn mcp_bridge_instructions() -> String {
     [
         "You are connected to Selt desktop for this project via the `selt` MCP server.",
         "- Multi-agent coordination: read `board_read`, define DAG work with `plan_add`, publish shared interfaces via `board_post` (`kind=\"contract\"`), and claim or dispatch work with `plan_claim_next`, `plan_dispatch`, or `handoff`.",
-        "- Safe parallel edits & peer messaging: acquire file ownership (`claims_acquire`) before editing shared files, submit or finish tasks (`plan_submit_review`, `plan_complete`), read peer mail (`inbox_read`), inspect or message peers (`sessions_list`, `sessions_read`, `sessions_send`), and close finished worker tabs (`sessions_close`).",
+        "- Safe parallel edits, review loop & peer messaging: acquire file ownership (`claims_acquire`) before editing shared files; workers submit via `plan_submit_review` (do not self-approve); reviewers keep worker tabs open, audit code/tests on disk, send concrete fixes back via `sessions_send` + `plan_complete` (`outcome=\"reopen\"`), and only mark `done` and `sessions_close` after full checks pass. Read peer mail with `inbox_read`.",
         "- Web Preview & workspace checks: inspect or automate web UIs with `preview` (prefer `action=\"batch\"` for multi-step flows), run project verification via `verify`, open files in the editor via `open`, inspect alerts via `attention`, or manage recurring tasks via `schedule`.",
         "- Full CLI parity: run `selt tools` (or `selt tools --json`) in a shell for all tools and `selt` CLI commands.",
     ]
@@ -319,18 +319,19 @@ pub fn cli_tools_json() -> Value {
     })
 }
 
-/// Canonical `SKILL.md` content for the managed `selt-tools` skill installed for external CLIs.
+/// Canonical `SKILL.md` content for the single Selt-managed `selt-tools` skill.
 ///
-/// Generated directly from `EXTERNAL_TOOL_SPECS` so the skill stays synchronized with Selt's
-/// MCP bridge and `selt` CLI across upgrades. Users who remove `MANAGED_SKILL_MARKER` keep
-/// full ownership of their customized file.
+/// Auto-synced to `~/.agents/skills/selt-tools/SKILL.md` (Selt Agent, Codex, Muse Code,
+/// Gemini/`agy`, OpenCode) on Selt startup and to `~/.claude/skills/selt-tools/SKILL.md`
+/// for Claude Code. Generated directly from `EXTERNAL_TOOL_SPECS` so instructions and
+/// tool tables never drift. Users who remove `MANAGED_SKILL_MARKER` keep full ownership.
 pub fn render_external_tools_skill_md() -> String {
     let mut out = String::new();
     let _ = writeln!(out, "---");
     let _ = writeln!(out, "name: {MANAGED_SKILL_NAME}");
     let _ = writeln!(
         out,
-        "description: Selt desktop tools for external CLIs — Plan Board, claims, sessions, handoff, Web Preview, verify, and schedules."
+        "description: Selt desktop tools and multi-agent coordination — Plan Board, review loops, handoff, Web Preview, verify, schedules."
     );
     let _ = writeln!(out, "---");
     out.push('\n');
@@ -341,22 +342,42 @@ pub fn render_external_tools_skill_md() -> String {
         env!("CARGO_PKG_VERSION")
     );
     out.push('\n');
-    out.push_str("# Selt Desktop Tools\n\n");
+    out.push_str("# Selt Desktop Tools & Multi-Agent Coordination\n\n");
     out.push_str(
-        "Use this guide when running an external coding CLI (Claude Code, Codex, Muse Code, Grok, Gemini/`agy`) inside Selt desktop. Prefer the attached `selt` MCP tools when available; otherwise call the equivalent `selt` CLI command on `PATH`.\n\n",
+        "> **Tool parity:** Built-in **Selt Agent** uses `spawn_subagent`, `handoff`, `sessions(action=...)`, `preview`, and `schedule`. **External CLIs** (Claude Code, Codex, Muse Code, Grok, Gemini/`agy`) use the attached `selt` MCP tools (`plan_*`, `board_*`, `claims_*`, `sessions_*`, `inbox_read`, `handoff`, `preview`, `open`, `verify`, `attention`, `schedule`) or `selt` CLI equivalents on `PATH`.\n\n",
     );
-    out.push_str("## Core Workflows\n\n");
+    out.push_str("## Delegation Ladder (Level 0 -> 1 -> 2)\n\n");
     out.push_str(
-        "1. **Multi-agent Plan Board & contracts:** Read the board (`board_read`), publish shared interfaces before parallel edits (`board_post` with `kind=\"contract\"`, `topic=\"contract:<area>\"`), create structured DAG tasks (`plan_add`), and claim or dispatch work (`plan_claim_next`, `plan_dispatch`, or `handoff`).\n",
-    );
-    out.push_str(
-        "2. **Safe parallel edits, review loop & peer messaging:** Acquire exclusive file ownership (`claims_acquire`) before modifying shared files, submit work (`plan_submit_review`), and check peer mail (`inbox_read`). When coordinating workers, keep worker tabs open, audit the actual code and tests on disk, and send concrete `file:line` fixes back to the owning worker tab (`sessions_send` with `notify_on_done=true` + `plan_complete` with `outcome=\"reopen\"`) instead of patching delegated modules directly. Mark tasks `done` and close worker tabs (`sessions_close`) only after full verification passes.\n",
+        "- **Level 0 (Direct):** Trivial 1–2 file lookups or small single-file edits — execute directly without delegation overhead.\n",
     );
     out.push_str(
-        "3. **Web Preview, verification & schedules:** Automate or inspect web apps in Selt's isolated browser via `preview` (prefer `action=\"batch\"` for multi-step flows), run configured checks with `verify` (`wait=true` waits up to 5 minutes), jump the user to code via `open`, check alerts via `attention`, or manage recurring tasks via `schedule`.\n",
+        "- **Level 1 (Silent subagent — Selt Agent `spawn_subagent`):** Independent parallel subtasks (research, audits, disjoint edits) that do not need visible tabs or sibling Plan Board messaging. Batch independent calls in one turn; use `read_only=true` for audits and `paths` for exclusive write claims.\n",
     );
     out.push_str(
-        "4. **Worldline isolation:** Inside an isolated Worldline candidate (`SELT_WORLDLINE_CANDIDATE=1`), read-only tools (`board_read`, `claims_list`, `sessions_list`, `sessions_read`, `sessions_search`, `attention`, `schedule(action=\"list\")`) work while mutating host calls are blocked.\n\n",
+        "- **Level 2 (Interactive tabs + Plan Board — `handoff` / `plan_dispatch`):** Multi-layer features with 2+ parallel branches, cross-session coordination, or external CLIs (`claude`, `codex`, `grok`, `gemini`/`agy`, `muse`). Compute `parallel_width` (disjoint write paths, unmet `depends_on` = 0) and launch parallel workers with `focus=false` and explicit `paths`. Prefer model/CLI diversity between executor and reviewer when available.\n\n",
+    );
+    out.push_str("## Multi-Agent Coordination Rules\n\n");
+    out.push_str(
+        "1. **Contract-first & shared-package hygiene:** Before parallel fan-out, publish exact shared interfaces via `board_post` (`kind=\"contract\"`, `topic=\"contract:<area>\"`) pinning exported signatures, file ownership, and distinct test-helper prefixes so parallel workers never collide on symbols or break sibling builds. If blocked by a sibling's in-flight edit, never touch their files — enter StandBy via `plan_wait` on the blocking `task_id` (no polling loops). Use `kind=\"status\"` with `broadcast=false` for passive updates and `notify_terminals` for targeted notices.\n",
+    );
+    out.push_str(
+        "2. **Required worker brief (`handoff` / `plan_dispatch`):** Every delegated brief must state the exact `task_id`, disjoint owned `paths` (and not to edit outside them), the `contract:*` topic(s) to follow verbatim, a concrete test deliverable (unit + edge cases + race/concurrency tests, exit 0 — never settle for only a pre-existing smoke test), and to hand back via `plan_submit_review`.\n",
+    );
+    out.push_str(
+        "3. **Submit vs. approve (`plan_submit_review` != `plan_complete`):** Workers claim ready tasks (`plan_claim_next` / `plan_claim`), acquire claims (`claims_acquire`), implement and test, then call `plan_submit_review` (releases claims and notifies the reviewer) and stay open for feedback. Only the coordinator/reviewer calls `plan_complete(outcome=\"done\" | \"reopen\")` after auditing.\n",
+    );
+    out.push_str(
+        "4. **Adversarial review loop (route fixes back to workers):** Keep worker tabs open, read the actual production and test files on disk line by line against the spec and contracts, and run full integration build/lint/test checks. Send concrete `file:line` findings and missing tests back to the owning worker tab (`sessions_send` with `notify_on_done=true` + `plan_complete` with `outcome=\"reopen\"`) rather than patching delegated modules directly (patch directly only for cross-module glue or closed tabs). Cap fix loops at 2–3 rounds per tab (respawn fresh or switch model/CLI if stuck).\n",
+    );
+    out.push_str(
+        "5. **Tab closure & cleanup:** Close descendant worker tabs (`sessions_close`) only after tasks are marked `done` and full verification passes; reserve `force=true` for cancellations. Delete stale Plan Board notes (`board_delete`) when wrapping up.\n\n",
+    );
+    out.push_str("## Web Preview, Workspace & Worldline Isolation\n\n");
+    out.push_str(
+        "- **Web Preview & checks:** Automate or inspect web apps via `preview` (prefer `action=\"batch\"` for multi-step flows), run configured checks via `verify` (`wait=true` waits up to 5 minutes), jump the user to code via `open`, check alerts via `attention`, or manage recurring tasks via `schedule`.\n",
+    );
+    out.push_str(
+        "- **Worldline isolation:** Inside an isolated Worldline candidate (`SELT_WORLDLINE_CANDIDATE=1`), read-only tools (`board_read`, `claims_list`, `sessions_list`, `sessions_read`, `sessions_search`, `attention`, `schedule(action=\"list\")`) work while mutating host calls are blocked.\n\n",
     );
     out.push_str("## Tool Reference\n\n");
     out.push_str("| Category | MCP tool | `selt` CLI | Access | Purpose |\n");
@@ -458,10 +479,13 @@ mod tests {
         assert!(md.starts_with("---\nname: selt-tools\n"));
         assert!(md.contains(MANAGED_SKILL_MARKER));
         assert!(
-            md.len() < 8_192,
+            md.len() < 16_384,
             "skill markdown unexpectedly large: {}",
             md.len()
         );
+        assert!(md.contains("## Delegation Ladder"));
+        assert!(md.contains("## Multi-Agent Coordination Rules"));
+        assert!(md.contains("spawn_subagent"));
         for spec in EXTERNAL_TOOL_SPECS {
             assert!(
                 md.contains(&format!("`{}`", spec.mcp_tool)),

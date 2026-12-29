@@ -690,6 +690,22 @@ pub fn sync_external_tools_skills_for_cli(
     Ok(results)
 }
 
+/// Sync Selt's managed `selt-tools` skill on desktop startup under `home`.
+///
+/// Always refreshes `<home>/.agents/skills/selt-tools/SKILL.md` (used by Selt Agent,
+/// Codex, Muse Code, Gemini/`agy`, OpenCode), and refreshes `<home>/.claude/skills/`
+/// only when `<home>/.claude` already exists (avoids creating `~/.claude` for non-Claude users).
+pub fn sync_user_skills_on_startup(home: &Path) -> Result<Vec<(PathBuf, SkillSyncStatus)>, String> {
+    let mut results = vec![sync_managed_skill_in_dir(
+        &home.join(".agents").join("skills"),
+    )?];
+    let claude_home = home.join(".claude");
+    if claude_home.is_dir() {
+        results.push(sync_managed_skill_in_dir(&claude_home.join("skills"))?);
+    }
+    Ok(results)
+}
+
 /// Sync Selt's managed `selt-tools` skill into all supported user skill roots under `home`.
 pub fn sync_all_external_tools_skills(
     home: &Path,
@@ -969,6 +985,22 @@ mod tests {
             std::os::unix::fs::symlink(&home, sym_dir_root.join(MANAGED_SKILL_NAME)).unwrap();
             assert!(sync_managed_skill_in_dir(&sym_dir_root).is_err());
         }
+
+        // Startup sync refreshes ~/.agents/skills without creating ~/.claude if absent,
+        // and refreshes ~/.claude/skills once ~/.claude exists.
+        let startup_home =
+            std::env::temp_dir().join(format!("selt-cli-startup-{}", Uuid::new_v4()));
+        let r1 = sync_user_skills_on_startup(&startup_home).unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].1, SkillSyncStatus::Written);
+        assert!(!startup_home.join(".claude").exists());
+
+        fs::create_dir_all(startup_home.join(".claude")).unwrap();
+        let r2 = sync_user_skills_on_startup(&startup_home).unwrap();
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[0].1, SkillSyncStatus::UpToDate);
+        assert_eq!(r2[1].1, SkillSyncStatus::Written);
+        let _ = fs::remove_dir_all(&startup_home);
 
         let _ = fs::remove_dir_all(&home);
     }
