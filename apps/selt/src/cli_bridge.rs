@@ -2568,15 +2568,16 @@ mod tests {
                 .unwrap()
                 .hooks_seen
         );
-        assert!(
-            !state
+        assert_eq!(
+            state
                 .plan_board_ui
-                .external_no_progress_hops
-                .contains_key(&ext_tid)
+                .peer_hop_tracker
+                .max_hop_for_terminal(&ext_tid),
+            0
         );
 
-        // The Edit-hook reset must also clear per-target hops: the next send
-        // to the same target starts again at hop 1 instead of overflowing.
+        // The Edit-hook reset clears per-target hops AND stamps bilateral edit progress on
+        // the next DM (`hop == 0`), after which a follow-up zero-edit DM starts cleanly at hop 1.
         let (tx, rx) = mpsc::channel();
         state.handle_cli_command(PendingCliCommand {
             command: json!({
@@ -2593,13 +2594,28 @@ mod tests {
             "send after edit reset should succeed: {:?}",
             resp.error
         );
-        assert_eq!(resp.data.unwrap()["hop"], 1);
+        assert_eq!(resp.data.unwrap()["hop"], 0);
+
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: json!({
+                "type": "session_send",
+                "sourceTerminalId": ext_tid,
+                "targetTerminalId": agent_tid,
+                "message": "follow-up after edit reset",
+            }),
+            reply_tx: tx,
+        });
+        let resp_next = rx.recv().unwrap();
+        assert!(
+            resp_next.ok,
+            "follow-up send after edit reset should succeed: {:?}",
+            resp_next.error
+        );
+        assert_eq!(resp_next.data.unwrap()["hop"], 1);
 
         // Fill hops again, then reset via human BoardNote.
-        state
-            .plan_board_ui
-            .external_no_progress_hops
-            .insert(ext_tid.clone(), MAX_NO_PROGRESS_HOPS);
+        state.set_external_no_progress_hops(&ext_tid, MAX_NO_PROGRESS_HOPS);
         state
             .post_plan_board_note_for_project(
                 &proj,
@@ -2615,18 +2631,16 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert!(
-            !state
+        assert_eq!(
+            state
                 .plan_board_ui
-                .external_no_progress_hops
-                .contains_key(&ext_tid)
+                .peer_hop_tracker
+                .max_hop_for_terminal(&ext_tid),
+            0
         );
 
         // Fill hops again, then reset via user Enter in active tab.
-        state
-            .plan_board_ui
-            .external_no_progress_hops
-            .insert(ext_tid.clone(), MAX_NO_PROGRESS_HOPS);
+        state.set_external_no_progress_hops(&ext_tid, MAX_NO_PROGRESS_HOPS);
         let ext_idx = state
             .terminals
             .tabs
@@ -2638,11 +2652,12 @@ mod tests {
             key: rune::Key::Enter,
             mods: rune::Mods::default(),
         });
-        assert!(
-            !state
+        assert_eq!(
+            state
                 .plan_board_ui
-                .external_no_progress_hops
-                .contains_key(&ext_tid)
+                .peer_hop_tracker
+                .max_hop_for_terminal(&ext_tid),
+            0
         );
 
         let _ = fs::remove_dir_all(&data_dir);

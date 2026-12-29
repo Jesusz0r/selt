@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use selt_runtime::activity::ActivityStatus;
 use selt_runtime::plan_board::BoardSessionStatus;
 use selt_shared::session_inbox::{
-    InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, SessionInboxMessage,
-    append_session_inbox_message, count_unread_session_inbox, drain_session_inbox,
-    format_inbox_messages_for_prompt_with_style, is_exempt_inbox_message,
+    InboxPromptFooterStyle, SessionInboxMessage, append_session_inbox_message,
+    count_unread_session_inbox, drain_session_inbox, format_inbox_messages_for_prompt_with_style,
 };
 use selt_terminal::state::TerminalTabKind;
 
@@ -120,7 +119,23 @@ impl AppState {
                 .contains(terminal_id)
     }
 
-    fn external_tab_exempt_only(&self, terminal_id: &str) -> bool {
+    fn is_external_inbox_message_blocked(
+        &self,
+        terminal_id: &str,
+        msg: &SessionInboxMessage,
+    ) -> bool {
+        let paused = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == terminal_id)
+            .is_some_and(|t| self.is_collab_paused(&t.project_key));
+        self.plan_board_ui
+            .peer_hop_tracker
+            .is_message_blocked_for_terminal(terminal_id, msg, paused)
+    }
+
+    fn external_tab_has_delivery_gate(&self, terminal_id: &str) -> bool {
         let paused = self
             .terminals
             .tabs
@@ -130,24 +145,17 @@ impl AppState {
         paused
             || self
                 .plan_board_ui
-                .external_no_progress_hops
-                .get(terminal_id)
-                .copied()
-                .unwrap_or(0)
-                >= MAX_NO_PROGRESS_HOPS
+                .peer_hop_tracker
+                .has_any_capped_entry_for_terminal(terminal_id)
     }
 
     fn external_has_deliverable_in_memory(&self, terminal_id: &str) -> bool {
-        let exempt_only = self.external_tab_exempt_only(terminal_id);
         self.plan_board_ui
             .external_pending_delivery
             .get(terminal_id)
             .is_some_and(|m| {
-                if exempt_only {
-                    m.iter().any(is_exempt_inbox_message)
-                } else {
-                    !m.is_empty()
-                }
+                m.iter()
+                    .any(|msg| !self.is_external_inbox_message_blocked(terminal_id, msg))
             })
     }
 
@@ -165,7 +173,7 @@ impl AppState {
         {
             return false;
         }
-        if self.external_tab_exempt_only(terminal_id) {
+        if self.external_tab_has_delivery_gate(terminal_id) {
             let on_disk = self
                 .plan_board_ui
                 .external_inbox_on_disk
@@ -249,17 +257,42 @@ impl AppState {
                 self.inc_pending_inbox_write(tid);
             }
             let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
+            let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
             let spawn_res = std::thread::Builder::new()
                 .name(thread_name.to_string())
                 .spawn(move || {
+                    let mut reset_reviewer_hops_pairs: Vec<(String, String)> = Vec::new();
+                    let mut ack_peer_edit_pairs: Vec<(String, String, Option<u64>)> = Vec::new();
                     for (tid, msg) in writes {
-                        let added = usize::from(
-                            append_session_inbox_message(&events_dir, &tid, &msg).is_ok(),
-                        );
+                        let ok = append_session_inbox_message(&events_dir, &tid, &msg).is_ok();
+                        if ok && !msg.progress_terminal_ids.is_empty() {
+                            for peer_tid in &msg.progress_terminal_ids {
+                                reset_reviewer_hops_pairs.push((peer_tid.clone(), tid.clone()));
+                                ack_peer_edit_pairs.push((peer_tid.clone(), tid.clone(), None));
+                            }
+                        }
                         let _ = inbox_tx.send(BgInboxEnqueued {
                             terminal_id: tid,
-                            added,
+                            added: usize::from(ok),
                             enqueued_at: Instant::now(),
+                        });
+                    }
+                    if !reset_reviewer_hops_pairs.is_empty() || !ack_peer_edit_pairs.is_empty() {
+                        let _ = outcome_tx.send(crate::plan_board_panel::BgSessionSendOutcome {
+                            ok: true,
+                            target_tid: String::new(),
+                            dedupe_key: None,
+                            rollback_waiter_tid: None,
+                            disarm_parent_tid: None,
+                            peer_exchange: None,
+                            reopen_working: None,
+                            external_hop_record: None,
+                            reset_reviewer_hops_pairs,
+                            ack_peer_edit_pairs,
+                            record_review_sidecar_offset: None,
+                            advance_round_sidecar_offset: None,
+                            reset_round_evidence_tid: None,
+                            append_wait_buffer: None,
                         });
                     }
                     wake();
@@ -273,6 +306,10 @@ impl AppState {
             for (tid, msg) in writes {
                 if append_session_inbox_message(&events_dir, &tid, &msg).is_ok() {
                     self.note_external_inbox_enqueued(&tid, 1);
+                    for peer_tid in &msg.progress_terminal_ids {
+                        self.reset_external_peer_pair_hops(peer_tid, &tid);
+                        self.ack_peer_edit_progress(peer_tid, &tid);
+                    }
                 }
             }
         }
@@ -319,7 +356,7 @@ impl AppState {
         if tab.user_input_dirty {
             return ExternalGateStatus::Blocked;
         }
-        if self.external_tab_exempt_only(terminal_id) {
+        if self.external_tab_has_delivery_gate(terminal_id) {
             let on_disk = self
                 .plan_board_ui
                 .external_inbox_on_disk
@@ -614,9 +651,11 @@ impl AppState {
         if all_msgs.is_empty() {
             return false;
         }
-        let exempt_only = self.external_tab_exempt_only(tid);
-        let (msgs, deferred): (Vec<_>, Vec<_>) = if exempt_only {
-            all_msgs.into_iter().partition(is_exempt_inbox_message)
+        let has_gate = self.external_tab_has_delivery_gate(tid);
+        let (msgs, deferred): (Vec<_>, Vec<_>) = if has_gate {
+            all_msgs
+                .into_iter()
+                .partition(|m| !self.is_external_inbox_message_blocked(tid, m))
         } else {
             (all_msgs, Vec::new())
         };
@@ -1420,10 +1459,9 @@ mod tests {
         assert_eq!(
             state
                 .plan_board_ui
-                .external_no_progress_hops
-                .get(&ext_tid)
-                .copied(),
-            Some(MAX_NO_PROGRESS_HOPS)
+                .peer_hop_tracker
+                .max_hop_for_terminal(&ext_tid),
+            MAX_NO_PROGRESS_HOPS
         );
 
         // Outbound session_send and broadcast board_post fail closed at MAX_NO_PROGRESS_HOPS + 1.
@@ -1471,11 +1509,12 @@ mod tests {
         append_session_inbox_message(&events_dir, &ext_tid, &human_note).unwrap();
         state.note_external_inbox_enqueued(&ext_tid, 1);
         assert!(state.poll_external_inbox_delivery_at(t2));
-        assert!(
-            !state
+        assert_eq!(
+            state
                 .plan_board_ui
-                .external_no_progress_hops
-                .contains_key(&ext_tid)
+                .peer_hop_tracker
+                .max_hop_for_terminal(&ext_tid),
+            0
         );
 
         let proj = state.active_project_key();
@@ -1879,18 +1918,16 @@ mod tests {
                 .len(),
             0
         );
-        assert!(
-            !state
+        assert_eq!(
+            state
                 .plan_board_ui
-                .external_no_progress_hops
-                .contains_key(&ext_tid)
+                .peer_hop_tracker
+                .max_hop_for_terminal(&ext_tid),
+            0
         );
 
-        // Shift+Enter must not reset external_no_progress_hops; plain Enter must.
-        state
-            .plan_board_ui
-            .external_no_progress_hops
-            .insert(ext_tid.clone(), 2);
+        // Shift+Enter must not reset hops; plain Enter must.
+        state.set_external_no_progress_hops(&ext_tid, 2);
         let ext_idx = state
             .terminals
             .tabs
@@ -1907,20 +1944,20 @@ mod tests {
         assert_eq!(
             state
                 .plan_board_ui
-                .external_no_progress_hops
-                .get(&ext_tid)
-                .copied(),
-            Some(2)
+                .peer_hop_tracker
+                .max_hop_for_terminal(&ext_tid),
+            2
         );
         state.reset_external_hops_on_terminal_enter(&rune::KeyEvent {
             key: rune::Key::Enter,
             mods: rune::Mods::NONE,
         });
-        assert!(
-            !state
+        assert_eq!(
+            state
                 .plan_board_ui
-                .external_no_progress_hops
-                .contains_key(&ext_tid)
+                .peer_hop_tracker
+                .max_hop_for_terminal(&ext_tid),
+            0
         );
 
         // Server-side Worldline candidate guard blocks send, post, and close even without client env check.
@@ -2037,10 +2074,16 @@ mod tests {
         assert_eq!(
             state
                 .plan_board_ui
-                .external_no_progress_hops
-                .get(&muse_tid)
-                .copied(),
-            Some(2)
+                .peer_hop_tracker
+                .effective_hop_for_peer(&muse_tid, &parent_tid),
+            2
+        );
+        assert_eq!(
+            state
+                .plan_board_ui
+                .peer_hop_tracker
+                .unattributed_hop_for(&muse_tid),
+            0
         );
         assert!(
             !selt_shared::session_inbox::has_pending_session_inbox(&events_dir, &parent_tid),

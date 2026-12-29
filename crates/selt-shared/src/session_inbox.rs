@@ -6,6 +6,7 @@
 //! to `.claimed-<claimer_id>-<name>` so concurrent writers never lose messages
 //! and concurrent readers deliver each message exactly once.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,10 @@ pub enum SessionInboxKind {
     TaskUnblocked,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInboxMessage {
@@ -68,6 +73,14 @@ pub struct SessionInboxMessage {
     pub usage: Option<crate::usage::UsageTotals>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub touched_paths: Vec<String>,
+    /// Host-stamped bilateral progress flag for peer DMs when the sender edited disk
+    /// since the recipient last heard from it (including unpathed edits such as `patch`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub peer_made_progress: bool,
+    /// Host-stamped list of worker terminal IDs that contributed verified disk edits in a
+    /// consolidated `TaskUnblocked` batch wake, so hop resets stay scoped to those workers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress_terminal_ids: Vec<String>,
 }
 
 impl SessionInboxMessage {
@@ -90,6 +103,8 @@ impl SessionInboxMessage {
             created_at,
             usage: None,
             touched_paths: Vec::new(),
+            peer_made_progress: false,
+            progress_terminal_ids: Vec::new(),
         }
     }
 }
@@ -200,6 +215,16 @@ fn validate_inbox_message(msg: &SessionInboxMessage) -> Result<(), String> {
         }
         if path.chars().count() > 512 {
             return Err("session inbox touched path exceeds 512 characters".to_string());
+        }
+    }
+    if msg.progress_terminal_ids.len() > 32 {
+        return Err("session inbox progress_terminal_ids exceeds 32 entries".to_string());
+    }
+    for tid in &msg.progress_terminal_ids {
+        if !is_valid_terminal_id(tid) {
+            return Err(
+                "session inbox progress_terminal_ids contains invalid terminal id".to_string(),
+            );
         }
     }
     Ok(())
@@ -461,35 +486,48 @@ fn normalized_topic(msg: &SessionInboxMessage) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
-/// Returns `true` for human, system lifecycle, or host-verified review inbox messages (`hop == 0`)
-/// that are exempt from inter-agent no-progress hop limits and collaboration pause.
-pub fn is_exempt_inbox_message(msg: &SessionInboxMessage) -> bool {
+/// Returns `true` for messages exempt from **collaboration pause** (`project_paused == true`):
+/// human-authored board notes (`hop == 0`, no sender terminal) and host-generated
+/// lifecycle events (`HandoffCompleted`, `SubagentCompleted`, `TaskUnblocked` at `hop == 0`).
+/// Agent-originated `SessionMessage`s are NEVER pause-exempt, even when they carry
+/// edit evidence or bilateral progress flags.
+pub fn is_pause_exempt_inbox_message(msg: &SessionInboxMessage) -> bool {
     msg.hop == 0
-        && (msg.from_terminal_id.is_none()
+        && ((msg.kind == SessionInboxKind::BoardNote && msg.from_terminal_id.is_none())
             || matches!(
                 msg.kind,
                 SessionInboxKind::HandoffCompleted
                     | SessionInboxKind::SubagentCompleted
                     | SessionInboxKind::TaskUnblocked
-            )
-            || (msg.kind == SessionInboxKind::SessionMessage && !msg.touched_paths.is_empty()))
+            ))
+}
+
+/// Returns `true` for human, system lifecycle, or host-verified edit-carrying inbox messages
+/// (`hop == 0`) that bypass inter-agent no-progress hop limits when collaboration is not paused.
+pub fn is_exempt_inbox_message(msg: &SessionInboxMessage) -> bool {
+    is_pause_exempt_inbox_message(msg)
+        || (msg.hop == 0
+            && msg.kind == SessionInboxKind::SessionMessage
+            && (!msg.touched_paths.is_empty() || msg.peer_made_progress))
 }
 
 /// Returns `true` for a message that resets the recipient's no-progress hop
 /// counter: a human `BoardNote` (`hop == 0`, no sender terminal), a
 /// `HandoffCompleted`/`SubagentCompleted` carrying non-empty `touched_paths`
-/// (a delegated edit is progress), or a host-verified `plan_submit_review`
-/// `SessionMessage` / consolidated batch `TaskUnblocked` (`hop == 0` with
-/// host-populated `touched_paths`). Plain peer `SessionMessage`s and plain
-/// `TaskUnblocked` never reset hops on their own.
+/// (a delegated edit is progress), a host-verified `SessionMessage` (`hop == 0`
+/// with `touched_paths` or `peer_made_progress`), or a consolidated batch
+/// `TaskUnblocked` (`hop == 0` with `touched_paths` or `progress_terminal_ids`).
 pub fn is_hop_reset_inbox_message(msg: &SessionInboxMessage) -> bool {
     match msg.kind {
         SessionInboxKind::BoardNote => msg.hop == 0 && msg.from_terminal_id.is_none(),
         SessionInboxKind::HandoffCompleted | SessionInboxKind::SubagentCompleted => {
             !msg.touched_paths.is_empty()
         }
-        SessionInboxKind::SessionMessage | SessionInboxKind::TaskUnblocked => {
-            msg.hop == 0 && !msg.touched_paths.is_empty()
+        SessionInboxKind::SessionMessage => {
+            msg.hop == 0 && (!msg.touched_paths.is_empty() || msg.peer_made_progress)
+        }
+        SessionInboxKind::TaskUnblocked => {
+            msg.hop == 0 && (!msg.touched_paths.is_empty() || !msg.progress_terminal_ids.is_empty())
         }
     }
 }
@@ -529,6 +567,352 @@ pub fn apply_inbox_batch_hop(current_hops: u8, msgs: &[SessionInboxMessage]) -> 
         }
     }
     hops
+}
+
+/// Canonical symmetric key for an unordered pair of terminal IDs so hop tracking
+/// and bilateral edit resets are shared by both peers regardless of direction.
+pub fn canonical_peer_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    }
+}
+
+/// Extract a peer terminal ID from any peer-directed hop target key
+/// (`peer:<tid>`, `send:<tid>`, `review:<tid>`, or `reopen:<tid>`).
+/// Returns `None` for non-peer scopes such as `board:<topic>` or `review-target:<target>`.
+pub fn extract_peer_terminal_from_target_key(target_key: &str) -> Option<&str> {
+    let rest = target_key
+        .strip_prefix("peer:")
+        .or_else(|| target_key.strip_prefix("send:"))
+        .or_else(|| target_key.strip_prefix("review:"))
+        .or_else(|| target_key.strip_prefix("reopen:"))?;
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Canonical per-pair no-progress hop tracker shared by `HookServer` and the
+/// desktop runtime.
+///
+/// - Direct peer interactions (`send`, `review`, `reopen`) are keyed by the
+///   canonical unordered pair `(min(a, b), max(a, b))`, so an orchestrator
+///   talking to N distinct workers never trips a false global cap while a
+///   zero-edit ping-pong between any two tabs still stops at `MAX_NO_PROGRESS_HOPS`.
+/// - When either peer edits a file on disk (or receives human input / closes),
+///   `reset_all_for_terminal` clears every pair containing that terminal
+///   (bilateral edit reset) without unlocking unrelated stuck pairs.
+/// - Non-peer topics (`board:<topic>`, `review-target:<target>`) stay isolated
+///   in `scoped_targets`, and truly unattributed messages use `unattributed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerHopTracker {
+    unattributed: BTreeMap<String, u8>,
+    peer_pairs: BTreeMap<(String, String), u8>,
+    /// Directed `(terminal_id, peer_id) -> highest hop already observed by terminal_id`.
+    /// Kept separate from `peer_pairs` so sending the final allowed hop (`MAX_NO_PROGRESS_HOPS`)
+    /// from `A -> B` caps `A`'s outbound sends (`peer_pairs`) and `A`'s inbound gating from `B`
+    /// without black-holing that in-flight hop-4 message before `B` receives it via inbox delivery.
+    seen_hops_by_peer: BTreeMap<(String, String), u8>,
+    scoped_targets: BTreeMap<(String, String), u8>,
+}
+
+impl PeerHopTracker {
+    pub fn set_unattributed_hops(&mut self, terminal_id: &str, hops: u8) {
+        if hops == 0 {
+            self.reset_all_for_terminal(terminal_id);
+        } else {
+            self.unattributed
+                .insert(terminal_id.to_string(), hops.min(MAX_NO_PROGRESS_HOPS));
+        }
+    }
+
+    /// Clear all hop state for `terminal_id`, including every peer pair
+    /// containing `terminal_id` (bilateral reset). Returns the peer terminal IDs
+    /// whose pairs were cleared.
+    pub fn reset_all_for_terminal(&mut self, terminal_id: &str) -> Vec<String> {
+        self.unattributed.remove(terminal_id);
+        self.scoped_targets.retain(|(tid, _), _| tid != terminal_id);
+        self.seen_hops_by_peer
+            .retain(|(t, p), _| t != terminal_id && p != terminal_id);
+        let mut affected_peers = Vec::new();
+        self.peer_pairs.retain(|(a, b), _| {
+            if a == terminal_id {
+                affected_peers.push(b.clone());
+                false
+            } else if b == terminal_id {
+                affected_peers.push(a.clone());
+                false
+            } else {
+                true
+            }
+        });
+        affected_peers
+    }
+
+    pub fn reset_peer_pair(&mut self, a: &str, b: &str) {
+        self.peer_pairs.remove(&canonical_peer_pair(a, b));
+        self.seen_hops_by_peer
+            .remove(&(a.to_string(), b.to_string()));
+        self.seen_hops_by_peer
+            .remove(&(b.to_string(), a.to_string()));
+    }
+
+    pub fn unattributed_hop_for(&self, terminal_id: &str) -> u8 {
+        self.unattributed.get(terminal_id).copied().unwrap_or(0)
+    }
+
+    pub fn effective_hop_for_peer(&self, source_tid: &str, peer_tid: &str) -> u8 {
+        let pair_hop = self
+            .peer_pairs
+            .get(&canonical_peer_pair(source_tid, peer_tid))
+            .copied()
+            .unwrap_or(0);
+        pair_hop.max(self.unattributed_hop_for(source_tid))
+    }
+
+    /// Highest hop `terminal_id` itself has already sent to or received from `peer_tid`.
+    /// Used for inbound inbox gating so an in-flight final allowed hop (`MAX_NO_PROGRESS_HOPS`)
+    /// from `peer_tid -> terminal_id` is still delivered before blocking subsequent replies.
+    pub fn seen_hop_for_peer(&self, terminal_id: &str, peer_tid: &str) -> u8 {
+        let seen = self
+            .seen_hops_by_peer
+            .get(&(terminal_id.to_string(), peer_tid.to_string()))
+            .copied()
+            .unwrap_or(0);
+        seen.max(self.unattributed_hop_for(terminal_id))
+    }
+
+    pub fn effective_hop_for_scope(&self, source_tid: &str, scope_key: &str) -> u8 {
+        let scope_hop = self
+            .scoped_targets
+            .get(&(source_tid.to_string(), scope_key.to_string()))
+            .copied()
+            .unwrap_or(0);
+        scope_hop.max(self.unattributed_hop_for(source_tid))
+    }
+
+    pub fn effective_hop_for_target(&self, source_tid: &str, target_key: &str) -> u8 {
+        if let Some(peer_tid) = extract_peer_terminal_from_target_key(target_key) {
+            self.effective_hop_for_peer(source_tid, peer_tid)
+        } else {
+            self.effective_hop_for_scope(source_tid, target_key)
+        }
+    }
+
+    pub fn record_peer_hop(&mut self, sender_tid: &str, recipient_tid: &str, hop: u8) {
+        let capped = hop.min(MAX_NO_PROGRESS_HOPS);
+        if capped == 0 {
+            self.reset_peer_pair(sender_tid, recipient_tid);
+            return;
+        }
+        let pair = canonical_peer_pair(sender_tid, recipient_tid);
+        self.peer_pairs
+            .entry(pair)
+            .and_modify(|v| *v = (*v).max(capped))
+            .or_insert(capped);
+        self.seen_hops_by_peer
+            .entry((sender_tid.to_string(), recipient_tid.to_string()))
+            .and_modify(|v| *v = (*v).max(capped))
+            .or_insert(capped);
+    }
+
+    pub fn record_target_hop(&mut self, source_tid: &str, target_key: &str, hop: u8) {
+        if let Some(peer_tid) = extract_peer_terminal_from_target_key(target_key) {
+            self.record_peer_hop(source_tid, peer_tid, hop);
+            return;
+        }
+        let capped = hop.min(MAX_NO_PROGRESS_HOPS);
+        let key = (source_tid.to_string(), target_key.to_string());
+        if capped == 0 {
+            self.scoped_targets.remove(&key);
+        } else {
+            self.scoped_targets
+                .entry(key)
+                .and_modify(|v| *v = (*v).max(capped))
+                .or_insert(capped);
+        }
+    }
+
+    pub fn has_any_entry_for_terminal(&self, terminal_id: &str) -> bool {
+        self.unattributed.contains_key(terminal_id)
+            || self
+                .peer_pairs
+                .keys()
+                .any(|(a, b)| a == terminal_id || b == terminal_id)
+            || self
+                .seen_hops_by_peer
+                .keys()
+                .any(|(t, p)| t == terminal_id || p == terminal_id)
+            || self.scoped_targets.keys().any(|(t, _)| t == terminal_id)
+    }
+
+    pub fn has_any_capped_entry_for_terminal(&self, terminal_id: &str) -> bool {
+        self.unattributed_hop_for(terminal_id) >= MAX_NO_PROGRESS_HOPS
+            || self
+                .seen_hops_by_peer
+                .iter()
+                .any(|((t, _), &h)| t == terminal_id && h >= MAX_NO_PROGRESS_HOPS)
+            || self
+                .scoped_targets
+                .iter()
+                .any(|((t, _), &h)| t == terminal_id && h >= MAX_NO_PROGRESS_HOPS)
+    }
+
+    pub fn max_hop_for_terminal(&self, terminal_id: &str) -> u8 {
+        let mut max_h = self.unattributed_hop_for(terminal_id);
+        for ((a, b), &h) in &self.peer_pairs {
+            if a == terminal_id || b == terminal_id {
+                max_h = max_h.max(h);
+            }
+        }
+        for ((t, _), &h) in &self.scoped_targets {
+            if t == terminal_id {
+                max_h = max_h.max(h);
+            }
+        }
+        max_h
+    }
+
+    /// Returns `true` when `msg` should be held back for `terminal_id` due to
+    /// collaboration pause or an exhausted hop counter for its specific peer/topic.
+    pub fn is_message_blocked_for_terminal(
+        &self,
+        terminal_id: &str,
+        msg: &SessionInboxMessage,
+        project_paused: bool,
+    ) -> bool {
+        if project_paused {
+            return !is_pause_exempt_inbox_message(msg);
+        }
+        if is_exempt_inbox_message(msg) {
+            return false;
+        }
+        match msg.kind {
+            SessionInboxKind::SessionMessage => {
+                if let Some(from_tid) = msg
+                    .from_terminal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != terminal_id)
+                {
+                    self.seen_hop_for_peer(terminal_id, from_tid) >= MAX_NO_PROGRESS_HOPS
+                } else {
+                    self.unattributed_hop_for(terminal_id) >= MAX_NO_PROGRESS_HOPS
+                }
+            }
+            SessionInboxKind::BoardNote => {
+                let topic = msg
+                    .topic
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("general")
+                    .to_ascii_lowercase();
+                self.effective_hop_for_scope(terminal_id, &format!("board:{topic}"))
+                    >= MAX_NO_PROGRESS_HOPS
+            }
+            SessionInboxKind::HandoffCompleted
+            | SessionInboxKind::SubagentCompleted
+            | SessionInboxKind::TaskUnblocked => false,
+        }
+    }
+
+    /// Apply a delivered inbox batch to `terminal_id`'s per-pair, per-topic, and
+    /// unattributed hop counters. Returns `max_hop_for_terminal(terminal_id)`.
+    pub fn apply_inbox_batch(&mut self, terminal_id: &str, msgs: &[SessionInboxMessage]) -> u8 {
+        let mut seen_board_topics: BTreeSet<String> = BTreeSet::new();
+        for msg in msgs {
+            if is_hop_reset_inbox_message(msg) {
+                if (msg.kind == SessionInboxKind::BoardNote && msg.from_terminal_id.is_none())
+                    || msg.kind == SessionInboxKind::SubagentCompleted
+                {
+                    self.reset_all_for_terminal(terminal_id);
+                    seen_board_topics.clear();
+                } else if !msg.progress_terminal_ids.is_empty() {
+                    for peer_tid in &msg.progress_terminal_ids {
+                        let trimmed = peer_tid.trim();
+                        if !trimmed.is_empty() && trimmed != terminal_id {
+                            self.reset_peer_pair(terminal_id, trimmed);
+                        }
+                    }
+                } else if let Some(from_tid) = msg
+                    .from_terminal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != terminal_id)
+                {
+                    self.reset_peer_pair(terminal_id, from_tid);
+                } else {
+                    self.reset_all_for_terminal(terminal_id);
+                    seen_board_topics.clear();
+                }
+                continue;
+            }
+            match msg.kind {
+                SessionInboxKind::SessionMessage => {
+                    let h = msg.hop.min(MAX_NO_PROGRESS_HOPS);
+                    if h > 0 {
+                        if let Some(from_tid) = msg
+                            .from_terminal_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != terminal_id)
+                        {
+                            let pair = canonical_peer_pair(terminal_id, from_tid);
+                            self.peer_pairs
+                                .entry(pair)
+                                .and_modify(|v| *v = (*v).max(h))
+                                .or_insert(h);
+                            self.seen_hops_by_peer
+                                .entry((terminal_id.to_string(), from_tid.to_string()))
+                                .and_modify(|v| *v = (*v).max(h))
+                                .or_insert(h);
+                        } else {
+                            self.unattributed
+                                .entry(terminal_id.to_string())
+                                .and_modify(|v| *v = (*v).max(h))
+                                .or_insert(h);
+                        }
+                    }
+                }
+                SessionInboxKind::BoardNote if msg.from_terminal_id.is_some() => {
+                    for peer_tid in &msg.progress_terminal_ids {
+                        let trimmed = peer_tid.trim();
+                        if !trimmed.is_empty() && trimmed != terminal_id {
+                            self.reset_peer_pair(terminal_id, trimmed);
+                        }
+                    }
+                    let topic = msg
+                        .topic
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("general")
+                        .to_ascii_lowercase();
+                    if seen_board_topics.insert(topic.clone()) {
+                        let key = (terminal_id.to_string(), format!("board:{topic}"));
+                        let next = self
+                            .scoped_targets
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                            .min(MAX_NO_PROGRESS_HOPS);
+                        self.scoped_targets.insert(key, next);
+                    }
+                }
+                SessionInboxKind::BoardNote
+                | SessionInboxKind::HandoffCompleted
+                | SessionInboxKind::SubagentCompleted
+                | SessionInboxKind::TaskUnblocked => {}
+            }
+        }
+        self.max_hop_for_terminal(terminal_id)
+    }
 }
 
 /// Coalesce redundant `BoardNote`s in one drained batch before prompt formatting.
@@ -1739,5 +2123,150 @@ mod tests {
         unblocked.touched_paths = vec!["src/engine.rs".into()];
         assert!(is_hop_reset_inbox_message(&unblocked));
         assert_eq!(apply_inbox_batch_hop(4, &[unblocked]), 0);
+    }
+
+    #[test]
+    fn peer_hop_tracker_scopes_pairs_and_resets_bilaterally_on_disk_edit() {
+        let mut tracker = PeerHopTracker::default();
+        assert_eq!(
+            canonical_peer_pair("term-2", "term-1"),
+            ("term-1".to_string(), "term-2".to_string())
+        );
+        assert_eq!(
+            extract_peer_terminal_from_target_key("send:term-2"),
+            Some("term-2")
+        );
+        assert_eq!(
+            extract_peer_terminal_from_target_key("review:term-2"),
+            Some("term-2")
+        );
+        assert_eq!(
+            extract_peer_terminal_from_target_key("reopen:term-2"),
+            Some("term-2")
+        );
+        assert_eq!(extract_peer_terminal_from_target_key("board:api"), None);
+
+        // Orchestrator (`term-lead`) hits cap with `term-w1` across send/review/reopen,
+        // while fresh workers `term-w2` and `term-w3` remain completely unaffected.
+        tracker.record_target_hop("term-lead", "send:term-w1", 2);
+        assert_eq!(
+            tracker.effective_hop_for_target("term-w1", "review:term-lead"),
+            2
+        );
+        tracker.record_target_hop("term-w1", "review:term-lead", 3);
+        tracker.record_target_hop("term-lead", "reopen:term-w1", MAX_NO_PROGRESS_HOPS);
+        assert_eq!(
+            tracker.effective_hop_for_peer("term-lead", "term-w1"),
+            MAX_NO_PROGRESS_HOPS
+        );
+        assert_eq!(tracker.effective_hop_for_peer("term-lead", "term-w2"), 0);
+
+        // Also put `(term-lead, term-w3)` at cap so we verify bilateral reset is scoped.
+        tracker.record_peer_hop("term-lead", "term-w3", MAX_NO_PROGRESS_HOPS);
+
+        let mut from_w1 = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "loop");
+        from_w1.from_terminal_id = Some("term-w1".into());
+        from_w1.hop = MAX_NO_PROGRESS_HOPS;
+        let mut from_w2 = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "fresh");
+        from_w2.from_terminal_id = Some("term-w2".into());
+        from_w2.hop = 1;
+        assert!(tracker.is_message_blocked_for_terminal("term-lead", &from_w1, false));
+        assert!(!tracker.is_message_blocked_for_terminal("term-lead", &from_w2, false));
+        assert!(tracker.is_message_blocked_for_terminal("term-lead", &from_w2, true));
+
+        // Bilateral edit reset: `term-w1` edits disk -> clears `(term-lead, term-w1)` on BOTH sides,
+        // while keeping `(term-lead, term-w3)` strictly capped!
+        let affected = tracker.reset_all_for_terminal("term-w1");
+        assert_eq!(affected, vec!["term-lead".to_string()]);
+        assert_eq!(tracker.effective_hop_for_peer("term-lead", "term-w1"), 0);
+        assert_eq!(tracker.effective_hop_for_peer("term-w1", "term-lead"), 0);
+        assert!(!tracker.is_message_blocked_for_terminal("term-lead", &from_w1, false));
+        assert_eq!(
+            tracker.effective_hop_for_peer("term-lead", "term-w3"),
+            MAX_NO_PROGRESS_HOPS
+        );
+
+        // Peer-attributed edit reset in inbox clears only that peer's pair, not others.
+        tracker.record_peer_hop("term-lead", "term-w2", MAX_NO_PROGRESS_HOPS);
+        let mut w2_edit_msg =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Edited disk");
+        w2_edit_msg.from_terminal_id = Some("term-w2".into());
+        w2_edit_msg.hop = 0;
+        w2_edit_msg.touched_paths = vec!["src/lib.rs".into()];
+        tracker.apply_inbox_batch("term-lead", &[w2_edit_msg]);
+        assert_eq!(tracker.effective_hop_for_peer("term-lead", "term-w2"), 0);
+        assert_eq!(
+            tracker.effective_hop_for_peer("term-lead", "term-w3"),
+            MAX_NO_PROGRESS_HOPS
+        );
+
+        // Human BoardNote clears every pair for `term-lead`.
+        let human = SessionInboxMessage::new(SessionInboxKind::BoardNote, "Keep going");
+        assert_eq!(tracker.apply_inbox_batch("term-lead", &[human]), 0);
+        assert!(!tracker.has_any_entry_for_terminal("term-lead"));
+
+        // Monotonic recording never downgrades a capped pair back to 1.
+        tracker.record_peer_hop("term-lead", "term-w1", MAX_NO_PROGRESS_HOPS);
+        tracker.record_peer_hop("term-lead", "term-w1", 1);
+        assert_eq!(
+            tracker.effective_hop_for_peer("term-lead", "term-w1"),
+            MAX_NO_PROGRESS_HOPS
+        );
+
+        // Collaboration pause blocks agent SessionMessages even when they carry
+        // `touched_paths` or `peer_made_progress`, while allowing hop-cap bypass when unpaused.
+        let mut progress_dm =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Patched disk");
+        progress_dm.from_terminal_id = Some("term-w1".into());
+        progress_dm.hop = 0;
+        progress_dm.peer_made_progress = true;
+        assert!(tracker.is_message_blocked_for_terminal("term-lead", &progress_dm, true));
+        assert!(!tracker.is_message_blocked_for_terminal("term-lead", &progress_dm, false));
+
+        // Consolidated batch TaskUnblocked carrying `progress_terminal_ids` resets ONLY listed peers.
+        tracker.record_peer_hop("term-lead", "term-w2", MAX_NO_PROGRESS_HOPS);
+        let mut batch_wake =
+            SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "Batch ready");
+        batch_wake.hop = 0;
+        batch_wake.from_terminal_id = Some("term-w2".into());
+        batch_wake.touched_paths = vec!["src/a.rs".into()];
+        batch_wake.progress_terminal_ids = vec!["term-w1".into()];
+        tracker.apply_inbox_batch("term-lead", &[batch_wake]);
+        assert_eq!(tracker.effective_hop_for_peer("term-lead", "term-w1"), 0);
+        assert_eq!(
+            tracker.effective_hop_for_peer("term-lead", "term-w2"),
+            MAX_NO_PROGRESS_HOPS
+        );
+
+        // Sending final allowed hop (4) from `term-w4` -> `term-ext` must NOT black-hole
+        // hop 4 before `term-ext` receives it; once delivered via `apply_inbox_batch`,
+        // further non-exempt messages from `term-w4` are blocked and outbound cap is enforced.
+        tracker.record_peer_hop("term-w4", "term-ext", MAX_NO_PROGRESS_HOPS);
+        let mut hop4_to_ext =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Final hop 4");
+        hop4_to_ext.from_terminal_id = Some("term-w4".into());
+        hop4_to_ext.hop = MAX_NO_PROGRESS_HOPS;
+        assert!(
+            !tracker.is_message_blocked_for_terminal("term-ext", &hop4_to_ext, false),
+            "recipient must still receive the in-flight hop-4 message before blocking"
+        );
+        assert_eq!(
+            tracker.effective_hop_for_peer("term-w4", "term-ext"),
+            MAX_NO_PROGRESS_HOPS
+        );
+        tracker.apply_inbox_batch("term-ext", &[hop4_to_ext.clone()]);
+        assert!(
+            tracker.is_message_blocked_for_terminal("term-ext", &hop4_to_ext, false),
+            "recipient must block further zero-edit messages from term-w4 after receiving hop 4"
+        );
+
+        // Validation rejects invalid or oversized `progress_terminal_ids`.
+        let mut bad_tid = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "Bad id");
+        bad_tid.progress_terminal_ids = vec!["../escape".into()];
+        assert!(validate_inbox_message(&bad_tid).is_err());
+
+        let mut too_many = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "Too many");
+        too_many.progress_terminal_ids = (0..33).map(|i| format!("term-{i}")).collect();
+        assert!(validate_inbox_message(&too_many).is_err());
     }
 }

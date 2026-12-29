@@ -2161,22 +2161,22 @@ fn run_sessions_send(
     }
 
     let next_hop = current_hop.saturating_add(1);
-    if next_hop > MAX_NO_PROGRESS_HOPS {
-        return ToolExecResult::refused(format!(
-            "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits. Do not send pure acknowledgments; proceed with your own edits or summarize status for the user."
-        ));
-    }
-
     let Some(target) = cli_target else {
+        if next_hop > MAX_NO_PROGRESS_HOPS {
+            return ToolExecResult::refused(format!(
+                "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits. Do not send pure acknowledgments; proceed with your own edits or summarize status for the user."
+            ));
+        }
         return ToolExecResult::err(
             "error: sessions send requires the Selt desktop app (SELT_CLI_SOCK is unavailable)",
         );
     };
+    let hop_to_send = next_hop.min(MAX_NO_PROGRESS_HOPS.saturating_add(1));
 
     let mut cmd = json!({
         "type": "session_send",
         "message": message,
-        "hop": next_hop,
+        "hop": hop_to_send,
         "notifyOnDone": notify_on_done,
     });
     if let Some(obj) = cmd.as_object_mut() {
@@ -3182,12 +3182,12 @@ fn run_sessions_plan_submit_review(
         return ToolExecResult::refused("error: invalid reviewer_terminal_id");
     }
     let next_hop = current_hop.saturating_add(1);
-    if reviewer_tid.is_some() && next_hop > MAX_NO_PROGRESS_HOPS {
+    if cli_target.is_none() && reviewer_tid.is_some() && next_hop > MAX_NO_PROGRESS_HOPS {
         return ToolExecResult::refused(format!(
             "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits."
         ));
     }
-    let hop_to_send = next_hop;
+    let hop_to_send = next_hop.min(MAX_NO_PROGRESS_HOPS.saturating_add(1));
     let mut cmd = json!({
         "type": "plan_task_submit_review",
         "hop": hop_to_send,
@@ -3302,12 +3302,12 @@ fn run_sessions_plan_complete(
     let counts_hop = outcome == "reopen" && message.is_some();
     let hop_to_send = if counts_hop {
         let next_hop = current_hop.saturating_add(1);
-        if next_hop > MAX_NO_PROGRESS_HOPS {
+        if cli_target.is_none() && next_hop > MAX_NO_PROGRESS_HOPS {
             return ToolExecResult::refused(format!(
                 "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits."
             ));
         }
-        next_hop
+        next_hop.min(MAX_NO_PROGRESS_HOPS.saturating_add(1))
     } else {
         1
     };

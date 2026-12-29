@@ -17,11 +17,10 @@ use std::thread::JoinHandle;
 use selt_shared::project_claims::{check_project_claims_mutation_block, read_project_claims_file};
 #[cfg(unix)]
 use selt_shared::session_inbox::{
-    InboxPromptFooterStyle, apply_inbox_batch_hop, count_unread_session_inbox, drain_session_inbox,
-    format_inbox_messages_for_prompt_with_style, has_unread_session_inbox, is_exempt_inbox_message,
-    peek_session_inbox,
+    InboxPromptFooterStyle, count_unread_session_inbox, drain_session_inbox,
+    format_inbox_messages_for_prompt_with_style, has_unread_session_inbox, peek_session_inbox,
 };
-use selt_shared::session_inbox::{MAX_NO_PROGRESS_HOPS, SessionInboxMessage};
+use selt_shared::session_inbox::{PeerHopTracker, SessionInboxMessage};
 use serde_json::Value;
 #[cfg(unix)]
 use serde_json::json;
@@ -112,7 +111,6 @@ struct PreparedHookInboxReply {
     overflow_messages: Vec<SessionInboxMessage>,
     remaining_on_disk: usize,
     observed_at: std::time::Instant,
-    next_hops: u8,
 }
 
 #[cfg(unix)]
@@ -153,7 +151,7 @@ pub fn hook_socket_path(data_dir: &Path, pid: u32) -> PathBuf {
 pub struct HookServer {
     socket_path: PathBuf,
     tokens: Arc<Mutex<HashMap<String, BoundToken>>>,
-    terminal_hops: Arc<Mutex<HashMap<String, u8>>>,
+    terminal_hops: Arc<Mutex<PeerHopTracker>>,
     paused_projects: Arc<Mutex<HashSet<String>>>,
     active_subagents: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     idle_after_stop: Arc<Mutex<HashSet<String>>>,
@@ -235,17 +233,39 @@ impl HookServer {
     }
 
     pub fn set_terminal_hops(&self, terminal_id: &str, hops: u8) {
-        if let Ok(mut map) = self.terminal_hops.lock() {
-            if hops == 0 {
-                map.remove(terminal_id);
-            } else {
-                map.insert(terminal_id.to_string(), hops.min(MAX_NO_PROGRESS_HOPS));
-            }
+        if let Ok(mut tracker) = self.terminal_hops.lock() {
+            tracker.set_unattributed_hops(terminal_id, hops);
         }
     }
 
     pub fn clear_terminal_hops(&self, terminal_id: &str) {
-        self.set_terminal_hops(terminal_id, 0);
+        if let Ok(mut tracker) = self.terminal_hops.lock() {
+            tracker.reset_all_for_terminal(terminal_id);
+        }
+    }
+
+    pub fn record_peer_hop(&self, a: &str, b: &str, hop: u8) {
+        if let Ok(mut tracker) = self.terminal_hops.lock() {
+            tracker.record_peer_hop(a, b, hop);
+        }
+    }
+
+    pub fn record_target_hop(&self, terminal_id: &str, target_key: &str, hop: u8) {
+        if let Ok(mut tracker) = self.terminal_hops.lock() {
+            tracker.record_target_hop(terminal_id, target_key, hop);
+        }
+    }
+
+    pub fn reset_peer_pair_hops(&self, a: &str, b: &str) {
+        if let Ok(mut tracker) = self.terminal_hops.lock() {
+            tracker.reset_peer_pair(a, b);
+        }
+    }
+
+    pub fn apply_inbox_batch(&self, terminal_id: &str, msgs: &[SessionInboxMessage]) {
+        if let Ok(mut tracker) = self.terminal_hops.lock() {
+            tracker.apply_inbox_batch(terminal_id, msgs);
+        }
     }
 
     pub fn revoke(&self, terminal_id: &str) {
@@ -278,7 +298,7 @@ impl HookServer {
         Self {
             socket_path,
             tokens: Arc::new(Mutex::new(HashMap::new())),
-            terminal_hops: Arc::new(Mutex::new(HashMap::new())),
+            terminal_hops: Arc::new(Mutex::new(PeerHopTracker::default())),
             paused_projects: Arc::new(Mutex::new(HashSet::new())),
             active_subagents: Arc::new(Mutex::new(HashMap::new())),
             idle_after_stop: Arc::new(Mutex::new(HashSet::new())),
@@ -314,7 +334,7 @@ impl HookServer {
         let (wake_read, wake_write) = crate::cli_server::create_cloexec_pipe()
             .map_err(|e| format!("create hook wake pipe: {e}"))?;
         let tokens = Arc::new(Mutex::new(HashMap::new()));
-        let terminal_hops = Arc::new(Mutex::new(HashMap::new()));
+        let terminal_hops = Arc::new(Mutex::new(PeerHopTracker::default()));
         let paused_projects = Arc::new(Mutex::new(HashSet::new()));
         let active_subagents = Arc::new(Mutex::new(HashMap::new()));
         let idle_after_stop = Arc::new(Mutex::new(HashSet::new()));
@@ -382,15 +402,11 @@ impl HookServer {
                                             Some(prepared.remaining_on_disk);
                                         msg.observed_at = Some(prepared.observed_at);
                                         if wrote_ok {
-                                            if let Ok(mut map) = h_ref.lock() {
-                                                if prepared.next_hops == 0 {
-                                                    map.remove(&msg.terminal_id);
-                                                } else {
-                                                    map.insert(
-                                                        msg.terminal_id.clone(),
-                                                        prepared.next_hops,
-                                                    );
-                                                }
+                                            if let Ok(mut tracker) = h_ref.lock() {
+                                                tracker.apply_inbox_batch(
+                                                    &msg.terminal_id,
+                                                    &prepared.messages,
+                                                );
                                             }
                                             msg.delivered_inbox = prepared.messages;
                                             msg.undelivered_inbox = prepared.overflow_messages;
@@ -629,7 +645,7 @@ fn prepare_hook_inbox_reply(
     bound: &BoundToken,
     events_dir: Option<&Path>,
     tokens: &Mutex<HashMap<String, BoundToken>>,
-    terminal_hops: &Mutex<HashMap<String, u8>>,
+    terminal_hops: &Mutex<PeerHopTracker>,
     paused_projects: &Mutex<HashSet<String>>,
     active_subagents: &Mutex<HashMap<String, HashSet<String>>>,
     idle_after_stop: &Mutex<HashSet<String>>,
@@ -748,17 +764,17 @@ fn prepare_hook_inbox_reply(
         }
         _ => {}
     }
-    if !is_subagent_turn
-        && is_external_file_mutating_tool_success(&parsed)
-        && let Ok(mut map) = terminal_hops.lock()
-    {
-        map.remove(&msg.terminal_id);
-    }
     if !bound.allow_inbox {
         return HookInboxEvaluation::NoDelivery {
             authoritative_on_disk: None,
             observed_at: None,
         };
+    }
+    if !is_subagent_turn
+        && is_external_file_mutating_tool_success(&parsed)
+        && let Ok(mut tracker) = terminal_hops.lock()
+    {
+        tracker.reset_all_for_terminal(&msg.terminal_id);
     }
     let Some(events_dir) = events_dir else {
         return HookInboxEvaluation::NoDelivery {
@@ -804,21 +820,24 @@ fn prepare_hook_inbox_reply(
             observed_at: Some(observed_at),
         };
     }
-    let cur_hops = terminal_hops
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&msg.terminal_id).copied())
-        .unwrap_or(0);
     let project_paused = bound.project_key.as_deref().is_some_and(|pk| {
         paused_projects
             .lock()
             .ok()
             .is_some_and(|set| set.contains(pk))
     });
-    let exempt_only = project_paused || cur_hops >= MAX_NO_PROGRESS_HOPS;
-    if exempt_only {
+    let has_hop_gate = terminal_hops
+        .lock()
+        .ok()
+        .is_some_and(|tracker| tracker.has_any_capped_entry_for_terminal(&msg.terminal_id));
+    if project_paused || has_hop_gate {
         let peeked = peek_session_inbox(events_dir, &msg.terminal_id);
-        if !peeked.iter().any(is_exempt_inbox_message) {
+        let any_deliverable = terminal_hops.lock().ok().is_some_and(|tracker| {
+            peeked.iter().any(|m| {
+                !tracker.is_message_blocked_for_terminal(&msg.terminal_id, m, project_paused)
+            })
+        });
+        if !any_deliverable {
             return HookInboxEvaluation::NoDelivery {
                 authoritative_on_disk: Some(peeked.len()),
                 observed_at: Some(observed_at),
@@ -839,8 +858,13 @@ fn prepare_hook_inbox_reply(
     }
     let observed_after = std::time::Instant::now();
     let remaining_on_disk = count_unread_session_inbox(events_dir, &msg.terminal_id);
-    let (candidate_msgs, mut deferred_msgs): (Vec<_>, Vec<_>) = if exempt_only {
-        drained.into_iter().partition(is_exempt_inbox_message)
+    let (candidate_msgs, mut deferred_msgs): (Vec<_>, Vec<_>) = if project_paused || has_hop_gate {
+        let guard = terminal_hops.lock().ok();
+        drained.into_iter().partition(|m| {
+            guard.as_ref().is_none_or(|tracker| {
+                !tracker.is_message_blocked_for_terminal(&msg.terminal_id, m, project_paused)
+            })
+        })
     } else {
         (drained, Vec::new())
     };
@@ -882,7 +906,6 @@ fn prepare_hook_inbox_reply(
             }
         };
     deferred_msgs.splice(0..0, extra_overflow);
-    let next_hops = apply_inbox_batch_hop(cur_hops, &fitted);
     HookInboxEvaluation::Reply(PreparedHookInboxReply {
         mode,
         reply_bytes,
@@ -890,7 +913,6 @@ fn prepare_hook_inbox_reply(
         overflow_messages: deferred_msgs,
         remaining_on_disk,
         observed_at: observed_after,
-        next_hops,
     })
 }
 
@@ -1136,6 +1158,7 @@ mod tests {
         );
 
         // 4. Hop cap blocks peer loop messages while still delivering hop=0 human BoardNote.
+        use selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS;
         srv.set_terminal_hops("term-muse", MAX_NO_PROGRESS_HOPS);
         let mut peer_msg =
             SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Ping pong loop");
@@ -1156,6 +1179,46 @@ mod tests {
             r#"{{"v":1,"token":"{tok_muse}","terminalId":"term-muse","generation":1,"cli":"muse","payload":"{{\"hook_event_name\":\"Stop\"}}"}}"#
         ));
         assert!(allowed.contains("Human override note"));
+
+        // 4b. Per-pair hop gating: capping `(term-muse, term-2)` blocks `term-2` while
+        //     still delivering fresh peer `term-3`; then a disk edit by `term-2` resets
+        //     `(term-muse, term-2)` bilaterally so `term-2` is immediately unblocked!
+        let tok_peer2 = srv.issue_for_project("term-2", 1, "proj-a", None, None);
+        srv.record_peer_hop("term-muse", "term-2", MAX_NO_PROGRESS_HOPS);
+        let mut blocked_from_2 =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Loop from 2");
+        blocked_from_2.hop = MAX_NO_PROGRESS_HOPS;
+        blocked_from_2.from_terminal_id = Some("term-2".into());
+        append_session_inbox_message(&events_dir, "term-muse", &blocked_from_2).unwrap();
+        let blocked2 = send_hook(&format!(
+            r#"{{"v":1,"token":"{tok_muse}","terminalId":"term-muse","generation":1,"cli":"muse","payload":"{{\"hook_event_name\":\"Stop\"}}"}}"#
+        ));
+        assert!(blocked2.trim().is_empty());
+
+        let mut fresh_from_3 =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Fresh from 3");
+        fresh_from_3.hop = 1;
+        fresh_from_3.from_terminal_id = Some("term-3".into());
+        append_session_inbox_message(&events_dir, "term-muse", &fresh_from_3).unwrap();
+        let delivered3 = send_hook(&format!(
+            r#"{{"v":1,"token":"{tok_muse}","terminalId":"term-muse","generation":1,"cli":"muse","payload":"{{\"hook_event_name\":\"Stop\"}}"}}"#
+        ));
+        assert!(delivered3.contains("Fresh from 3"));
+        assert!(!delivered3.contains("Loop from 2"));
+
+        // `term-2` edits disk -> bilateral reset clears `(term-muse, term-2)` immediately.
+        let _ = send_hook(&format!(
+            r#"{{"v":1,"token":"{tok_peer2}","terminalId":"term-2","generation":1,"cli":"claude","payload":"{{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"src/a.rs\"}}}}"}}"#
+        ));
+        let mut after_edit_from_2 =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Edited src/a.rs");
+        after_edit_from_2.hop = 1;
+        after_edit_from_2.from_terminal_id = Some("term-2".into());
+        append_session_inbox_message(&events_dir, "term-muse", &after_edit_from_2).unwrap();
+        let unblocked2 = send_hook(&format!(
+            r#"{{"v":1,"token":"{tok_muse}","terminalId":"term-muse","generation":1,"cli":"muse","payload":"{{\"hook_event_name\":\"Stop\"}}"}}"#
+        ));
+        assert!(unblocked2.contains("Edited src/a.rs"));
 
         // 5. Worldline isolated token never drains inbox via hooks.
         let mut wl_msg = SessionInboxMessage::new(SessionInboxKind::BoardNote, "Main tree note");

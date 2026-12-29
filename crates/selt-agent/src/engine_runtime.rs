@@ -1439,31 +1439,160 @@ impl<T: ProviderTransport> AgentEngine<T> {
             for (idx, inp) in runnable_session_sends {
                 let target_key = sessions_hop_target_key(&inp);
                 let effective_hop = match target_key.as_deref() {
-                    Some(k) => self
-                        .no_progress_hops_by_target
-                        .get(k)
-                        .copied()
-                        .unwrap_or(0)
-                        .max(self.unattributed_no_progress_hops),
+                    Some(k) => {
+                        let mut cur = self
+                            .no_progress_hops_by_target
+                            .get(k)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(self.unattributed_no_progress_hops);
+                        if let Some(owner_tid) = self.reopen_owner_by_key.get(k) {
+                            cur = cur.max(
+                                self.no_progress_hops_by_target
+                                    .get(&format!("peer:{owner_tid}"))
+                                    .copied()
+                                    .unwrap_or(0),
+                            );
+                        }
+                        cur
+                    }
                     None => self.unattributed_no_progress_hops,
                 };
                 let started = Instant::now();
                 let res =
                     crate::tools::sessions::run_sessions_with_hop(&tool_ctx, &inp, effective_hop);
                 let duration_ms = started.elapsed().as_millis() as u64;
+                let action_name = inp.get("action").and_then(Value::as_str).map(str::trim);
                 let should_count_hop = !res.is_error
-                    && if inp.get("action").and_then(Value::as_str).map(str::trim)
-                        == Some("plan_complete")
-                    {
+                    && if action_name == Some("plan_complete") {
                         plan_complete_reopen_notified_owner(&inp, &res.content)
                     } else {
                         true
                     };
-                if should_count_hop && let Some(key) = target_key {
-                    let next = effective_hop
-                        .saturating_add(1)
-                        .min(selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS);
-                    self.no_progress_hops_by_target.insert(key, next);
+                if should_count_hop {
+                    let parsed_resp = parse_sessions_response_json(&res.content);
+                    let host_hop = parsed_resp
+                        .as_ref()
+                        .and_then(|v| v.get("hop"))
+                        .and_then(Value::as_u64)
+                        .and_then(|h| u8::try_from(h).ok());
+                    let canonical_peer_tid = parsed_resp
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("targetTerminalId")
+                                .and_then(Value::as_str)
+                                .or_else(|| v.get("reviewerTerminalId").and_then(Value::as_str))
+                                .or_else(|| {
+                                    if action_name == Some("plan_submit_review") {
+                                        v.pointer("/task/reviewerTerminalId")
+                                            .and_then(Value::as_str)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or_else(|| {
+                                    if action_name == Some("plan_complete") {
+                                        v.pointer("/task/ownerTerminalId").and_then(Value::as_str)
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let canonical_peer_sid = parsed_resp
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("targetSessionId")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    if action_name == Some("plan_submit_review") {
+                                        v.pointer("/spawnedReviewer/sessionId")
+                                            .and_then(Value::as_str)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or_else(|| {
+                                    if action_name == Some("plan_complete") {
+                                        v.pointer("/task/ownerSessionId").and_then(Value::as_str)
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let resolved_key = target_key
+                        .or_else(|| canonical_peer_tid.as_ref().map(|tid| format!("peer:{tid}")));
+                    if let Some(key) = resolved_key {
+                        let mut peer_ids: Vec<String> = Vec::new();
+                        if let Some(ref tid) = canonical_peer_tid {
+                            peer_ids.push(tid.clone());
+                        }
+                        if let Some(ref sid) = canonical_peer_sid
+                            && !peer_ids.iter().any(|id| id == sid)
+                        {
+                            peer_ids.push(sid.clone());
+                        }
+                        if let Some(raw_peer) = key.strip_prefix("peer:").map(str::trim)
+                            && !raw_peer.is_empty()
+                            && !peer_ids.iter().any(|id| id == raw_peer)
+                        {
+                            peer_ids.push(raw_peer.to_string());
+                        }
+                        if let Some(existing_owner) = self.reopen_owner_by_key.get(&key)
+                            && !peer_ids.iter().any(|id| id == existing_owner)
+                        {
+                            peer_ids.push(existing_owner.clone());
+                        }
+                        if action_name == Some("plan_complete")
+                            && let Some(ref owner_tid) = canonical_peer_tid
+                        {
+                            self.reopen_owner_by_key
+                                .insert(key.clone(), owner_tid.clone());
+                        }
+                        let matching_reopen_keys: Vec<String> = self
+                            .reopen_owner_by_key
+                            .iter()
+                            .filter(|(_, owner)| peer_ids.iter().any(|pid| pid == *owner))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+
+                        if host_hop == Some(0) {
+                            self.no_progress_hops_by_target.remove(&key);
+                            for pid in &peer_ids {
+                                self.no_progress_hops_by_target
+                                    .remove(&format!("peer:{pid}"));
+                            }
+                            for rk in matching_reopen_keys {
+                                self.no_progress_hops_by_target.remove(&rk);
+                                self.reopen_owner_by_key.remove(&rk);
+                            }
+                        } else {
+                            let next = host_hop
+                                .filter(|&h| {
+                                    (1..=selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS)
+                                        .contains(&h)
+                                })
+                                .unwrap_or_else(|| {
+                                    effective_hop
+                                        .saturating_add(1)
+                                        .min(selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS)
+                                });
+                            self.no_progress_hops_by_target.insert(key, next);
+                            for pid in &peer_ids {
+                                self.no_progress_hops_by_target
+                                    .insert(format!("peer:{pid}"), next);
+                            }
+                            for rk in matching_reopen_keys {
+                                self.no_progress_hops_by_target.insert(rk, next);
+                            }
+                        }
+                        self.recompute_no_progress_hops_summary();
+                    }
                 }
                 if orchestration_success_resets_hops("sessions", &inp, &res) {
                     self.reset_no_progress_hops();
@@ -1517,10 +1646,7 @@ pub(crate) fn plan_complete_reopen_notified_owner(input: &Value, res_content: &s
     if !is_reopen_with_msg {
         return false;
     }
-    res_content
-        .lines()
-        .rev()
-        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+    parse_sessions_response_json(res_content)
         .and_then(|v| v.get("notifiedOwner").and_then(Value::as_bool))
         .unwrap_or(false)
 }
@@ -1552,10 +1678,18 @@ fn orchestration_success_resets_hops(name: &str, inp: &Value, res: &ToolExecResu
         }
 }
 
-/// Return a per-target hop-tracking key for inter-session `sessions` mutations that can
-/// notify another session. Scoping hops per destination allows an orchestrator to dispatch
-/// or review multiple distinct workers without tripping the loop guard while still stopping
-/// ping-pong loops with the same peer or topic.
+fn parse_sessions_response_json(content: &str) -> Option<Value> {
+    content
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+}
+
+/// Return a per-peer or per-topic hop-tracking key for inter-session `sessions`
+/// mutations that can notify another session. Peer-directed actions (`send`,
+/// `plan_submit_review`) share the same `peer:<id>` key so zero-edit ping-pong
+/// across review/send still trips the loop guard while unrelated peers remain
+/// isolated.
 fn sessions_hop_target_key(inp: &Value) -> Option<String> {
     let action = inp.get("action").and_then(Value::as_str).map(str::trim)?;
     match action {
@@ -1572,7 +1706,7 @@ fn sessions_hop_target_key(inp: &Value) -> Option<String> {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or("unknown");
-            Some(format!("send:{dest}"))
+            Some(format!("peer:{dest}"))
         }
         "board_post" => {
             let kind_is_status = inp
@@ -1605,7 +1739,7 @@ fn sessions_hop_target_key(inp: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|rtid| format!("review:{rtid}")),
+            .map(|rtid| format!("peer:{rtid}")),
         "plan_complete" => {
             let is_reopen = inp.get("outcome").and_then(Value::as_str).map(str::trim)
                 == Some("reopen")
@@ -2184,12 +2318,12 @@ mod tests {
         assert_eq!(
             sessions_hop_target_key(&json!({ "action": "send", "terminal_id": "term-18" }))
                 .as_deref(),
-            Some("send:term-18")
+            Some("peer:term-18")
         );
         assert_eq!(
             sessions_hop_target_key(&json!({ "action": "send", "terminal_id": "term-22" }))
                 .as_deref(),
-            Some("send:term-22")
+            Some("peer:term-22")
         );
         assert_eq!(
             sessions_hop_target_key(&json!({ "action": "board_post", "topic": "F8-api" }))
@@ -2210,7 +2344,7 @@ mod tests {
                 "reviewer_terminal_id": "term-9"
             }))
             .as_deref(),
-            Some("review:term-9")
+            Some("peer:term-9")
         );
         // Reopen hops are scoped per task selector so reopening several
         // distinct workers' tasks in one review pass does not collide.

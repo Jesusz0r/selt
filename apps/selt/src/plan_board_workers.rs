@@ -344,11 +344,6 @@ impl AppState {
                     name.as_str(),
                     "edit" | "edit_file" | "write_file" | "patch" | "delete_file" | "rename_file"
                 ) {
-                    if *ok {
-                        self.plan_board_ui
-                            .recent_session_sends
-                            .retain(|(src, _, _, _)| src != &ev.terminal_id);
-                    }
                     if let Some(raw_p) = path.as_deref() {
                         let is_worldline_tab =
                             self.worldlines.is_candidate_terminal(&ev.terminal_id);
@@ -374,9 +369,16 @@ impl AppState {
                                 (Some(proj), root)
                             })
                             .unwrap_or((None, None));
-                        let Some(rel) =
-                            Self::normalize_plan_rel_path_for_root(raw_p, tab_root.as_deref())
-                        else {
+                        let rel_opt =
+                            Self::normalize_plan_rel_path_for_root(raw_p, tab_root.as_deref());
+                        if *ok && !is_worldline_tab && !is_external_tab {
+                            self.record_terminal_disk_edit_progress(
+                                &ev.terminal_id,
+                                rel_opt.as_slice(),
+                                true,
+                            );
+                        }
+                        let Some(rel) = rel_opt else {
                             return;
                         };
                         self.plan_board_ui
@@ -444,6 +446,11 @@ impl AppState {
                                 self.mark_plan_progress_for_project(proj, &rel);
                             }
                         }
+                    } else if *ok
+                        && !is_external_tab
+                        && !self.worldlines.is_candidate_terminal(&ev.terminal_id)
+                    {
+                        self.record_terminal_disk_edit_progress(&ev.terminal_id, &[], true);
                     }
                 }
             }
@@ -580,6 +587,19 @@ impl AppState {
                 self.verify
                     .invalidate_all("Subagent edited files after the last verify run.");
                 self.refresh_review_hunks();
+                if !self.worldlines.is_candidate_terminal(&parent_tid)
+                    && self.terminals.tabs.iter().any(|t| t.id == parent_tid)
+                {
+                    let parent_root = self.terminal_project_root(&parent_tid);
+                    let rel_paths: Vec<String> = res
+                        .touched
+                        .iter()
+                        .filter_map(|raw| {
+                            Self::normalize_plan_rel_path_for_root(raw, parent_root.as_deref())
+                        })
+                        .collect();
+                    self.record_terminal_disk_edit_progress(&parent_tid, &rel_paths, true);
+                }
             }
             if let Some(proj_key) = self
                 .terminals
@@ -844,11 +864,44 @@ impl AppState {
                         &rw.task,
                     );
                 }
-                if let Some((src, key, hop)) = outcome.external_hop_record {
-                    self.record_external_target_hop(&src, &key, hop);
+                if let Some(rec) = outcome.external_hop_record {
+                    let source_alive = self.terminals.tabs.iter().any(|t| t.id == rec.source_tid);
+                    let peer_alive = rec
+                        .peer_edit_seq
+                        .as_ref()
+                        .is_none_or(|(p, _)| self.terminals.tabs.iter().any(|t| t.id == *p));
+                    let source_seq_unchanged = self
+                        .plan_board_ui
+                        .terminal_edit_seq
+                        .get(&rec.source_tid)
+                        .copied()
+                        .unwrap_or(0)
+                        == rec.source_edit_seq;
+                    let peer_seq_unchanged = rec.peer_edit_seq.as_ref().is_none_or(|(p, seq)| {
+                        self.plan_board_ui
+                            .terminal_edit_seq
+                            .get(p)
+                            .copied()
+                            .unwrap_or(0)
+                            == *seq
+                    });
+                    if source_alive && peer_alive && source_seq_unchanged && peer_seq_unchanged {
+                        self.record_external_target_hop(&rec.source_tid, &rec.target_key, rec.hop);
+                    }
                 }
-                if let Some(rtid) = outcome.reset_reviewer_hops_tid {
-                    self.set_external_no_progress_hops(&rtid, 0);
+                for (a, b) in outcome.reset_reviewer_hops_pairs {
+                    if self.terminals.tabs.iter().any(|t| t.id == a)
+                        && self.terminals.tabs.iter().any(|t| t.id == b)
+                    {
+                        self.reset_external_peer_pair_hops(&a, &b);
+                    }
+                }
+                for (editor, observer, seq) in outcome.ack_peer_edit_pairs {
+                    if self.terminals.tabs.iter().any(|t| t.id == editor)
+                        && self.terminals.tabs.iter().any(|t| t.id == observer)
+                    {
+                        self.ack_peer_edit_progress_seq(&editor, &observer, seq);
+                    }
                 }
                 if let Some((tid, offset)) = outcome.record_review_sidecar_offset
                     && self.terminals.tabs.iter().any(|t| t.id == tid)
@@ -894,6 +947,7 @@ impl AppState {
                         {
                             reg.record_outcome(
                                 &upd.entry.task_id,
+                                upd.entry.source_tid.as_deref(),
                                 upd.entry.line,
                                 &upd.entry.touched_files,
                             );
@@ -1636,7 +1690,7 @@ impl AppState {
 
     /// Pure lexical path normalization (zero blocking FS syscalls on the UI thread).
     /// Rejects out-of-repo absolute paths, empty paths, NUL bytes, and `..` traversal.
-    fn normalize_plan_rel_path_for_root(
+    pub(crate) fn normalize_plan_rel_path_for_root(
         raw: &str,
         root: Option<&std::path::Path>,
     ) -> Option<String> {

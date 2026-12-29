@@ -30,9 +30,8 @@ use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::session_inbox::{
     InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS,
     MAX_SESSION_INBOX_FILE_BYTES, SessionInboxKind, SessionInboxMessage,
-    append_session_inbox_message, apply_inbox_batch_hop, count_unread_session_inbox,
-    drain_session_inbox, format_inbox_messages_for_prompt_with_style, has_pending_session_inbox,
-    is_hop_reset_inbox_message, peek_session_inbox,
+    append_session_inbox_message, count_unread_session_inbox, drain_session_inbox,
+    format_inbox_messages_for_prompt_with_style, has_pending_session_inbox, peek_session_inbox,
 };
 use selt_shared::session_meta::read_last_assistant_message_from_bundle;
 use selt_shared::subagent_wire::{
@@ -45,9 +44,9 @@ use serde_json::{Value, json};
 
 use crate::app::AppState;
 use crate::plan_board_panel::{
-    BgInboxReadResult, BgReviewerSpawnRequest, BgSessionCloseCheck, BgSessionSendOutcome,
-    PeerExchangeEvent, PlanWaitRegistration, ReopenBoardWorkingUpdate, WaitBufferEntry,
-    WaitBufferUpdate,
+    BgExternalHopRecord, BgInboxReadResult, BgReviewerSpawnRequest, BgSessionCloseCheck,
+    BgSessionSendOutcome, PeerExchangeEvent, PlanWaitRegistration, ReopenBoardWorkingUpdate,
+    WaitBufferEntry, WaitBufferUpdate,
 };
 use crate::project_claims_ipc::BgReopenNotifyOp;
 
@@ -682,101 +681,156 @@ impl AppState {
             })
     }
 
-    /// Apply a delivered external inbox batch to the terminal's hop counters.
-    ///
-    /// Per-target hops are cleared only when the batch actually contains a
-    /// hop-resetting message (`is_hop_reset_inbox_message`) — not whenever the
-    /// resulting global counter happens to be `0` (a non-resetting batch
-    /// delivered at `cur_hops == 0` must preserve per-target entries), and
-    /// not only when the batch ends at `0` (a reset followed by an agent
-    /// board note in the same batch ends at `1` but must still clear).
+    /// Apply a delivered external inbox batch to `terminal_id`'s canonical
+    /// per-pair / per-topic / unattributed hop counters.
     pub(crate) fn apply_external_inbox_hops(
         &mut self,
         terminal_id: &str,
         msgs: &[SessionInboxMessage],
         sync_hook_server: bool,
     ) {
-        let cur_hops = self
-            .plan_board_ui
-            .external_no_progress_hops
-            .get(terminal_id)
-            .copied()
-            .unwrap_or(0);
-        let next_hops = apply_inbox_batch_hop(cur_hops, msgs);
-        if msgs.iter().any(is_hop_reset_inbox_message) {
-            self.plan_board_ui
-                .external_no_progress_hops_by_target
-                .retain(|(tid, _), _| tid.as_str() != terminal_id);
-        }
-        if next_hops == 0 {
-            self.plan_board_ui
-                .external_no_progress_hops
-                .remove(terminal_id);
-        } else {
-            self.plan_board_ui
-                .external_no_progress_hops
-                .insert(terminal_id.to_string(), next_hops.min(MAX_NO_PROGRESS_HOPS));
-        }
+        self.plan_board_ui
+            .peer_hop_tracker
+            .apply_inbox_batch(terminal_id, msgs);
         if sync_hook_server && let Some(srv) = &self.hook_server {
-            srv.set_terminal_hops(terminal_id, next_hops);
+            srv.apply_inbox_batch(terminal_id, msgs);
         }
     }
 
     pub(crate) fn set_external_no_progress_hops(&mut self, terminal_id: &str, hops: u8) {
-        if hops == 0 {
-            self.plan_board_ui
-                .external_no_progress_hops
-                .remove(terminal_id);
-            self.plan_board_ui
-                .external_no_progress_hops_by_target
-                .retain(|(tid, _), _| tid != terminal_id);
-        } else {
-            self.plan_board_ui
-                .external_no_progress_hops
-                .insert(terminal_id.to_string(), hops.min(MAX_NO_PROGRESS_HOPS));
-        }
+        self.plan_board_ui
+            .peer_hop_tracker
+            .set_unattributed_hops(terminal_id, hops);
         if let Some(srv) = &self.hook_server {
             srv.set_terminal_hops(terminal_id, hops);
         }
     }
 
-    /// Next outbound hop for one `(source, target_key)`, floored by the
-    /// global incoming hop counter for the source terminal. Single canonical
-    /// computation behind `check_external_target_hop` and
-    /// `enforce_external_hop_limit`.
-    fn external_target_next_hop(&self, source_tid: &str, target_key: &str) -> u8 {
-        let current = self
-            .plan_board_ui
-            .external_no_progress_hops_by_target
-            .get(&(source_tid.to_string(), target_key.to_string()))
-            .copied()
-            .unwrap_or(0)
-            .max(
-                self.plan_board_ui
-                    .external_no_progress_hops
-                    .get(source_tid)
-                    .copied()
-                    .unwrap_or(0),
-            );
-        current.saturating_add(1)
+    pub(crate) fn reset_external_peer_pair_hops(&mut self, a: &str, b: &str) {
+        self.plan_board_ui.peer_hop_tracker.reset_peer_pair(a, b);
+        if let Some(srv) = &self.hook_server {
+            srv.reset_peer_pair_hops(a, b);
+        }
     }
 
-    pub(crate) fn check_external_target_hop(
+    /// Record a verified local disk edit by `editor_tid`, bilaterally resetting
+    /// every peer pair involving `editor_tid` (without unlocking unrelated stuck
+    /// pairs) and advancing `terminal_edit_seq` so cross-process `selt-agent`
+    /// peers also observe bilateral progress.
+    pub(crate) fn record_terminal_disk_edit_progress(
+        &mut self,
+        editor_tid: &str,
+        edited_paths: &[String],
+        sync_hook_server: bool,
+    ) {
+        if self.worldlines.is_candidate_terminal(editor_tid) {
+            return;
+        }
+        self.plan_board_ui
+            .peer_hop_tracker
+            .reset_all_for_terminal(editor_tid);
+        self.plan_board_ui
+            .recent_session_sends
+            .retain(|(src, _, _, _)| src != editor_tid);
+        let seq = self
+            .plan_board_ui
+            .terminal_edit_seq
+            .entry(editor_tid.to_string())
+            .or_insert(0);
+        *seq = seq.saturating_add(1);
+        for raw_p in edited_paths {
+            let p = raw_p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let paths = self
+                .plan_board_ui
+                .terminal_recent_edit_paths
+                .entry(editor_tid.to_string())
+                .or_default();
+            if !paths.iter().any(|existing| existing == p) {
+                if paths.len() >= 8 {
+                    paths.remove(0);
+                }
+                paths.push(p.to_string());
+            }
+        }
+        if sync_hook_server && let Some(srv) = &self.hook_server {
+            srv.clear_terminal_hops(editor_tid);
+        }
+    }
+
+    pub(crate) fn ack_peer_edit_progress(&mut self, editor_tid: &str, observer_tid: &str) {
+        self.ack_peer_edit_progress_seq(editor_tid, observer_tid, None);
+    }
+
+    pub(crate) fn ack_peer_edit_progress_seq(
+        &mut self,
+        editor_tid: &str,
+        observer_tid: &str,
+        seq_opt: Option<u64>,
+    ) {
+        let current_seq = self
+            .plan_board_ui
+            .terminal_edit_seq
+            .get(editor_tid)
+            .copied()
+            .unwrap_or(0);
+        let seq = seq_opt.map_or(current_seq, |s| s.min(current_seq));
+        if seq > 0 {
+            self.plan_board_ui
+                .pair_acked_edit_seq
+                .entry((editor_tid.to_string(), observer_tid.to_string()))
+                .and_modify(|prev| *prev = (*prev).max(seq))
+                .or_insert(seq);
+        }
+    }
+
+    pub(crate) fn snapshot_bg_external_hop_record(
         &self,
         source_tid: &str,
         target_key: &str,
-    ) -> Result<u8, String> {
-        let next_hop = self.external_target_next_hop(source_tid, target_key);
-        if next_hop > MAX_NO_PROGRESS_HOPS {
-            return Err(format!(
-                "External CLI hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); edit a file or wait for user input before sending more messages"
-            ));
+        hop: u8,
+    ) -> BgExternalHopRecord {
+        let source_edit_seq = self
+            .plan_board_ui
+            .terminal_edit_seq
+            .get(source_tid)
+            .copied()
+            .unwrap_or(0);
+        let peer_edit_seq = selt_shared::session_inbox::extract_peer_terminal_from_target_key(
+            target_key,
+        )
+        .map(|peer_tid| {
+            let seq = self
+                .plan_board_ui
+                .terminal_edit_seq
+                .get(peer_tid)
+                .copied()
+                .unwrap_or(0);
+            (peer_tid.to_string(), seq)
+        });
+        BgExternalHopRecord {
+            source_tid: source_tid.to_string(),
+            target_key: target_key.to_string(),
+            hop,
+            source_edit_seq,
+            peer_edit_seq,
         }
-        Ok(next_hop)
     }
 
-    /// Record a successful outbound hop for one target without overwriting
-    /// the global incoming floor in `external_no_progress_hops`.
+    /// Next outbound hop for one `(source, target_key)` using canonical per-pair
+    /// tracking (for peer targets) or per-scope tracking (for topics/review targets),
+    /// floored only by truly unattributed hops for `source_tid`.
+    fn external_target_next_hop(&self, source_tid: &str, target_key: &str) -> u8 {
+        self.plan_board_ui
+            .peer_hop_tracker
+            .effective_hop_for_target(source_tid, target_key)
+            .saturating_add(1)
+    }
+
+    /// Record a successful outbound hop for one peer pair or scoped target
+    /// and mirror it to `HookServer` so hook-time gating stays in sync.
     pub(crate) fn record_external_target_hop(
         &mut self,
         source_tid: &str,
@@ -784,11 +838,11 @@ impl AppState {
         next_hop: u8,
     ) {
         self.plan_board_ui
-            .external_no_progress_hops_by_target
-            .insert(
-                (source_tid.to_string(), target_key.to_string()),
-                next_hop.min(MAX_NO_PROGRESS_HOPS),
-            );
+            .peer_hop_tracker
+            .record_target_hop(source_tid, target_key, next_hop);
+        if let Some(srv) = &self.hook_server {
+            srv.record_target_hop(source_tid, target_key, next_hop);
+        }
     }
 
     pub(crate) fn reset_external_hops_on_terminal_enter(&mut self, ev: &rune::KeyEvent) {
@@ -833,7 +887,7 @@ impl AppState {
         let mut hop: u8 = match cmd.get("hop") {
             None => 1,
             Some(v) => match v.as_u64() {
-                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
+                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS) + 1).contains(&n) => n as u8,
                 _ => {
                     let _ = pending.reply_tx.send(CliControlResponse::err(format!(
                         "hop must be an integer between 1 and {MAX_NO_PROGRESS_HOPS}"
@@ -901,36 +955,31 @@ impl AppState {
                 | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
                 TerminalTabKind::Shell { .. } => None,
             };
-            let is_external = matches!(tab.kind, TerminalTabKind::ExternalCli { .. });
             Some((
                 tab.project_key.clone(),
                 tab.title.clone(),
                 tab_can_receive_inbox(tab),
                 sid,
-                is_external,
             ))
         } else {
             None
         };
         let source_project = source_tab_info
             .as_ref()
-            .map(|(pk, _, _, _, _)| pk.clone())
+            .map(|(pk, _, _, _)| pk.clone())
             .or(explicit_project)
             .unwrap_or_else(|| self.active_project_key());
         let source_title = source_tab_info
             .as_ref()
-            .map(|(_, title, _, _, _)| title.clone());
+            .map(|(_, title, _, _)| title.clone());
         let source_can_receive_done = source_tab_info
             .as_ref()
-            .is_some_and(|(_, _, can_recv, _, _)| *can_recv);
+            .is_some_and(|(_, _, can_recv, _)| *can_recv);
         let source_sid = source_sid.or_else(|| {
             source_tab_info
                 .as_ref()
-                .and_then(|(_, _, _, sid, _)| sid.clone())
+                .and_then(|(_, _, _, sid)| sid.clone())
         });
-        let source_is_external = source_tab_info
-            .as_ref()
-            .is_some_and(|(_, _, _, _, is_ext)| *is_ext);
 
         if self.is_collab_paused(&source_project) {
             let _ = pending.reply_tx.send(CliControlResponse::err(
@@ -1064,18 +1113,61 @@ impl AppState {
             return;
         }
 
-        if source_is_external && let Some(ref stid) = source_tid {
-            let target_key = format!("send:{target_tid}");
-            match self.check_external_target_hop(stid, &target_key) {
-                Ok(next_hop) => {
-                    hop = hop.max(next_hop);
-                    self.record_external_target_hop(stid, &target_key, hop);
+        let mut sender_made_progress = false;
+        let mut sender_bilateral_touched: Vec<String> = Vec::new();
+        let mut pending_hop_record: Option<BgExternalHopRecord> = None;
+        let mut pending_ack_pairs: Vec<(String, String, Option<u64>)> = Vec::new();
+        if let Some(ref stid) = source_tid {
+            let target_key = format!("peer:{target_tid}");
+            // If `stid` itself edited disk since `target_tid` last heard from `stid`,
+            // treat this DM as bilateral edit progress (`hop == 0`, `peer_made_progress = true`,
+            // plus recent verified paths) instead of charging a zero-edit hop.
+            let src_seq = self
+                .plan_board_ui
+                .terminal_edit_seq
+                .get(stid)
+                .copied()
+                .unwrap_or(0);
+            let acked_src = self
+                .plan_board_ui
+                .pair_acked_edit_seq
+                .get(&(stid.clone(), target_tid.clone()))
+                .copied()
+                .unwrap_or(0);
+            if src_seq > acked_src {
+                sender_made_progress = true;
+                hop = 0;
+                pending_ack_pairs.push((stid.clone(), target_tid.clone(), Some(src_seq)));
+                if let Some(paths) = self.plan_board_ui.terminal_recent_edit_paths.get(stid) {
+                    sender_bilateral_touched = bound_inbox_touched_paths(paths);
                 }
-                Err(err) => {
-                    let _ = pending.reply_tx.send(CliControlResponse::err(err));
-                    return;
+            } else {
+                match self.enforce_peer_hop_limit(
+                    stid,
+                    &target_key,
+                    hop,
+                    "session message",
+                    "edit a file or wait for user input before sending more messages",
+                ) {
+                    Ok((next_hop, peer_ack)) => {
+                        hop = next_hop;
+                        if let Some((editor, observer, seq)) = peer_ack {
+                            pending_ack_pairs.push((editor, observer, Some(seq)));
+                        }
+                        pending_hop_record =
+                            Some(self.snapshot_bg_external_hop_record(stid, &target_key, hop));
+                    }
+                    Err(err) => {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(err));
+                        return;
+                    }
                 }
             }
+        } else if hop > MAX_NO_PROGRESS_HOPS {
+            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                "hop must be an integer between 1 and {MAX_NO_PROGRESS_HOPS}"
+            )));
+            return;
         }
 
         let (arm_parent, disarm_parent_tid, rollback_waiter_tid, reset_evidence_on_ok) =
@@ -1125,7 +1217,13 @@ impl AppState {
         msg.from_session_id = source_sid;
         msg.from_terminal_id = source_tid;
         msg.from_title = source_title;
-        msg.hop = hop;
+        if sender_made_progress {
+            msg.peer_made_progress = true;
+            msg.touched_paths = sender_bilateral_touched;
+            msg.hop = 0;
+        } else {
+            msg.hop = hop;
+        }
 
         let ok_msg_text = if target_hooks_seen == Some(false) {
             format!(
@@ -1198,8 +1296,9 @@ impl AppState {
                         disarm_parent_tid,
                         peer_exchange: ok.then_some(peer_exchange),
                         reopen_working: None,
-                        external_hop_record: None,
-                        reset_reviewer_hops_tid: None,
+                        external_hop_record: if ok { pending_hop_record } else { None },
+                        reset_reviewer_hops_pairs: Vec::new(),
+                        ack_peer_edit_pairs: if ok { pending_ack_pairs } else { Vec::new() },
                         record_review_sidecar_offset: None,
                         advance_round_sidecar_offset,
                         reset_round_evidence_tid,
@@ -1249,6 +1348,12 @@ impl AppState {
                             .push_back((src, dst, fp, now));
                     }
                     self.record_peer_exchange(peer_exchange);
+                    if let Some(rec) = pending_hop_record {
+                        self.record_external_target_hop(&rec.source_tid, &rec.target_key, rec.hop);
+                    }
+                    for (editor, observer, seq) in pending_ack_pairs {
+                        self.ack_peer_edit_progress_seq(&editor, &observer, seq);
+                    }
                     let mut payload = json!({
                         "targetTerminalId": target_tid,
                         "targetSessionId": target_sid,
@@ -2520,14 +2625,20 @@ impl AppState {
                             (remaining, reg)
                         });
                     if let Some((remaining, reg)) = interrupted_wait {
-                        let (mode_str, target_str, buffered, touched) = match reg {
-                            Some(r) => (
-                                r.mode.as_str(),
-                                r.target.as_str(),
-                                r.buffered_outcomes,
-                                bound_inbox_touched_paths(&r.buffered_touched_paths),
-                            ),
-                            None => ("all", "done", Vec::new(), Vec::new()),
+                        let (mode_str, target_str, buffered, touched, edited_peers) = match reg {
+                            Some(r) => {
+                                let touched =
+                                    bound_inbox_touched_paths(&r.buffered_touched_paths());
+                                let edited_peers = r.buffered_edited_peers();
+                                (
+                                    r.mode.as_str(),
+                                    r.target.as_str(),
+                                    r.buffered_outcomes,
+                                    touched,
+                                    edited_peers,
+                                )
+                            }
+                            None => ("all", "done", Vec::new(), Vec::new(), Vec::new()),
                         };
                         let mut wait_suffix = String::new();
                         if !buffered.is_empty() {
@@ -2555,6 +2666,9 @@ impl AppState {
                             max_bytes,
                         );
                         recipient_msg.touched_paths = touched;
+                        if recipient_msg.from_terminal_id.is_some() {
+                            recipient_msg.progress_terminal_ids = edited_peers;
+                        }
                     }
                     writes.push((tid.clone(), recipient_msg));
                 }
@@ -3096,6 +3210,63 @@ impl AppState {
         Ok((true, hop.max(next_hop)))
     }
 
+    /// Host-authoritative per-pair hop enforcement for BOTH external CLIs and native
+    /// `selt-agent` callers. Pure read-only validation: computes the effective `next_hop`
+    /// and any pending bilateral peer-edit ack `(editor_tid, observer_tid, seq)` to be
+    /// committed only after subsequent validation and inbox delivery succeed.
+    fn enforce_peer_hop_limit(
+        &self,
+        source_tid: &str,
+        target_key: &str,
+        client_hop: u8,
+        action_label: &str,
+        hint: &str,
+    ) -> Result<(u8, Option<(String, String, u64)>), String> {
+        let is_external = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == source_tid)
+            .is_some_and(|t| matches!(t.kind, TerminalTabKind::ExternalCli { .. }));
+
+        let mut effective_client_hop = client_hop;
+        let mut pending_peer_ack: Option<(String, String, u64)> = None;
+        if let Some(peer_tid) =
+            selt_shared::session_inbox::extract_peer_terminal_from_target_key(target_key)
+        {
+            let peer_seq = self
+                .plan_board_ui
+                .terminal_edit_seq
+                .get(peer_tid)
+                .copied()
+                .unwrap_or(0);
+            let acked = self
+                .plan_board_ui
+                .pair_acked_edit_seq
+                .get(&(peer_tid.to_string(), source_tid.to_string()))
+                .copied()
+                .unwrap_or(0);
+            if peer_seq > acked {
+                pending_peer_ack = Some((peer_tid.to_string(), source_tid.to_string(), peer_seq));
+                effective_client_hop = 1;
+            }
+        }
+
+        let host_next_hop = self.external_target_next_hop(source_tid, target_key);
+        let next_hop = effective_client_hop.max(host_next_hop);
+        if next_hop > MAX_NO_PROGRESS_HOPS {
+            let prefix = if is_external {
+                format!("External CLI {action_label}")
+            } else {
+                format!("Loop guard: {action_label}")
+            };
+            return Err(format!(
+                "{prefix} hop limit exceeded ({next_hop}/{MAX_NO_PROGRESS_HOPS}); {hint}"
+            ));
+        }
+        Ok((next_hop, pending_peer_ack))
+    }
+
     pub(crate) fn parse_plan_task_selector(cmd: &Value) -> Result<PlanTaskSelector<'_>, String> {
         let index = match cmd
             .get("taskIndex")
@@ -3119,6 +3290,9 @@ impl AppState {
             .remove(terminal_id);
         self.plan_board_ui
             .external_handoff_bash_checks
+            .remove(terminal_id);
+        self.plan_board_ui
+            .terminal_recent_edit_paths
             .remove(terminal_id);
         let offset = self.terminals.sidecar.cursor_offset(terminal_id).max(
             self.plan_board_ui
@@ -3266,7 +3440,12 @@ impl AppState {
             && let Some(entries) = pending.remove(&(terminal_id.to_string(), reg.wait_gen))
         {
             for entry in entries {
-                reg.record_outcome(&entry.task_id, entry.line, &entry.touched_files);
+                reg.record_outcome(
+                    &entry.task_id,
+                    entry.source_tid.as_deref(),
+                    entry.line,
+                    &entry.touched_files,
+                );
             }
         }
         Some(reg)
@@ -3372,6 +3551,7 @@ impl AppState {
             trigger_id: String,
             buffered: Vec<(String, String)>,
             touched: Vec<String>,
+            edited_peers: Vec<String>,
         }
 
         if removed_ids.is_empty() {
@@ -3404,14 +3584,19 @@ impl AppState {
                 let reg = self.take_plan_wait_registration(&tid);
                 if self.is_live_plan_wait_recipient(&tid, project_key) {
                     self.plan_board_ui.board_sessions[idx].status = BoardSessionStatus::Working;
-                    let (buffered, touched) = reg
-                        .map(|r| (r.buffered_outcomes, r.buffered_touched_paths))
+                    let (buffered, touched, edited_peers) = reg
+                        .map(|r| {
+                            let touched = r.buffered_touched_paths();
+                            let edited_peers = r.buffered_edited_peers();
+                            (r.buffered_outcomes, touched, edited_peers)
+                        })
                         .unwrap_or_default();
                     wakes.push(TaskRemovedWake {
                         tid,
                         trigger_id: hit_id.unwrap_or_else(|| removed_ids[0].clone()),
                         buffered,
                         touched,
+                        edited_peers,
                     });
                 }
             }
@@ -3446,6 +3631,7 @@ impl AppState {
                 msg.hop = 0;
                 msg.topic = Some(wake.trigger_id);
                 msg.touched_paths = bounded_touched;
+                msg.progress_terminal_ids = wake.edited_peers;
                 writes.push((wake.tid, msg));
             }
             self.dispatch_inbox_writes(
@@ -3471,6 +3657,7 @@ impl AppState {
             buffered: Vec<(String, String)>,
             remaining: Vec<String>,
             touched: Vec<String>,
+            edited_peers: Vec<String>,
         }
 
         if participants.is_empty() {
@@ -3522,8 +3709,12 @@ impl AppState {
             let reg = self.take_plan_wait_registration(&waiter_tid);
             if self.is_live_plan_wait_recipient(&waiter_tid, &proj) {
                 self.plan_board_ui.board_sessions[idx].status = BoardSessionStatus::Working;
-                let (buffered, touched) = reg
-                    .map(|r| (r.buffered_outcomes, r.buffered_touched_paths))
+                let (buffered, touched, edited_peers) = reg
+                    .map(|r| {
+                        let touched = r.buffered_touched_paths();
+                        let edited_peers = r.buffered_edited_peers();
+                        (r.buffered_outcomes, touched, edited_peers)
+                    })
                     .unwrap_or_default();
                 by_project.entry(proj).or_default().push(OwnerExitWake {
                     waiter_tid,
@@ -3533,6 +3724,7 @@ impl AppState {
                     buffered,
                     remaining,
                     touched,
+                    edited_peers,
                 });
             }
         }
@@ -3578,6 +3770,7 @@ impl AppState {
                     msg.from_terminal_id = Some(exited_tid.to_string());
                 }
                 msg.touched_paths = bounded_touched;
+                msg.progress_terminal_ids = wake.edited_peers;
                 writes.push((wake.waiter_tid, msg));
             }
             self.dispatch_inbox_writes(
@@ -4353,7 +4546,7 @@ impl AppState {
                 target,
                 initial_task_ids: normalized_ids,
                 buffered_outcomes: pre_satisfied_outcomes,
-                buffered_touched_paths: Vec::new(),
+                buffered_task_edits: Vec::new(),
             },
         );
 
@@ -4689,7 +4882,7 @@ impl AppState {
             Some(v) => match v.as_u64() {
                 Some(0) if explicit_reviewer_tid.is_none() => 1,
                 Some(n) if !has_reviewer_route && n <= u64::from(u8::MAX) => n as u8,
-                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
+                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS) + 1).contains(&n) => n as u8,
                 _ => {
                     let _ = pending.reply_tx.send(CliControlResponse::err(format!(
                         "hop must be an integer between 1 and {MAX_NO_PROGRESS_HOPS}"
@@ -4710,8 +4903,8 @@ impl AppState {
         } else {
             "review:unknown".to_string()
         };
-        let (source_is_external, hop) = if will_notify {
-            match self.enforce_external_hop_limit(
+        let (hop, pending_peer_ack) = if will_notify {
+            match self.enforce_peer_hop_limit(
                 &source_tid,
                 &review_target_key,
                 hop,
@@ -4725,7 +4918,7 @@ impl AppState {
                 }
             }
         } else {
-            (false, hop)
+            (hop, None)
         };
         let old_worker_id = self
             .tasks_for_project(&source_project)
@@ -4840,7 +5033,12 @@ impl AppState {
                         .plan_wait_registrations
                         .get_mut(&waiter_tid)
                     {
-                        reg.record_outcome(tid_id, placeholder_line.clone(), &[]);
+                        reg.record_outcome(
+                            tid_id,
+                            Some(&source_tid),
+                            placeholder_line.clone(),
+                            &[],
+                        );
                     }
                     still_waiting_review_waiters.push((waiter_tid, wait_gen));
                 }
@@ -4922,7 +5120,6 @@ impl AppState {
                         reviewer_target,
                         reviewer_model,
                         released_claims,
-                        source_is_external,
                         review_target_key,
                         hop,
                         reply_tx,
@@ -4953,7 +5150,6 @@ impl AppState {
                     reviewer_target,
                     reviewer_model,
                     released_claims,
-                    source_is_external,
                     review_target_key,
                     hop,
                     reply_tx: pending.reply_tx,
@@ -4962,6 +5158,8 @@ impl AppState {
             return;
         }
 
+        let hop_record_snapshot =
+            self.snapshot_bg_external_hop_record(&source_tid, &review_target_key, hop);
         if let Some(wake) = self.bg_wake.clone() {
             let reply_tx = pending.reply_tx;
             let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
@@ -4990,8 +5188,10 @@ impl AppState {
                 let mut notified_reviewer = false;
                 let mut notify_err: Option<String> = None;
                 let mut peer_exchange: Option<PeerExchangeEvent> = None;
-                let mut reset_reviewer_hops_tid: Option<String> = None;
-                let mut external_hop_record: Option<(String, String, u8)> = None;
+                let mut reset_reviewer_hops_pairs: Vec<(String, String)> = Vec::new();
+                let mut ack_peer_edit_pairs: Vec<(String, String, Option<u64>)> = Vec::new();
+                let mut external_hop_record: Option<BgExternalHopRecord> = None;
+                let mut pending_peer_ack = pending_peer_ack;
 
                 if let Some((events_dir, rtid, rtitle)) = notify_target {
                     let body = build_review_inbox_body(idx, &task_snapshot, &summary, &evidence);
@@ -5020,12 +5220,14 @@ impl AppState {
                                     idx + 1
                                 ),
                             ));
-                            if source_is_external {
-                                external_hop_record =
-                                    Some((source_tid.clone(), review_target_key.clone(), hop));
+                            if let Some((editor, observer, seq)) = pending_peer_ack.take() {
+                                ack_peer_edit_pairs.push((editor, observer, Some(seq)));
                             }
                             if worker_had_edits {
-                                reset_reviewer_hops_tid = Some(rtid);
+                                reset_reviewer_hops_pairs.push((source_tid.clone(), rtid.clone()));
+                                ack_peer_edit_pairs.push((source_tid.clone(), rtid, None));
+                            } else {
+                                external_hop_record = Some(hop_record_snapshot.clone());
                             }
                         }
                         Err(err) => {
@@ -5051,6 +5253,7 @@ impl AppState {
                     for (wtid, wait_gen) in still_waiting_review_waiters {
                         let entry = WaitBufferEntry {
                             task_id: tid_id.to_string(),
+                            source_tid: Some(source_tid.clone()),
                             line: line.to_string(),
                             touched_files: evidence.touched_files.clone(),
                         };
@@ -5081,14 +5284,21 @@ impl AppState {
                             for entry in entries {
                                 reg.record_outcome(
                                     &entry.task_id,
+                                    entry.source_tid.as_deref(),
                                     entry.line,
                                     &entry.touched_files,
                                 );
                             }
                         }
-                        reg.record_outcome(tid_id, item_line.clone(), &evidence.touched_files);
+                        reg.record_outcome(
+                            tid_id,
+                            Some(&source_tid),
+                            item_line.clone(),
+                            &evidence.touched_files,
+                        );
                         let bounded_touched =
-                            bound_inbox_touched_paths(&reg.buffered_touched_paths);
+                            bound_inbox_touched_paths(&reg.buffered_touched_paths());
+                        let edited_peers = reg.buffered_edited_peers();
                         let headline = if reg.mode == PlanWaitMode::Any && !remaining.is_empty() {
                             format!(
                                 "Task [{tid_id}] ready for review (mode=any): {}",
@@ -5117,6 +5327,7 @@ impl AppState {
                         msg.from_session_id = source_sid.clone();
                         msg.from_title = Some(source_title.clone());
                         msg.touched_paths = bounded_touched;
+                        msg.progress_terminal_ids = edited_peers.clone();
                         match append_session_inbox_message(events_dir, &wtid, &msg) {
                             Ok(_) => {
                                 let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
@@ -5124,8 +5335,17 @@ impl AppState {
                                     added: 1,
                                     enqueued_at: Instant::now(),
                                 });
+                                for peer_tid in &edited_peers {
+                                    reset_reviewer_hops_pairs
+                                        .push((peer_tid.clone(), wtid.clone()));
+                                    ack_peer_edit_pairs
+                                        .push((peer_tid.clone(), wtid.clone(), None));
+                                }
                                 if reviewer_tid_for_job.as_deref() == Some(wtid.as_str()) {
                                     notified_reviewer = true;
+                                    if let Some((editor, observer, seq)) = pending_peer_ack.take() {
+                                        ack_peer_edit_pairs.push((editor, observer, Some(seq)));
+                                    }
                                     peer_exchange = Some(PeerExchangeEvent::new(
                                         source_project.clone(),
                                         Some(source_tid.clone()),
@@ -5139,15 +5359,8 @@ impl AppState {
                                             idx + 1
                                         ),
                                     ));
-                                    if source_is_external {
-                                        external_hop_record = Some((
-                                            source_tid.clone(),
-                                            review_target_key.clone(),
-                                            hop,
-                                        ));
-                                    }
-                                    if !reg.buffered_touched_paths.is_empty() {
-                                        reset_reviewer_hops_tid = Some(wtid);
+                                    if !worker_had_edits {
+                                        external_hop_record = Some(hop_record_snapshot.clone());
                                     }
                                 }
                             }
@@ -5167,7 +5380,8 @@ impl AppState {
 
                 if peer_exchange.is_some()
                     || external_hop_record.is_some()
-                    || reset_reviewer_hops_tid.is_some()
+                    || !reset_reviewer_hops_pairs.is_empty()
+                    || !ack_peer_edit_pairs.is_empty()
                     || evidence.sidecar_end_offset.is_some()
                     || append_wait_buffer.is_some()
                 {
@@ -5180,7 +5394,8 @@ impl AppState {
                         peer_exchange,
                         reopen_working: None,
                         external_hop_record,
-                        reset_reviewer_hops_tid,
+                        reset_reviewer_hops_pairs,
+                        ack_peer_edit_pairs,
                         record_review_sidecar_offset: evidence
                             .sidecar_end_offset
                             .map(|off| (source_tid, off)),
@@ -5196,8 +5411,14 @@ impl AppState {
                     "reviewRound": review_round,
                     "releasedClaims": released_claims,
                     "notifiedReviewer": notified_reviewer,
+                    "hop": if worker_had_edits { 0 } else { hop },
                     "evidence": evidence.to_json(),
                 });
+                if let Some(ref rtid) = reviewer_tid_for_job
+                    && let Some(obj) = data.as_object_mut()
+                {
+                    obj.insert("reviewerTerminalId".into(), json!(rtid));
+                }
                 if reviewer_batched_still_waiting {
                     if let Some(obj) = data.as_object_mut() {
                         obj.insert("batchedForWaiter".into(), json!(true));
@@ -5239,6 +5460,7 @@ impl AppState {
             }
         } else {
             let evidence = collect_verified_work_evidence(&evidence_src);
+            let worker_had_edits = !evidence.touched_files.is_empty();
             if let Some(off) = evidence.sidecar_end_offset {
                 self.plan_board_ui
                     .terminal_last_review_sidecar_offset
@@ -5246,10 +5468,10 @@ impl AppState {
                     .and_modify(|prev| *prev = (*prev).max(off))
                     .or_insert(off);
             }
+            let mut pending_peer_ack = pending_peer_ack;
             let mut notified_reviewer = false;
             let mut notify_err: Option<String> = None;
             if let Some((events_dir, rtid, rtitle)) = notify_target {
-                let worker_had_edits = !evidence.touched_files.is_empty();
                 let body = build_review_inbox_body(idx, &task_snapshot, &summary, &evidence);
                 let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, body);
                 msg.from_terminal_id = Some(source_tid.clone());
@@ -5260,8 +5482,14 @@ impl AppState {
                 match append_session_inbox_message(&events_dir, &rtid, &msg) {
                     Ok(_) => {
                         self.note_external_inbox_enqueued(&rtid, 1);
+                        if let Some((editor, observer, seq)) = pending_peer_ack.take() {
+                            self.ack_peer_edit_progress_seq(&editor, &observer, Some(seq));
+                        }
                         if worker_had_edits {
-                            self.set_external_no_progress_hops(&rtid, 0);
+                            self.reset_external_peer_pair_hops(&source_tid, &rtid);
+                            self.ack_peer_edit_progress(&source_tid, &rtid);
+                        } else {
+                            self.record_external_target_hop(&source_tid, &review_target_key, hop);
                         }
                         self.record_peer_exchange(PeerExchangeEvent::new(
                             source_project.clone(),
@@ -5271,9 +5499,6 @@ impl AppState {
                             rtitle,
                             &format!("review task #{} (round {review_round}): {summary}", idx + 1),
                         ));
-                        if source_is_external {
-                            self.record_external_target_hop(&source_tid, &review_target_key, hop);
-                        }
                         notified_reviewer = true;
                     }
                     Err(err) => {
@@ -5288,14 +5513,25 @@ impl AppState {
                     if let Some(reg) = self.plan_board_ui.plan_wait_registrations.get_mut(wtid)
                         && reg.wait_gen == *wait_gen
                     {
-                        reg.record_outcome(tid_id, item_line.clone(), &evidence.touched_files);
+                        reg.record_outcome(
+                            tid_id,
+                            Some(&source_tid),
+                            item_line.clone(),
+                            &evidence.touched_files,
+                        );
                     }
                 }
                 if let Some(ref events_dir) = events_dir_for_batch {
                     for (wtid, mut reg, remaining) in waking_review_waiters {
-                        reg.record_outcome(tid_id, item_line.clone(), &evidence.touched_files);
+                        reg.record_outcome(
+                            tid_id,
+                            Some(&source_tid),
+                            item_line.clone(),
+                            &evidence.touched_files,
+                        );
                         let bounded_touched =
-                            bound_inbox_touched_paths(&reg.buffered_touched_paths);
+                            bound_inbox_touched_paths(&reg.buffered_touched_paths());
+                        let edited_peers = reg.buffered_edited_peers();
                         let headline = if reg.mode == PlanWaitMode::Any && !remaining.is_empty() {
                             format!(
                                 "Task [{tid_id}] ready for review (mode=any): {}",
@@ -5324,11 +5560,23 @@ impl AppState {
                         msg.from_session_id = source_sid.clone();
                         msg.from_title = Some(source_title.clone());
                         msg.touched_paths = bounded_touched;
+                        msg.progress_terminal_ids = edited_peers.clone();
                         match append_session_inbox_message(events_dir, &wtid, &msg) {
                             Ok(_) => {
                                 self.note_external_inbox_enqueued(&wtid, 1);
+                                for peer_tid in &edited_peers {
+                                    self.reset_external_peer_pair_hops(peer_tid, &wtid);
+                                    self.ack_peer_edit_progress(peer_tid, &wtid);
+                                }
                                 if reviewer_tid.as_deref() == Some(wtid.as_str()) {
                                     notified_reviewer = true;
+                                    if let Some((editor, observer, seq)) = pending_peer_ack.take() {
+                                        self.ack_peer_edit_progress_seq(
+                                            &editor,
+                                            &observer,
+                                            Some(seq),
+                                        );
+                                    }
                                     self.record_peer_exchange(PeerExchangeEvent::new(
                                         source_project.clone(),
                                         Some(source_tid.clone()),
@@ -5342,15 +5590,12 @@ impl AppState {
                                             idx + 1
                                         ),
                                     ));
-                                    if source_is_external {
+                                    if !worker_had_edits {
                                         self.record_external_target_hop(
                                             &source_tid,
                                             &review_target_key,
                                             hop,
                                         );
-                                    }
-                                    if !reg.buffered_touched_paths.is_empty() {
-                                        self.set_external_no_progress_hops(&wtid, 0);
                                     }
                                 }
                             }
@@ -5369,8 +5614,14 @@ impl AppState {
                 "reviewRound": review_round,
                 "releasedClaims": released_claims,
                 "notifiedReviewer": notified_reviewer,
+                "hop": if worker_had_edits { 0 } else { hop },
                 "evidence": evidence.to_json(),
             });
+            if let Some(ref rtid) = reviewer_tid
+                && let Some(obj) = data.as_object_mut()
+            {
+                obj.insert("reviewerTerminalId".into(), json!(rtid));
+            }
             if reviewer_batched_still_waiting {
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert("batchedForWaiter".into(), json!(true));
@@ -5669,10 +5920,18 @@ impl AppState {
                         req.summary
                     ),
                 ));
-                if req.source_is_external {
+                let worker_had_edits = !req.evidence.touched_files.is_empty();
+                if worker_had_edits {
+                    self.ack_peer_edit_progress(&req.source_tid, &spawned_tid);
+                } else {
                     self.record_external_target_hop(
                         &req.source_tid,
                         &req.review_target_key,
+                        req.hop,
+                    );
+                    self.record_external_target_hop(
+                        &req.source_tid,
+                        &format!("peer:{spawned_tid}"),
                         req.hop,
                     );
                 }
@@ -5682,6 +5941,8 @@ impl AppState {
                     "reviewRound": req.review_round,
                     "releasedClaims": req.released_claims,
                     "notifiedReviewer": true,
+                    "reviewerTerminalId": spawned_tid,
+                    "hop": if worker_had_edits { 0 } else { req.hop },
                     "spawnedReviewer": {
                         "terminalId": spawned_tid,
                         "sessionId": spawned_sid,
@@ -5809,10 +6070,15 @@ impl AppState {
                 return;
             }
         };
+        let max_client_hop = if outcome == PlanTaskCompleteOutcome::Reopen {
+            u64::from(MAX_NO_PROGRESS_HOPS) + 1
+        } else {
+            u64::from(MAX_NO_PROGRESS_HOPS)
+        };
         let hop: u8 = match cmd.get("hop") {
             None => 1,
             Some(v) => match v.as_u64() {
-                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
+                Some(n) if (1..=max_client_hop).contains(&n) => n as u8,
                 _ => {
                     let _ = pending.reply_tx.send(CliControlResponse::err(format!(
                         "hop must be an integer between 1 and {MAX_NO_PROGRESS_HOPS}"
@@ -5860,8 +6126,8 @@ impl AppState {
             .and_then(|t| t.owner_terminal_id.as_deref())
             .map(|owner_tid| format!("reopen:{owner_tid}"))
             .unwrap_or_else(|| "plan_complete".to_string());
-        let (source_is_external, hop) = if will_notify_owner {
-            match self.enforce_external_hop_limit(
+        let (hop, pending_peer_ack) = if will_notify_owner {
+            match self.enforce_peer_hop_limit(
                 &source_tid,
                 &reopen_target_key,
                 hop,
@@ -5875,7 +6141,7 @@ impl AppState {
                 }
             }
         } else {
-            (false, hop)
+            (hop.min(MAX_NO_PROGRESS_HOPS), None)
         };
         let old_worker_id = self
             .tasks_for_project(&source_project)
@@ -5934,6 +6200,7 @@ impl AppState {
                         buffered: Vec<(String, String)>,
                         remaining: Vec<String>,
                         touched: Vec<String>,
+                        edited_peers: Vec<String>,
                     }
 
                     let done_line = format!("- [{completed_id}] done: {}", task_snapshot.text);
@@ -5981,8 +6248,12 @@ impl AppState {
                                         task_snapshot.owner_terminal_id.as_deref(),
                                     );
                                 }
-                                let (mut buffered, touched) = reg
-                                    .map(|r| (r.buffered_outcomes, r.buffered_touched_paths))
+                                let (mut buffered, touched, edited_peers) = reg
+                                    .map(|r| {
+                                        let touched = r.buffered_touched_paths();
+                                        let edited_peers = r.buffered_edited_peers();
+                                        (r.buffered_outcomes, touched, edited_peers)
+                                    })
                                     .unwrap_or_default();
                                 if !buffered.is_empty() || wait_mode == PlanWaitMode::Any {
                                     let key = completed_id.to_ascii_lowercase();
@@ -6000,6 +6271,7 @@ impl AppState {
                                     buffered,
                                     remaining,
                                     touched,
+                                    edited_peers,
                                 });
                             }
                         } else if let Some(reg) = self
@@ -6007,7 +6279,7 @@ impl AppState {
                             .plan_wait_registrations
                             .get_mut(&waiter_tid)
                         {
-                            reg.record_outcome(completed_id, done_line.clone(), &[]);
+                            reg.record_outcome(completed_id, None, done_line.clone(), &[]);
                         }
                     }
                     if !wake_entries.is_empty() {
@@ -6052,6 +6324,7 @@ impl AppState {
                                 msg.from_session_id = source_sid.clone();
                                 msg.from_title = Some(source_title.clone());
                                 msg.touched_paths = bounded_touched;
+                                msg.progress_terminal_ids = wake.edited_peers;
                                 writes.push((wake.tid, msg));
                             }
                             self.dispatch_inbox_writes(
@@ -6295,8 +6568,15 @@ impl AppState {
                                 title: owner_title,
                                 task: task_snapshot.clone(),
                             });
-                            let external_hop_record = source_is_external
-                                .then(|| (source_tid.clone(), reopen_target_key, hop));
+                            let external_hop_record = Some(self.snapshot_bg_external_hop_record(
+                                &source_tid,
+                                &reopen_target_key,
+                                hop,
+                            ));
+                            let ack_peer_edit_pairs = pending_peer_ack
+                                .into_iter()
+                                .map(|(editor, observer, seq)| (editor, observer, Some(seq)))
+                                .collect();
                             pending_reopen_notify = Some((
                                 events_dir,
                                 BgReopenNotifyOp {
@@ -6307,6 +6587,7 @@ impl AppState {
                                     peer_exchange,
                                     reopen_working,
                                     external_hop_record,
+                                    ack_peer_edit_pairs,
                                 },
                             ));
                             notified_owner = true;
@@ -6391,6 +6672,7 @@ impl AppState {
                         buffered: Vec<(String, String)>,
                         remaining: Vec<String>,
                         touched: Vec<String>,
+                        edited_peers: Vec<String>,
                     }
 
                     let reason_text = task_snapshot
@@ -6433,14 +6715,19 @@ impl AppState {
                         if self.is_live_plan_wait_recipient(&waiter_tid, &source_project) {
                             self.plan_board_ui.board_sessions[bs_idx].status =
                                 BoardSessionStatus::Working;
-                            let (buffered, touched) = reg
-                                .map(|r| (r.buffered_outcomes, r.buffered_touched_paths))
+                            let (buffered, touched, edited_peers) = reg
+                                .map(|r| {
+                                    let touched = r.buffered_touched_paths();
+                                    let edited_peers = r.buffered_edited_peers();
+                                    (r.buffered_outcomes, touched, edited_peers)
+                                })
                                 .unwrap_or_default();
                             early_wakes.push(TaskBlockedWake {
                                 tid: waiter_tid,
                                 buffered,
                                 remaining,
                                 touched,
+                                edited_peers,
                             });
                         }
                     }
@@ -6477,6 +6764,7 @@ impl AppState {
                                 msg.from_session_id = source_sid.clone();
                                 msg.from_title = Some(source_title.clone());
                                 msg.touched_paths = bounded_touched;
+                                msg.progress_terminal_ids = wake.edited_peers;
                                 writes.push((wake.tid, msg));
                             }
                             self.dispatch_inbox_writes(
@@ -6510,6 +6798,9 @@ impl AppState {
                 obj.insert("reacquiredClaims".into(), json!(reacquired_claims));
                 obj.insert("claimConflicts".into(), json!(claim_conflicts));
                 obj.insert("armedNotifyOnDone".into(), json!(armed_notify_on_done));
+                if notified_owner {
+                    obj.insert("hop".into(), json!(hop));
+                }
                 if let Some(alive) = owner_tab_alive {
                     obj.insert("ownerTabAlive".into(), json!(alive));
                 }
@@ -7035,23 +7326,42 @@ impl AppState {
         let finalize_for_recipient =
             move |base_body: &str,
                   base_touched: &[String],
+                  child_tid: &str,
                   recipient_tid: &str,
                   early_wait_reg: Option<PlanWaitRegistration>| {
+                let mut progress_peers: Vec<String> = Vec::new();
+                if !base_touched.is_empty() && !child_tid.trim().is_empty() {
+                    progress_peers.push(child_tid.trim().to_string());
+                }
                 let Some(mut reg) = early_wait_reg else {
-                    return (base_body.to_string(), base_touched.to_vec());
+                    return (base_body.to_string(), base_touched.to_vec(), progress_peers);
                 };
                 if let Ok(mut map) = pending_evidence.lock()
                     && let Some(entries) = map.remove(&(recipient_tid.to_string(), reg.wait_gen))
                 {
                     for entry in entries {
-                        reg.record_outcome(&entry.task_id, entry.line, &entry.touched_files);
+                        reg.record_outcome(
+                            &entry.task_id,
+                            entry.source_tid.as_deref(),
+                            entry.line,
+                            &entry.touched_files,
+                        );
                     }
                 }
-                if reg.buffered_outcomes.is_empty() && reg.buffered_touched_paths.is_empty() {
-                    return (base_body.to_string(), base_touched.to_vec());
+                for peer in reg.buffered_edited_peers() {
+                    if progress_peers.len() >= 32 {
+                        break;
+                    }
+                    if !progress_peers.iter().any(|p| p == &peer) {
+                        progress_peers.push(peer);
+                    }
+                }
+                let reg_touched = reg.buffered_touched_paths();
+                if reg.buffered_outcomes.is_empty() && reg_touched.is_empty() {
+                    return (base_body.to_string(), base_touched.to_vec(), progress_peers);
                 }
                 let mut merged_touched = base_touched.to_vec();
-                for path in &reg.buffered_touched_paths {
+                for path in &reg_touched {
                     if !merged_touched.contains(path) {
                         merged_touched.push(path.clone());
                     }
@@ -7086,7 +7396,7 @@ impl AppState {
                     MAX_SESSION_INBOX_BODY_CHARS,
                     max_body_bytes.max(bounded_suffix.len()),
                 );
-                (final_body, bounded_touched)
+                (final_body, bounded_touched, progress_peers)
             };
         let build_payload = move || {
             let body = if let Some(cli_kind) = child_external_cli {
@@ -7182,30 +7492,17 @@ impl AppState {
                 .name("selt-handoff-notify".into())
                 .spawn(move || {
                     let (body, touched, sidecar_end_offset) = build_payload();
-                    if let Some(off) = sidecar_end_offset {
-                        let _ = outcome_tx.send(BgSessionSendOutcome {
-                            ok: true,
-                            target_tid: child_tid_owned.clone(),
-                            dedupe_key: None,
-                            rollback_waiter_tid: None,
-                            disarm_parent_tid: None,
-                            peer_exchange: None,
-                            reopen_working: None,
-                            external_hop_record: None,
-                            reset_reviewer_hops_tid: None,
-                            record_review_sidecar_offset: Some((child_tid_owned.clone(), off)),
-                            advance_round_sidecar_offset: None,
-                            reset_round_evidence_tid: None,
-                            append_wait_buffer: None,
-                        });
-                    }
+                    let mut reset_reviewer_hops_pairs: Vec<(String, String)> = Vec::new();
+                    let mut ack_peer_edit_pairs: Vec<(String, String, Option<u64>)> = Vec::new();
                     for recipient in live_recipients {
-                        let (recipient_body, recipient_touched) = finalize_for_recipient(
-                            &body,
-                            &touched,
-                            &recipient.terminal_id,
-                            recipient.early_wait_reg,
-                        );
+                        let (recipient_body, recipient_touched, progress_peers) =
+                            finalize_for_recipient(
+                                &body,
+                                &touched,
+                                &child_tid_owned,
+                                &recipient.terminal_id,
+                                recipient.early_wait_reg,
+                            );
                         let mut msg = SessionInboxMessage::new(
                             SessionInboxKind::HandoffCompleted,
                             recipient_body,
@@ -7216,19 +7513,52 @@ impl AppState {
                         msg.outcome = Some(outcome_owned.clone());
                         msg.remaining_siblings = recipient.remaining_siblings;
                         msg.touched_paths = recipient_touched;
+                        msg.progress_terminal_ids = progress_peers.clone();
                         // Only roll up child usage to the primary handoff parent, never to peer waiters.
                         if primary_tid_for_usage.as_deref() == Some(recipient.terminal_id.as_str())
                         {
                             msg.usage = child_usage_totals;
                         }
-                        let added = usize::from(
+                        let ok =
                             append_session_inbox_message(&events_dir, &recipient.terminal_id, &msg)
-                                .is_ok(),
-                        );
+                                .is_ok();
+                        if ok {
+                            for peer_tid in &progress_peers {
+                                reset_reviewer_hops_pairs
+                                    .push((peer_tid.clone(), recipient.terminal_id.clone()));
+                                ack_peer_edit_pairs.push((
+                                    peer_tid.clone(),
+                                    recipient.terminal_id.clone(),
+                                    None,
+                                ));
+                            }
+                        }
                         let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
                             terminal_id: recipient.terminal_id,
-                            added,
+                            added: usize::from(ok),
                             enqueued_at: Instant::now(),
+                        });
+                    }
+                    if sidecar_end_offset.is_some()
+                        || !reset_reviewer_hops_pairs.is_empty()
+                        || !ack_peer_edit_pairs.is_empty()
+                    {
+                        let _ = outcome_tx.send(BgSessionSendOutcome {
+                            ok: true,
+                            target_tid: child_tid_owned.clone(),
+                            dedupe_key: None,
+                            rollback_waiter_tid: None,
+                            disarm_parent_tid: None,
+                            peer_exchange: None,
+                            reopen_working: None,
+                            external_hop_record: None,
+                            reset_reviewer_hops_pairs,
+                            ack_peer_edit_pairs,
+                            record_review_sidecar_offset: sidecar_end_offset
+                                .map(|off| (child_tid_owned.clone(), off)),
+                            advance_round_sidecar_offset: None,
+                            reset_round_evidence_tid: None,
+                            append_wait_buffer: None,
                         });
                     }
                     wake();
@@ -7248,9 +7578,10 @@ impl AppState {
                     .or_insert(off);
             }
             for recipient in live_recipients {
-                let (recipient_body, recipient_touched) = finalize_for_recipient(
+                let (recipient_body, recipient_touched, progress_peers) = finalize_for_recipient(
                     &body,
                     &touched,
+                    &child_tid_owned,
                     &recipient.terminal_id,
                     recipient.early_wait_reg,
                 );
@@ -7262,11 +7593,16 @@ impl AppState {
                 msg.outcome = Some(outcome_owned.clone());
                 msg.remaining_siblings = recipient.remaining_siblings;
                 msg.touched_paths = recipient_touched;
+                msg.progress_terminal_ids = progress_peers.clone();
                 if primary_tid_for_usage.as_deref() == Some(recipient.terminal_id.as_str()) {
                     msg.usage = child_usage_totals;
                 }
                 if append_session_inbox_message(&events_dir, &recipient.terminal_id, &msg).is_ok() {
                     self.note_external_inbox_enqueued(&recipient.terminal_id, 1);
+                    for peer_tid in &progress_peers {
+                        self.reset_external_peer_pair_hops(peer_tid, &recipient.terminal_id);
+                        self.ack_peer_edit_progress(peer_tid, &recipient.terminal_id);
+                    }
                 }
             }
         }

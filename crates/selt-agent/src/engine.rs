@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
 use selt_shared::session_inbox::{
     MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_MSGS, SessionInboxKind, SessionInboxMessage,
-    apply_inbox_batch_hop, format_inbox_messages_for_prompt, is_hop_reset_inbox_message,
+    format_inbox_messages_for_prompt, is_hop_reset_inbox_message,
 };
 use serde_json::{Value, json};
 
@@ -278,6 +278,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub(crate) last_mailbox_hash: Option<String>,
     pub(crate) no_progress_hops: u8,
     pub(crate) no_progress_hops_by_target: BTreeMap<String, u8>,
+    pub(crate) reopen_owner_by_key: BTreeMap<String, String>,
     pub(crate) unattributed_no_progress_hops: u8,
     child_inbox_seq: u64,
     pending_delegated_integration_check: bool,
@@ -385,6 +386,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             last_mailbox_hash: None,
             no_progress_hops: 0,
             no_progress_hops_by_target: BTreeMap::new(),
+            reopen_owner_by_key: BTreeMap::new(),
             unattributed_no_progress_hops: 0,
             child_inbox_seq: 0,
             pending_delegated_integration_check: false,
@@ -480,6 +482,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.unattributed_no_progress_hops = hops;
         if hops == 0 {
             self.no_progress_hops_by_target.clear();
+            self.reopen_owner_by_key.clear();
         }
     }
 
@@ -487,33 +490,120 @@ impl<T: ProviderTransport> AgentEngine<T> {
         self.no_progress_hops = 0;
         self.unattributed_no_progress_hops = 0;
         self.no_progress_hops_by_target.clear();
+        self.reopen_owner_by_key.clear();
     }
 
-    /// Apply a drained inbox batch to the global, per-target, and unattributed
-    /// hop counters so one peer's hop cannot poison unrelated targets.
+    pub(crate) fn recompute_no_progress_hops_summary(&mut self) {
+        self.no_progress_hops = self
+            .no_progress_hops_by_target
+            .values()
+            .copied()
+            .fold(self.unattributed_no_progress_hops, u8::max);
+    }
+
+    /// Apply a drained inbox batch to the global, per-peer, per-topic, and
+    /// unattributed hop counters so one peer's hop cannot poison unrelated
+    /// targets and peer-attributed disk edits reset only that peer bilaterally.
     pub fn apply_inbox_hops(&mut self, msgs: &[SessionInboxMessage]) {
-        self.no_progress_hops = apply_inbox_batch_hop(self.no_progress_hops, msgs);
         let mut seen_board_topics: BTreeSet<String> = BTreeSet::new();
+        let self_tid = self.config.subagent.terminal_id.clone();
         for msg in msgs {
             if is_hop_reset_inbox_message(msg) {
-                self.no_progress_hops_by_target.clear();
-                self.unattributed_no_progress_hops = 0;
-                seen_board_topics.clear();
+                let from_tid = msg
+                    .from_terminal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && self_tid.as_deref() != Some(*s));
+                let from_sid = msg
+                    .from_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if (msg.kind == SessionInboxKind::BoardNote && msg.from_terminal_id.is_none())
+                    || msg.kind == SessionInboxKind::SubagentCompleted
+                {
+                    self.no_progress_hops_by_target.clear();
+                    self.reopen_owner_by_key.clear();
+                    self.unattributed_no_progress_hops = 0;
+                    seen_board_topics.clear();
+                } else if !msg.progress_terminal_ids.is_empty() {
+                    let peers: Vec<String> = msg
+                        .progress_terminal_ids
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty() && self_tid.as_deref() != Some(*s))
+                        .map(ToString::to_string)
+                        .collect();
+                    for peer in &peers {
+                        self.no_progress_hops_by_target
+                            .remove(&format!("peer:{peer}"));
+                    }
+                    if let Some(sid) = from_sid
+                        && from_tid.is_some_and(|tid| peers.iter().any(|p| p == tid))
+                    {
+                        self.no_progress_hops_by_target
+                            .remove(&format!("peer:{sid}"));
+                    }
+                    let cleared_reopen_keys: Vec<String> = self
+                        .reopen_owner_by_key
+                        .iter()
+                        .filter(|(_, owner)| {
+                            peers.iter().any(|p| p == *owner)
+                                || (from_tid.is_some_and(|tid| peers.iter().any(|p| p == tid))
+                                    && from_sid.is_some_and(|s| owner.as_str() == s))
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in cleared_reopen_keys {
+                        self.no_progress_hops_by_target.remove(&k);
+                        self.reopen_owner_by_key.remove(&k);
+                    }
+                } else if from_tid.is_none() && from_sid.is_none() {
+                    self.no_progress_hops_by_target.clear();
+                    self.reopen_owner_by_key.clear();
+                    self.unattributed_no_progress_hops = 0;
+                    seen_board_topics.clear();
+                } else {
+                    if let Some(tid) = from_tid {
+                        self.no_progress_hops_by_target
+                            .remove(&format!("peer:{tid}"));
+                    }
+                    if let Some(sid) = from_sid {
+                        self.no_progress_hops_by_target
+                            .remove(&format!("peer:{sid}"));
+                    }
+                    let cleared_reopen_keys: Vec<String> = self
+                        .reopen_owner_by_key
+                        .iter()
+                        .filter(|(_, owner)| {
+                            from_tid.is_some_and(|t| owner.as_str() == t)
+                                || from_sid.is_some_and(|s| owner.as_str() == s)
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in cleared_reopen_keys {
+                        self.no_progress_hops_by_target.remove(&k);
+                        self.reopen_owner_by_key.remove(&k);
+                    }
+                }
                 continue;
             }
             match msg.kind {
                 SessionInboxKind::SessionMessage => {
                     let hop = msg.hop.min(MAX_NO_PROGRESS_HOPS);
+                    if hop == 0 {
+                        continue;
+                    }
                     let mut attributed = false;
                     if let Some(tid) = msg
                         .from_terminal_id
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && self_tid.as_deref() != Some(*s))
                     {
                         let entry = self
                             .no_progress_hops_by_target
-                            .entry(format!("send:{tid}"))
+                            .entry(format!("peer:{tid}"))
                             .or_insert(0);
                         *entry = (*entry).max(hop);
                         attributed = true;
@@ -526,7 +616,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     {
                         let entry = self
                             .no_progress_hops_by_target
-                            .entry(format!("send:{sid}"))
+                            .entry(format!("peer:{sid}"))
                             .or_insert(0);
                         *entry = (*entry).max(hop);
                         attributed = true;
@@ -537,6 +627,29 @@ impl<T: ProviderTransport> AgentEngine<T> {
                     }
                 }
                 SessionInboxKind::BoardNote if msg.from_terminal_id.is_some() => {
+                    if !msg.progress_terminal_ids.is_empty() {
+                        let peers: Vec<String> = msg
+                            .progress_terminal_ids
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && self_tid.as_deref() != Some(*s))
+                            .map(ToString::to_string)
+                            .collect();
+                        for peer in &peers {
+                            self.no_progress_hops_by_target
+                                .remove(&format!("peer:{peer}"));
+                        }
+                        let cleared_reopen_keys: Vec<String> = self
+                            .reopen_owner_by_key
+                            .iter()
+                            .filter(|(_, owner)| peers.iter().any(|p| p == *owner))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in cleared_reopen_keys {
+                            self.no_progress_hops_by_target.remove(&k);
+                            self.reopen_owner_by_key.remove(&k);
+                        }
+                    }
                     let topic = msg
                         .topic
                         .as_deref()
@@ -559,6 +672,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 _ => {}
             }
         }
+        self.recompute_no_progress_hops_summary();
     }
 
     pub fn no_progress_hops(&self) -> u8 {
@@ -2730,16 +2844,51 @@ mod tests {
         assert_eq!(
             engine
                 .no_progress_hops_by_target
-                .get("send:term-2")
+                .get("peer:term-2")
                 .copied(),
             Some(3)
         );
         assert!(
             !engine
                 .no_progress_hops_by_target
-                .contains_key("send:term-3")
+                .contains_key("peer:term-3")
         );
         assert_eq!(engine.unattributed_no_progress_hops, 0);
+
+        // Peer-attributed edit reset clears only that peer and its reopen keys, preserving others.
+        let mut msg3 = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "stuck");
+        msg3.from_terminal_id = Some("term-3".to_string());
+        msg3.hop = 4;
+        engine.apply_inbox_hops(std::slice::from_ref(&msg3));
+        engine
+            .no_progress_hops_by_target
+            .insert("plan_complete:t1".to_string(), 3);
+        engine
+            .reopen_owner_by_key
+            .insert("plan_complete:t1".to_string(), "term-2".to_string());
+        let mut peer2_edit =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Ready for review");
+        peer2_edit.from_terminal_id = Some("term-2".to_string());
+        peer2_edit.hop = 0;
+        peer2_edit.touched_paths = vec!["src/wal.rs".to_string()];
+        engine.apply_inbox_hops(std::slice::from_ref(&peer2_edit));
+        assert!(
+            !engine
+                .no_progress_hops_by_target
+                .contains_key("peer:term-2")
+        );
+        assert!(
+            !engine
+                .no_progress_hops_by_target
+                .contains_key("plan_complete:t1")
+        );
+        assert_eq!(
+            engine
+                .no_progress_hops_by_target
+                .get("peer:term-3")
+                .copied(),
+            Some(4)
+        );
 
         // A human board note clears per-target attribution as well as globals.
         let human = SessionInboxMessage::new(SessionInboxKind::BoardNote, "continue");
@@ -2748,7 +2897,7 @@ mod tests {
         assert!(engine.no_progress_hops_by_target.is_empty());
         assert_eq!(engine.unattributed_no_progress_hops, 0);
 
-        // Agent board notes are scoped to their topic, not to send targets.
+        // Agent board notes are scoped to their topic, not to peer targets.
         let mut board = SessionInboxMessage::new(SessionInboxKind::BoardNote, "note");
         board.topic = Some("api-contract".to_string());
         board.from_terminal_id = Some("term-9".to_string());
@@ -2763,8 +2912,20 @@ mod tests {
         assert!(
             !engine
                 .no_progress_hops_by_target
-                .contains_key("send:term-9")
+                .contains_key("peer:term-9")
         );
+
+        // SubagentCompleted with edits (from_terminal_id=None, from_session_id=Some("bg-1"))
+        // performs a full local reset just like a local edit.
+        engine.set_no_progress_hops(4);
+        let mut sub_done =
+            SessionInboxMessage::new(SessionInboxKind::SubagentCompleted, "Subagent edited disk");
+        sub_done.from_session_id = Some("bg-1".to_string());
+        sub_done.touched_paths = vec!["src/lib.rs".to_string()];
+        engine.apply_inbox_hops(std::slice::from_ref(&sub_done));
+        assert_eq!(engine.no_progress_hops(), 0);
+        assert!(engine.no_progress_hops_by_target.is_empty());
+        assert_eq!(engine.unattributed_no_progress_hops, 0);
 
         let _ = std::fs::remove_dir_all(&root);
     }

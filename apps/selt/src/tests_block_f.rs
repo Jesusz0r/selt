@@ -2323,12 +2323,13 @@ fn external_coordinator_hops_are_per_target_and_reset_on_plan_progress() {
         assert!(resp.ok, "send to {target} failed: {:?}", resp.error);
         assert_eq!(resp.data.unwrap()["hop"].as_u64(), Some(1));
     }
-    assert!(
-        !state
+    assert_eq!(
+        state
             .plan_board_ui
-            .external_no_progress_hops
-            .contains_key(&ext_tid),
-        "per-target sends must not overwrite the global floor"
+            .peer_hop_tracker
+            .unattributed_hop_for(&ext_tid),
+        0,
+        "per-pair sends must not overwrite the global unattributed floor"
     );
 
     // Repeated sends to the same worker still trip the guard on the 5th.
@@ -2351,11 +2352,10 @@ fn external_coordinator_hops_are_per_target_and_reset_on_plan_progress() {
     );
     assert!(add_resp.ok, "{:?}", add_resp.error);
     assert!(
-        state
+        !state
             .plan_board_ui
-            .external_no_progress_hops_by_target
-            .keys()
-            .all(|(tid, _)| tid != &ext_tid)
+            .peer_hop_tracker
+            .has_any_entry_for_terminal(&ext_tid)
     );
     let after_add = send_to(&mut state, &targets[0], "after add");
     assert!(after_add.ok, "{:?}", after_add.error);
@@ -2376,11 +2376,10 @@ fn external_coordinator_hops_are_per_target_and_reset_on_plan_progress() {
     );
     assert!(complete_resp.ok, "{:?}", complete_resp.error);
     assert!(
-        state
+        !state
             .plan_board_ui
-            .external_no_progress_hops_by_target
-            .keys()
-            .all(|(tid, _)| tid != &ext_tid)
+            .peer_hop_tracker
+            .has_any_entry_for_terminal(&ext_tid)
     );
     let after_complete = send_to(&mut state, &targets[0], "after complete");
     assert!(after_complete.ok, "{:?}", after_complete.error);
@@ -2425,47 +2424,51 @@ fn external_inbox_hop_reset_only_clears_per_target_on_reset_messages() {
     let tid = "term-1";
 
     // False-reset edge: global hops are 0 and a non-resetting TaskUnblocked is
-    // delivered; per-target hops must survive even though next_hops == 0.
+    // delivered; per-pair hops must survive even though max hop stays unchanged.
     state
         .plan_board_ui
-        .external_no_progress_hops_by_target
-        .insert((tid.to_string(), "send:term-2".to_string()), 4);
+        .peer_hop_tracker
+        .record_peer_hop(tid, "term-2", 4);
     let unblocked = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "task unblocked");
     state.apply_external_inbox_hops(tid, std::slice::from_ref(&unblocked), false);
     assert_eq!(
         state
             .plan_board_ui
-            .external_no_progress_hops_by_target
-            .get(&(tid.to_string(), "send:term-2".to_string())),
-        Some(&4),
-        "non-resetting TaskUnblocked at hops==0 must preserve per-target hops"
+            .peer_hop_tracker
+            .effective_hop_for_peer(tid, "term-2"),
+        4,
+        "non-resetting TaskUnblocked must preserve per-pair hops"
     );
-    assert!(
-        !state
+    assert_eq!(
+        state
             .plan_board_ui
-            .external_no_progress_hops
-            .contains_key(tid),
-        "global hops stay 0 (absent)"
+            .peer_hop_tracker
+            .unattributed_hop_for(tid),
+        0,
+        "unattributed hops stay 0"
     );
 
     // Missed-reset edge: [HumanBoardNote, AgentBoardNote] ends at hops == 1,
-    // but the human note resets, so per-target hops must clear.
+    // but the human note resets, so per-pair hops must clear.
     let human = SessionInboxMessage::new(SessionInboxKind::BoardNote, "human note");
     let mut agent = SessionInboxMessage::new(SessionInboxKind::BoardNote, "agent note");
     agent.from_terminal_id = Some("term-9".to_string());
     state.apply_external_inbox_hops(tid, &[human, agent], false);
     assert_eq!(
-        state.plan_board_ui.external_no_progress_hops.get(tid),
-        Some(&1),
-        "reset followed by one agent board note lands at hops == 1"
-    );
-    assert!(
         state
             .plan_board_ui
-            .external_no_progress_hops_by_target
-            .keys()
-            .all(|(src, _)| src != tid),
-        "hop-resetting batch must clear per-target hops for {tid}"
+            .peer_hop_tracker
+            .max_hop_for_terminal(tid),
+        1,
+        "reset followed by one agent board note lands at hops == 1"
+    );
+    assert_eq!(
+        state
+            .plan_board_ui
+            .peer_hop_tracker
+            .effective_hop_for_peer(tid, "term-2"),
+        0,
+        "hop-resetting batch must clear per-pair hops for {tid}"
     );
 
     let _ = fs::remove_dir_all(&data_dir);
@@ -8298,6 +8301,493 @@ fn plan_submit_review_cross_model_reviewer_spawns_reuses_and_respects_review_wai
     assert_eq!(lead_exit_wake.len(), 1);
     assert!(lead_exit_wake[0].body.contains("reviewer tab"));
     assert!(lead_exit_wake[0].body.contains("exited (code 1)"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn peer_pair_hops_bilateral_disk_edit_reset_isolation_and_zero_edit_ping_pong_guard() {
+    use selt_shared::session_inbox::{
+        MAX_NO_PROGRESS_HOPS, SessionInboxKind, SessionInboxMessage, drain_session_inbox,
+    };
+    use serde_json::json;
+
+    let data_dir = temp_dir("pair-hops-bilateral-data");
+    let proj_dir = temp_dir("pair-hops-bilateral-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+
+    // Pure external CLI orchestrator (never edits files itself) + 4 workers (2 Agent, 2 External).
+    let ext_orch = state.terminals.seed_demo_tab("Orch", b"orch\r\n");
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == ext_orch) {
+        tab.kind = selt_terminal::state::TerminalTabKind::ExternalCli {
+            id: "claude".into(),
+            label: "Claude Code".into(),
+            program: "claude".into(),
+            session_id: Some("orch-sid".into()),
+        };
+        tab.hooks_installed = true;
+        tab.hooks_seen = true;
+        tab.cwd = proj_dir.clone();
+    }
+    let mut seed_agent = |title: &str, sid: &str| {
+        let tid = state.terminals.seed_demo_tab(title, b"w\r\n");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+            tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+            tab.cwd = proj_dir.clone();
+        }
+        tid
+    };
+    let w1 = seed_agent("Worker 1", "sid-w1");
+    let w2 = seed_agent("Worker 2", "sid-w2");
+    let w3 = seed_agent("Worker 3", "sid-w3");
+    let w4 = seed_agent("Worker 4", "sid-w4");
+
+    let send_cmd = |state: &mut AppState, command: serde_json::Value| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.handle_cli_command(selt_runtime::cli_server::PendingCliCommand {
+            command,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // 1. Pure orchestrator coordinates 4 distinct workers in sequence -> all succeed at hop 1.
+    for (idx, w) in [&w1, &w2, &w3, &w4].iter().enumerate() {
+        let resp = send_cmd(
+            &mut state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": ext_orch,
+                "targetTerminalId": w,
+                "message": format!("task spec {idx}"),
+            }),
+        );
+        assert!(resp.ok, "send to worker {idx} failed: {:?}", resp.error);
+        assert_eq!(resp.data.unwrap()["hop"].as_u64(), Some(1));
+    }
+
+    // 2. Drive BOTH `(ext_orch, w1)` and `(ext_orch, w2)` to MAX_NO_PROGRESS_HOPS without edits.
+    for step in 2..=MAX_NO_PROGRESS_HOPS {
+        let r1 = send_cmd(
+            &mut state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": ext_orch,
+                "targetTerminalId": w1,
+                "message": format!("w1 ping {step}"),
+            }),
+        );
+        assert!(r1.ok, "{:?}", r1.error);
+        let r2 = send_cmd(
+            &mut state,
+            json!({
+                "type": "session_send",
+                "sourceTerminalId": ext_orch,
+                "targetTerminalId": w2,
+                "message": format!("w2 ping {step}"),
+            }),
+        );
+        assert!(r2.ok, "{:?}", r2.error);
+    }
+    // Both `(ext_orch, w1)` and `(ext_orch, w2)` are now capped, while `w3` is still at hop 1!
+    let blocked_w1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": ext_orch,
+            "targetTerminalId": w1,
+            "message": "w1 blocked",
+        }),
+    );
+    assert!(!blocked_w1.ok);
+    let ok_w3 = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": ext_orch,
+            "targetTerminalId": w3,
+            "message": "w3 unaffected",
+        }),
+    );
+    assert!(ok_w3.ok, "{:?}", ok_w3.error);
+    assert_eq!(ok_w3.data.unwrap()["hop"].as_u64(), Some(2));
+
+    // 3. Bilateral edit reset: `w1` edits a file on disk (`ToolEnd`), NOT `ext_orch`.
+    //    `(ext_orch, w1)` resets bilaterally to 0 so `ext_orch` can message `w1` again at hop 1,
+    //    WHILE `(ext_orch, w2)` (no edits on either side) remains strictly blocked!
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: w1.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "edit_file".into(),
+            ok: true,
+            path: Some("src/wal.rs".into()),
+        },
+    });
+    assert_eq!(
+        state
+            .plan_board_ui
+            .peer_hop_tracker
+            .effective_hop_for_peer(&ext_orch, &w1),
+        0
+    );
+    assert_eq!(
+        state
+            .plan_board_ui
+            .peer_hop_tracker
+            .effective_hop_for_peer(&ext_orch, &w2),
+        MAX_NO_PROGRESS_HOPS
+    );
+    let unblocked_w1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": ext_orch,
+            "targetTerminalId": w1,
+            "message": "w1 follow-up after disk edit",
+        }),
+    );
+    assert!(unblocked_w1.ok, "{:?}", unblocked_w1.error);
+    assert_eq!(unblocked_w1.data.unwrap()["hop"].as_u64(), Some(1));
+
+    let still_blocked_w2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": ext_orch,
+            "targetTerminalId": w2,
+            "message": "w2 still blocked",
+        }),
+    );
+    assert!(!still_blocked_w2.ok);
+
+    // 4. Native Selt Agent worker `w1` sends a DM to another Selt Agent `w4` after editing disk ->
+    //    host propagates bilateral edit progress (`hop == 0` + `touched_paths = ["src/wal.rs"]`).
+    let _ = drain_session_inbox(&events_dir, &w4, "test");
+    let w1_to_w4 = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": w1,
+            "targetTerminalId": w4,
+            "message": "Finished editing src/wal.rs",
+        }),
+    );
+    assert!(w1_to_w4.ok, "{:?}", w1_to_w4.error);
+    let w4_msgs = drain_session_inbox(&events_dir, &w4, "test");
+    assert_eq!(w4_msgs.len(), 1);
+    assert_eq!(w4_msgs[0].hop, 0);
+    assert!(w4_msgs[0].peer_made_progress);
+    assert_eq!(w4_msgs[0].touched_paths, vec!["src/wal.rs".to_string()]);
+
+    // A second zero-edit DM from `w1` to `w4` does NOT double-reset (`peer_made_progress == false`).
+    let w1_to_w4_second = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": w1,
+            "targetTerminalId": w4,
+            "message": "Second message with no new edit",
+        }),
+    );
+    assert!(w1_to_w4_second.ok, "{:?}", w1_to_w4_second.error);
+    let w4_msgs2 = drain_session_inbox(&events_dir, &w4, "test");
+    assert_eq!(w4_msgs2.len(), 1);
+    assert!(!w4_msgs2[0].peer_made_progress);
+    assert!(w4_msgs2[0].touched_paths.is_empty());
+
+    // Capped native `selt-agent` (`hop: 5`) is blocked when peer did NOT edit, and unlocked
+    // at `hop: 1` when peer makes an unpathed `patch` edit on disk!
+    let capped_rejected = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": w4,
+            "targetTerminalId": w1,
+            "hop": MAX_NO_PROGRESS_HOPS + 1,
+            "message": "must fail without peer edit",
+        }),
+    );
+    assert!(!capped_rejected.ok);
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: w1.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "patch".into(),
+            ok: true,
+            path: None,
+        },
+    });
+    let capped_unlocked = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": w4,
+            "targetTerminalId": w1,
+            "hop": MAX_NO_PROGRESS_HOPS + 1,
+            "message": "unlocked after unpathed patch edit",
+        }),
+    );
+    assert!(capped_unlocked.ok, "{:?}", capped_unlocked.error);
+    assert_eq!(capped_unlocked.data.unwrap()["hop"].as_u64(), Some(1));
+
+    // Unpathed `patch` edit still propagates `peer_made_progress = true` and `hop = 0` on DM.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: w1.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "patch".into(),
+            ok: true,
+            path: None,
+        },
+    });
+    let _ = drain_session_inbox(&events_dir, &w4, "test");
+    let w1_patch_dm = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": w1,
+            "targetTerminalId": w4,
+            "message": "Patched via unified diff",
+        }),
+    );
+    assert!(w1_patch_dm.ok, "{:?}", w1_patch_dm.error);
+    assert_eq!(w1_patch_dm.data.unwrap()["hop"].as_u64(), Some(0));
+    let w4_patch_msgs = drain_session_inbox(&events_dir, &w4, "test");
+    assert_eq!(w4_patch_msgs.len(), 1);
+    assert_eq!(w4_patch_msgs[0].hop, 0);
+    assert!(w4_patch_msgs[0].peer_made_progress);
+
+    // 5. True zero-edit ping-pong across `send` + `plan_submit_review` + `reopen` shares one pair
+    //    and trips `MAX_NO_PROGRESS_HOPS` strictly.
+    let add = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": w4,
+            "tasks": [{ "id": "pp", "text": "Ping pong task" }],
+            "replace": true,
+        }),
+    );
+    assert!(add.ok, "{:?}", add.error);
+    let claim = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": w3,
+            "taskId": "pp",
+        }),
+    );
+    assert!(claim.ok, "{:?}", claim.error);
+    // `(ext_orch, w3)` is currently at hop 2. Submit zero-edit review from `w3` to `ext_orch` (hop 3),
+    // then `ext_orch` reopens (hop 4), then `ext_orch` tries to send -> blocked at hop 5!
+    let zero_rev = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": w3,
+            "taskId": "pp",
+            "reviewerTerminalId": ext_orch,
+            "hop": 3,
+            "summary": "No edits yet",
+        }),
+    );
+    assert!(zero_rev.ok, "{:?}", zero_rev.error);
+    assert_eq!(
+        state
+            .plan_board_ui
+            .peer_hop_tracker
+            .effective_hop_for_peer(&ext_orch, &w3),
+        3
+    );
+    let reopen_4 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": ext_orch,
+            "taskId": "pp",
+            "outcome": "reopen",
+            "message": "Still needs code",
+        }),
+    );
+    assert!(reopen_4.ok, "{:?}", reopen_4.error);
+    assert_eq!(
+        state
+            .plan_board_ui
+            .peer_hop_tracker
+            .effective_hop_for_peer(&ext_orch, &w3),
+        4
+    );
+    let blocked_w3 = send_cmd(
+        &mut state,
+        json!({
+            "type": "session_send",
+            "sourceTerminalId": ext_orch,
+            "targetTerminalId": w3,
+            "message": "hop 5 must block",
+        }),
+    );
+    assert!(!blocked_w3.ok);
+
+    // 6. Per-pair inbox gating: `ext_orch` holds back non-exempt message from capped `w2`,
+    //    while allowing a fresh message from `w1`!
+    let mut from_w2 = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "from capped w2");
+    from_w2.from_terminal_id = Some(w2.clone());
+    from_w2.hop = MAX_NO_PROGRESS_HOPS;
+    let mut from_w1 = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "from active w1");
+    from_w1.from_terminal_id = Some(w1.clone());
+    from_w1.hop = 1;
+    assert!(
+        state
+            .plan_board_ui
+            .peer_hop_tracker
+            .is_message_blocked_for_terminal(&ext_orch, &from_w2, false)
+    );
+    assert!(
+        !state
+            .plan_board_ui
+            .peer_hop_tracker
+            .is_message_blocked_for_terminal(&ext_orch, &from_w1, false)
+    );
+
+    // 6b. In-flight final allowed hop (4) sent BY a worker TO `ext_orch` must still be
+    //     deliverable to `ext_orch`, and only block subsequent messages after delivery.
+    let mut hop4_from_w4 =
+        SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Final hop 4 to ext_orch");
+    hop4_from_w4.from_terminal_id = Some(w4.clone());
+    hop4_from_w4.hop = MAX_NO_PROGRESS_HOPS;
+    state
+        .plan_board_ui
+        .peer_hop_tracker
+        .record_peer_hop(&w4, &ext_orch, MAX_NO_PROGRESS_HOPS);
+    assert!(
+        !state
+            .plan_board_ui
+            .peer_hop_tracker
+            .is_message_blocked_for_terminal(&ext_orch, &hop4_from_w4, false),
+        "hop 4 from w4 must not be black-holed before ext_orch receives it"
+    );
+    state
+        .plan_board_ui
+        .peer_hop_tracker
+        .apply_inbox_batch(&ext_orch, std::slice::from_ref(&hop4_from_w4));
+    assert!(
+        state
+            .plan_board_ui
+            .peer_hop_tracker
+            .is_message_blocked_for_terminal(&ext_orch, &hop4_from_w4, false),
+        "subsequent zero-edit messages from w4 must be blocked once hop 4 is delivered"
+    );
+
+    // 7. Priority-2 zero-edit `plan_submit_review` (omitting reviewerTerminalId) + `reopen`
+    //    between `selt-agent` (`w1`) and `ext_orch` strictly escalates and hits MAX_NO_PROGRESS_HOPS
+    //    without downgrading hops back to 1.
+    let add2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": w4,
+            "tasks": [{ "id": "p2", "text": "Priority 2 loop guard task" }],
+            "replace": true,
+        }),
+    );
+    assert!(add2.ok, "{:?}", add2.error);
+    assert!(
+        send_cmd(
+            &mut state,
+            json!({
+                "type": "plan_task_claim",
+                "sourceTerminalId": w1,
+                "taskId": "p2",
+            }),
+        )
+        .ok
+    );
+    // Reset `(ext_orch, w1)` cleanly before starting the 4-hop ping-pong.
+    state.reset_external_peer_pair_hops(&ext_orch, &w1);
+    let p2_r1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": w1,
+            "taskId": "p2",
+            "reviewerTerminalId": ext_orch,
+            "hop": 1,
+            "summary": "Round 1 zero-edit",
+        }),
+    );
+    assert!(p2_r1.ok, "{:?}", p2_r1.error);
+    assert_eq!(p2_r1.data.as_ref().unwrap()["hop"].as_u64(), Some(1));
+    let p2_reopen1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": ext_orch,
+            "taskId": "p2",
+            "outcome": "reopen",
+            "message": "Needs real edits (hop 2)",
+        }),
+    );
+    assert!(p2_reopen1.ok, "{:?}", p2_reopen1.error);
+    assert_eq!(p2_reopen1.data.as_ref().unwrap()["hop"].as_u64(), Some(2));
+    // Worker omits `reviewerTerminalId` (Priority 2 reuse) and sends `hop: 1` -> host enforces hop 3!
+    let p2_r2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": w1,
+            "taskId": "p2",
+            "hop": 1,
+            "summary": "Round 2 still zero-edit",
+        }),
+    );
+    assert!(p2_r2.ok, "{:?}", p2_r2.error);
+    assert_eq!(p2_r2.data.as_ref().unwrap()["hop"].as_u64(), Some(3));
+    let p2_reopen2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": ext_orch,
+            "taskId": "p2",
+            "outcome": "reopen",
+            "message": "Still zero edits (hop 4)",
+        }),
+    );
+    assert!(p2_reopen2.ok, "{:?}", p2_reopen2.error);
+    assert_eq!(p2_reopen2.data.as_ref().unwrap()["hop"].as_u64(), Some(4));
+    let p2_r3_blocked = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": w1,
+            "taskId": "p2",
+            "hop": 1,
+            "summary": "Round 3 must trip loop guard at hop 5",
+        }),
+    );
+    assert!(!p2_r3_blocked.ok);
+
+    // 8. Closing `w2` garbage-collects all pair entries containing `w2`.
+    let w2_idx = state
+        .terminals
+        .tabs
+        .iter()
+        .position(|t| t.id == w2)
+        .unwrap();
+    state.close_terminal_tab_by_index(w2_idx);
+    assert!(
+        !state
+            .plan_board_ui
+            .peer_hop_tracker
+            .has_any_entry_for_terminal(&w2)
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

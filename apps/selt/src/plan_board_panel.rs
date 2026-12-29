@@ -24,7 +24,7 @@ use selt_runtime::project_claims::ProjectClaimsRegistry;
 use selt_runtime::scheduler::ScheduleRunner;
 use selt_runtime::subagent_host::SubagentHost;
 use selt_runtime::workspace::WorkspaceManager;
-use selt_shared::session_inbox::SessionInboxMessage;
+use selt_shared::session_inbox::{PeerHopTracker, SessionInboxMessage};
 use selt_shared::subagent_approval::SubagentApprovalRequest;
 use selt_terminal::state::TerminalTabKind;
 
@@ -276,6 +276,7 @@ pub(crate) type PendingWaitEvidenceMap = Arc<Mutex<BTreeMap<(String, u64), Vec<W
 #[derive(Debug, Clone)]
 pub(crate) struct WaitBufferEntry {
     pub(crate) task_id: String,
+    pub(crate) source_tid: Option<String>,
     pub(crate) line: String,
     pub(crate) touched_files: Vec<String>,
 }
@@ -295,24 +296,41 @@ pub(crate) struct PlanWaitRegistration {
     pub(crate) initial_task_ids: Vec<String>,
     /// `(task_id_lower, summary_line)` buffered while waiting on remaining batch tasks.
     pub(crate) buffered_outcomes: Vec<(String, String)>,
-    /// Host-verified touched paths collected from buffered reviews in this batch.
-    pub(crate) buffered_touched_paths: Vec<String>,
+    /// `(task_id_lower, source_tid, touched_files)` keyed per buffered task so `remove_outcome`
+    /// drops stale touched paths and edited-peer attribution cleanly if a task is reopened.
+    pub(crate) buffered_task_edits: Vec<(String, Option<String>, Vec<String>)>,
 }
 
 impl PlanWaitRegistration {
-    pub(crate) fn record_outcome(&mut self, task_id: &str, line: String, touched: &[String]) {
+    pub(crate) fn record_outcome(
+        &mut self,
+        task_id: &str,
+        source_tid: Option<&str>,
+        line: String,
+        touched: &[String],
+    ) {
         let key = task_id.to_ascii_lowercase();
         if let Some((_, existing)) = self.buffered_outcomes.iter_mut().find(|(k, _)| *k == key) {
             *existing = line;
         } else {
-            self.buffered_outcomes.push((key, line));
+            self.buffered_outcomes.push((key.clone(), line));
         }
-        for path in touched {
-            if self.buffered_touched_paths.len() >= 64 {
-                break;
-            }
-            if !self.buffered_touched_paths.contains(path) {
-                self.buffered_touched_paths.push(path.clone());
+        let clean_tid = source_tid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let clean_touched: Vec<String> = touched.iter().take(64).cloned().collect();
+        if !clean_touched.is_empty() {
+            if let Some((_, existing_tid, existing_paths)) = self
+                .buffered_task_edits
+                .iter_mut()
+                .find(|(k, _, _)| *k == key)
+            {
+                *existing_tid = clean_tid;
+                *existing_paths = clean_touched;
+            } else {
+                self.buffered_task_edits
+                    .push((key, clean_tid, clean_touched));
             }
         }
     }
@@ -320,7 +338,56 @@ impl PlanWaitRegistration {
     pub(crate) fn remove_outcome(&mut self, task_id: &str) {
         let key = task_id.to_ascii_lowercase();
         self.buffered_outcomes.retain(|(k, _)| *k != key);
+        self.buffered_task_edits.retain(|(k, _, _)| *k != key);
     }
+
+    pub(crate) fn buffered_touched_paths(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        for (_, _, task_paths) in &self.buffered_task_edits {
+            for path in task_paths {
+                if paths.len() >= 64 {
+                    return paths;
+                }
+                if !paths.contains(path) {
+                    paths.push(path.clone());
+                }
+            }
+        }
+        paths
+    }
+
+    pub(crate) fn buffered_edited_peers(&self) -> Vec<String> {
+        let mut peers = Vec::new();
+        for (_, source_tid, task_paths) in &self.buffered_task_edits {
+            if task_paths.is_empty() {
+                continue;
+            }
+            if let Some(stid) = source_tid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !peers.iter().any(|p| p == stid)
+            {
+                if peers.len() >= 32 {
+                    return peers;
+                }
+                peers.push(stid.to_string());
+            }
+        }
+        peers
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BgExternalHopRecord {
+    pub(crate) source_tid: String,
+    pub(crate) target_key: String,
+    pub(crate) hop: u8,
+    /// `terminal_edit_seq[source_tid]` at enqueue time; skip applying if the source edited
+    /// disk while the background write was in flight.
+    pub(crate) source_edit_seq: u64,
+    /// `(peer_tid, terminal_edit_seq[peer_tid])` at enqueue time for peer-directed keys.
+    pub(crate) peer_edit_seq: Option<(String, u64)>,
 }
 
 pub(crate) struct BgSessionSendOutcome {
@@ -331,8 +398,9 @@ pub(crate) struct BgSessionSendOutcome {
     pub(crate) disarm_parent_tid: Option<String>,
     pub(crate) peer_exchange: Option<PeerExchangeEvent>,
     pub(crate) reopen_working: Option<ReopenBoardWorkingUpdate>,
-    pub(crate) external_hop_record: Option<(String, String, u8)>,
-    pub(crate) reset_reviewer_hops_tid: Option<String>,
+    pub(crate) external_hop_record: Option<BgExternalHopRecord>,
+    pub(crate) reset_reviewer_hops_pairs: Vec<(String, String)>,
+    pub(crate) ack_peer_edit_pairs: Vec<(String, String, Option<u64>)>,
     pub(crate) record_review_sidecar_offset: Option<(String, u64)>,
     pub(crate) advance_round_sidecar_offset: Option<(String, u64)>,
     pub(crate) reset_round_evidence_tid: Option<String>,
@@ -353,7 +421,6 @@ pub(crate) struct BgReviewerSpawnRequest {
     pub(crate) reviewer_target: String,
     pub(crate) reviewer_model: Option<String>,
     pub(crate) released_claims: usize,
-    pub(crate) source_is_external: bool,
     pub(crate) review_target_key: String,
     pub(crate) hop: u8,
     pub(crate) reply_tx: mpsc::Sender<CliControlResponse>,
@@ -441,8 +508,13 @@ pub(crate) struct PlanBoardUiState {
     /// Last scanned end byte offset into `<events_dir>/<tid>.jsonl` on `plan_submit_review`.
     pub(crate) terminal_last_review_sidecar_offset: BTreeMap<String, u64>,
     pub(crate) recent_session_sends: VecDeque<(String, String, u64, Instant)>,
-    pub(crate) external_no_progress_hops: BTreeMap<String, u8>,
-    pub(crate) external_no_progress_hops_by_target: BTreeMap<(String, String), u8>,
+    pub(crate) peer_hop_tracker: PeerHopTracker,
+    /// Monotonic edit counter incremented on each verified disk file edit per terminal.
+    pub(crate) terminal_edit_seq: BTreeMap<String, u64>,
+    /// Up to 8 recent relative file paths edited by a terminal (used to propagate bilateral edit resets).
+    pub(crate) terminal_recent_edit_paths: BTreeMap<String, Vec<String>>,
+    /// Directed `(editor_tid, observer_tid) -> last observed edit_seq` so each peer observes bilateral progress once per edit.
+    pub(crate) pair_acked_edit_seq: BTreeMap<(String, String), u64>,
     pub(crate) external_inbox_on_disk: BTreeMap<String, usize>,
     pub(crate) pending_inbox_writes: BTreeMap<String, usize>,
     pub(crate) external_inbox_last_enqueued_at: BTreeMap<String, Instant>,
@@ -532,8 +604,10 @@ impl Default for PlanBoardUiState {
             terminal_round_sidecar_offset: BTreeMap::new(),
             terminal_last_review_sidecar_offset: BTreeMap::new(),
             recent_session_sends: VecDeque::new(),
-            external_no_progress_hops: BTreeMap::new(),
-            external_no_progress_hops_by_target: BTreeMap::new(),
+            peer_hop_tracker: PeerHopTracker::default(),
+            terminal_edit_seq: BTreeMap::new(),
+            terminal_recent_edit_paths: BTreeMap::new(),
+            pair_acked_edit_seq: BTreeMap::new(),
             external_inbox_on_disk: BTreeMap::new(),
             pending_inbox_writes: BTreeMap::new(),
             external_inbox_last_enqueued_at: BTreeMap::new(),

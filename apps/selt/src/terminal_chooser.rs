@@ -1036,23 +1036,34 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
     if msg.pre_tool_denied_reason.is_some() {
         facts.retain(|f| !matches!(f, HookFact::ExternalTool { .. }));
     }
-    // Reset no-progress hops for successful file-mutating PostToolUse BEFORE applying
-    // hops from any inbox messages synchronously delivered on the same hook (matching HookServer).
+    // Reset no-progress hops bilaterally for successful file-mutating PostToolUse BEFORE
+    // applying hops from any inbox messages synchronously delivered on the same hook (matching HookServer).
     if !is_subagent_event
+        && !state.worldlines.is_candidate_terminal(&msg.terminal_id)
         && selt_runtime::external_cli::activity::is_external_file_mutating_tool_success(&payload)
     {
-        state
-            .plan_board_ui
-            .external_no_progress_hops
-            .remove(&msg.terminal_id);
-        state
-            .plan_board_ui
-            .external_no_progress_hops_by_target
-            .retain(|(tid, _), _| tid != &msg.terminal_id);
-        state
-            .plan_board_ui
-            .recent_session_sends
-            .retain(|(src, _, _, _)| src != &msg.terminal_id);
+        let tab_root = state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == msg.terminal_id)
+            .and_then(|t| {
+                state
+                    .workspace
+                    .projects()
+                    .iter()
+                    .find(|p| p.storage_key == t.project_key)
+                    .map(|p| p.root.clone())
+                    .or_else(|| (!t.cwd.as_os_str().is_empty()).then(|| t.cwd.clone()))
+            });
+        let rel_paths: Vec<String> =
+            selt_runtime::external_cli::activity::hook_tool_paths(&payload)
+                .into_iter()
+                .filter_map(|raw| {
+                    AppState::normalize_plan_rel_path_for_root(&raw, tab_root.as_deref())
+                })
+                .collect();
+        state.record_terminal_disk_edit_progress(&msg.terminal_id, &rel_paths, false);
     }
     if !msg.delivered_inbox.is_empty() || !msg.undelivered_inbox.is_empty() {
         let disk_drained = msg.delivered_inbox.len() + msg.undelivered_inbox.len();

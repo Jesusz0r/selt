@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 
 use crate::app::AppState;
 use crate::external_inbox::BgInboxEnqueued;
-use crate::plan_board_panel::{BgSessionSendOutcome, PeerExchangeEvent, ReopenBoardWorkingUpdate};
+use crate::plan_board_panel::{
+    BgExternalHopRecord, BgSessionSendOutcome, PeerExchangeEvent, ReopenBoardWorkingUpdate,
+};
 
 pub(crate) struct BgReopenNotifyOp {
     pub(crate) target_tid: String,
@@ -29,7 +31,8 @@ pub(crate) struct BgReopenNotifyOp {
     pub(crate) disarm_parent_tid: Option<String>,
     pub(crate) peer_exchange: PeerExchangeEvent,
     pub(crate) reopen_working: Option<ReopenBoardWorkingUpdate>,
-    pub(crate) external_hop_record: Option<(String, String, u8)>,
+    pub(crate) external_hop_record: Option<BgExternalHopRecord>,
+    pub(crate) ack_peer_edit_pairs: Vec<(String, String, Option<u64>)>,
 }
 
 pub(crate) struct BgWriteAndNotifyOp {
@@ -175,7 +178,8 @@ impl AppState {
                                         peer_exchange: None,
                                         reopen_working: None,
                                         external_hop_record: None,
-                                        reset_reviewer_hops_tid: None,
+                                        reset_reviewer_hops_pairs: Vec::new(),
+                                        ack_peer_edit_pairs: Vec::new(),
                                         record_review_sidecar_offset: None,
                                         advance_round_sidecar_offset: None,
                                         reset_round_evidence_tid: None,
@@ -209,7 +213,8 @@ impl AppState {
                                                 peer_exchange: Some(notify.peer_exchange),
                                                 reopen_working: notify.reopen_working,
                                                 external_hop_record: notify.external_hop_record,
-                                                reset_reviewer_hops_tid: None,
+                                                reset_reviewer_hops_pairs: Vec::new(),
+                                                ack_peer_edit_pairs: notify.ack_peer_edit_pairs,
                                                 record_review_sidecar_offset: None,
                                                 advance_round_sidecar_offset: (round_eof > 0)
                                                     .then_some((notify.target_tid, round_eof)),
@@ -234,7 +239,8 @@ impl AppState {
                                                 peer_exchange: None,
                                                 reopen_working: None,
                                                 external_hop_record: None,
-                                                reset_reviewer_hops_tid: None,
+                                                reset_reviewer_hops_pairs: Vec::new(),
+                                                ack_peer_edit_pairs: Vec::new(),
                                                 record_review_sidecar_offset: None,
                                                 advance_round_sidecar_offset: None,
                                                 reset_round_evidence_tid: None,
@@ -444,8 +450,11 @@ impl AppState {
                         &rw.task,
                     );
                 }
-                if let Some((src, key, hop)) = notify.external_hop_record {
-                    self.record_external_target_hop(&src, &key, hop);
+                if let Some(rec) = notify.external_hop_record {
+                    self.record_external_target_hop(&rec.source_tid, &rec.target_key, rec.hop);
+                }
+                for (editor, observer, seq) in notify.ack_peer_edit_pairs {
+                    self.ack_peer_edit_progress_seq(&editor, &observer, seq);
                 }
                 let _ = reply_tx.send(ok_resp);
             }

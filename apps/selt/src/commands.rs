@@ -689,6 +689,11 @@ impl AppState {
             .recent_session_sends
             .retain(|(src, dst, _, _)| src != tid && dst != tid);
         self.set_external_no_progress_hops(tid, 0);
+        self.plan_board_ui.terminal_edit_seq.remove(tid);
+        self.plan_board_ui.terminal_recent_edit_paths.remove(tid);
+        self.plan_board_ui
+            .pair_acked_edit_seq
+            .retain(|(a, b), _| a != tid && b != tid);
         self.plan_board_ui.external_inbox_on_disk.remove(tid);
         self.plan_board_ui.pending_inbox_writes.remove(tid);
         self.plan_board_ui

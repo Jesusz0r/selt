@@ -687,7 +687,7 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
                 cmd.insert("notifyTerminals".into(), json!(clean));
             }
             // Deliberately omit `hop` so broadcast:false stays uncounted and broadcast:true
-            // lets the host stamp from `external_no_progress_hops`.
+            // lets the host stamp from `PeerHopTracker`.
         }
         "board_delete" => {
             let note_id = parse_opt_string(args, "note_id")?;
