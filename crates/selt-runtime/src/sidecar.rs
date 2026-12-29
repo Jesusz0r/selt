@@ -250,6 +250,12 @@ impl SidecarTailer {
         self.cursors.remove(terminal_id);
     }
 
+    pub fn cursor_offset(&self, terminal_id: &str) -> u64 {
+        self.cursors
+            .get(terminal_id)
+            .map_or(0, |c| c.offset.saturating_sub(c.partial.len() as u64))
+    }
+
     pub fn poll(&mut self) -> Vec<SidecarEvent> {
         let SidecarTailer {
             events_dir,

@@ -56,6 +56,7 @@ pub(crate) enum BgProjectClaimsOp {
         reply: Option<(mpsc::Sender<CliControlResponse>, CliControlResponse)>,
     },
     WriteAndNotify(Box<BgWriteAndNotifyOp>),
+    RunOrdered(Box<dyn FnOnce() + Send>),
     Remove {
         events_dir: PathBuf,
         project_key: String,
@@ -174,54 +175,77 @@ impl AppState {
                                         peer_exchange: None,
                                         reopen_working: None,
                                         external_hop_record: None,
+                                        reset_reviewer_hops_tid: None,
+                                        record_review_sidecar_offset: None,
+                                        advance_round_sidecar_offset: None,
+                                        reset_round_evidence_tid: None,
                                     });
                                     let _ = reply_tx.send(CliControlResponse::err(err));
                                 }
-                                Ok(()) => match append_session_inbox_message(
-                                    &events_dir,
-                                    &notify.target_tid,
-                                    &notify.msg,
-                                ) {
-                                    Ok(_) => {
-                                        let _ = inbox_tx.send(BgInboxEnqueued {
-                                            terminal_id: notify.target_tid.clone(),
-                                            added: 1,
-                                            enqueued_at: Instant::now(),
-                                        });
-                                        let _ = outcome_tx.send(BgSessionSendOutcome {
-                                            ok: true,
-                                            target_tid: notify.target_tid,
-                                            dedupe_key: None,
-                                            rollback_waiter_tid: None,
-                                            disarm_parent_tid: None,
-                                            peer_exchange: Some(notify.peer_exchange),
-                                            reopen_working: notify.reopen_working,
-                                            external_hop_record: notify.external_hop_record,
-                                        });
-                                        let _ = reply_tx.send(ok_resp);
+                                Ok(()) => {
+                                    let round_eof =
+                                        selt_runtime::subagent_host::sidecar_complete_eof_offset(
+                                            &events_dir,
+                                            &notify.target_tid,
+                                        );
+                                    match append_session_inbox_message(
+                                        &events_dir,
+                                        &notify.target_tid,
+                                        &notify.msg,
+                                    ) {
+                                        Ok(_) => {
+                                            let _ = inbox_tx.send(BgInboxEnqueued {
+                                                terminal_id: notify.target_tid.clone(),
+                                                added: 1,
+                                                enqueued_at: Instant::now(),
+                                            });
+                                            let _ = outcome_tx.send(BgSessionSendOutcome {
+                                                ok: true,
+                                                target_tid: notify.target_tid.clone(),
+                                                dedupe_key: None,
+                                                rollback_waiter_tid: None,
+                                                disarm_parent_tid: None,
+                                                peer_exchange: Some(notify.peer_exchange),
+                                                reopen_working: notify.reopen_working,
+                                                external_hop_record: notify.external_hop_record,
+                                                reset_reviewer_hops_tid: None,
+                                                record_review_sidecar_offset: None,
+                                                advance_round_sidecar_offset: (round_eof > 0)
+                                                    .then_some((notify.target_tid, round_eof)),
+                                                reset_round_evidence_tid: None,
+                                            });
+                                            let _ = reply_tx.send(ok_resp);
+                                        }
+                                        Err(err) => {
+                                            mark_reopen_notify_failed(&mut ok_resp, &err);
+                                            let _ = inbox_tx.send(BgInboxEnqueued {
+                                                terminal_id: notify.target_tid.clone(),
+                                                added: 0,
+                                                enqueued_at: Instant::now(),
+                                            });
+                                            let _ = outcome_tx.send(BgSessionSendOutcome {
+                                                ok: false,
+                                                target_tid: notify.target_tid,
+                                                dedupe_key: None,
+                                                rollback_waiter_tid: notify.rollback_waiter_tid,
+                                                disarm_parent_tid: notify.disarm_parent_tid,
+                                                peer_exchange: None,
+                                                reopen_working: None,
+                                                external_hop_record: None,
+                                                reset_reviewer_hops_tid: None,
+                                                record_review_sidecar_offset: None,
+                                                advance_round_sidecar_offset: None,
+                                                reset_round_evidence_tid: None,
+                                            });
+                                            let _ = reply_tx.send(ok_resp);
+                                        }
                                     }
-                                    Err(err) => {
-                                        mark_reopen_notify_failed(&mut ok_resp, &err);
-                                        let _ = inbox_tx.send(BgInboxEnqueued {
-                                            terminal_id: notify.target_tid.clone(),
-                                            added: 0,
-                                            enqueued_at: Instant::now(),
-                                        });
-                                        let _ = outcome_tx.send(BgSessionSendOutcome {
-                                            ok: false,
-                                            target_tid: notify.target_tid,
-                                            dedupe_key: None,
-                                            rollback_waiter_tid: notify.rollback_waiter_tid,
-                                            disarm_parent_tid: notify.disarm_parent_tid,
-                                            peer_exchange: None,
-                                            reopen_working: None,
-                                            external_hop_record: None,
-                                        });
-                                        let _ = reply_tx.send(ok_resp);
-                                    }
-                                },
+                                }
                             }
                             wake();
+                        }
+                        BgProjectClaimsOp::RunOrdered(job) => {
+                            job();
                         }
                         BgProjectClaimsOp::Remove {
                             events_dir,
@@ -393,8 +417,19 @@ impl AppState {
             let _ = reply_tx.send(CliControlResponse::err(err));
             return;
         }
+        let round_eof = selt_runtime::subagent_host::sidecar_complete_eof_offset(
+            &events_dir,
+            &notify.target_tid,
+        );
         match append_session_inbox_message(&events_dir, &notify.target_tid, &notify.msg) {
             Ok(_) => {
+                if round_eof > 0 {
+                    self.plan_board_ui
+                        .terminal_round_sidecar_offset
+                        .entry(notify.target_tid.clone())
+                        .and_modify(|prev| *prev = (*prev).max(round_eof))
+                        .or_insert(round_eof);
+                }
                 self.note_external_inbox_enqueued(&notify.target_tid, 1);
                 self.record_peer_exchange(notify.peer_exchange);
                 if let Some(rw) = notify.reopen_working {
@@ -421,6 +456,17 @@ impl AppState {
                 let _ = reply_tx.send(ok_resp);
             }
         }
+    }
+
+    /// Enqueue a background closure onto the FIFO `selt-project-claims-io` writer thread so
+    /// it executes strictly after all previously queued project-claim snapshot writes land on disk.
+    pub(crate) fn enqueue_ordered_after_claims(
+        &mut self,
+        job: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let tx = self.ensure_claims_writer();
+        tx.send(BgProjectClaimsOp::RunOrdered(Box::new(job)))
+            .is_ok()
     }
 
     pub(crate) fn remove_project_claims_snapshot(&mut self, project_key: &str) {

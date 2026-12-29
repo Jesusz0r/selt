@@ -399,7 +399,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "plan_submit_review",
-                "description": "Submit a claimed Plan Board task for review, releasing its file claims and optionally notifying a reviewer session.",
+                "description": "Submit a claimed Plan Board task for review, releasing its file claims, attaching host-verified evidence (modified files, observed shell checks, unverified-edit warning, and review round), and optionally notifying a reviewer session.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

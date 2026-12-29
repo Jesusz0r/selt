@@ -94,14 +94,291 @@ fn bound_inbox_body(body: String) -> String {
     format!("{}{SUFFIX}", cut.trim_end())
 }
 
-fn format_touched_paths_summary(label: &str, touched: &[String]) -> String {
-    let shown = touched.len().min(MAX_DISPLAYED_TOUCHED_PATHS);
-    let mut out = format!("{label}: {}", touched[..shown].join(", "));
-    let hidden = touched.len().saturating_sub(shown);
+fn sanitize_inbox_untrusted_text(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn truncate_text_to_budget(text: &str, max_chars: usize, max_bytes: usize) -> String {
+    if text.chars().count() <= max_chars && text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_chars == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    const ELLIPSIS: &str = "…";
+    let ellipsis_bytes = ELLIPSIS.len();
+    if max_chars == 1 || max_bytes <= ellipsis_bytes {
+        let mut out = String::new();
+        let mut chars_used = 0usize;
+        for ch in text.chars() {
+            if chars_used + 1 > max_chars || out.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            out.push(ch);
+            chars_used += 1;
+        }
+        return out;
+    }
+    let char_cap = max_chars.saturating_sub(1);
+    let byte_cap = max_bytes.saturating_sub(ellipsis_bytes);
+    let mut out = String::new();
+    let mut chars_used = 0usize;
+    for ch in text.chars() {
+        if chars_used + 1 > char_cap || out.len() + ch.len_utf8() > byte_cap {
+            break;
+        }
+        out.push(ch);
+        chars_used += 1;
+    }
+    let trimmed = out.trim_end();
+    format!("{trimmed}{ELLIPSIS}")
+}
+
+/// Assemble `prefix + middle + suffix`, truncating ONLY `middle` (respecting both
+/// character and UTF-8 byte budgets) so `prefix` and trusted `suffix` metadata/warnings
+/// are never clipped off the end.
+fn bound_middle_preserving_affixes(
+    prefix: &str,
+    middle: &str,
+    suffix: &str,
+    max_chars: usize,
+    max_bytes: usize,
+) -> String {
+    let affix_chars = prefix
+        .chars()
+        .count()
+        .saturating_add(suffix.chars().count());
+    let affix_bytes = prefix.len().saturating_add(suffix.len());
+    let mid_chars = max_chars.saturating_sub(affix_chars);
+    let mid_bytes = max_bytes.saturating_sub(affix_bytes);
+    let bounded_mid = truncate_text_to_budget(middle, mid_chars, mid_bytes);
+    bound_inbox_body(format!("{prefix}{bounded_mid}{suffix}"))
+}
+
+fn format_touched_paths_summary_bounded(
+    label: &str,
+    touched: &[String],
+    max_bytes: usize,
+) -> String {
+    let mut shown_parts = Vec::new();
+    let mut used_bytes = label.len() + 2;
+    for path in touched.iter().take(MAX_DISPLAYED_TOUCHED_PATHS) {
+        let sep = if shown_parts.is_empty() { 0 } else { 2 };
+        let add = sep + path.len();
+        if !shown_parts.is_empty() && used_bytes.saturating_add(add) > max_bytes {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(add);
+        shown_parts.push(path.as_str());
+    }
+    let mut out = format!("{label}: {}", shown_parts.join(", "));
+    let hidden = touched.len().saturating_sub(shown_parts.len());
     if hidden > 0 {
         out.push_str(&format!(" (+{hidden} more)"));
     }
     out
+}
+
+fn format_touched_paths_summary(label: &str, touched: &[String]) -> String {
+    format_touched_paths_summary_bounded(label, touched, 2_048)
+}
+
+#[derive(Debug, Clone)]
+struct WorkEvidenceSource {
+    events_dir: Option<std::path::PathBuf>,
+    worker_tid: String,
+    is_external_cli: bool,
+    worker_cwd: std::path::PathBuf,
+    project_root: Option<std::path::PathBuf>,
+    sidecar_offset: u64,
+    external_touched: Vec<(String, bool)>,
+    external_bash_checks: (usize, usize),
+}
+
+#[derive(Debug, Clone, Default)]
+struct VerifiedWorkEvidence {
+    touched_files: Vec<String>,
+    test_files_touched: Vec<String>,
+    checks_passed: usize,
+    checks_failed: usize,
+    unverified_edits_warning: bool,
+    sidecar_end_offset: Option<u64>,
+}
+
+impl VerifiedWorkEvidence {
+    fn to_json(&self) -> Value {
+        json!({
+            "touchedFiles": self.touched_files,
+            "testFilesTouched": self.test_files_touched,
+            "checksPassed": self.checks_passed,
+            "checksFailed": self.checks_failed,
+            "unverifiedEditsWarning": self.unverified_edits_warning,
+        })
+    }
+
+    fn format_review_block(&self) -> String {
+        let mut lines = vec!["Host-verified evidence:".to_string()];
+        if self.touched_files.is_empty() {
+            lines.push("- Touched files (verified): none observed in this round".to_string());
+        } else {
+            lines.push(format!(
+                "- {}",
+                format_touched_paths_summary_bounded(
+                    "Touched files (verified)",
+                    &self.touched_files,
+                    1_536,
+                )
+            ));
+        }
+        if !self.test_files_touched.is_empty() {
+            lines.push(format!(
+                "- {}",
+                format_touched_paths_summary_bounded(
+                    "Test files touched",
+                    &self.test_files_touched,
+                    1_024,
+                )
+            ));
+        }
+        if self.checks_passed > 0 || self.checks_failed > 0 {
+            let mut check_line = format!(
+                "- Shell checks observed: {} passed, {} failed",
+                self.checks_passed, self.checks_failed
+            );
+            if self.unverified_edits_warning {
+                check_line.push_str(
+                    " — WARNING: 0 passing shell/test checks observed after edits; verify build & tests before approving",
+                );
+            }
+            lines.push(check_line);
+        } else if self.unverified_edits_warning {
+            lines.push(
+                "- Shell checks observed: 0 passed, 0 failed — WARNING: unverified edits (no passing test/build check observed by host)".to_string(),
+            );
+        } else {
+            lines.push("- Shell checks observed: none".to_string());
+        }
+        lines.join("\n")
+    }
+}
+
+fn collect_verified_work_evidence(src: &WorkEvidenceSource) -> VerifiedWorkEvidence {
+    let proj_root_dir = src
+        .project_root
+        .as_deref()
+        .filter(|r| !r.as_os_str().is_empty() && r.is_dir());
+    let cwd_dir = (!src.worker_cwd.as_os_str().is_empty() && src.worker_cwd.is_dir())
+        .then_some(src.worker_cwd.as_path());
+    let effective_root = cwd_dir.or(proj_root_dir);
+
+    let (combined_paths, checks_passed, checks_failed, sidecar_end_offset) = if src.is_external_cli
+    {
+        let mut paths = Vec::new();
+        for (p, created_by_write) in &src.external_touched {
+            if *created_by_write && (proj_root_dir.is_some() || cwd_dir.is_some()) {
+                let exists_in_proj =
+                    proj_root_dir.is_some_and(|r| std::fs::symlink_metadata(r.join(p)).is_ok());
+                let exists_in_cwd =
+                    cwd_dir.is_some_and(|r| std::fs::symlink_metadata(r.join(p)).is_ok());
+                if !exists_in_proj && !exists_in_cwd {
+                    continue;
+                }
+            }
+            if !paths.contains(p) {
+                paths.push(p.clone());
+            }
+        }
+        (
+            paths,
+            src.external_bash_checks.0,
+            src.external_bash_checks.1,
+            None,
+        )
+    } else if let Some(events_dir) = src.events_dir.as_deref() {
+        let sidecar = selt_runtime::subagent_host::collect_child_sidecar_summary_from_offset(
+            events_dir,
+            &src.worker_tid,
+            effective_root,
+            src.sidecar_offset,
+        );
+        (
+            sidecar.touched_paths,
+            sidecar.bash_checks_passed,
+            sidecar.bash_checks_failed,
+            (sidecar.end_offset > 0).then_some(sidecar.end_offset),
+        )
+    } else {
+        (Vec::new(), 0, 0, None)
+    };
+
+    let touched_files = bound_inbox_touched_paths(&combined_paths);
+    let test_files_touched: Vec<String> = touched_files
+        .iter()
+        .filter(|p| selt_runtime::subagent_host::is_likely_test_path(p))
+        .cloned()
+        .collect();
+    let unverified_edits_warning = !touched_files.is_empty() && checks_passed == 0;
+    VerifiedWorkEvidence {
+        touched_files,
+        test_files_touched,
+        checks_passed,
+        checks_failed,
+        unverified_edits_warning,
+        sidecar_end_offset,
+    }
+}
+
+fn build_review_inbox_body(
+    idx: usize,
+    task: &PlanTask,
+    summary: &str,
+    evidence: &VerifiedWorkEvidence,
+) -> String {
+    let task_tag = task
+        .id
+        .as_deref()
+        .map(|id| format!(" [{id}]"))
+        .unwrap_or_default();
+    let round_tag = if task.review_round > 0 {
+        format!(" (round {})", task.review_round)
+    } else {
+        String::new()
+    };
+    let clean_task_text =
+        truncate_text_to_budget(&sanitize_inbox_untrusted_text(&task.text), 240, 512);
+    let prefix = format!(
+        "Plan task #{}{task_tag} ready for review{round_tag}: {clean_task_text}\nWorker summary:\n",
+        idx + 1,
+    );
+    let suffix = format!("\n\n{}", evidence.format_review_block());
+    // Reserve JSON overhead for `touched_paths` so serialized SessionInboxMessage stays
+    // comfortably below `MAX_SESSION_INBOX_FILE_BYTES` (32 KiB) even with 64 touched paths.
+    let touched_json_bytes: usize = evidence
+        .touched_files
+        .iter()
+        .map(|p| p.len().saturating_add(4))
+        .sum();
+    let max_body_bytes = MAX_INBOX_BODY_BYTES.min(
+        26_usize
+            .saturating_mul(1024)
+            .saturating_sub(touched_json_bytes),
+    );
+    let sanitized_summary = sanitize_inbox_untrusted_text(summary);
+    bound_middle_preserving_affixes(
+        &prefix,
+        &sanitized_summary,
+        &suffix,
+        MAX_SESSION_INBOX_BODY_CHARS,
+        max_body_bytes.max(prefix.len().saturating_add(suffix.len())),
+    )
 }
 
 fn normalized_message_fingerprint(text: &str) -> u64 {
@@ -573,42 +850,40 @@ impl AppState {
             }
         }
 
-        let (arm_parent, disarm_parent_tid, rollback_waiter_tid) = if notify_on_done
-            && source_can_receive_done
-            && let Some(ref stid) = source_tid
-        {
-            let target = &mut self.terminals.tabs[target_idx];
-            let was_any_armed = target
-                .handoff_parent
-                .as_ref()
-                .is_some_and(|hp| hp.notify_on_settle)
-                || target.settle_waiters.iter().any(|w| w.notify_on_settle);
-            let already_waiter = target.settle_waiters.iter().any(|w| w.terminal_id == *stid);
-            let was_primary_armed = target
-                .handoff_parent
-                .as_ref()
-                .is_some_and(|hp| hp.terminal_id == *stid && hp.notify_on_settle);
-            let (armed, rearmed_primary) =
-                target.rearm_or_add_settle_waiter(TerminalHandoffParent {
-                    terminal_id: stid.clone(),
-                    session_id: source_sid.clone(),
-                    notify_on_settle: true,
-                });
-            let disarm_parent = (rearmed_primary && !was_primary_armed).then(|| stid.clone());
-            let rollback_waiter =
-                (armed && !rearmed_primary && !already_waiter).then(|| stid.clone());
-            if armed && !was_any_armed {
-                self.plan_board_ui
-                    .external_handoff_touched
-                    .remove(&target_tid);
-                self.plan_board_ui
-                    .external_handoff_bash_checks
-                    .remove(&target_tid);
-            }
-            (armed, disarm_parent, rollback_waiter)
-        } else {
-            (false, None, None)
-        };
+        let (arm_parent, disarm_parent_tid, rollback_waiter_tid, reset_evidence_on_ok) =
+            if notify_on_done
+                && source_can_receive_done
+                && let Some(ref stid) = source_tid
+            {
+                let target = &mut self.terminals.tabs[target_idx];
+                let was_any_armed = target
+                    .handoff_parent
+                    .as_ref()
+                    .is_some_and(|hp| hp.notify_on_settle)
+                    || target.settle_waiters.iter().any(|w| w.notify_on_settle);
+                let already_waiter = target.settle_waiters.iter().any(|w| w.terminal_id == *stid);
+                let was_primary_armed = target
+                    .handoff_parent
+                    .as_ref()
+                    .is_some_and(|hp| hp.terminal_id == *stid && hp.notify_on_settle);
+                let (armed, rearmed_primary) =
+                    target.rearm_or_add_settle_waiter(TerminalHandoffParent {
+                        terminal_id: stid.clone(),
+                        session_id: source_sid.clone(),
+                        notify_on_settle: true,
+                    });
+                let disarm_parent = (rearmed_primary && !was_primary_armed).then(|| stid.clone());
+                let rollback_waiter =
+                    (armed && !rearmed_primary && !already_waiter).then(|| stid.clone());
+                (
+                    armed,
+                    disarm_parent,
+                    rollback_waiter,
+                    armed && !was_any_armed,
+                )
+            } else {
+                (false, None, None, false)
+            };
 
         let peer_exchange = PeerExchangeEvent::new(
             source_project.clone(),
@@ -645,6 +920,14 @@ impl AppState {
             let spawn_res = std::thread::Builder::new()
                 .name("selt-session-send".into())
                 .spawn(move || {
+                    let round_eof = if reset_evidence_on_ok {
+                        selt_runtime::subagent_host::sidecar_complete_eof_offset(
+                            &events_dir,
+                            &target_tid,
+                        )
+                    } else {
+                        0
+                    };
                     let (ok, resp) =
                         match append_session_inbox_message(&events_dir, &target_tid, &msg) {
                             Ok(msg_id) => {
@@ -674,6 +957,11 @@ impl AppState {
                                 (false, CliControlResponse::err(err))
                             }
                         };
+                    let advance_round_sidecar_offset =
+                        (ok && reset_evidence_on_ok && round_eof > 0)
+                            .then(|| (target_tid_for_outcome.clone(), round_eof));
+                    let reset_round_evidence_tid =
+                        (ok && reset_evidence_on_ok).then(|| target_tid_for_outcome.clone());
                     let _ = outcome_tx.send(BgSessionSendOutcome {
                         ok,
                         target_tid: target_tid_for_outcome,
@@ -683,6 +971,10 @@ impl AppState {
                         peer_exchange: ok.then_some(peer_exchange),
                         reopen_working: None,
                         external_hop_record: None,
+                        reset_reviewer_hops_tid: None,
+                        record_review_sidecar_offset: None,
+                        advance_round_sidecar_offset,
+                        reset_round_evidence_tid,
                     });
                     let _ = reply_tx.send(resp);
                     wake();
@@ -699,8 +991,23 @@ impl AppState {
                 ));
             }
         } else {
+            let round_eof = if reset_evidence_on_ok {
+                selt_runtime::subagent_host::sidecar_complete_eof_offset(&events_dir, &target_tid)
+            } else {
+                0
+            };
             let resp = match append_session_inbox_message(&events_dir, &target_tid, &msg) {
                 Ok(msg_id) => {
+                    if reset_evidence_on_ok {
+                        self.reset_terminal_round_evidence(&target_tid);
+                        if round_eof > 0 {
+                            self.plan_board_ui
+                                .terminal_round_sidecar_offset
+                                .entry(target_tid.clone())
+                                .and_modify(|prev| *prev = (*prev).max(round_eof))
+                                .or_insert(round_eof);
+                        }
+                    }
                     self.note_external_inbox_enqueued(&target_tid, 1);
                     if let Some((src, dst, fp)) = dedupe_key {
                         while self.plan_board_ui.recent_session_sends.len()
@@ -2421,6 +2728,93 @@ impl AppState {
         Ok(PlanTaskSelector { index, id, text })
     }
 
+    pub(crate) fn reset_terminal_round_evidence(&mut self, terminal_id: &str) {
+        self.plan_board_ui
+            .external_handoff_touched
+            .remove(terminal_id);
+        self.plan_board_ui
+            .external_handoff_bash_checks
+            .remove(terminal_id);
+        let offset = self.terminals.sidecar.cursor_offset(terminal_id).max(
+            self.plan_board_ui
+                .terminal_last_review_sidecar_offset
+                .get(terminal_id)
+                .copied()
+                .unwrap_or(0),
+        );
+        if offset > 0 {
+            self.plan_board_ui
+                .terminal_round_sidecar_offset
+                .insert(terminal_id.to_string(), offset);
+        } else {
+            self.plan_board_ui
+                .terminal_round_sidecar_offset
+                .remove(terminal_id);
+        }
+    }
+
+    fn snapshot_work_evidence_source(
+        &self,
+        worker_tid: &str,
+        project_key: &str,
+    ) -> WorkEvidenceSource {
+        let (is_external_cli, worker_cwd) = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == worker_tid)
+            .map(|t| {
+                (
+                    matches!(t.kind, TerminalTabKind::ExternalCli { .. }),
+                    t.cwd.clone(),
+                )
+            })
+            .unwrap_or((false, std::path::PathBuf::new()));
+        let project_root = if self.worldlines.is_candidate_terminal(worker_tid) {
+            None
+        } else {
+            self.workspace
+                .projects()
+                .iter()
+                .find(|p| p.storage_key == project_key)
+                .map(|p| p.root.clone())
+        };
+        let external_touched = if is_external_cli {
+            self.plan_board_ui
+                .external_handoff_touched
+                .get(worker_tid)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let external_bash_checks = if is_external_cli {
+            self.plan_board_ui
+                .external_handoff_bash_checks
+                .get(worker_tid)
+                .copied()
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let sidecar_offset = self
+            .plan_board_ui
+            .terminal_round_sidecar_offset
+            .get(worker_tid)
+            .copied()
+            .unwrap_or(0);
+        WorkEvidenceSource {
+            events_dir: self.terminals.events_dir().cloned(),
+            worker_tid: worker_tid.to_string(),
+            is_external_cli,
+            worker_cwd,
+            project_root,
+            sidecar_offset,
+            external_touched,
+            external_bash_checks,
+        }
+    }
+
     pub(crate) fn mark_board_session_working_on_task(
         &mut self,
         project_key: &str,
@@ -2706,6 +3100,7 @@ impl AppState {
                 &source_title,
                 &task_snapshot,
             );
+            self.reset_terminal_round_evidence(&source_tid);
             self.ensure_board_notes_loaded_for_project(&source_project);
             let contract_topics: Vec<String> = self
                 .plan_board_ui
@@ -3036,6 +3431,7 @@ impl AppState {
             &source_title,
             &task_snapshot,
         );
+        self.reset_terminal_round_evidence(&source_tid);
         if acquired_claim.is_some() {
             self.persist_project_claims_with_reply(&source_project, pending.reply_tx, ok_resp);
         } else {
@@ -3117,6 +3513,12 @@ impl AppState {
         };
         let raw_summary =
             first_non_empty_trimmed(cmd, &["summary", "message"]).unwrap_or("Ready for review");
+        if raw_summary.contains('\0') {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "summary must not contain NUL bytes",
+            ));
+            return;
+        }
         let summary = self.secret_vault.redact_str(raw_summary);
 
         self.ensure_plan_tasks_loaded_for_project(&source_project);
@@ -3183,61 +3585,213 @@ impl AppState {
             0
         };
 
-        let mut notified_reviewer = false;
-        if let Some((rtid, rtitle)) = reviewer_info
-            && !self.is_collab_paused(&source_project)
+        let evidence_src = self.snapshot_work_evidence_source(&source_tid, &source_project);
+        let review_round = task_snapshot.review_round;
+        let notify_target = if !self.is_collab_paused(&source_project)
             && let Some(events_dir) = self.terminals.events_dir().cloned()
+            && let Some((rtid, rtitle)) = reviewer_info
         {
-            let body = format!(
-                "Plan task #{} ready for review: {}\n{}",
-                idx + 1,
-                task_snapshot.text,
-                summary
-            );
-            let worker_had_edits = self
-                .plan_board_ui
-                .external_handoff_touched
-                .get(&source_tid)
-                .is_some_and(|v| !v.is_empty());
-            let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, &body);
-            msg.from_terminal_id = Some(source_tid.clone());
-            msg.from_session_id = source_sid;
-            msg.from_title = Some(source_title.clone());
-            // Real worker file edits represent forward progress; do not penalize a pure
-            // reviewer/coordinator's no-progress hop counter across multi-round reviews.
-            msg.hop = if worker_had_edits { 0 } else { hop };
-            if worker_had_edits {
-                self.set_external_no_progress_hops(&rtid, 0);
-            }
-            self.record_peer_exchange(PeerExchangeEvent::new(
-                source_project.clone(),
-                Some(source_tid.clone()),
-                source_title,
-                rtid.clone(),
-                rtitle,
-                &format!("review task #{}: {summary}", idx + 1),
-            ));
-            self.dispatch_inbox_writes(
-                "selt-plan-review-notify",
-                Some(&source_project),
-                events_dir,
-                vec![(rtid, msg)],
-            );
-            if source_is_external {
-                self.record_external_target_hop(&source_tid, &review_target_key, hop);
-            }
-            notified_reviewer = true;
-        }
+            Some((events_dir, rtid, rtitle))
+        } else {
+            None
+        };
 
-        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
-            format!("Submitted plan task #{} for review", idx + 1),
-            Some(json!({
+        if let Some(wake) = self.bg_wake.clone() {
+            let reply_tx = pending.reply_tx;
+            let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
+            if let Some((events_dir, rtid, rtitle)) = notify_target {
+                self.arm_collab_grace(&source_project);
+                self.inc_pending_inbox_write(&rtid);
+                let rtid_rollback = rtid.clone();
+                let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
+                let reply_tx_err = reply_tx.clone();
+                // Enqueue on the FIFO claims writer thread so `release_project_claims_for_terminal`'s
+                // snapshot update lands on disk strictly before the reviewer wakes up or reply returns.
+                let queued = self.enqueue_ordered_after_claims(move || {
+                    let evidence = collect_verified_work_evidence(&evidence_src);
+                    let worker_had_edits = !evidence.touched_files.is_empty();
+                    let body = build_review_inbox_body(idx, &task_snapshot, &summary, &evidence);
+                    let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, body);
+                    msg.from_terminal_id = Some(source_tid.clone());
+                    msg.from_session_id = source_sid;
+                    msg.from_title = Some(source_title.clone());
+                    msg.touched_paths = evidence.touched_files.clone();
+                    // Real worker file edits represent forward progress; do not penalize a pure
+                    // reviewer/coordinator's no-progress hop counter across multi-round reviews.
+                    msg.hop = if worker_had_edits { 0 } else { hop };
+                    let (notified_reviewer, notify_err) =
+                        match append_session_inbox_message(&events_dir, &rtid, &msg) {
+                            Ok(_) => (true, None),
+                            Err(err) => (false, Some(err)),
+                        };
+                    let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                        terminal_id: rtid.clone(),
+                        added: usize::from(notified_reviewer),
+                        enqueued_at: Instant::now(),
+                    });
+                    let peer_exchange = notified_reviewer.then(|| {
+                        PeerExchangeEvent::new(
+                            source_project.clone(),
+                            Some(source_tid.clone()),
+                            source_title,
+                            rtid.clone(),
+                            rtitle,
+                            &format!("review task #{} (round {review_round}): {summary}", idx + 1),
+                        )
+                    });
+                    let _ = outcome_tx.send(BgSessionSendOutcome {
+                        ok: true,
+                        target_tid: rtid.clone(),
+                        dedupe_key: None,
+                        rollback_waiter_tid: None,
+                        disarm_parent_tid: None,
+                        peer_exchange,
+                        reopen_working: None,
+                        external_hop_record: (notified_reviewer && source_is_external)
+                            .then(|| (source_tid.clone(), review_target_key, hop)),
+                        reset_reviewer_hops_tid: (notified_reviewer && worker_had_edits)
+                            .then_some(rtid),
+                        record_review_sidecar_offset: evidence
+                            .sidecar_end_offset
+                            .map(|off| (source_tid, off)),
+                        advance_round_sidecar_offset: None,
+                        reset_round_evidence_tid: None,
+                    });
+                    let mut data = json!({
+                        "taskIndex": idx,
+                        "task": task_snapshot,
+                        "reviewRound": review_round,
+                        "releasedClaims": released_claims,
+                        "notifiedReviewer": notified_reviewer,
+                        "evidence": evidence.to_json(),
+                    });
+                    let mut resp_msg = format!(
+                        "Submitted plan task #{} for review (round {review_round})",
+                        idx + 1
+                    );
+                    if let Some(err) = notify_err {
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert("notifyError".into(), json!(err));
+                        }
+                        resp_msg.push_str(&format!(" — failed to notify reviewer: {err}"));
+                    }
+                    let _ = reply_tx.send(CliControlResponse::ok_msg(resp_msg, Some(data)));
+                    wake();
+                });
+                if !queued {
+                    self.dec_pending_inbox_write(&rtid_rollback);
+                    let _ = reply_tx_err.send(CliControlResponse::err(
+                        "project claims writer thread is unavailable",
+                    ));
+                }
+            } else {
+                let reply_tx_err = reply_tx.clone();
+                let queued = self.enqueue_ordered_after_claims(move || {
+                    let evidence = collect_verified_work_evidence(&evidence_src);
+                    if let Some(off) = evidence.sidecar_end_offset {
+                        let _ = outcome_tx.send(BgSessionSendOutcome {
+                            ok: true,
+                            target_tid: source_tid.clone(),
+                            dedupe_key: None,
+                            rollback_waiter_tid: None,
+                            disarm_parent_tid: None,
+                            peer_exchange: None,
+                            reopen_working: None,
+                            external_hop_record: None,
+                            reset_reviewer_hops_tid: None,
+                            record_review_sidecar_offset: Some((source_tid, off)),
+                            advance_round_sidecar_offset: None,
+                            reset_round_evidence_tid: None,
+                        });
+                    }
+                    let _ = reply_tx.send(CliControlResponse::ok_msg(
+                        format!(
+                            "Submitted plan task #{} for review (round {review_round})",
+                            idx + 1
+                        ),
+                        Some(json!({
+                            "taskIndex": idx,
+                            "task": task_snapshot,
+                            "reviewRound": review_round,
+                            "releasedClaims": released_claims,
+                            "notifiedReviewer": false,
+                            "evidence": evidence.to_json(),
+                        })),
+                    ));
+                    wake();
+                });
+                if !queued {
+                    let _ = reply_tx_err.send(CliControlResponse::err(
+                        "project claims writer thread is unavailable",
+                    ));
+                }
+            }
+        } else {
+            let evidence = collect_verified_work_evidence(&evidence_src);
+            if let Some(off) = evidence.sidecar_end_offset {
+                self.plan_board_ui
+                    .terminal_last_review_sidecar_offset
+                    .entry(source_tid.clone())
+                    .and_modify(|prev| *prev = (*prev).max(off))
+                    .or_insert(off);
+            }
+            let mut notified_reviewer = false;
+            let mut notify_err: Option<String> = None;
+            if let Some((events_dir, rtid, rtitle)) = notify_target {
+                let worker_had_edits = !evidence.touched_files.is_empty();
+                let body = build_review_inbox_body(idx, &task_snapshot, &summary, &evidence);
+                let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, body);
+                msg.from_terminal_id = Some(source_tid.clone());
+                msg.from_session_id = source_sid;
+                msg.from_title = Some(source_title.clone());
+                msg.touched_paths = evidence.touched_files.clone();
+                msg.hop = if worker_had_edits { 0 } else { hop };
+                match append_session_inbox_message(&events_dir, &rtid, &msg) {
+                    Ok(_) => {
+                        self.note_external_inbox_enqueued(&rtid, 1);
+                        if worker_had_edits {
+                            self.set_external_no_progress_hops(&rtid, 0);
+                        }
+                        self.record_peer_exchange(PeerExchangeEvent::new(
+                            source_project.clone(),
+                            Some(source_tid.clone()),
+                            source_title,
+                            rtid,
+                            rtitle,
+                            &format!("review task #{} (round {review_round}): {summary}", idx + 1),
+                        ));
+                        if source_is_external {
+                            self.record_external_target_hop(&source_tid, &review_target_key, hop);
+                        }
+                        notified_reviewer = true;
+                    }
+                    Err(err) => {
+                        notify_err = Some(err);
+                    }
+                }
+            }
+            let mut data = json!({
                 "taskIndex": idx,
                 "task": task_snapshot,
+                "reviewRound": review_round,
                 "releasedClaims": released_claims,
                 "notifiedReviewer": notified_reviewer,
-            })),
-        ));
+                "evidence": evidence.to_json(),
+            });
+            let mut resp_msg = format!(
+                "Submitted plan task #{} for review (round {review_round})",
+                idx + 1
+            );
+            if let Some(err) = notify_err {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("notifyError".into(), json!(err));
+                }
+                resp_msg.push_str(&format!(" — failed to notify reviewer: {err}"));
+            }
+            let _ = pending
+                .reply_tx
+                .send(CliControlResponse::ok_msg(resp_msg, Some(data)));
+        }
     }
 
     pub(crate) fn handle_cli_plan_task_complete(&mut self, pending: PendingCliCommand) {
@@ -3409,14 +3963,15 @@ impl AppState {
         match outcome {
             PlanTaskCompleteOutcome::Done => {
                 self.set_external_no_progress_hops(&source_tid, 0);
-                if !task_snapshot.paths.is_empty()
-                    && let Some(ref owner_tid) = task_snapshot.owner_terminal_id
-                {
-                    let _ = self.release_project_claims_for_terminal(
-                        &source_project,
-                        owner_tid,
-                        Some(&task_snapshot.paths),
-                    );
+                if let Some(ref owner_tid) = task_snapshot.owner_terminal_id {
+                    if !task_snapshot.paths.is_empty() {
+                        let _ = self.release_project_claims_for_terminal(
+                            &source_project,
+                            owner_tid,
+                            Some(&task_snapshot.paths),
+                        );
+                    }
+                    self.reset_terminal_round_evidence(owner_tid);
                 }
                 self.persist_plan_file_for_project(&source_project, &[]);
                 if source_project == self.active_project_key() {
@@ -3529,6 +4084,7 @@ impl AppState {
                     hooks_seen,
                 )) = owner_info
                 {
+                    self.reset_terminal_round_evidence(&owner_tid_owned);
                     let mut claim_conflict_notes: Vec<String> = Vec::new();
                     let mut seen_conflicts: HashSet<(String, String, String, Option<String>)> =
                         HashSet::new();
@@ -3629,11 +4185,6 @@ impl AppState {
                                     .iter_mut()
                                     .find(|t| t.id == owner_tid_owned)
                             {
-                                let was_any_armed = owner_tab
-                                    .handoff_parent
-                                    .as_ref()
-                                    .is_some_and(|hp| hp.notify_on_settle)
-                                    || owner_tab.settle_waiters.iter().any(|w| w.notify_on_settle);
                                 let already_waiter = owner_tab
                                     .settle_waiters
                                     .iter()
@@ -3655,14 +4206,6 @@ impl AppState {
                                         .then(|| source_tid.clone());
                                 if armed {
                                     armed_notify_on_done = true;
-                                    if !was_any_armed {
-                                        self.plan_board_ui
-                                            .external_handoff_touched
-                                            .remove(&owner_tid_owned);
-                                        self.plan_board_ui
-                                            .external_handoff_bash_checks
-                                            .remove(&owner_tid_owned);
-                                    }
                                 }
                                 (disarm_parent, rollback_waiter)
                             } else {
@@ -3695,21 +4238,13 @@ impl AppState {
                             suffix.push_str(
                                 "\nApply the requested fixes in your owned files, re-verify with tests, and call plan_submit_review when ready.",
                             );
-                            let reserved = prefix.chars().count() + suffix.chars().count();
-                            let feedback_budget =
-                                MAX_SESSION_INBOX_BODY_CHARS.saturating_sub(reserved);
-                            let bounded_feedback = if feedback.chars().count() > feedback_budget {
-                                let keep = feedback_budget.saturating_sub(1);
-                                let mut s: String = feedback.chars().take(keep).collect();
-                                if feedback_budget > 0 {
-                                    s.push('…');
-                                }
-                                s
-                            } else {
-                                feedback.clone()
-                            };
-                            let body =
-                                bound_inbox_body(format!("{prefix}{bounded_feedback}{suffix}"));
+                            let body = bound_middle_preserving_affixes(
+                                &prefix,
+                                &sanitize_inbox_untrusted_text(feedback),
+                                &suffix,
+                                MAX_SESSION_INBOX_BODY_CHARS,
+                                MAX_INBOX_BODY_BYTES,
+                            );
                             let mut msg =
                                 SessionInboxMessage::new(SessionInboxKind::SessionMessage, body);
                             msg.from_terminal_id = Some(source_tid.clone());
@@ -4145,7 +4680,6 @@ impl AppState {
         let (
             child_proj_key,
             child_title,
-            child_cwd,
             child_sid,
             child_session_file,
             child_transcript_path,
@@ -4160,7 +4694,6 @@ impl AppState {
                 } => (
                     child.project_key.clone(),
                     child.title.clone(),
-                    child.cwd.clone(),
                     session_id.clone(),
                     session_file.clone(),
                     None,
@@ -4170,7 +4703,6 @@ impl AppState {
                 TerminalTabKind::ExternalCli { id, session_id, .. } => (
                     child.project_key.clone(),
                     child.title.clone(),
-                    child.cwd.clone(),
                     session_id.clone(),
                     None,
                     child.transcript_path.clone(),
@@ -4184,7 +4716,6 @@ impl AppState {
                 TerminalTabKind::Shell { .. } => (
                     child.project_key.clone(),
                     child.title.clone(),
-                    child.cwd.clone(),
                     None,
                     None,
                     None,
@@ -4193,32 +4724,7 @@ impl AppState {
                 ),
             }
         };
-        let is_external_cli = child_external_cli.is_some();
-        let child_project_root = if self.worldlines.is_candidate_terminal(child_tid) {
-            None
-        } else {
-            self.workspace
-                .projects()
-                .iter()
-                .find(|p| p.storage_key == child_proj_key)
-                .map(|p| p.root.clone())
-        };
-        let external_touched_paths: Vec<(String, bool)> = if is_external_cli {
-            self.plan_board_ui
-                .external_handoff_touched
-                .remove(child_tid)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let external_bash_checks = if is_external_cli {
-            self.plan_board_ui
-                .external_handoff_bash_checks
-                .remove(child_tid)
-                .unwrap_or((0, 0))
-        } else {
-            (0, 0)
-        };
+        let evidence_src = self.snapshot_work_evidence_source(child_tid, &child_proj_key);
         #[cfg(test)]
         let test_data_dir = self.workspace.data_dir().to_path_buf();
         let redactor = self.secret_vault.redactor();
@@ -4254,10 +4760,8 @@ impl AppState {
         let child_tid_owned = child_tid.to_string();
         let child_title_for_msg = child_title.clone();
         let outcome_owned = outcome.to_string();
-        let child_tid_for_scan = child_tid_owned.clone();
-        let events_dir_for_scan = events_dir.clone();
         let build_payload = move || {
-            let mut body = if let Some(cli_kind) = child_external_cli {
+            let body = if let Some(cli_kind) = child_external_cli {
                 #[cfg_attr(not(test), allow(unused_mut))]
                 let mut allowed_roots = cli_kind
                     .map(allowed_transcript_roots_for_cli)
@@ -4291,53 +4795,48 @@ impl AppState {
             } else {
                 "(completed with no recorded assistant summary)".to_string()
             };
-            let sidecar_summary = selt_runtime::subagent_host::collect_child_sidecar_summary(
-                &events_dir_for_scan,
-                &child_tid_for_scan,
-                Some(child_cwd.as_path()),
-            );
-            let mut combined_paths = sidecar_summary.touched_paths;
-            let proj_root_dir = child_project_root
-                .as_deref()
-                .filter(|r| !r.as_os_str().is_empty() && r.is_dir());
-            let cwd_dir = (!child_cwd.as_os_str().is_empty() && child_cwd.is_dir())
-                .then_some(child_cwd.as_path());
-            for (p, created_by_write) in external_touched_paths {
-                if created_by_write && (proj_root_dir.is_some() || cwd_dir.is_some()) {
-                    let exists_in_proj = proj_root_dir
-                        .is_some_and(|r| std::fs::symlink_metadata(r.join(&p)).is_ok());
-                    let exists_in_cwd =
-                        cwd_dir.is_some_and(|r| std::fs::symlink_metadata(r.join(&p)).is_ok());
-                    if !exists_in_proj && !exists_in_cwd {
-                        continue;
-                    }
-                }
-                if !combined_paths.contains(&p) {
-                    combined_paths.push(p);
-                }
-            }
-            let touched = bound_inbox_touched_paths(&combined_paths);
-            if !touched.is_empty() {
-                body.push_str("\n\n");
-                body.push_str(&format_touched_paths_summary(
+            let evidence = collect_verified_work_evidence(&evidence_src);
+            let mut evidence_suffix = String::new();
+            if !evidence.touched_files.is_empty() {
+                evidence_suffix.push_str("\n\n");
+                evidence_suffix.push_str(&format_touched_paths_summary(
                     "Touched files (verified)",
-                    &touched,
+                    &evidence.touched_files,
                 ));
             }
-            let bash_passed = sidecar_summary
-                .bash_checks_passed
-                .saturating_add(external_bash_checks.0);
-            let bash_failed = sidecar_summary
-                .bash_checks_failed
-                .saturating_add(external_bash_checks.1);
-            if bash_passed > 0 || bash_failed > 0 {
-                body.push_str(&format!(
-                    "\nShell checks observed in child: {bash_passed} passed, {bash_failed} failed"
+            if evidence.checks_passed > 0 || evidence.checks_failed > 0 {
+                evidence_suffix.push_str(&format!(
+                    "\nShell checks observed in child: {} passed, {} failed",
+                    evidence.checks_passed, evidence.checks_failed
                 ));
-            } else if !touched.is_empty() {
-                body.push_str("\nShell checks observed in child: none (unverified child edits)");
+            } else if !evidence.touched_files.is_empty() {
+                evidence_suffix
+                    .push_str("\nShell checks observed in child: none (unverified child edits)");
             }
-            (bound_inbox_body(body), touched)
+            let touched_json_bytes: usize = evidence
+                .touched_files
+                .iter()
+                .map(|p| p.len().saturating_add(4))
+                .sum();
+            let max_body_bytes = MAX_INBOX_BODY_BYTES
+                .min(
+                    26_usize
+                        .saturating_mul(1024)
+                        .saturating_sub(touched_json_bytes),
+                )
+                .max(evidence_suffix.len());
+            let final_body = bound_middle_preserving_affixes(
+                "",
+                &body,
+                &evidence_suffix,
+                MAX_SESSION_INBOX_BODY_CHARS,
+                max_body_bytes,
+            );
+            (
+                final_body,
+                evidence.touched_files,
+                evidence.sidecar_end_offset,
+            )
         };
 
         if let Some(wake) = self.bg_wake.clone() {
@@ -4348,10 +4847,27 @@ impl AppState {
                 self.inc_pending_inbox_write(tid);
             }
             let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
+            let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
             let spawn_res = std::thread::Builder::new()
                 .name("selt-handoff-notify".into())
                 .spawn(move || {
-                    let (body, touched) = build_payload();
+                    let (body, touched, sidecar_end_offset) = build_payload();
+                    if let Some(off) = sidecar_end_offset {
+                        let _ = outcome_tx.send(BgSessionSendOutcome {
+                            ok: true,
+                            target_tid: child_tid_owned.clone(),
+                            dedupe_key: None,
+                            rollback_waiter_tid: None,
+                            disarm_parent_tid: None,
+                            peer_exchange: None,
+                            reopen_working: None,
+                            external_hop_record: None,
+                            reset_reviewer_hops_tid: None,
+                            record_review_sidecar_offset: Some((child_tid_owned.clone(), off)),
+                            advance_round_sidecar_offset: None,
+                            reset_round_evidence_tid: None,
+                        });
+                    }
                     for (recipient_tid, remaining_siblings) in live_recipients {
                         let mut msg = SessionInboxMessage::new(
                             SessionInboxKind::HandoffCompleted,
@@ -4384,7 +4900,14 @@ impl AppState {
                 }
             }
         } else {
-            let (body, touched) = build_payload();
+            let (body, touched, sidecar_end_offset) = build_payload();
+            if let Some(off) = sidecar_end_offset {
+                self.plan_board_ui
+                    .terminal_last_review_sidecar_offset
+                    .entry(child_tid_owned.clone())
+                    .and_modify(|prev| *prev = (*prev).max(off))
+                    .or_insert(off);
+            }
             for (recipient_tid, remaining_siblings) in live_recipients {
                 let mut msg =
                     SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, body.clone());

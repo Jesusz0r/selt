@@ -2156,6 +2156,12 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
         if let Some(ref tid) = task.id {
             meta_parts.push(tid.clone());
         }
+        if task.state == PlanTaskState::Active && task.review_round > 0 {
+            meta_parts.push(format!(
+                "reopened · round {}",
+                task.review_round.saturating_add(1)
+            ));
+        }
         if !task.depends_on.is_empty() {
             meta_parts.push(format!("after: {}", task.depends_on.join(", ")));
         }
@@ -2332,15 +2338,34 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
                     )
             }
         } else {
-            let (label, fg, bg) = match task.state {
-                PlanTaskState::Active => ("Running", p.accent, p.accent.alpha(0.14)),
-                PlanTaskState::Review => ("Review", p.yellow, p.yellow.alpha(0.14)),
-                PlanTaskState::Done => ("Done", p.green, p.green.alpha(0.12)),
-                PlanTaskState::Pending => ("Dispatch", p.text_dim, p.bg_raised),
+            let (label, fg, bg): (std::borrow::Cow<'static, str>, _, _) = match task.state {
+                PlanTaskState::Active => (
+                    std::borrow::Cow::Borrowed("Running"),
+                    p.accent,
+                    p.accent.alpha(0.14),
+                ),
+                PlanTaskState::Review => {
+                    let lbl = if task.review_round > 1 {
+                        std::borrow::Cow::Owned(format!("Review · round {}", task.review_round))
+                    } else {
+                        std::borrow::Cow::Borrowed("Review")
+                    };
+                    (lbl, p.yellow, p.yellow.alpha(0.14))
+                }
+                PlanTaskState::Done => (
+                    std::borrow::Cow::Borrowed("Done"),
+                    p.green,
+                    p.green.alpha(0.12),
+                ),
+                PlanTaskState::Pending => (
+                    std::borrow::Cow::Borrowed("Dispatch"),
+                    p.text_dim,
+                    p.bg_raised,
+                ),
             };
             el().key(format!("plan-task-dispatch-{idx}"))
                 .role("button")
-                .label(label)
+                .label(label.as_ref())
                 .h(22.0)
                 .px(8.0)
                 .w_fit()
@@ -2349,7 +2374,7 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
                 .radius(999.0)
                 .fill(bg)
                 .child(
-                    text(label)
+                    text(label.into_owned())
                         .font(TextStyle::new(11.0, 500.0))
                         .color(fg)
                         .a11y_hidden(),

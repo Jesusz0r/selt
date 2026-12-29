@@ -62,6 +62,10 @@ pub struct PlanDispatchResult {
     pub paths: Option<Vec<String>>,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanTask {
@@ -94,6 +98,8 @@ pub struct PlanTask {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub review_round: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +409,7 @@ pub fn parse_plan_tasks(text: &str, cwd: Option<&Path>) -> Vec<PlanTask> {
             blocked_reason: None,
             id,
             depends_on,
+            review_round: 0,
         });
     }
     tasks
@@ -994,6 +1001,7 @@ pub fn add_plan_tasks(
             blocked_reason: None,
             id: Some(id),
             depends_on,
+            review_round: 0,
         });
         added_indices.push(idx);
     }
@@ -1101,7 +1109,11 @@ pub fn submit_plan_task_review<'a>(
     if clean_reviewer == Some(caller_terminal_id) {
         return Err("reviewer cannot be the same session as the task owner".to_string());
     }
+    let entering_review = task.state != PlanTaskState::Review || task.review_round == 0;
     task.state = PlanTaskState::Review;
+    if entering_review {
+        task.review_round = task.review_round.saturating_add(1);
+    }
     task.worker_id = None;
     task.claimed = None;
     if task.owner_terminal_id.is_none() {
@@ -1234,6 +1246,7 @@ pub fn preserve_task_collab_metadata(next_tasks: &mut [PlanTask], previous: &[Pl
         next.owner_terminal_id = prev.owner_terminal_id.clone();
         next.owner_session_id = prev.owner_session_id.clone();
         next.reviewer_terminal_id = prev.reviewer_terminal_id.clone();
+        next.review_round = prev.review_round;
         if next.state != PlanTaskState::Done {
             if matches!(prev.state, PlanTaskState::Active | PlanTaskState::Review) {
                 next.state = prev.state;
@@ -2017,6 +2030,14 @@ pub fn format_board_peers_context_with_style(
             if let Some(rtid) = task.reviewer_terminal_id.as_deref() {
                 extra.push_str(&format!(" (reviewer: {rtid})"));
             }
+            if task.state == PlanTaskState::Review && task.review_round > 0 {
+                extra.push_str(&format!(" (round {})", task.review_round));
+            } else if task.state == PlanTaskState::Active && task.review_round > 0 {
+                extra.push_str(&format!(
+                    " (reopened, round {})",
+                    task.review_round.saturating_add(1)
+                ));
+            }
             if let Some(reason) = task.blocked_reason.as_deref() {
                 extra.push_str(&format!(" [blocked: {reason}]"));
             }
@@ -2192,6 +2213,7 @@ mod tests {
             blocked_reason: None,
             id: None,
             depends_on: Vec::new(),
+            review_round: 0,
         }
     }
 
@@ -2895,12 +2917,18 @@ mod tests {
         let review = submit_plan_task_review(&mut tasks, 0, "term-1", Some("term-3")).unwrap();
         assert_eq!(review.state, PlanTaskState::Review);
         assert_eq!(review.reviewer_terminal_id.as_deref(), Some("term-3"));
+        assert_eq!(review.review_round, 1);
+
+        // Re-submitting an already-in-review task updates metadata without inflating review_round.
+        let review_again =
+            submit_plan_task_review(&mut tasks, 0, "term-1", Some("term-3")).unwrap();
+        assert_eq!(review_again.review_round, 1);
 
         // mark_plan_progress must not clobber Review back to Active.
         assert!(!mark_plan_progress(&mut tasks, "src/invoices.rs"));
         assert_eq!(tasks[0].state, PlanTaskState::Review);
 
-        // Reviewer reopens task -> Active.
+        // Reviewer reopens task -> Active; second submit increments review_round to 2.
         let reopened = complete_plan_task(
             &mut tasks,
             0,
@@ -2910,6 +2938,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reopened.state, PlanTaskState::Active);
+        assert_eq!(reopened.review_round, 1);
+        let review2 = submit_plan_task_review(&mut tasks, 0, "term-1", Some("term-3")).unwrap();
+        assert_eq!(review2.review_round, 2);
+        let reopened2 = complete_plan_task(
+            &mut tasks,
+            0,
+            "term-3",
+            PlanTaskCompleteOutcome::Reopen,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reopened2.state, PlanTaskState::Active);
+        assert_eq!(reopened2.review_round, 2);
 
         // Blocked requires non-empty reason.
         assert!(
@@ -2942,10 +2983,16 @@ mod tests {
         assert_eq!(reparsed[0].state, PlanTaskState::Active);
         assert_eq!(reparsed[0].owner_terminal_id.as_deref(), Some("term-1"));
         assert_eq!(reparsed[0].reviewer_terminal_id.as_deref(), Some("term-3"));
+        assert_eq!(reparsed[0].review_round, 2);
         assert_eq!(
             reparsed[0].blocked_reason.as_deref(),
             Some("waiting on auth schema")
         );
+        // Zero review_round is omitted in JSON; non-zero serializes as camelCase reviewRound.
+        let zero_json = serde_json::to_value(sample_task("x", &[])).unwrap();
+        assert!(zero_json.get("reviewRound").is_none());
+        let nonzero_json = serde_json::to_value(&reparsed[0]).unwrap();
+        assert_eq!(nonzero_json["reviewRound"], 2);
 
         // Reviewer completes as Done, clearing blocked_reason.
         let done = complete_plan_task(&mut tasks, 0, "term-3", PlanTaskCompleteOutcome::Done, None)

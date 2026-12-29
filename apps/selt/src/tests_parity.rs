@@ -1789,6 +1789,7 @@ fn unified_notifications_dedup_preview_handoff_schedule_and_dispatch_os_targets(
         owner_session_id: None,
         reviewer_terminal_id: None,
         blocked_reason: None,
+        review_round: 0,
     });
     rt.state.sync_attention_and_notifications();
     let verify_toasts: Vec<_> = rt

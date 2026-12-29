@@ -622,6 +622,10 @@ impl AppState {
         self.plan_board_ui.terminal_tool_outcomes.remove(tid);
         self.plan_board_ui.external_handoff_touched.remove(tid);
         self.plan_board_ui.external_handoff_bash_checks.remove(tid);
+        self.plan_board_ui.terminal_round_sidecar_offset.remove(tid);
+        self.plan_board_ui
+            .terminal_last_review_sidecar_offset
+            .remove(tid);
         self.plan_board_ui
             .subagent_host
             .kill_owner_runs(tid, "parent terminal closed");

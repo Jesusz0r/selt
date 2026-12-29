@@ -461,7 +461,7 @@ fn normalized_topic(msg: &SessionInboxMessage) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
-/// Returns `true` for human or system lifecycle inbox messages (`hop == 0`)
+/// Returns `true` for human, system lifecycle, or host-verified review inbox messages (`hop == 0`)
 /// that are exempt from inter-agent no-progress hop limits and collaboration pause.
 pub fn is_exempt_inbox_message(msg: &SessionInboxMessage) -> bool {
     msg.hop == 0
@@ -471,21 +471,24 @@ pub fn is_exempt_inbox_message(msg: &SessionInboxMessage) -> bool {
                 SessionInboxKind::HandoffCompleted
                     | SessionInboxKind::SubagentCompleted
                     | SessionInboxKind::TaskUnblocked
-            ))
+            )
+            || (msg.kind == SessionInboxKind::SessionMessage && !msg.touched_paths.is_empty()))
 }
 
 /// Returns `true` for a message that resets the recipient's no-progress hop
-/// counter: a human `BoardNote` (`hop == 0`, no sender terminal), or a
+/// counter: a human `BoardNote` (`hop == 0`, no sender terminal), a
 /// `HandoffCompleted`/`SubagentCompleted` carrying non-empty `touched_paths`
-/// (a delegated edit is progress). `SessionMessage` and `TaskUnblocked`
-/// never reset hops on their own.
+/// (a delegated edit is progress), or a host-verified `plan_submit_review`
+/// `SessionMessage` (`hop == 0` with host-populated `touched_paths`). Plain
+/// peer `SessionMessage`s and `TaskUnblocked` never reset hops on their own.
 pub fn is_hop_reset_inbox_message(msg: &SessionInboxMessage) -> bool {
     match msg.kind {
         SessionInboxKind::BoardNote => msg.hop == 0 && msg.from_terminal_id.is_none(),
         SessionInboxKind::HandoffCompleted | SessionInboxKind::SubagentCompleted => {
             !msg.touched_paths.is_empty()
         }
-        SessionInboxKind::SessionMessage | SessionInboxKind::TaskUnblocked => false,
+        SessionInboxKind::SessionMessage => msg.hop == 0 && !msg.touched_paths.is_empty(),
+        SessionInboxKind::TaskUnblocked => false,
     }
 }
 
@@ -1694,5 +1697,32 @@ mod tests {
             InboxPromptFooterStyle::NativeTool,
         );
         assert!(!standalone_prompt.contains("All handed-off siblings have finished."));
+    }
+
+    #[test]
+    fn host_verified_review_session_message_resets_hops_and_is_exempt() {
+        // Plain SessionMessage without touched_paths never resets hops or bypasses caps.
+        let mut plain = SessionInboxMessage::new(SessionInboxKind::SessionMessage, "ping");
+        plain.from_terminal_id = Some("term-2".into());
+        plain.hop = 0;
+        assert!(!is_hop_reset_inbox_message(&plain));
+        assert!(!is_exempt_inbox_message(&plain));
+        assert_eq!(apply_inbox_batch_hop(3, std::slice::from_ref(&plain)), 3);
+
+        // Host-verified review submission (hop == 0 + non-empty touched_paths) resets hops and is exempt.
+        let mut review =
+            SessionInboxMessage::new(SessionInboxKind::SessionMessage, "Ready for review");
+        review.from_terminal_id = Some("term-2".into());
+        review.hop = 0;
+        review.touched_paths = vec!["src/api.rs".into()];
+        assert!(is_hop_reset_inbox_message(&review));
+        assert!(is_exempt_inbox_message(&review));
+        assert_eq!(apply_inbox_batch_hop(4, std::slice::from_ref(&review)), 0);
+
+        // Non-zero hop SessionMessage does not reset even if touched_paths is populated.
+        review.hop = 1;
+        assert!(!is_hop_reset_inbox_message(&review));
+        assert!(!is_exempt_inbox_message(&review));
+        assert_eq!(apply_inbox_batch_hop(3, &[review]), 3);
     }
 }

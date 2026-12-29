@@ -168,7 +168,7 @@ pub const EXTERNAL_TOOL_SPECS: &[ExternalToolSpec] = &[
         cli_command: Some(
             "selt board task review (--id <id> | --index <n>) [--reviewer <tid>] <summary>",
         ),
-        summary: "Submit a claimed task for review and release its file claims.",
+        summary: "Submit a claimed task for review with host-verified evidence (files, check counts, review round) and release its file claims.",
         mutating: true,
     },
     ExternalToolSpec {
@@ -460,7 +460,7 @@ fn write_selt_tools_skill_body(out: &mut String) {
         "2. **Required worker brief (`handoff` / `plan_dispatch`):** Every delegated brief must state the exact `task_id`, disjoint owned `paths` (and not to edit outside them), the `contract:*` topic(s) to follow verbatim, a concrete test deliverable (unit + edge cases + race/concurrency tests, exit 0 — never settle for only a pre-existing smoke test), and to hand back via `plan_submit_review`.\n",
     );
     out.push_str(
-        "3. **Submit vs. approve (`plan_submit_review` != `plan_complete`):** Workers claim ready tasks (`plan_claim_next` / `plan_claim`), acquire claims (`claims_acquire`), implement and test, then call `plan_submit_review` (releases claims and notifies the reviewer) and stay open for feedback. Only the coordinator/reviewer calls `plan_complete(outcome=\"done\" | \"reopen\")` after auditing.\n",
+        "3. **Submit vs. approve (`plan_submit_review` != `plan_complete`):** Workers claim ready tasks (`plan_claim_next` / `plan_claim`), acquire claims (`claims_acquire`), implement and test, then call `plan_submit_review` (releases claims, attaches host-verified modified files, shell check counts, and review round, and notifies the reviewer) and stay open for feedback. Only the coordinator/reviewer calls `plan_complete(outcome=\"done\" | \"reopen\")` after auditing.\n",
     );
     out.push_str(
         "4. **Adversarial review loop (route fixes back to workers):** Keep worker tabs open, read the actual production and test files on disk line by line against the spec and contracts, and run full integration build/lint/test checks. Send concrete `file:line` findings and missing tests back to the owning worker tab in one atomic `plan_complete(outcome=\"reopen\", message=\"...\")` call (which automatically re-acquires task file claims, re-arms settle notification for the reviewer, and delivers the review findings — no separate `sessions_send` needed) rather than patching delegated modules directly (patch directly only for cross-module glue or closed tabs). Cap fix loops at 2–3 rounds per tab (respawn fresh or switch model/CLI if stuck).\n",

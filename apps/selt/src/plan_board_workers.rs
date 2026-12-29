@@ -341,7 +341,7 @@ impl AppState {
                     }
                 } else if matches!(
                     name.as_str(),
-                    "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+                    "edit" | "edit_file" | "write_file" | "patch" | "delete_file" | "rename_file"
                 ) {
                     if *ok {
                         self.plan_board_ui
@@ -845,6 +845,32 @@ impl AppState {
                 }
                 if let Some((src, key, hop)) = outcome.external_hop_record {
                     self.record_external_target_hop(&src, &key, hop);
+                }
+                if let Some(rtid) = outcome.reset_reviewer_hops_tid {
+                    self.set_external_no_progress_hops(&rtid, 0);
+                }
+                if let Some((tid, offset)) = outcome.record_review_sidecar_offset
+                    && self.terminals.tabs.iter().any(|t| t.id == tid)
+                {
+                    self.plan_board_ui
+                        .terminal_last_review_sidecar_offset
+                        .entry(tid)
+                        .and_modify(|prev| *prev = (*prev).max(offset))
+                        .or_insert(offset);
+                }
+                if let Some(tid) = outcome.reset_round_evidence_tid
+                    && self.terminals.tabs.iter().any(|t| t.id == tid)
+                {
+                    self.reset_terminal_round_evidence(&tid);
+                }
+                if let Some((tid, offset)) = outcome.advance_round_sidecar_offset
+                    && self.terminals.tabs.iter().any(|t| t.id == tid)
+                {
+                    self.plan_board_ui
+                        .terminal_round_sidecar_offset
+                        .entry(tid)
+                        .and_modify(|prev| *prev = (*prev).max(offset))
+                        .or_insert(offset);
                 }
             } else {
                 self.rollback_settle_waiter_for_terminal(

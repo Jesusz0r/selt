@@ -278,6 +278,10 @@ pub(crate) struct BgSessionSendOutcome {
     pub(crate) peer_exchange: Option<PeerExchangeEvent>,
     pub(crate) reopen_working: Option<ReopenBoardWorkingUpdate>,
     pub(crate) external_hop_record: Option<(String, String, u8)>,
+    pub(crate) reset_reviewer_hops_tid: Option<String>,
+    pub(crate) record_review_sidecar_offset: Option<(String, u64)>,
+    pub(crate) advance_round_sidecar_offset: Option<(String, u64)>,
+    pub(crate) reset_round_evidence_tid: Option<String>,
 }
 
 pub(crate) struct BgSessionCloseCheck {
@@ -334,6 +338,10 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) external_handoff_touched: BTreeMap<String, Vec<(String, bool)>>,
     /// Per-handoff-turn `(passed, failed)` shell check counts for external CLI tabs.
     pub(crate) external_handoff_bash_checks: BTreeMap<String, (usize, usize)>,
+    /// Starting byte offset into `<events_dir>/<tid>.jsonl` for the active work round.
+    pub(crate) terminal_round_sidecar_offset: BTreeMap<String, u64>,
+    /// Last scanned end byte offset into `<events_dir>/<tid>.jsonl` on `plan_submit_review`.
+    pub(crate) terminal_last_review_sidecar_offset: BTreeMap<String, u64>,
     pub(crate) recent_session_sends: VecDeque<(String, String, u64, Instant)>,
     pub(crate) external_no_progress_hops: BTreeMap<String, u8>,
     pub(crate) external_no_progress_hops_by_target: BTreeMap<(String, String), u8>,
@@ -415,6 +423,8 @@ impl Default for PlanBoardUiState {
             terminal_tool_outcomes: BTreeMap::new(),
             external_handoff_touched: BTreeMap::new(),
             external_handoff_bash_checks: BTreeMap::new(),
+            terminal_round_sidecar_offset: BTreeMap::new(),
+            terminal_last_review_sidecar_offset: BTreeMap::new(),
             recent_session_sends: VecDeque::new(),
             external_no_progress_hops: BTreeMap::new(),
             external_no_progress_hops_by_target: BTreeMap::new(),

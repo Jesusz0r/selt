@@ -1421,7 +1421,7 @@ impl AppState {
                         ..
                     } if matches!(
                         name.as_str(),
-                        "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+                        "edit" | "edit_file" | "write_file" | "patch" | "delete_file" | "rename_file"
                     )
                 ) {
                     mutated = true;

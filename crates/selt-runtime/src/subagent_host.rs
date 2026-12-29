@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -888,6 +889,126 @@ pub struct ChildSidecarSummary {
     pub touched_paths: Vec<String>,
     pub bash_checks_passed: usize,
     pub bash_checks_failed: usize,
+    pub end_offset: u64,
+}
+
+/// Heuristic check for whether a project-relative path looks like a test file.
+pub fn is_likely_test_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let orig_segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if orig_segments.is_empty() {
+        return false;
+    }
+    let orig_file = orig_segments[orig_segments.len() - 1];
+    let lower_file = orig_file.to_ascii_lowercase();
+    let ext = lower_file.rsplit_once('.').map(|(_, e)| e);
+    let is_doc_or_config = matches!(
+        ext,
+        Some("md" | "txt" | "rst" | "yaml" | "yml" | "json" | "toml" | "xml" | "html" | "css")
+    );
+    if !is_doc_or_config
+        && orig_segments[..orig_segments.len().saturating_sub(1)]
+            .iter()
+            .any(|dir| {
+                matches!(
+                    dir.to_ascii_lowercase().as_str(),
+                    "test" | "tests" | "__tests__" | "spec" | "specs"
+                )
+            })
+    {
+        return true;
+    }
+    if is_doc_or_config {
+        return false;
+    }
+    // Preserve CamelCase word boundaries for JVM / .NET conventions (avoids Contest.java, Latest.kt).
+    if orig_file.ends_with("Test.java")
+        || orig_file.ends_with("Tests.java")
+        || orig_file.ends_with("Test.kt")
+        || orig_file.ends_with("Tests.kt")
+        || orig_file.ends_with("Test.cs")
+        || orig_file.ends_with("Tests.cs")
+    {
+        return true;
+    }
+    let stem = lower_file
+        .rsplit_once('.')
+        .map_or(lower_file.as_str(), |(s, _)| s);
+    if stem == "test"
+        || stem == "tests"
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.ends_with(".test")
+        || stem.ends_with(".tests")
+        || stem.ends_with("_spec")
+        || stem.ends_with(".spec")
+        || stem.starts_with("tests_")
+    {
+        return true;
+    }
+    if stem.starts_with("test_") {
+        let is_support = [
+            "_helper",
+            "_helpers",
+            "_util",
+            "_utils",
+            "_fixture",
+            "_fixtures",
+            "_hooks",
+            "_support",
+            "_mock",
+            "_mocks",
+        ]
+        .iter()
+        .any(|suffix| stem.ends_with(suffix));
+        return !is_support;
+    }
+    false
+}
+
+/// Compute the exact byte offset of the end of complete JSONL lines in
+/// `<events_dir>/<child_tid>.jsonl`, rewinding past any trailing incomplete write.
+pub fn sidecar_complete_eof_offset(events_dir: &Path, child_tid: &str) -> u64 {
+    let path = events_dir.join(format!("{child_tid}.jsonl"));
+    let Ok(mut file) = fs::File::open(&path) else {
+        return 0;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return 0;
+    }
+    let tail_len = len.min(64 * 1024);
+    let tail_start = len - tail_len;
+    if tail_start > 0 && file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return 0;
+    }
+    let mut buf = Vec::with_capacity(tail_len as usize);
+    if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return tail_start;
+    }
+    tail_start.saturating_add(complete_jsonl_consumed_len(&buf))
+}
+
+fn complete_jsonl_consumed_len(bytes: &[u8]) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    if bytes.ends_with(b"\n") {
+        return bytes.len() as u64;
+    }
+    let tail_start = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |pos| pos + 1);
+    let tail_complete = std::str::from_utf8(&bytes[tail_start..])
+        .ok()
+        .map(str::trim)
+        .is_some_and(|s| s.is_empty() || serde_json::from_str::<serde_json::Value>(s).is_ok());
+    if tail_complete {
+        bytes.len() as u64
+    } else {
+        tail_start as u64
+    }
 }
 
 fn clean_rel_display(raw: &str) -> Option<String> {
@@ -956,17 +1077,46 @@ pub fn collect_child_sidecar_summary(
     child_tid: &str,
     workspace_root: Option<&Path>,
 ) -> ChildSidecarSummary {
+    collect_child_sidecar_summary_from_offset(events_dir, child_tid, workspace_root, 0)
+}
+
+/// Same as [`collect_child_sidecar_summary`], scanning only bytes appended at or after
+/// `byte_offset` (resetting to `0` if the file was truncated or rotated).
+pub fn collect_child_sidecar_summary_from_offset(
+    events_dir: &Path,
+    child_tid: &str,
+    workspace_root: Option<&Path>,
+    byte_offset: u64,
+) -> ChildSidecarSummary {
     let path = events_dir.join(format!("{child_tid}.jsonl"));
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(mut file) = fs::File::open(&path) else {
         return ChildSidecarSummary::default();
     };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start_offset = if byte_offset > 0 && byte_offset <= file_len {
+        byte_offset
+    } else {
+        0
+    };
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return ChildSidecarSummary::default();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return ChildSidecarSummary::default();
+    }
+    let end_offset = start_offset.saturating_add(complete_jsonl_consumed_len(&bytes));
+    let raw = String::from_utf8_lossy(&bytes);
     let active_root = workspace_root.filter(|p| !p.as_os_str().is_empty() && p.is_dir());
     let canon_root = active_root.and_then(|r| fs::canonicalize(r).ok());
     let max_tracked = MAX_SUBAGENT_TOUCHED.saturating_mul(2);
     let mut order: Vec<String> = Vec::new();
     // Value is `true` iff the first recorded mutation on this path was `write_file`.
     let mut first_op_was_write: BTreeMap<String, bool> = BTreeMap::new();
-    let mut summary = ChildSidecarSummary::default();
+    let mut summary = ChildSidecarSummary {
+        end_offset,
+        ..ChildSidecarSummary::default()
+    };
     for line in raw.lines() {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
@@ -987,7 +1137,7 @@ pub fn collect_child_sidecar_summary(
         if !ok
             || !matches!(
                 tool,
-                "edit" | "edit_file" | "write_file" | "delete_file" | "rename_file"
+                "edit" | "edit_file" | "write_file" | "patch" | "delete_file" | "rename_file"
             )
         {
             continue;
@@ -1398,6 +1548,81 @@ mod tests {
             collect_child_touched_paths(&events, "term-child", Some(&ws)),
             summary.touched_paths
         );
+
+        // Incremental offset scanning skips round-1 events and only captures newly appended lines.
+        let r1_end = summary.end_offset;
+        assert!(r1_end > 0);
+        let r2_line = format!(
+            "\n{}\n",
+            serde_json::to_string(&serde_json::json!({
+                "type": "tool_end",
+                "name": "edit_file",
+                "ok": true,
+                "path": "src/round2_test.rs",
+            }))
+            .unwrap()
+        );
+        let mut combined = fs::read_to_string(events.join("term-child.jsonl")).unwrap();
+        combined.push_str(&r2_line);
+        fs::write(events.join("term-child.jsonl"), combined).unwrap();
+        let r2 = collect_child_sidecar_summary_from_offset(
+            &events,
+            "term-child",
+            Some(&canon_ws),
+            r1_end,
+        );
+        assert_eq!(r2.touched_paths, vec!["src/round2_test.rs"]);
+        assert_eq!(r2.bash_checks_passed, 0);
+        assert!(r2.end_offset > r1_end);
+
+        // Partial trailing line does not advance end_offset past the incomplete write,
+        // so once completed it is read cleanly on the next scan.
+        let r2_end = r2.end_offset;
+        let partial_fragment = "{\"type\":\"tool_end\",\"name\":\"patch\",\"ok\":true";
+        let mut with_partial = fs::read_to_string(events.join("term-child.jsonl")).unwrap();
+        with_partial.push_str(partial_fragment);
+        fs::write(events.join("term-child.jsonl"), &with_partial).unwrap();
+        let r_partial = collect_child_sidecar_summary_from_offset(
+            &events,
+            "term-child",
+            Some(&canon_ws),
+            r2_end,
+        );
+        assert!(r_partial.touched_paths.is_empty());
+        assert_eq!(r_partial.end_offset, r2_end);
+        assert_eq!(sidecar_complete_eof_offset(&events, "term-child"), r2_end);
+
+        with_partial.push_str(",\"path\":\"src/patched.rs\"}\n");
+        fs::write(events.join("term-child.jsonl"), &with_partial).unwrap();
+        let r3 = collect_child_sidecar_summary_from_offset(
+            &events,
+            "term-child",
+            Some(&canon_ws),
+            r_partial.end_offset,
+        );
+        assert_eq!(r3.touched_paths, vec!["src/patched.rs"]);
+        assert!(r3.end_offset > r2_end);
+
+        // Test path heuristic across ecosystems (including Selt's own tests and false-positive guards).
+        assert!(is_likely_test_path("pkg/lease_test.go"));
+        assert!(is_likely_test_path("tests/integration.rs"));
+        assert!(is_likely_test_path("apps/selt/src/tests.rs"));
+        assert!(is_likely_test_path(
+            "crates/selt-runtime/src/timeline_tests.rs"
+        ));
+        assert!(is_likely_test_path("src/api.test.ts"));
+        assert!(is_likely_test_path("src/__tests__/modal.spec.tsx"));
+        assert!(is_likely_test_path("py/test_auth.py"));
+        assert!(is_likely_test_path("src/OrderTest.java"));
+        assert!(!is_likely_test_path("src/Contest.java"));
+        assert!(!is_likely_test_path("src/Latest.kt"));
+        assert!(!is_likely_test_path("src/Attest.cs"));
+        assert!(!is_likely_test_path("specs/api.md"));
+        assert!(!is_likely_test_path("src/test_helpers.rs"));
+        assert!(!is_likely_test_path("src/test_fixture.rs"));
+        assert!(!is_likely_test_path("src/api.rs"));
+        assert!(!is_likely_test_path("pkg/attestation.go"));
+
         let _ = fs::remove_dir_all(&root);
     }
 
