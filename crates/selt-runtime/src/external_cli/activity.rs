@@ -762,6 +762,40 @@ fn normalized_from_map(map: &Map<String, Value>) -> Option<Value> {
             out.insert(canonical.into(), Value::String(v));
         }
     }
+    if event == "SubagentStart" {
+        let raw_type = text_field(
+            map,
+            &[
+                "agent_type",
+                "agentType",
+                "subagent_type",
+                "subagentType",
+                "subagent_name",
+                "subagentName",
+            ],
+        );
+        if !raw_type.is_empty() {
+            out.insert(
+                "agent_type".into(),
+                Value::String(selt_shared::truncate_utf8(&raw_type, 80)),
+            );
+        }
+        let raw_desc = text_field(map, &["description", "task", "prompt"]);
+        let desc_collapsed: String = raw_desc.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !desc_collapsed.is_empty() {
+            out.insert(
+                "description".into(),
+                Value::String(selt_shared::truncate_utf8(&desc_collapsed, 200)),
+            );
+        }
+        let raw_agent_tp = text_field(map, &["agent_transcript_path", "agentTranscriptPath"]);
+        if let Some(tp) = validate_transcript_path_str(&raw_agent_tp) {
+            out.insert(
+                "agent_transcript_path".into(),
+                Value::String(tp.to_string_lossy().into_owned()),
+            );
+        }
+    }
     let paths = tool_paths(map);
     if let Some(first) = paths.first() {
         out.insert("tool_path".into(), Value::String(first.clone()));
@@ -890,6 +924,42 @@ pub fn parse_hook_payload(
     ] {
         if let Some(val) = extract_any_field(&both, aliases) {
             out.insert(canonical.into(), Value::String(val));
+        }
+    }
+    if event == "SubagentStart" {
+        if let Some(raw_type) = extract_any_field(
+            &both,
+            &[
+                "agent_type",
+                "agentType",
+                "subagent_type",
+                "subagentType",
+                "subagent_name",
+                "subagentName",
+            ],
+        ) {
+            out.insert(
+                "agent_type".into(),
+                Value::String(selt_shared::truncate_utf8(&raw_type, 80)),
+            );
+        }
+        if let Some(raw_desc) = extract_any_field(&both, &["description", "task", "prompt"]) {
+            let desc_collapsed: String = raw_desc.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !desc_collapsed.is_empty() {
+                out.insert(
+                    "description".into(),
+                    Value::String(selt_shared::truncate_utf8(&desc_collapsed, 200)),
+                );
+            }
+        }
+        if let Some(tp_raw) =
+            extract_any_path_field(&both, &["agent_transcript_path", "agentTranscriptPath"])
+            && let Some(tp) = validate_transcript_path_str(&tp_raw)
+        {
+            out.insert(
+                "agent_transcript_path".into(),
+                Value::String(tp.to_string_lossy().into_owned()),
+            );
         }
     }
     let mut trunc_paths = Vec::new();
