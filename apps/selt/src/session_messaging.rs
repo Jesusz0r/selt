@@ -20,18 +20,19 @@ use selt_runtime::plan_board::{
     PlanTaskCompleteOutcome, PlanTaskState, PlanWaitMode, PlanWaitTarget, add_plan_tasks,
     blocking_dependencies_for_pending_tasks, claim_plan_task, complete_plan_task,
     compute_dag_parallel_width, delete_board_note, format_contract_notes_summary,
-    is_contract_or_decision_note, normalize_task_id, ready_plan_task_indices,
-    resolve_plan_task_selector, submit_plan_task_review, upsert_board_note,
-    validate_claim_plan_task,
+    format_task_invariants_block, is_contract_note, is_contract_or_decision_note,
+    normalize_board_topic, normalize_task_id, ready_plan_task_indices, resolve_plan_task_selector,
+    submit_plan_task_review, upsert_board_note, validate_claim_plan_task,
 };
 use selt_runtime::project_claims::AcquireClaimError;
 use selt_shared::project_claims::normalize_claim_path;
 use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::session_inbox::{
-    InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS, SessionInboxKind,
-    SessionInboxMessage, append_session_inbox_message, apply_inbox_batch_hop,
-    count_unread_session_inbox, drain_session_inbox, format_inbox_messages_for_prompt_with_style,
-    has_pending_session_inbox, is_hop_reset_inbox_message, peek_session_inbox,
+    InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS,
+    MAX_SESSION_INBOX_FILE_BYTES, SessionInboxKind, SessionInboxMessage,
+    append_session_inbox_message, apply_inbox_batch_hop, count_unread_session_inbox,
+    drain_session_inbox, format_inbox_messages_for_prompt_with_style, has_pending_session_inbox,
+    is_hop_reset_inbox_message, peek_session_inbox,
 };
 use selt_shared::session_meta::read_last_assistant_message_from_bundle;
 use selt_shared::subagent_wire::{
@@ -50,6 +51,13 @@ use crate::plan_board_panel::{
 use crate::project_claims_ipc::BgReopenNotifyOp;
 
 static NEXT_PLAN_WAIT_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct BoardNotePostResult {
+    pub(crate) note: BoardNote,
+    pub(crate) notified: Vec<String>,
+    pub(crate) broadcast_suppressed: bool,
+    pub(crate) contract_updated: bool,
+}
 
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
 const MAX_RECENT_SESSION_SENDS: usize = 32;
@@ -78,22 +86,62 @@ fn bound_inbox_touched_paths(paths: &[String]) -> Vec<String> {
 
 const MAX_INBOX_BODY_BYTES: usize = 20 * 1024;
 
-fn bound_inbox_body(body: String) -> String {
+fn json_char_encoded_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn json_str_encoded_inner_len(s: &str) -> usize {
+    s.chars().map(json_char_encoded_len).sum()
+}
+
+fn touched_paths_json_bytes(paths: &[String]) -> usize {
+    paths
+        .iter()
+        .map(|p| json_str_encoded_inner_len(p).saturating_add(3))
+        .sum()
+}
+
+fn max_body_json_bytes_for_touched(touched: &[String]) -> usize {
+    const ENVELOPE_RESERVE: usize = 2_048;
+    MAX_SESSION_INBOX_FILE_BYTES
+        .saturating_sub(ENVELOPE_RESERVE)
+        .saturating_sub(touched_paths_json_bytes(touched))
+        .min(MAX_INBOX_BODY_BYTES)
+}
+
+fn bound_inbox_body_to_json_budget(body: String, max_json_bytes: usize) -> String {
     const SUFFIX: &str = "\n…(truncated)";
-    if body.chars().count() <= MAX_SESSION_INBOX_BODY_CHARS && body.len() <= MAX_INBOX_BODY_BYTES {
+    let max_json_bytes = max_json_bytes.min(MAX_INBOX_BODY_BYTES);
+    if body.chars().count() <= MAX_SESSION_INBOX_BODY_CHARS
+        && json_str_encoded_inner_len(&body) <= max_json_bytes
+    {
         return body;
     }
-    let max_chars = MAX_SESSION_INBOX_BODY_CHARS.saturating_sub(SUFFIX.chars().count());
-    let mut cut: String = body.chars().take(max_chars).collect();
-    let max_bytes = MAX_INBOX_BODY_BYTES.saturating_sub(SUFFIX.len());
-    if cut.len() > max_bytes {
-        let mut byte_cut = max_bytes;
-        while byte_cut > 0 && !cut.is_char_boundary(byte_cut) {
-            byte_cut -= 1;
+    let suffix_chars = SUFFIX.chars().count();
+    let suffix_json_bytes = json_str_encoded_inner_len(SUFFIX);
+    let max_chars = MAX_SESSION_INBOX_BODY_CHARS.saturating_sub(suffix_chars);
+    let max_bytes = max_json_bytes.saturating_sub(suffix_json_bytes);
+    let mut out = String::new();
+    let mut chars_used = 0usize;
+    let mut json_bytes_used = 0usize;
+    for ch in body.chars() {
+        let ch_json = json_char_encoded_len(ch);
+        if chars_used + 1 > max_chars || json_bytes_used + ch_json > max_bytes {
+            break;
         }
-        cut.truncate(byte_cut);
+        out.push(ch);
+        chars_used += 1;
+        json_bytes_used += ch_json;
     }
-    format!("{}{SUFFIX}", cut.trim_end())
+    format!("{}{SUFFIX}", out.trim_end())
+}
+
+fn bound_inbox_body(body: String) -> String {
+    bound_inbox_body_to_json_budget(body, MAX_INBOX_BODY_BYTES)
 }
 
 fn sanitize_inbox_untrusted_text(raw: &str) -> String {
@@ -109,7 +157,7 @@ fn sanitize_inbox_untrusted_text(raw: &str) -> String {
 }
 
 fn truncate_text_to_budget(text: &str, max_chars: usize, max_bytes: usize) -> String {
-    if text.chars().count() <= max_chars && text.len() <= max_bytes {
+    if text.chars().count() <= max_chars && json_str_encoded_inner_len(text) <= max_bytes {
         return text.to_string();
     }
     if max_chars == 0 || max_bytes == 0 {
@@ -120,12 +168,15 @@ fn truncate_text_to_budget(text: &str, max_chars: usize, max_bytes: usize) -> St
     if max_chars == 1 || max_bytes <= ellipsis_bytes {
         let mut out = String::new();
         let mut chars_used = 0usize;
+        let mut json_bytes_used = 0usize;
         for ch in text.chars() {
-            if chars_used + 1 > max_chars || out.len() + ch.len_utf8() > max_bytes {
+            let ch_json = json_char_encoded_len(ch);
+            if chars_used + 1 > max_chars || json_bytes_used + ch_json > max_bytes {
                 break;
             }
             out.push(ch);
             chars_used += 1;
+            json_bytes_used += ch_json;
         }
         return out;
     }
@@ -133,20 +184,24 @@ fn truncate_text_to_budget(text: &str, max_chars: usize, max_bytes: usize) -> St
     let byte_cap = max_bytes.saturating_sub(ellipsis_bytes);
     let mut out = String::new();
     let mut chars_used = 0usize;
+    let mut json_bytes_used = 0usize;
     for ch in text.chars() {
-        if chars_used + 1 > char_cap || out.len() + ch.len_utf8() > byte_cap {
+        let ch_json = json_char_encoded_len(ch);
+        if chars_used + 1 > char_cap || json_bytes_used + ch_json > byte_cap {
             break;
         }
         out.push(ch);
         chars_used += 1;
+        json_bytes_used += ch_json;
     }
     let trimmed = out.trim_end();
     format!("{trimmed}{ELLIPSIS}")
 }
 
 /// Assemble `prefix + middle + suffix`, truncating ONLY `middle` (respecting both
-/// character and UTF-8 byte budgets) so `prefix` and trusted `suffix` metadata/warnings
-/// are never clipped off the end.
+/// character and JSON-encoded UTF-8 byte budgets) so `prefix` and trusted `suffix`
+/// metadata/warnings are never clipped off the end and the serialized inbox file stays
+/// strictly below `MAX_SESSION_INBOX_FILE_BYTES`.
 fn bound_middle_preserving_affixes(
     prefix: &str,
     middle: &str,
@@ -158,11 +213,12 @@ fn bound_middle_preserving_affixes(
         .chars()
         .count()
         .saturating_add(suffix.chars().count());
-    let affix_bytes = prefix.len().saturating_add(suffix.len());
+    let affix_json_bytes =
+        json_str_encoded_inner_len(prefix).saturating_add(json_str_encoded_inner_len(suffix));
     let mid_chars = max_chars.saturating_sub(affix_chars);
-    let mid_bytes = max_bytes.saturating_sub(affix_bytes);
+    let mid_bytes = max_bytes.saturating_sub(affix_json_bytes);
     let bounded_mid = truncate_text_to_budget(middle, mid_chars, mid_bytes);
-    bound_inbox_body(format!("{prefix}{bounded_mid}{suffix}"))
+    bound_inbox_body_to_json_budget(format!("{prefix}{bounded_mid}{suffix}"), max_bytes)
 }
 
 fn format_touched_paths_summary_bounded(
@@ -338,6 +394,14 @@ fn collect_verified_work_evidence(src: &WorkEvidenceSource) -> VerifiedWorkEvide
     }
 }
 
+fn format_bounded_invariants_suffix(invariants: &[String]) -> String {
+    let Some(block) = format_task_invariants_block(invariants) else {
+        return String::new();
+    };
+    let bounded = truncate_text_to_budget(&sanitize_inbox_untrusted_text(&block), 2_000, 2_500);
+    format!("\n\n{bounded}")
+}
+
 fn build_review_inbox_body(
     idx: usize,
     task: &PlanTask,
@@ -360,26 +424,18 @@ fn build_review_inbox_body(
         "Plan task #{}{task_tag} ready for review{round_tag}: {clean_task_text}\nWorker summary:\n",
         idx + 1,
     );
-    let suffix = format!("\n\n{}", evidence.format_review_block());
-    // Reserve JSON overhead for `touched_paths` so serialized SessionInboxMessage stays
-    // comfortably below `MAX_SESSION_INBOX_FILE_BYTES` (32 KiB) even with 64 touched paths.
-    let touched_json_bytes: usize = evidence
-        .touched_files
-        .iter()
-        .map(|p| p.len().saturating_add(4))
-        .sum();
-    let max_body_bytes = MAX_INBOX_BODY_BYTES.min(
-        26_usize
-            .saturating_mul(1024)
-            .saturating_sub(touched_json_bytes),
-    );
+    let invariants_suffix = format_bounded_invariants_suffix(&task.invariants);
+    let suffix = format!("{invariants_suffix}\n\n{}", evidence.format_review_block());
+    // Reserve JSON-escaped overhead for `touched_paths` + envelope so the serialized
+    // SessionInboxMessage stays strictly below `MAX_SESSION_INBOX_FILE_BYTES` (32 KiB).
+    let max_body_bytes = max_body_json_bytes_for_touched(&evidence.touched_files);
     let sanitized_summary = sanitize_inbox_untrusted_text(summary);
     bound_middle_preserving_affixes(
         &prefix,
         &sanitized_summary,
         &suffix,
         MAX_SESSION_INBOX_BODY_CHARS,
-        max_body_bytes.max(prefix.len().saturating_add(suffix.len())),
+        max_body_bytes,
     )
 }
 
@@ -410,6 +466,16 @@ fn format_review_batch_item(
     } else if evidence.unverified_edits_warning {
         line.push_str(" | WARNING: 0 passing checks observed after edits");
     }
+    if !task.invariants.is_empty() {
+        let joined = task
+            .invariants
+            .iter()
+            .map(|inv| sanitize_inbox_untrusted_text(inv))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let bounded_inv = truncate_text_to_budget(&joined, 240, 300);
+        line.push_str(&format!(" | invariants: {bounded_inv}"));
+    }
     line
 }
 
@@ -434,16 +500,8 @@ fn format_consolidated_wait_wake_body(
             remaining_ids.join(", ")
         ));
     }
-    let touched_json_bytes: usize = touched_paths
-        .iter()
-        .map(|p| p.len().saturating_add(4))
-        .sum();
-    let max_body_bytes = MAX_INBOX_BODY_BYTES.min(
-        26_usize
-            .saturating_mul(1024)
-            .saturating_sub(touched_json_bytes),
-    );
-    let safe_contracts = if contracts_suffix.len() > max_body_bytes / 2 {
+    let max_body_bytes = max_body_json_bytes_for_touched(touched_paths);
+    let safe_contracts = if json_str_encoded_inner_len(contracts_suffix) > max_body_bytes / 2 {
         ""
     } else {
         contracts_suffix
@@ -453,7 +511,7 @@ fn format_consolidated_wait_wake_body(
         &body,
         safe_contracts,
         MAX_SESSION_INBOX_BODY_CHARS,
-        max_body_bytes.max(safe_contracts.len()),
+        max_body_bytes,
     )
 }
 
@@ -2077,7 +2135,7 @@ impl AppState {
         hop: u8,
         broadcast: bool,
         is_human_post: bool,
-    ) -> Result<(BoardNote, Vec<String>, bool), BoardNoteUpsertError> {
+    ) -> Result<BoardNotePostResult, BoardNoteUpsertError> {
         self.post_plan_board_note_for_project_with_targets(
             project_key,
             topic,
@@ -2109,7 +2167,7 @@ impl AppState {
         broadcast: bool,
         is_human_post: bool,
         notify_terminals: Option<&[String]>,
-    ) -> Result<(BoardNote, Vec<String>, bool), BoardNoteUpsertError> {
+    ) -> Result<BoardNotePostResult, BoardNoteUpsertError> {
         let has_explicit_targets = notify_terminals.is_some_and(|list| !list.is_empty());
         let should_notify = broadcast || has_explicit_targets;
         if should_notify && hop > MAX_NO_PROGRESS_HOPS {
@@ -2140,8 +2198,22 @@ impl AppState {
             author_title: author_title.map(ToString::to_string),
             updated_at_ms: now,
         };
+        let prev_was_contract = normalize_board_topic(redacted_topic.as_deref())
+            .ok()
+            .filter(|t| !t.eq_ignore_ascii_case("general"))
+            .and_then(|norm_t| {
+                self.plan_board_ui
+                    .board_notes
+                    .iter()
+                    .find(|n| n.project_key == project_key && n.topic.eq_ignore_ascii_case(&norm_t))
+            })
+            .is_some_and(is_contract_note);
         let (stored, changed) =
             upsert_board_note(&mut self.plan_board_ui.board_notes, note, expected_revision)?;
+        let contract_updated =
+            changed && prev_was_contract && stored.revision >= 2 && is_contract_note(&stored);
+        let is_question_post =
+            changed && !contract_updated && stored.kind == Some(BoardNoteKind::Question);
         if changed {
             if is_human_post {
                 let project_tids: Vec<String> = self
@@ -2165,6 +2237,17 @@ impl AppState {
             && !broadcast_suppressed
             && let Some(events_dir) = self.terminals.events_dir().cloned()
         {
+            let open_task_owners: HashSet<String> = if contract_updated
+                || (stored.revision >= 2 && is_contract_note(&stored))
+            {
+                self.tasks_for_project(project_key)
+                    .iter()
+                    .filter(|t| matches!(t.state, PlanTaskState::Active | PlanTaskState::Review))
+                    .filter_map(|t| t.owner_terminal_id.clone())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             let author_parent_tid: Option<String> = if is_human_post {
                 None
             } else {
@@ -2231,7 +2314,8 @@ impl AppState {
                         } else {
                             false
                         };
-                        is_working || is_related
+                        let owns_open_task = open_task_owners.contains(&t.id);
+                        is_working || is_related || owns_open_task
                     }
                 })
                 .map(|t| (t.id.clone(), t.title.clone()))
@@ -2242,7 +2326,20 @@ impl AppState {
                     .author_title
                     .clone()
                     .unwrap_or_else(|| "Agent".to_string());
-                let note_summary = format!("note [{}]: {}", stored.topic, stored.body);
+                let clean_from = sanitize_inbox_untrusted_text(&from_label);
+                let note_summary = if contract_updated {
+                    format!(
+                        "CONTRACT UPDATED [{}] (v{} -> v{}): {}",
+                        stored.topic,
+                        stored.revision.saturating_sub(1),
+                        stored.revision,
+                        stored.body
+                    )
+                } else if is_question_post {
+                    format!("QUESTION [{}]: {}", stored.topic, stored.body)
+                } else {
+                    format!("note [{}]: {}", stored.topic, stored.body)
+                };
                 if target_tabs.len() <= 3 {
                     for (tid, title) in &target_tabs {
                         self.record_peer_exchange(PeerExchangeEvent::new(
@@ -2265,19 +2362,108 @@ impl AppState {
                         &note_summary,
                     ));
                 }
-                let mut msg = SessionInboxMessage::new(
-                    SessionInboxKind::BoardNote,
-                    bound_inbox_body(stored.body.clone()),
-                );
-                msg.topic = Some(stored.topic.clone());
-                msg.from_terminal_id = stored.author_terminal_id.clone();
-                msg.from_session_id = stored.author_session_id.clone();
-                msg.from_title = stored.author_title.clone();
-                msg.hop = hop;
-                let writes = notified_tids
-                    .iter()
-                    .map(|tid| (tid.clone(), msg.clone()))
-                    .collect();
+                let sanitized_note_body = sanitize_inbox_untrusted_text(&stored.body);
+                let inbox_body = if contract_updated {
+                    let prev_rev = stored.revision.saturating_sub(1);
+                    let prefix = format!(
+                        "CONTRACT UPDATED [{}] (v{prev_rev} -> v{}, by {clean_from}):\n",
+                        stored.topic, stored.revision
+                    );
+                    let suffix = format!(
+                        "\n\nAction: Re-read this updated contract via board_read if truncated, verify your files and tests against v{}, and resolve any mismatch before submitting or completing.",
+                        stored.revision
+                    );
+                    bound_middle_preserving_affixes(
+                        &prefix,
+                        &sanitized_note_body,
+                        &suffix,
+                        MAX_SESSION_INBOX_BODY_CHARS,
+                        MAX_INBOX_BODY_BYTES,
+                    )
+                } else if is_question_post {
+                    let prefix = format!("QUESTION [{}] (from {clean_from}):\n", stored.topic);
+                    let suffix = "\n\nAnswer via board_post(kind=\"contract\"|\"decision\") or sessions_send so the asking session does not guess.";
+                    bound_middle_preserving_affixes(
+                        &prefix,
+                        &sanitized_note_body,
+                        suffix,
+                        MAX_SESSION_INBOX_BODY_CHARS,
+                        MAX_INBOX_BODY_BYTES,
+                    )
+                } else {
+                    bound_inbox_body(sanitized_note_body)
+                };
+                let mut base_msg =
+                    SessionInboxMessage::new(SessionInboxKind::BoardNote, inbox_body);
+                base_msg.topic = Some(stored.topic.clone());
+                base_msg.from_terminal_id = stored.author_terminal_id.clone();
+                base_msg.from_session_id = stored.author_session_id.clone();
+                base_msg.from_title = stored.author_title.clone();
+                base_msg.hop = hop;
+                let mut writes = Vec::with_capacity(notified_tids.len());
+                for tid in &notified_tids {
+                    let mut recipient_msg = base_msg.clone();
+                    // If this recipient is currently sleeping in StandBy on a `plan_wait` batch,
+                    // preserve any buffered sibling outcomes and tell it the wait was interrupted
+                    // so `AgentStart`/inbox wakeup never silently drops suppressed reviews.
+                    let interrupted_wait = self
+                        .plan_board_ui
+                        .board_sessions
+                        .iter()
+                        .position(|s| {
+                            s.terminal_id == *tid
+                                && s.project_key == project_key
+                                && s.status == BoardSessionStatus::StandBy
+                                && !s.waiting_on_tasks.is_empty()
+                        })
+                        .map(|bs_idx| {
+                            self.plan_board_ui.board_sessions[bs_idx].status =
+                                BoardSessionStatus::Working;
+                            let remaining = std::mem::take(
+                                &mut self.plan_board_ui.board_sessions[bs_idx].waiting_on_tasks,
+                            );
+                            let reg = self.take_plan_wait_registration(tid);
+                            (remaining, reg)
+                        });
+                    if let Some((remaining, reg)) = interrupted_wait {
+                        let (mode_str, target_str, buffered, touched) = match reg {
+                            Some(r) => (
+                                r.mode.as_str(),
+                                r.target.as_str(),
+                                r.buffered_outcomes,
+                                bound_inbox_touched_paths(&r.buffered_touched_paths),
+                            ),
+                            None => ("all", "done", Vec::new(), Vec::new()),
+                        };
+                        let mut wait_suffix = String::new();
+                        if !buffered.is_empty() {
+                            wait_suffix.push_str("\n\nPreviously completed in batch:");
+                            for (_, line) in &buffered {
+                                wait_suffix.push('\n');
+                                wait_suffix.push_str(line);
+                            }
+                        }
+                        wait_suffix.push_str(&format!(
+                            "\n\nNote: Your plan_wait (mode={mode_str}, until={target_str}) for [{}] was interrupted by this board note. Re-call plan_wait after handling this note if you still want to wait on them.",
+                            remaining.join(", ")
+                        ));
+                        let max_bytes = max_body_json_bytes_for_touched(&touched);
+                        let bounded_suffix = truncate_text_to_budget(
+                            &wait_suffix,
+                            MAX_SESSION_INBOX_BODY_CHARS / 2,
+                            max_bytes / 2,
+                        );
+                        recipient_msg.body = bound_middle_preserving_affixes(
+                            "",
+                            &recipient_msg.body,
+                            &bounded_suffix,
+                            MAX_SESSION_INBOX_BODY_CHARS,
+                            max_bytes,
+                        );
+                        recipient_msg.touched_paths = touched;
+                    }
+                    writes.push((tid.clone(), recipient_msg));
+                }
                 self.dispatch_inbox_writes(
                     "selt-board-broadcast",
                     Some(project_key),
@@ -2286,7 +2472,12 @@ impl AppState {
                 );
             }
         }
-        Ok((stored, notified_tids, broadcast_suppressed))
+        Ok(BoardNotePostResult {
+            note: stored,
+            notified: notified_tids,
+            broadcast_suppressed,
+            contract_updated,
+        })
     }
 
     pub(crate) fn handle_cli_plan_board_read(&mut self, pending: PendingCliCommand) {
@@ -2315,7 +2506,7 @@ impl AppState {
                 Some(k) => Some(k),
                 None => {
                     let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                        "invalid kind '{raw}' (expected contract, decision, status, or blocker)"
+                        "invalid kind '{raw}' (expected contract, decision, question, status, or blocker)"
                     )));
                     return;
                 }
@@ -2399,7 +2590,7 @@ impl AppState {
                 Some(k) => Some(k),
                 None => {
                     let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                        "invalid kind '{raw}' (expected contract, decision, status, or blocker)"
+                        "invalid kind '{raw}' (expected contract, decision, question, status, or blocker)"
                     )));
                     return;
                 }
@@ -2594,7 +2785,12 @@ impl AppState {
             false,
             notify_terminals.as_deref(),
         ) {
-            Ok((stored, notified, broadcast_suppressed)) => {
+            Ok(BoardNotePostResult {
+                note: stored,
+                notified,
+                broadcast_suppressed,
+                contract_updated,
+            }) => {
                 if source_is_external
                     && (broadcast || has_explicit_targets)
                     && !notified.is_empty()
@@ -2602,21 +2798,39 @@ impl AppState {
                 {
                     self.record_external_target_hop(stid, &board_target_key, hop);
                 }
-                let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                let resp_msg = if contract_updated {
+                    format!(
+                        "Updated contract [{}] (v{} -> v{}, notified {} session(s))",
+                        stored.topic,
+                        stored.revision.saturating_sub(1),
+                        stored.revision,
+                        notified.len()
+                    )
+                } else {
                     format!(
                         "Posted Plan Board note [{}] (v{})",
                         stored.topic, stored.revision
-                    ),
-                    Some(json!({
-                        "noteId": stored.id,
-                        "topic": stored.topic,
-                        "kind": stored.kind.map(BoardNoteKind::as_str),
-                        "revision": stored.revision,
-                        "notifiedTerminals": notified,
-                        "broadcastSuppressed": broadcast_suppressed,
-                        "hop": hop,
-                    })),
-                ));
+                    )
+                };
+                let mut data = json!({
+                    "noteId": stored.id,
+                    "topic": stored.topic,
+                    "kind": stored.kind.map(BoardNoteKind::as_str),
+                    "revision": stored.revision,
+                    "contractUpdated": contract_updated,
+                    "notifiedTerminals": notified,
+                    "broadcastSuppressed": broadcast_suppressed,
+                    "hop": hop,
+                });
+                if contract_updated && let Some(obj) = data.as_object_mut() {
+                    obj.insert(
+                        "previousRevision".into(),
+                        json!(stored.revision.saturating_sub(1)),
+                    );
+                }
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::ok_msg(resp_msg, Some(data)));
             }
             Err(BoardNoteUpsertError::Conflict {
                 topic,
@@ -3415,6 +3629,41 @@ impl AppState {
                     return;
                 }
             };
+            let invariants = match obj.get("invariants") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for raw in arr {
+                        let Some(s) = raw.as_str() else {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                                "tasks[{i}].invariants entries must be strings"
+                            )));
+                            return;
+                        };
+                        if s.contains('\0') {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                                "tasks[{i}].invariants entries must not contain NUL bytes"
+                            )));
+                            return;
+                        }
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                                "tasks[{i}].invariants entries must be non-empty strings"
+                            )));
+                            return;
+                        }
+                        out.push(self.secret_vault.redact_str(trimmed));
+                    }
+                    out
+                }
+                Some(_) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "tasks[{i}].invariants must be an array of strings"
+                    )));
+                    return;
+                }
+            };
             let model = match obj.get("model") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => {
@@ -3433,6 +3682,7 @@ impl AppState {
                 id,
                 paths,
                 depends_on,
+                invariants,
                 model,
             });
         }
@@ -3564,6 +3814,10 @@ impl AppState {
                 .map(|n| n.topic.clone())
                 .collect();
             let mut msg = format!("Claimed plan task #{}: {}", idx + 1, task_snapshot.text);
+            if let Some(inv_block) = format_task_invariants_block(&task_snapshot.invariants) {
+                msg.push_str("\n\n");
+                msg.push_str(&inv_block);
+            }
             if let Some(summary) = format_contract_notes_summary(
                 &self.plan_board_ui.board_notes,
                 &source_project,
@@ -4044,6 +4298,10 @@ impl AppState {
             .map(|n| n.topic.clone())
             .collect();
         let mut msg = format!("Claimed plan task #{}: {}", idx + 1, task_snapshot.text);
+        if let Some(inv_block) = format_task_invariants_block(&task_snapshot.invariants) {
+            msg.push_str("\n\n");
+            msg.push_str(&inv_block);
+        }
         if let Some(summary) = format_contract_notes_summary(
             &self.plan_board_ui.board_notes,
             &source_project,
@@ -5300,12 +5558,17 @@ impl AppState {
                                 .as_deref()
                                 .map(|id| format!(" [{id}]"))
                                 .unwrap_or_default();
-                            let prefix = format!(
-                                "Plan task #{}{task_tag} reopened from review: {}\n",
-                                idx + 1,
-                                task_snapshot.text
+                            let clean_task_text = truncate_text_to_budget(
+                                &sanitize_inbox_untrusted_text(&task_snapshot.text),
+                                240,
+                                512,
                             );
-                            let mut suffix = String::new();
+                            let prefix = format!(
+                                "Plan task #{}{task_tag} reopened from review: {clean_task_text}\n",
+                                idx + 1,
+                            );
+                            let mut suffix =
+                                format_bounded_invariants_suffix(&task_snapshot.invariants);
                             if !reacquired_claims.is_empty() {
                                 suffix.push_str(&format!(
                                     "\nRe-acquired file claims: {}",

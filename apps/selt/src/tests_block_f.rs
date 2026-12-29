@@ -33,6 +33,7 @@ fn plan_sidecar_extraction_merges_github_tasks_and_enforces_review_and_batch_dis
         text: "GitHub #42: update `src/b.rs`".into(),
         paths: vec!["src/b.rs".into()],
         depends_on: Vec::new(),
+        invariants: Vec::new(),
         state: PlanTaskState::Pending,
         model: None,
         worker_id: None,
@@ -2531,6 +2532,7 @@ fn close_terminal_tab_cleans_board_state_and_resets_active_tasks() {
         text: "Build feature".into(),
         paths: vec!["src/lib.rs".into()],
         depends_on: Vec::new(),
+        invariants: Vec::new(),
         state: PlanTaskState::Active,
         model: None,
         worker_id: Some(format!("{tid}:w1")),
@@ -2952,6 +2954,7 @@ fn tool_end_cross_project_isolation_does_not_mark_active_project_task() {
         text: "Update `src/shared.rs`".into(),
         paths: vec!["src/shared.rs".into()],
         depends_on: Vec::new(),
+        invariants: Vec::new(),
         state: PlanTaskState::Pending,
         model: None,
         worker_id: None,
@@ -7579,6 +7582,360 @@ fn plan_wait_batch_fan_in_suppresses_intermediate_wakes_supports_any_and_wakes_e
             .contains("Previously completed in batch:")
     );
     assert!(guard_msgs[0].body.contains("- [b] review"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn contract_revision_broadcast_task_invariants_and_question_escalation() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("contract-inv-q-data");
+    let proj_dir = temp_dir("contract-inv-q-proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::write(proj_dir.join("src/wal.rs"), "pub fn append() {}\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+
+    let t_lead = state.terminals.seed_demo_tab("agent", b"lead\r\n");
+    let t_worker = state.terminals.seed_demo_tab("agent", b"worker\r\n");
+    let t_standalone = state.terminals.seed_demo_tab("agent", b"standalone\r\n");
+    for (tid, sid, title) in [
+        (&t_lead, "s-lead", "Lead"),
+        (&t_worker, "s-worker", "Worker"),
+        (&t_standalone, "s-standalone", "Standalone"),
+    ] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.cwd = proj_dir.clone();
+            tab.title = title.to_string();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // 1. Add tasks with structured invariants; claim surfaces invariants on both claim and claim_next.
+    let add = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": t_lead,
+            "replace": true,
+            "tasks": [
+                {
+                    "id": "wal",
+                    "text": "Implement WAL segment writer",
+                    "paths": ["src/wal.rs"],
+                    "invariants": [
+                        "fsync segment before updating in-memory index",
+                        "reject zero-length records with Err(InvalidRecord)"
+                    ]
+                },
+                {
+                    "id": "idx",
+                    "text": "Build index lookup",
+                    "invariants": ["never hold global lock during disk I/O"]
+                }
+            ]
+        }),
+    );
+    assert!(add.ok, "{:?}", add.error);
+
+    let claim1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": t_worker,
+            "taskId": "wal",
+        }),
+    );
+    assert!(claim1.ok, "{:?}", claim1.error);
+    let claim1_msg = claim1.message.as_deref().unwrap_or("");
+    assert!(claim1_msg.contains("Task invariants (must hold before review/done):"));
+    assert!(claim1_msg.contains("fsync segment before updating in-memory index"));
+    assert_eq!(
+        claim1.data.as_ref().unwrap()["task"]["invariants"],
+        json!([
+            "fsync segment before updating in-memory index",
+            "reject zero-length records with Err(InvalidRecord)"
+        ])
+    );
+
+    let claim2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim_next",
+            "sourceTerminalId": t_standalone,
+        }),
+    );
+    assert!(claim2.ok, "{:?}", claim2.error);
+    assert!(
+        claim2
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("never hold global lock during disk I/O")
+    );
+    // Mark standalone board_session Done (idle) while it still owns open task "idx" to test
+    // that contract v2+ reaches open task owners too.
+    if let Some(entry) = state
+        .plan_board_ui
+        .board_sessions
+        .iter_mut()
+        .find(|s| s.terminal_id == t_standalone)
+    {
+        entry.status = selt_runtime::plan_board::BoardSessionStatus::Done;
+    }
+
+    // 2. Contract v1 -> v2 auto-broadcasts CONTRACT UPDATED to active workers AND open task owners,
+    //    sets contractUpdated=true & previousRevision=1, and skips no-op reposts.
+    let v1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t_lead,
+            "topic": "contract:wal-format",
+            "kind": "contract",
+            "message": "Header is [u32 len][u32 crc32]",
+        }),
+    );
+    assert!(v1.ok, "{:?}", v1.error);
+    assert_eq!(v1.data.as_ref().unwrap()["revision"], 1);
+    assert_eq!(v1.data.as_ref().unwrap()["contractUpdated"], false);
+    let _ = drain_session_inbox(&events_dir, &t_worker, "test");
+    let _ = drain_session_inbox(&events_dir, &t_standalone, "test");
+
+    let v2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t_lead,
+            "topic": "contract:wal-format",
+            "kind": "contract",
+            "message": "Header is [u32 len][u32 crc32][u64 epoch]",
+        }),
+    );
+    assert!(v2.ok, "{:?}", v2.error);
+    assert_eq!(v2.data.as_ref().unwrap()["revision"], 2);
+    assert_eq!(v2.data.as_ref().unwrap()["contractUpdated"], true);
+    assert_eq!(v2.data.as_ref().unwrap()["previousRevision"], 1);
+    assert!(
+        v2.message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Updated contract [contract:wal-format] (v1 -> v2")
+    );
+
+    let worker_v2 = drain_session_inbox(&events_dir, &t_worker, "test");
+    assert_eq!(worker_v2.len(), 1);
+    assert_eq!(worker_v2[0].kind, SessionInboxKind::BoardNote);
+    assert!(
+        worker_v2[0]
+            .body
+            .contains("CONTRACT UPDATED [contract:wal-format] (v1 -> v2, by Lead):")
+    );
+    assert!(worker_v2[0].body.contains("[u64 epoch]"));
+    assert!(
+        worker_v2[0]
+            .body
+            .contains("verify your files and tests against v2")
+    );
+
+    let standalone_v2 = drain_session_inbox(&events_dir, &t_standalone, "test");
+    assert_eq!(standalone_v2.len(), 1);
+    assert!(
+        standalone_v2[0]
+            .body
+            .contains("CONTRACT UPDATED [contract:wal-format]")
+    );
+
+    // Idempotent v2 re-post reports contractUpdated: false and sends no duplicate mail.
+    let v2_noop = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t_lead,
+            "topic": "contract:wal-format",
+            "kind": "contract",
+            "message": "Header is [u32 len][u32 crc32][u64 epoch]",
+        }),
+    );
+    assert!(v2_noop.ok, "{:?}", v2_noop.error);
+    assert_eq!(v2_noop.data.as_ref().unwrap()["contractUpdated"], false);
+    assert!(drain_session_inbox(&events_dir, &t_worker, "test").is_empty());
+
+    // 3. Question escalation interrupts StandBy coordinator WITHOUT discarding buffered batch
+    //    outcomes, explains that plan_wait was interrupted, and filters via board_read(kind="question").
+    let lead_wait = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_lead,
+            "taskIds": ["wal", "idx"],
+            "mode": "all",
+            "until": "review",
+        }),
+    );
+    assert!(lead_wait.ok, "{:?}", lead_wait.error);
+    // Standalone submits "idx" for review while lead still awaits "wal" -> buffered (with invariants!).
+    let rev_idx = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_standalone,
+            "taskId": "idx",
+            "reviewerTerminalId": t_lead,
+            "summary": "Index lookup ready",
+        }),
+    );
+    assert!(rev_idx.ok, "{:?}", rev_idx.error);
+    assert_eq!(rev_idx.data.as_ref().unwrap()["batchedForWaiter"], true);
+    assert!(drain_session_inbox(&events_dir, &t_lead, "test").is_empty());
+
+    let q_post = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t_worker,
+            "topic": "question:wal-endianness",
+            "kind": "question",
+            "message": "Should epoch be encoded little-endian or big-endian?",
+        }),
+    );
+    assert!(q_post.ok, "{:?}", q_post.error);
+    let lead_q = drain_session_inbox(&events_dir, &t_lead, "test");
+    assert_eq!(lead_q.len(), 1);
+    assert!(
+        lead_q[0]
+            .body
+            .contains("QUESTION [question:wal-endianness] (from Worker):")
+    );
+    assert!(lead_q[0].body.contains("little-endian or big-endian"));
+    assert!(lead_q[0].body.contains("Previously completed in batch:"));
+    assert!(lead_q[0].body.contains("- [idx] review"));
+    assert!(
+        lead_q[0]
+            .body
+            .contains("never hold global lock during disk I/O")
+    );
+    assert!(
+        lead_q[0]
+            .body
+            .contains("plan_wait (mode=all, until=review) for [wal] was interrupted")
+    );
+    assert_eq!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.terminal_id == t_lead)
+            .unwrap()
+            .status,
+        selt_runtime::plan_board::BoardSessionStatus::Working
+    );
+
+    // Answering a question on the SAME topic with kind=contract must NOT falsely claim v1 -> v2 contract update.
+    let q_to_contract = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t_lead,
+            "topic": "question:wal-endianness",
+            "kind": "contract",
+            "message": "Epoch is always little-endian u64.",
+        }),
+    );
+    assert!(q_to_contract.ok, "{:?}", q_to_contract.error);
+    assert_eq!(
+        q_to_contract.data.as_ref().unwrap()["contractUpdated"],
+        false
+    );
+    let _ = drain_session_inbox(&events_dir, &t_worker, "test");
+    let _ = drain_session_inbox(&events_dir, &t_standalone, "test");
+
+    // Post a separate question so board_read(kind="question") filter is exercised too.
+    let q_post2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_post",
+            "sourceTerminalId": t_worker,
+            "topic": "question:wal-crc",
+            "kind": "question",
+            "message": "CRC32C or IEEE CRC32?",
+        }),
+    );
+    assert!(q_post2.ok, "{:?}", q_post2.error);
+    let _ = drain_session_inbox(&events_dir, &t_lead, "test");
+
+    let read_q = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_board_read",
+            "sourceTerminalId": t_lead,
+            "kind": "question",
+        }),
+    );
+    assert!(read_q.ok, "{:?}", read_q.error);
+    let q_notes = read_q.data.as_ref().unwrap()["notes"].as_array().unwrap();
+    assert_eq!(q_notes.len(), 1);
+    assert_eq!(q_notes[0]["kind"], "question");
+
+    // 4. Review submit & reopen both carry task invariants automatically (lead is already Working).
+    let rev = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "wal",
+            "reviewerTerminalId": t_lead,
+            "summary": "Implemented WAL",
+        }),
+    );
+    assert!(rev.ok, "{:?}", rev.error);
+    let lead_rev = drain_session_inbox(&events_dir, &t_lead, "test");
+    assert_eq!(lead_rev.len(), 1);
+    assert!(
+        lead_rev[0]
+            .body
+            .contains("fsync segment before updating in-memory index")
+    );
+
+    let reopen = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_lead,
+            "taskId": "wal",
+            "outcome": "reopen",
+            "message": "Missing zero-length record check",
+        }),
+    );
+    assert!(reopen.ok, "{:?}", reopen.error);
+    let worker_reopen = drain_session_inbox(&events_dir, &t_worker, "test");
+    assert_eq!(worker_reopen.len(), 1);
+    assert!(
+        worker_reopen[0]
+            .body
+            .contains("reject zero-length records with Err(InvalidRecord)")
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

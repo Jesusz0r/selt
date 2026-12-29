@@ -122,7 +122,7 @@ pub const EXTERNAL_TOOL_SPECS: &[ExternalToolSpec] = &[
         mcp_tool: "board_post",
         category: "Plan Board",
         cli_command: Some("selt board post [--topic <t>] [--kind <k>] [--no-broadcast] <message>"),
-        summary: "Post or upsert a shared contract, decision, status, or blocker note.",
+        summary: "Post or upsert a shared contract, decision, question, status, or blocker note (contract revisions v2+ auto-broadcast updates to active peers).",
         mutating: true,
     },
     ExternalToolSpec {
@@ -136,9 +136,9 @@ pub const EXTERNAL_TOOL_SPECS: &[ExternalToolSpec] = &[
         mcp_tool: "plan_add",
         category: "Plan Board",
         cli_command: Some(
-            "selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... <text>",
+            "selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--invariant <text>]... <text>",
         ),
-        summary: "Add or replace structured DAG tasks with file ownership and dependencies.",
+        summary: "Add or replace structured DAG tasks with file ownership, dependencies, and required invariants.",
         mutating: true,
     },
     ExternalToolSpec {
@@ -456,7 +456,7 @@ fn write_selt_tools_skill_body(out: &mut String) {
     );
     out.push_str("## Multi-Agent Coordination Rules\n\n");
     out.push_str(
-        "1. **Contract-first, failure invariants & shared-package hygiene:** Before parallel fan-out, publish exact shared interfaces via `board_post` (`kind=\"contract\"`, `topic=\"contract:<area>\"`) pinning exported signatures, file ownership, distinct test-helper prefixes, **and cross-module failure/consistency invariants** (e.g., durability write-order & rollback on disk error, snapshot LSN/epoch watermarks, shutdown drain semantics, error precedence) so parallel workers never create seam bugs or break sibling builds. After dispatching a parallel batch, coordinators can enter StandBy via `plan_wait(task_ids=[...], mode=\"all\", until=\"review\")` to wake once with a consolidated summary (or early on failures/blocks) instead of burning separate turns per worker; workers blocked on a prerequisite wait with `plan_wait(task_ids=[...], until=\"done\")` (no polling loops). Use `kind=\"status\"` with `broadcast=false` for passive updates and `notify_terminals` for targeted notices.\n",
+        "1. **Contract-first, task invariants, question escalation & shared-package hygiene:** Before parallel fan-out, publish exact shared interfaces via `board_post` (`kind=\"contract\"`, `topic=\"contract:<area>\"`) pinning exported signatures, file ownership, distinct test-helper prefixes, **and cross-module failure/consistency invariants** (e.g., durability write-order & rollback on disk error, snapshot LSN/epoch watermarks, shutdown drain semantics, error precedence) so parallel workers never create seam bugs or break sibling builds. Attach task-specific `invariants` in `plan_add` so workers and reviewers automatically see them on claim, dispatch, review, and reopen. Updating an existing contract note (`v2+`) automatically broadcasts a `CONTRACT UPDATED` notice to active peers and task owners. If a worker hits a contract ambiguity, escalate it explicitly via `board_post(kind=\"question\", topic=\"question:<area>\")` instead of silently guessing. After dispatching a parallel batch, coordinators can enter StandBy via `plan_wait(task_ids=[...], mode=\"all\", until=\"review\")` to wake once with a consolidated summary (or early on failures/blocks) instead of burning separate turns per worker; workers blocked on a prerequisite wait with `plan_wait(task_ids=[...], until=\"done\")` (no polling loops). Use `kind=\"status\"` with `broadcast=false` for passive updates and `notify_terminals` for targeted notices.\n",
     );
     out.push_str(
         "2. **Required worker brief (`handoff` / `plan_dispatch`):** Every delegated brief must state the exact `task_id`, disjoint owned `paths` (and not to edit outside them), the `contract:*` topic(s) to follow verbatim, a concrete test deliverable (unit + edge cases + race/concurrency tests, exit 0 — never settle for only a pre-existing smoke test), and to hand back via `plan_submit_review`.\n",

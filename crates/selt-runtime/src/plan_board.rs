@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use selt_shared::plan_task::plan_list_entries;
-pub use selt_shared::plan_task::{MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_NOTE_TOPIC_CHARS};
+pub use selt_shared::plan_task::{
+    MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_NOTE_TOPIC_CHARS, MAX_TASK_INVARIANT_CHARS,
+    MAX_TASK_INVARIANTS,
+};
 use selt_shared::subagent_wire::subagent_paths_overlap;
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +101,8 @@ pub struct PlanTask {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub review_round: u32,
 }
@@ -409,6 +414,7 @@ pub fn parse_plan_tasks(text: &str, cwd: Option<&Path>) -> Vec<PlanTask> {
             blocked_reason: None,
             id,
             depends_on,
+            invariants: Vec::new(),
             review_round: 0,
         });
     }
@@ -633,6 +639,8 @@ pub struct NewPlanTaskSpec {
     pub paths: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub invariants: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -866,6 +874,7 @@ pub fn add_plan_tasks(
         id: Option<String>,
         paths: Vec<String>,
         depends_on: Vec<String>,
+        invariants: Vec<String>,
         model: Option<String>,
     }
 
@@ -947,6 +956,38 @@ pub fn add_plan_tasks(
             }
         }
 
+        let mut seen_invariants = BTreeSet::new();
+        let mut invariants = Vec::new();
+        for raw_inv in &spec.invariants {
+            if raw_inv.contains('\0') {
+                return Err("plan task invariant must not contain NUL bytes".to_string());
+            }
+            let cleaned: String = raw_inv
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if cleaned.is_empty() {
+                return Err("plan task invariant must not be empty".to_string());
+            }
+            if cleaned.chars().count() > MAX_TASK_INVARIANT_CHARS {
+                return Err(format!(
+                    "plan task invariant exceeds {MAX_TASK_INVARIANT_CHARS} characters"
+                ));
+            }
+            let key = cleaned.to_ascii_lowercase();
+            if seen_invariants.insert(key) {
+                if invariants.len() >= MAX_TASK_INVARIANTS {
+                    return Err(format!(
+                        "plan task exceeds maximum of {MAX_TASK_INVARIANTS} invariants"
+                    ));
+                }
+                invariants.push(cleaned);
+            }
+        }
+
         let model = spec
             .model
             .as_deref()
@@ -960,6 +1001,7 @@ pub fn add_plan_tasks(
             id: explicit_id,
             paths,
             depends_on: deps,
+            invariants,
             model,
         });
     }
@@ -972,6 +1014,7 @@ pub fn add_plan_tasks(
             id: explicit_id,
             paths,
             depends_on,
+            invariants,
             model,
         } = spec;
         let id = match explicit_id {
@@ -1001,6 +1044,7 @@ pub fn add_plan_tasks(
             blocked_reason: None,
             id: Some(id),
             depends_on,
+            invariants,
             review_round: 0,
         });
         added_indices.push(idx);
@@ -1243,6 +1287,9 @@ pub fn preserve_task_collab_metadata(next_tasks: &mut [PlanTask], previous: &[Pl
         if next.depends_on.is_empty() && !prev.depends_on.is_empty() {
             next.depends_on = prev.depends_on.clone();
         }
+        if next.invariants.is_empty() && !prev.invariants.is_empty() {
+            next.invariants = prev.invariants.clone();
+        }
         next.owner_terminal_id = prev.owner_terminal_id.clone();
         next.owner_session_id = prev.owner_session_id.clone();
         next.reviewer_terminal_id = prev.reviewer_terminal_id.clone();
@@ -1350,6 +1397,13 @@ pub fn format_dispatch_briefing(
         let paths: Vec<String> = assigned.paths.iter().map(|p| format!("`{p}`")).collect();
         lines.push(format!("Paths: {}", paths.join(", ")));
     }
+    if !assigned.invariants.is_empty() {
+        lines.push(String::new());
+        lines.push("### Required invariants".to_string());
+        for inv in &assigned.invariants {
+            lines.push(format!("- {inv}"));
+        }
+    }
     if is_review_task(assigned) {
         lines.push(String::new());
         lines.push("### Read-only review".to_string());
@@ -1390,6 +1444,19 @@ pub fn format_dispatch_briefing(
     lines.join("\n")
 }
 
+/// Format a task's required invariants block for claim, review, and reopen messages.
+pub fn format_task_invariants_block(invariants: &[String]) -> Option<String> {
+    if invariants.is_empty() {
+        return None;
+    }
+    let mut out = String::from("Task invariants (must hold before review/done):");
+    for inv in invariants {
+        out.push_str("\n- ");
+        out.push_str(inv);
+    }
+    Some(out)
+}
+
 pub const MAX_BOARD_NOTES: usize = 64;
 pub const MAX_BOARD_NOTES_TOTAL_BYTES: usize = 256 * 1024;
 pub const MAX_BOARD_SESSION_PATHS: usize = 12;
@@ -1399,6 +1466,7 @@ pub const MAX_BOARD_SESSION_PATHS: usize = 12;
 pub enum BoardNoteKind {
     Contract,
     Decision,
+    Question,
     Status,
     Blocker,
 }
@@ -1408,6 +1476,7 @@ impl BoardNoteKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "contract" => Some(Self::Contract),
             "decision" => Some(Self::Decision),
+            "question" => Some(Self::Question),
             "status" => Some(Self::Status),
             "blocker" => Some(Self::Blocker),
             _ => None,
@@ -1418,6 +1487,7 @@ impl BoardNoteKind {
         match self {
             Self::Contract => "contract",
             Self::Decision => "decision",
+            Self::Question => "question",
             Self::Status => "status",
             Self::Blocker => "blocker",
         }
@@ -1654,6 +1724,9 @@ pub fn upsert_board_note(
                     current: Box::new(notes[idx].clone()),
                 });
             }
+            if note.kind.is_none() {
+                note.kind = notes[idx].kind;
+            }
             if notes[idx].body == note.body && notes[idx].kind == note.kind {
                 return Ok((notes[idx].clone(), false));
             }
@@ -1794,6 +1867,9 @@ pub fn is_contract_or_decision_note(note: &BoardNote) -> bool {
     ) {
         return true;
     }
+    if note.kind.is_some() {
+        return false;
+    }
     let topic_lower = note.topic.trim().to_ascii_lowercase();
     topic_lower.starts_with("contract:") || topic_lower.starts_with("decision:")
 }
@@ -1891,7 +1967,7 @@ fn truncate_utf8_with_suffix(text: &str, max_bytes: usize, suffix: &str) -> Stri
     format!("{trimmed}{suffix}")
 }
 
-fn is_contract_note_bucket(note: &BoardNote) -> bool {
+pub fn is_contract_note(note: &BoardNote) -> bool {
     note.kind == Some(BoardNoteKind::Contract)
         || (note.kind.is_none()
             && note
@@ -1911,7 +1987,7 @@ fn ordered_contract_and_decision_notes<'a>(
         if note.project_key != project_key || !is_contract_or_decision_note(note) {
             continue;
         }
-        if is_contract_note_bucket(note) {
+        if is_contract_note(note) {
             contracts.push(note);
         } else {
             decisions.push(note);
@@ -2098,6 +2174,9 @@ pub fn format_board_peers_context_with_style(
             if let Some(reason) = task.blocked_reason.as_deref() {
                 extra.push_str(&format!(" [blocked: {reason}]"));
             }
+            if !task.invariants.is_empty() {
+                extra.push_str(&format!(" [{} invariant(s)]", task.invariants.len()));
+            }
             lines.push(format!("- [{state_label}] {collapsed_text}{extra}"));
         }
     }
@@ -2270,6 +2349,7 @@ mod tests {
             blocked_reason: None,
             id: None,
             depends_on: Vec::new(),
+            invariants: Vec::new(),
             review_round: 0,
         }
     }
@@ -3085,6 +3165,7 @@ mod tests {
                     id: None,
                     paths: vec![],
                     depends_on: vec![],
+                    invariants: vec![],
                     model: None,
                 },
                 NewPlanTaskSpec {
@@ -3092,6 +3173,7 @@ mod tests {
                     id: Some("BE".to_string()),
                     paths: vec!["src/be.rs".to_string()],
                     depends_on: vec!["t2".to_string()],
+                    invariants: vec![],
                     model: None,
                 },
                 NewPlanTaskSpec {
@@ -3099,6 +3181,7 @@ mod tests {
                     id: Some("fe".to_string()),
                     paths: vec!["src/fe.rs".to_string()],
                     depends_on: vec!["t2".to_string()],
+                    invariants: vec![],
                     model: None,
                 },
                 NewPlanTaskSpec {
@@ -3106,6 +3189,7 @@ mod tests {
                     id: Some("t1".to_string()),
                     paths: vec![],
                     depends_on: vec!["be".to_string(), "fe".to_string()],
+                    invariants: vec![],
                     model: None,
                 },
             ],
@@ -3150,6 +3234,7 @@ mod tests {
                 id: Some("bad".to_string()),
                 paths: vec![],
                 depends_on: vec!["nonexistent".to_string()],
+                invariants: vec![],
                 model: None,
             }],
             None,
@@ -3282,6 +3367,7 @@ mod tests {
                 text: "Implement store/router and read/write endpoints in packages/api".to_string(),
                 paths: vec!["packages/api/store.ts".to_string()],
                 depends_on: Vec::new(),
+                invariants: Vec::new(),
                 model: None,
             }],
             None,
@@ -3290,5 +3376,130 @@ mod tests {
         .unwrap();
         assert_eq!(added, vec![0]);
         assert_eq!(tasks[0].paths, vec!["packages/api/store.ts"]);
+    }
+
+    #[test]
+    fn task_invariants_validation_preservation_and_question_kind() {
+        assert_eq!(
+            BoardNoteKind::parse("question"),
+            Some(BoardNoteKind::Question)
+        );
+        assert_eq!(BoardNoteKind::Question.as_str(), "question");
+
+        let mut contract_explicit = sample_note("n1", "p", "schema", "v1", 1);
+        contract_explicit.kind = Some(BoardNoteKind::Contract);
+        assert!(is_contract_note(&contract_explicit));
+        assert!(is_contract_or_decision_note(&contract_explicit));
+        let contract_prefix = sample_note("n2", "p", "contract:api", "v1", 2);
+        assert!(is_contract_note(&contract_prefix));
+        assert!(is_contract_or_decision_note(&contract_prefix));
+        let mut question_note = sample_note("n3", "p", "contract:api", "which status code?", 3);
+        question_note.kind = Some(BoardNoteKind::Question);
+        assert!(!is_contract_note(&question_note));
+        assert!(!is_contract_or_decision_note(&question_note));
+
+        // Updating a named contract without re-specifying kind preserves `kind=Contract`.
+        let mut notes = Vec::new();
+        upsert_board_note(&mut notes, contract_explicit, None).unwrap();
+        let (updated, changed) =
+            upsert_board_note(&mut notes, sample_note("n4", "p", "schema", "v2", 4), None).unwrap();
+        assert!(changed);
+        assert_eq!(updated.revision, 2);
+        assert_eq!(updated.kind, Some(BoardNoteKind::Contract));
+
+        let mut tasks = Vec::new();
+        add_plan_tasks(
+            &mut tasks,
+            &[NewPlanTaskSpec {
+                id: Some("wal".to_string()),
+                text: "Build WAL writer".to_string(),
+                paths: vec!["src/wal.rs".to_string()],
+                depends_on: Vec::new(),
+                invariants: vec![
+                    "  fsync before updating index  ".to_string(),
+                    "FSYNC BEFORE UPDATING INDEX".to_string(),
+                    "reject zero-length records".to_string(),
+                ],
+                model: None,
+            }],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            tasks[0].invariants,
+            vec![
+                "fsync before updating index".to_string(),
+                "reject zero-length records".to_string(),
+            ]
+        );
+        let block = format_task_invariants_block(&tasks[0].invariants).unwrap();
+        assert!(block.contains("fsync before updating index"));
+        assert!(block.contains("reject zero-length records"));
+
+        let briefing =
+            format_dispatch_briefing("w1", &tasks[0], &[("w1".to_string(), tasks[0].clone())]);
+        assert!(briefing.contains("### Required invariants"));
+        assert!(briefing.contains("- fsync before updating index"));
+
+        // Preserved across PLAN.md reloads.
+        let mut reloaded = parse_plan_tasks("## Plan\n- [ ] Build WAL writer [id:wal]\n", None);
+        assert_eq!(reloaded.len(), 1);
+        assert!(reloaded[0].invariants.is_empty());
+        preserve_task_collab_metadata(&mut reloaded, &tasks);
+        assert_eq!(reloaded[0].invariants, tasks[0].invariants);
+
+        // NUL, control-char-only, and cap validation.
+        assert!(
+            add_plan_tasks(
+                &mut tasks,
+                &[NewPlanTaskSpec {
+                    id: Some("bad1".to_string()),
+                    text: "Bad".to_string(),
+                    paths: vec![],
+                    depends_on: vec![],
+                    invariants: vec!["bad\0inv".to_string()],
+                    model: None,
+                }],
+                None,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            add_plan_tasks(
+                &mut tasks,
+                &[NewPlanTaskSpec {
+                    id: Some("bad-empty".to_string()),
+                    text: "Bad".to_string(),
+                    paths: vec![],
+                    depends_on: vec![],
+                    invariants: vec!["\x07".to_string()],
+                    model: None,
+                }],
+                None,
+                false,
+            )
+            .is_err()
+        );
+        let too_many: Vec<String> = (0..=MAX_TASK_INVARIANTS)
+            .map(|i| format!("inv {i}"))
+            .collect();
+        assert!(
+            add_plan_tasks(
+                &mut tasks,
+                &[NewPlanTaskSpec {
+                    id: Some("bad2".to_string()),
+                    text: "Bad".to_string(),
+                    paths: vec![],
+                    depends_on: vec![],
+                    invariants: too_many,
+                    model: None,
+                }],
+                None,
+                false,
+            )
+            .is_err()
+        );
     }
 }

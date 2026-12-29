@@ -10,7 +10,10 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
-use selt_shared::plan_task::{MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_NOTE_TOPIC_CHARS};
+use selt_shared::plan_task::{
+    MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_NOTE_TOPIC_CHARS, MAX_TASK_INVARIANT_CHARS,
+    MAX_TASK_INVARIANTS,
+};
 use selt_shared::project_claims::{MAX_CLAIM_REASON_CHARS, normalize_claim_path};
 use selt_shared::session_inbox::{MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS};
 use selt_shared::session_meta::{
@@ -289,6 +292,18 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
         },
     );
     task_item_props.insert(
+        "invariants".to_string(),
+        ToolSchema {
+            kind: SchemaType::Array,
+            items: Some(Box::new(ToolSchema {
+                kind: SchemaType::String,
+                min_length: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    task_item_props.insert(
         "model".to_string(),
         ToolSchema {
             kind: SchemaType::String,
@@ -356,8 +371,8 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["contract", "decision", "status", "blocker"],
-                        "description": "Optional note classification for board_post or filter for board_read."
+                        "enum": ["contract", "decision", "question", "status", "blocker"],
+                        "description": "Optional note classification for board_post or filter for board_read. Updating a 'contract' note (v2+) automatically broadcasts CONTRACT UPDATED to active peers; 'question' broadcasts contract/spec questions so workers do not guess."
                     },
                     "task_index": {
                         "type": "integer",
@@ -400,6 +415,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                                 "id": { "type": "string", "minLength": 1 },
                                 "paths": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                                 "depends_on": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                                "invariants": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Optional concrete invariants (1..=8) that must hold before review/done; surfaced automatically on claim, dispatch, review, and reopen." },
                                 "model": { "type": "string", "minLength": 1 }
                             }
                         },
@@ -2391,18 +2407,24 @@ fn run_sessions_board_post(
         None => None,
     };
 
-    let kind = match input
+    let kind: Option<&'static str> = match input
         .get("kind")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(k) if matches!(k, "contract" | "decision" | "status" | "blocker") => Some(k),
-        Some(k) => {
-            return ToolExecResult::refused(format!(
-                "error: invalid kind '{k}' (expected contract, decision, status, or blocker)"
-            ));
-        }
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "contract" => Some("contract"),
+            "decision" => Some("decision"),
+            "question" => Some("question"),
+            "status" => Some("status"),
+            "blocker" => Some("blocker"),
+            _ => {
+                return ToolExecResult::refused(format!(
+                    "error: invalid kind '{raw}' (expected contract, decision, question, status, or blocker)"
+                ));
+            }
+        },
         None => None,
     };
 
@@ -2725,6 +2747,55 @@ fn run_sessions_plan_add(
                 }
             }
             out_task.insert("depends_on".to_string(), json!(deps));
+        }
+        if let Some(inv_val) = task_obj.get("invariants").filter(|v| !v.is_null()) {
+            let Some(inv_arr) = inv_val.as_array() else {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] invariants must be an array of strings"
+                ));
+            };
+            let mut seen_inv = BTreeSet::new();
+            let mut invariants = Vec::with_capacity(inv_arr.len());
+            for raw in inv_arr {
+                let Some(s) = raw.as_str() else {
+                    return ToolExecResult::refused(format!(
+                        "error: sessions plan_add task[{idx}] invariants entries must be strings"
+                    ));
+                };
+                if s.contains('\0') {
+                    return ToolExecResult::refused(format!(
+                        "error: sessions plan_add task[{idx}] invariants entries must not contain NUL bytes"
+                    ));
+                }
+                let cleaned: String = s
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if cleaned.is_empty() {
+                    return ToolExecResult::refused(format!(
+                        "error: sessions plan_add task[{idx}] invariants entries must not be empty"
+                    ));
+                }
+                if cleaned.chars().count() > MAX_TASK_INVARIANT_CHARS {
+                    return ToolExecResult::refused(format!(
+                        "error: sessions plan_add task[{idx}] invariant exceeds {MAX_TASK_INVARIANT_CHARS} chars"
+                    ));
+                }
+                if seen_inv.insert(cleaned.to_ascii_lowercase()) {
+                    if invariants.len() >= MAX_TASK_INVARIANTS {
+                        return ToolExecResult::refused(format!(
+                            "error: sessions plan_add task[{idx}] exceeds {MAX_TASK_INVARIANTS} invariants"
+                        ));
+                    }
+                    invariants.push(cleaned);
+                }
+            }
+            if !invariants.is_empty() {
+                out_task.insert("invariants".to_string(), json!(invariants));
+            }
         }
         if let Some(model_val) = task_obj.get("model") {
             let Some(model) = model_val.as_str().map(str::trim) else {
@@ -4981,6 +5052,71 @@ mod tests {
             env_bp["command"]["notifyTerminals"],
             json!(["term-2", "term-3"])
         );
+
+        // board_post with kind=question + plan_add with invariants.
+        let (sock_q, srv_q) = spawn_one_shot(
+            "p4-q",
+            json!({ "ok": true, "exitCode": 0, "message": "Posted" }),
+        );
+        let res_q = run_sessions_board_post(
+            &ctx,
+            &json!({
+                "action": "board_post",
+                "topic": "question:wal",
+                "kind": "question",
+                "message": "Should truncated frames return EOF or CorruptFrame?",
+            }),
+            Some(CliDiscoveryTarget {
+                socket_path: sock_q.clone(),
+                token: "tok-q".into(),
+            }),
+            0,
+            Some("term-2"),
+        );
+        assert!(!res_q.is_error, "question post failed: {}", res_q.content);
+        let env_q = srv_q.join().unwrap();
+        let _ = std::fs::remove_file(&sock_q);
+        assert_eq!(env_q["command"]["kind"], "question");
+        assert_eq!(env_q["command"]["broadcast"], true);
+
+        let (sock_inv, srv_inv) = spawn_one_shot(
+            "p4-inv",
+            json!({ "ok": true, "exitCode": 0, "message": "Added" }),
+        );
+        let res_inv = run_sessions_plan_add(
+            &ctx,
+            &json!({
+                "action": "plan_add",
+                "tasks": [{
+                    "id": "wal",
+                    "text": "Build WAL",
+                    "invariants": ["fsync before index", "FSYNC BEFORE INDEX", "no partial writes"],
+                }],
+            }),
+            Some(CliDiscoveryTarget {
+                socket_path: sock_inv.clone(),
+                token: "tok-inv".into(),
+            }),
+            Some("term-1"),
+        );
+        assert!(
+            !res_inv.is_error,
+            "invariants plan_add failed: {}",
+            res_inv.content
+        );
+        let env_inv = srv_inv.join().unwrap();
+        let _ = std::fs::remove_file(&sock_inv);
+        assert_eq!(
+            env_inv["command"]["tasks"][0]["invariants"],
+            json!(["fsync before index", "no partial writes"])
+        );
+        let bad_inv = run_sessions_plan_add(
+            &ctx,
+            &json!({ "action": "plan_add", "tasks": [{ "text": "Bad", "invariants": ["x\0y"] }] }),
+            None,
+            Some("term-1"),
+        );
+        assert!(bad_inv.is_error);
 
         let _ = std::fs::remove_dir_all(&root);
     }

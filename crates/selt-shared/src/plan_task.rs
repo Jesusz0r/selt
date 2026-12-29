@@ -3,6 +3,8 @@
 
 pub const MAX_BOARD_NOTE_TOPIC_CHARS: usize = 80;
 pub const MAX_BOARD_NOTE_BODY_CHARS: usize = 16_000;
+pub const MAX_TASK_INVARIANTS: usize = 8;
+pub const MAX_TASK_INVARIANT_CHARS: usize = 240;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanListEntry {

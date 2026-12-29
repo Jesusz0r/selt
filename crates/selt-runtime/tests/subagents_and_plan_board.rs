@@ -291,6 +291,7 @@ fn plan_board_parsing_dispatch_selection_and_finalization() {
         blocked_reason: None,
         id: None,
         depends_on: Vec::new(),
+        invariants: Vec::new(),
         review_round: 0,
     };
     let merged = merge_plan_with_external_tasks(vec![tasks[0].clone()], &[gh_task], 50);

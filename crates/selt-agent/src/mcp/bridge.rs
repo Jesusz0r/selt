@@ -192,7 +192,7 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "topic": { "type": "string", "description": "Optional case-insensitive topic substring filter." },
-                        "kind": { "type": "string", "enum": ["contract", "decision", "status", "blocker"], "description": "Optional note kind filter." }
+                        "kind": { "type": "string", "enum": ["contract", "decision", "question", "status", "blocker"], "description": "Optional note kind filter." }
                     },
                     "additionalProperties": false
                 },
@@ -203,12 +203,12 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "board_post",
-                "description": "Post or upsert a shared note on the current project's Selt Plan Board. Named topics upsert case-insensitively; 'general' appends.",
+                "description": "Post or upsert a shared note on the current project's Selt Plan Board. Named topics upsert case-insensitively (updating a 'contract' note at v2+ automatically broadcasts CONTRACT UPDATED to active peers; use kind='question' to escalate contract ambiguities); 'general' appends.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "topic": { "type": "string", "description": "Note topic (default: 'general')." },
-                        "kind": { "type": "string", "enum": ["contract", "decision", "status", "blocker"], "description": "Optional note kind." },
+                        "kind": { "type": "string", "enum": ["contract", "decision", "question", "status", "blocker"], "description": "Optional note kind." },
                         "message": { "type": "string", "description": "Note body text." },
                         "broadcast": { "type": "boolean", "description": "Whether to notify active peers (default: true, except kind=status defaults to false). Pass false for passive status notes." },
                         "expected_revision": { "type": "integer", "minimum": 0, "description": "Optional optimistic concurrency revision check (CAS)." },
@@ -346,6 +346,7 @@ fn tool_definitions() -> Value {
                                     "id": { "type": "string", "description": "Optional stable DAG task ID." },
                                     "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional file/directory paths this task owns." },
                                     "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite task IDs." },
+                                    "invariants": { "type": "array", "items": { "type": "string" }, "description": "Optional concrete invariants (1..=8) that must hold before review/done; surfaced on claim, dispatch, review, and reopen." },
                                     "model": { "type": "string", "description": "Optional preferred model for dispatch." }
                                 },
                                 "required": ["text"],
@@ -1868,12 +1869,33 @@ mod tests {
 
         let add = build_tool_command(
             "plan_add",
-            &json!({ "tasks": [{ "text": "Build", "id": "t1" }], "replace": true }),
+            &json!({
+                "tasks": [{
+                    "text": "Build",
+                    "id": "t1",
+                    "invariants": ["fsync before index"]
+                }],
+                "replace": true
+            }),
             &env,
         )
         .unwrap();
         assert_eq!(add["type"], "plan_task_add");
         assert_eq!(add["replace"], true);
+        assert_eq!(add["tasks"][0]["invariants"], json!(["fsync before index"]));
+
+        let q_post = build_tool_command(
+            "board_post",
+            &json!({
+                "topic": "question:schema",
+                "kind": "question",
+                "message": "Null or omit missing field?",
+            }),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(q_post["kind"], "question");
+        assert_eq!(q_post["broadcast"], true);
 
         let dispatch = build_tool_command(
             "plan_dispatch",

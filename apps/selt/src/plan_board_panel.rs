@@ -160,6 +160,7 @@ pub(crate) enum PlanNoteFilter {
     All,
     Contract,
     Decision,
+    Question,
     Status,
     Blocker,
 }

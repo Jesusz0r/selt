@@ -91,6 +91,7 @@ fn note_kind_palette(kind: Option<BoardNoteKind>, p: SeltPalette) -> (Color, Col
     match kind {
         Some(BoardNoteKind::Contract) => (p.accent, p.accent.alpha(0.12)),
         Some(BoardNoteKind::Decision) => (p.green, p.green.alpha(0.12)),
+        Some(BoardNoteKind::Question) => (p.yellow, p.yellow.alpha(0.14)),
         Some(BoardNoteKind::Blocker) => (p.red, p.red.alpha(0.14)),
         Some(BoardNoteKind::Status) | None => (p.text_dim, p.bg_raised),
     }
@@ -101,6 +102,7 @@ fn note_matches_filter(note: &BoardNote, filter: PlanNoteFilter) -> bool {
         PlanNoteFilter::All => true,
         PlanNoteFilter::Contract => note.kind == Some(BoardNoteKind::Contract),
         PlanNoteFilter::Decision => note.kind == Some(BoardNoteKind::Decision),
+        PlanNoteFilter::Question => note.kind == Some(BoardNoteKind::Question),
         PlanNoteFilter::Status => note.kind == Some(BoardNoteKind::Status),
         PlanNoteFilter::Blocker => note.kind == Some(BoardNoteKind::Blocker),
     }
@@ -1309,6 +1311,10 @@ fn render_notes_tab(
         .iter()
         .filter(|n| n.kind == Some(BoardNoteKind::Decision))
         .count();
+    let question_count = project_notes
+        .iter()
+        .filter(|n| n.kind == Some(BoardNoteKind::Question))
+        .count();
     let status_count = project_notes
         .iter()
         .filter(|n| n.kind == Some(BoardNoteKind::Status))
@@ -1353,6 +1359,17 @@ fn render_notes_tab(
             p,
             PlanNoteFilter::Decision,
         ));
+    if question_count > 0 || active_filter == PlanNoteFilter::Question {
+        filter_chips = filter_chips.child(filter_chip(
+            "plan-note-filter-question",
+            "Questions",
+            question_count,
+            active_filter == PlanNoteFilter::Question,
+            (question_count > 0).then_some(p.yellow),
+            p,
+            PlanNoteFilter::Question,
+        ));
+    }
     if status_count > 0 || active_filter == PlanNoteFilter::Status {
         filter_chips = filter_chips.child(filter_chip(
             "plan-note-filter-status",
@@ -1444,6 +1461,7 @@ fn render_notes_tab(
         for kind in [
             BoardNoteKind::Contract,
             BoardNoteKind::Decision,
+            BoardNoteKind::Question,
             BoardNoteKind::Status,
             BoardNoteKind::Blocker,
         ] {
@@ -1607,10 +1625,10 @@ fn render_notes_tab(
             let note_body_copy = note.body.clone();
             let note_id_toggle = note.id.clone();
             let (kind_fg, kind_bg) = note_kind_palette(note.kind, p);
-            let outer_border = if note.kind == Some(BoardNoteKind::Blocker) {
-                p.red.alpha(0.35)
-            } else {
-                p.border.alpha(0.55)
+            let outer_border = match note.kind {
+                Some(BoardNoteKind::Blocker) => p.red.alpha(0.35),
+                Some(BoardNoteKind::Question) => p.yellow.alpha(0.35),
+                _ => p.border.alpha(0.55),
             };
 
             let author = note
@@ -2301,6 +2319,36 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
                 );
             }
             content = content.child(meta_row);
+        }
+
+        if !task.invariants.is_empty() && task.state != PlanTaskState::Done {
+            let mut inv_col = col()
+                .key(format!("plan-task-invariants-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0);
+            for (inv_i, inv) in task.invariants.iter().take(3).enumerate() {
+                inv_col = inv_col.child(
+                    text(format!("- {inv}"))
+                        .key(format!("plan-task-inv-{idx}-{inv_i}"))
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(p.text_dim.alpha(0.82))
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                );
+            }
+            if task.invariants.len() > 3 {
+                inv_col = inv_col.child(
+                    text(format!("+{} more invariant(s)", task.invariants.len() - 3))
+                        .key(format!("plan-task-inv-more-{idx}"))
+                        .font(mono)
+                        .color(p.text_dim.alpha(0.6))
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            content = content.child(inv_col);
         }
 
         if let Some(ref reason) = task.blocked_reason
