@@ -126,15 +126,13 @@ fn bound_inbox_body_to_json_budget(body: String, max_json_bytes: usize) -> Strin
     let max_chars = MAX_SESSION_INBOX_BODY_CHARS.saturating_sub(suffix_chars);
     let max_bytes = max_json_bytes.saturating_sub(suffix_json_bytes);
     let mut out = String::new();
-    let mut chars_used = 0usize;
     let mut json_bytes_used = 0usize;
-    for ch in body.chars() {
+    for ch in body.chars().take(max_chars) {
         let ch_json = json_char_encoded_len(ch);
-        if chars_used + 1 > max_chars || json_bytes_used + ch_json > max_bytes {
+        if json_bytes_used + ch_json > max_bytes {
             break;
         }
         out.push(ch);
-        chars_used += 1;
         json_bytes_used += ch_json;
     }
     format!("{}{SUFFIX}", out.trim_end())
@@ -167,15 +165,13 @@ fn truncate_text_to_budget(text: &str, max_chars: usize, max_bytes: usize) -> St
     let ellipsis_bytes = ELLIPSIS.len();
     if max_chars == 1 || max_bytes <= ellipsis_bytes {
         let mut out = String::new();
-        let mut chars_used = 0usize;
         let mut json_bytes_used = 0usize;
-        for ch in text.chars() {
+        for ch in text.chars().take(max_chars) {
             let ch_json = json_char_encoded_len(ch);
-            if chars_used + 1 > max_chars || json_bytes_used + ch_json > max_bytes {
+            if json_bytes_used + ch_json > max_bytes {
                 break;
             }
             out.push(ch);
-            chars_used += 1;
             json_bytes_used += ch_json;
         }
         return out;
@@ -183,15 +179,13 @@ fn truncate_text_to_budget(text: &str, max_chars: usize, max_bytes: usize) -> St
     let char_cap = max_chars.saturating_sub(1);
     let byte_cap = max_bytes.saturating_sub(ellipsis_bytes);
     let mut out = String::new();
-    let mut chars_used = 0usize;
     let mut json_bytes_used = 0usize;
-    for ch in text.chars() {
+    for ch in text.chars().take(char_cap) {
         let ch_json = json_char_encoded_len(ch);
-        if chars_used + 1 > char_cap || json_bytes_used + ch_json > byte_cap {
+        if json_bytes_used + ch_json > byte_cap {
             break;
         }
         out.push(ch);
-        chars_used += 1;
         json_bytes_used += ch_json;
     }
     let trimmed = out.trim_end();
