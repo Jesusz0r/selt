@@ -7,6 +7,20 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.44] - 2026-12-29
+
+### Added
+- **Full Selt MCP bridge parity for external CLIs (26 tools + `initialize` instructions)**: Exposed `desktop` (macOS Computer Use), `schedule`, `verify`, `open`, and `attention` alongside Plan Board, file claims, peer messaging, `handoff`, and `preview` over `selt-agent --mcp-bridge`, and added canonical `initialize` instructions so Claude Code, Codex, and Muse Code discover Selt's coordination and automation workflows automatically without mutating disk configs.
+- **Auto-synced Selt-managed skills (`selt-tools`, `selt-browser-use`, `selt-computer-use`)**: Selt automatically installs and refreshes three canonical skills into `~/.agents/skills/` on startup (and `~/.claude/skills/` when Claude Code is present or launched) covering multi-agent coordination, Web Preview (`preview`), and macOS Desktop Computer Use (`desktop`), while preserving user-edited files and refusing symlinks.
+- **`selt tools` discovery CLI**: Added `selt tools [--json | --skill [name] | --install-skill]` for offline/local tool discovery, playbook inspection, and manual skill installation from any shell or CLI.
+
+### Improved
+- **Larger Plan Board budgets and multiline contract formatting**: Increased board note bodies (`16,000` chars), contract previews (`6,000` chars with preserved newlines and indentation instead of single-line collapsing), external CLI handoff briefings (`24 KiB`), `board_read` outputs (`48 KiB`), and task limits (`1,200` chars, `12` paths per task), and updated external CLI handoff footers to guide workers toward `board_read` and `plan_submit_review`.
+- **Uninterrupted multi-round coordinator code reviews**: Submitting a Plan Board task for review (`plan_submit_review`) after real worker file edits now resets the reviewer's no-progress hop counter so pure coordinator/reviewer tabs are not blocked by loop guards across multi-round reviews.
+
+### Fixed
+- **Worldline isolation and untrusted UI framing for automation tools**: Enforced Worldline candidate and scope guards on MCP `preview` and `desktop` calls, added untrusted-data framing with bidi-character stripping and frame-breakout protection to both native Selt Agent and MCP `desktop` output, and ensured `selt-desktop-engine` shuts down cleanly when the MCP bridge exits.
+
 ## [v0.3.43] - 2026-12-28
 
 ### Added
