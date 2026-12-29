@@ -1468,6 +1468,63 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanWaitMode {
+    #[default]
+    All,
+    Any,
+}
+
+impl PlanWaitMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "any" => Some(Self::Any),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanWaitTarget {
+    #[default]
+    Done,
+    Review,
+}
+
+impl PlanWaitTarget {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "done" => Some(Self::Done),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Review => "review",
+        }
+    }
+
+    pub fn is_satisfied(self, state: PlanTaskState) -> bool {
+        match self {
+            Self::Done => state == PlanTaskState::Done,
+            Self::Review => matches!(state, PlanTaskState::Review | PlanTaskState::Done),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardSessionEntry {
@@ -2999,6 +3056,22 @@ mod tests {
             .unwrap();
         assert_eq!(done.state, PlanTaskState::Done);
         assert!(done.blocked_reason.is_none());
+
+        // PlanWaitMode & PlanWaitTarget parsing and satisfaction semantics.
+        assert_eq!(PlanWaitMode::parse("ALL"), Some(PlanWaitMode::All));
+        assert_eq!(PlanWaitMode::parse("any"), Some(PlanWaitMode::Any));
+        assert_eq!(PlanWaitMode::parse("invalid"), None);
+        assert_eq!(PlanWaitTarget::parse("done"), Some(PlanWaitTarget::Done));
+        assert_eq!(
+            PlanWaitTarget::parse("REVIEW"),
+            Some(PlanWaitTarget::Review)
+        );
+        assert_eq!(PlanWaitTarget::parse("other"), None);
+        assert!(!PlanWaitTarget::Done.is_satisfied(PlanTaskState::Review));
+        assert!(PlanWaitTarget::Done.is_satisfied(PlanTaskState::Done));
+        assert!(!PlanWaitTarget::Review.is_satisfied(PlanTaskState::Active));
+        assert!(PlanWaitTarget::Review.is_satisfied(PlanTaskState::Review));
+        assert!(PlanWaitTarget::Review.is_satisfied(PlanTaskState::Done));
     }
 
     #[test]

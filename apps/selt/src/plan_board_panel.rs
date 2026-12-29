@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use rune::TextEdit;
@@ -16,9 +16,9 @@ use selt_runtime::cli_server::CliControlResponse;
 use selt_runtime::leases::WriteLeaseId;
 use selt_runtime::plan_board::{
     BoardNote, BoardNoteKind, BoardNotesStore, BoardSessionEntry, BoardSessionStatus, PlanTask,
-    PlanTaskState, format_plan_task_markdown_body, mark_plan_progress,
-    parse_human_board_note_input, parse_plan_tasks, preserve_task_collab_metadata,
-    strip_plan_task_dag_markers,
+    PlanTaskState, PlanWaitMode, PlanWaitTarget, format_plan_task_markdown_body,
+    mark_plan_progress, parse_human_board_note_input, parse_plan_tasks,
+    preserve_task_collab_metadata, strip_plan_task_dag_markers,
 };
 use selt_runtime::project_claims::ProjectClaimsRegistry;
 use selt_runtime::scheduler::ScheduleRunner;
@@ -269,6 +269,58 @@ pub(crate) struct ReopenBoardWorkingUpdate {
     pub(crate) task: PlanTask,
 }
 
+pub(crate) type PendingWaitEvidenceMap = Arc<Mutex<BTreeMap<(String, u64), Vec<WaitBufferEntry>>>>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct WaitBufferEntry {
+    pub(crate) task_id: String,
+    pub(crate) line: String,
+    pub(crate) touched_files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WaitBufferUpdate {
+    pub(crate) waiter_tid: String,
+    pub(crate) wait_gen: u64,
+    pub(crate) entry: WaitBufferEntry,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlanWaitRegistration {
+    pub(crate) wait_gen: u64,
+    pub(crate) mode: PlanWaitMode,
+    pub(crate) target: PlanWaitTarget,
+    pub(crate) initial_task_ids: Vec<String>,
+    /// `(task_id_lower, summary_line)` buffered while waiting on remaining batch tasks.
+    pub(crate) buffered_outcomes: Vec<(String, String)>,
+    /// Host-verified touched paths collected from buffered reviews in this batch.
+    pub(crate) buffered_touched_paths: Vec<String>,
+}
+
+impl PlanWaitRegistration {
+    pub(crate) fn record_outcome(&mut self, task_id: &str, line: String, touched: &[String]) {
+        let key = task_id.to_ascii_lowercase();
+        if let Some((_, existing)) = self.buffered_outcomes.iter_mut().find(|(k, _)| *k == key) {
+            *existing = line;
+        } else {
+            self.buffered_outcomes.push((key, line));
+        }
+        for path in touched {
+            if self.buffered_touched_paths.len() >= 64 {
+                break;
+            }
+            if !self.buffered_touched_paths.contains(path) {
+                self.buffered_touched_paths.push(path.clone());
+            }
+        }
+    }
+
+    pub(crate) fn remove_outcome(&mut self, task_id: &str) {
+        let key = task_id.to_ascii_lowercase();
+        self.buffered_outcomes.retain(|(k, _)| *k != key);
+    }
+}
+
 pub(crate) struct BgSessionSendOutcome {
     pub(crate) ok: bool,
     pub(crate) target_tid: String,
@@ -282,6 +334,7 @@ pub(crate) struct BgSessionSendOutcome {
     pub(crate) record_review_sidecar_offset: Option<(String, u64)>,
     pub(crate) advance_round_sidecar_offset: Option<(String, u64)>,
     pub(crate) reset_round_evidence_tid: Option<String>,
+    pub(crate) append_wait_buffer: Option<Vec<WaitBufferUpdate>>,
 }
 
 pub(crate) struct BgSessionCloseCheck {
@@ -312,6 +365,9 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) dispatch_target: String,
     pub(crate) new_task_input: TextEdit,
     pub(crate) board_sessions: Vec<BoardSessionEntry>,
+    pub(crate) plan_wait_registrations: BTreeMap<String, PlanWaitRegistration>,
+    /// FIFO-shared pending evidence buffered on `selt-project-claims-io` keyed by `(waiter_tid, wait_gen)`.
+    pub(crate) plan_wait_pending_evidence: PendingWaitEvidenceMap,
     pub(crate) collab_grace_until: BTreeMap<String, Instant>,
     pub(crate) board_notes: Vec<BoardNote>,
     pub(crate) board_notes_store: Option<BoardNotesStore>,
@@ -399,6 +455,8 @@ impl Default for PlanBoardUiState {
             dispatch_target: "agent".to_string(),
             new_task_input: TextEdit::new(""),
             board_sessions: Vec::new(),
+            plan_wait_registrations: BTreeMap::new(),
+            plan_wait_pending_evidence: Arc::new(Mutex::new(BTreeMap::new())),
             collab_grace_until: BTreeMap::new(),
             board_notes: Vec::new(),
             board_notes_store: None,
@@ -806,8 +864,13 @@ impl AppState {
         if removed.is_empty() {
             return;
         }
+        let proj = self.active_project_key();
         let mut removed_texts = Vec::with_capacity(removed.len());
+        let mut removed_ids = Vec::new();
         for mut task in removed {
+            if let Some(id) = task.id.clone() {
+                removed_ids.push(id);
+            }
             let worker_id = task.worker_id.take();
             let claim = (!task.paths.is_empty())
                 .then(|| {
@@ -819,6 +882,9 @@ impl AppState {
             task.claimed = None;
             self.release_worker_and_claims(worker_id, claim);
             removed_texts.push(task.text);
+        }
+        if !removed_ids.is_empty() {
+            self.reconcile_plan_waiters_after_task_removal(&proj, &removed_ids);
         }
         let refs: Vec<&str> = removed_texts.iter().map(String::as_str).collect();
         self.sync_plan_scheduler();

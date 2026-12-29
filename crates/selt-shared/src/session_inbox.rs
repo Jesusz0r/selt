@@ -479,16 +479,18 @@ pub fn is_exempt_inbox_message(msg: &SessionInboxMessage) -> bool {
 /// counter: a human `BoardNote` (`hop == 0`, no sender terminal), a
 /// `HandoffCompleted`/`SubagentCompleted` carrying non-empty `touched_paths`
 /// (a delegated edit is progress), or a host-verified `plan_submit_review`
-/// `SessionMessage` (`hop == 0` with host-populated `touched_paths`). Plain
-/// peer `SessionMessage`s and `TaskUnblocked` never reset hops on their own.
+/// `SessionMessage` / consolidated batch `TaskUnblocked` (`hop == 0` with
+/// host-populated `touched_paths`). Plain peer `SessionMessage`s and plain
+/// `TaskUnblocked` never reset hops on their own.
 pub fn is_hop_reset_inbox_message(msg: &SessionInboxMessage) -> bool {
     match msg.kind {
         SessionInboxKind::BoardNote => msg.hop == 0 && msg.from_terminal_id.is_none(),
         SessionInboxKind::HandoffCompleted | SessionInboxKind::SubagentCompleted => {
             !msg.touched_paths.is_empty()
         }
-        SessionInboxKind::SessionMessage => msg.hop == 0 && !msg.touched_paths.is_empty(),
-        SessionInboxKind::TaskUnblocked => false,
+        SessionInboxKind::SessionMessage | SessionInboxKind::TaskUnblocked => {
+            msg.hop == 0 && !msg.touched_paths.is_empty()
+        }
     }
 }
 
@@ -1724,5 +1726,18 @@ mod tests {
         assert!(!is_hop_reset_inbox_message(&review));
         assert!(!is_exempt_inbox_message(&review));
         assert_eq!(apply_inbox_batch_hop(3, &[review]), 3);
+
+        // Plain TaskUnblocked does not reset hops, while consolidated batch TaskUnblocked
+        // carrying host-verified touched_paths does.
+        let mut unblocked = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, "Ready");
+        unblocked.hop = 0;
+        assert!(!is_hop_reset_inbox_message(&unblocked));
+        assert_eq!(
+            apply_inbox_batch_hop(3, std::slice::from_ref(&unblocked)),
+            3
+        );
+        unblocked.touched_paths = vec!["src/engine.rs".into()];
+        assert!(is_hop_reset_inbox_message(&unblocked));
+        assert_eq!(apply_inbox_batch_hop(4, &[unblocked]), 0);
     }
 }

@@ -144,6 +144,7 @@ impl AppState {
                     entry.status = BoardSessionStatus::Working;
                     entry.waiting_on_tasks.clear();
                 }
+                self.clear_plan_wait_registration(&ev.terminal_id);
             }
             SidecarEventKind::Plan { text } => {
                 if self.worldlines.is_candidate_terminal(&ev.terminal_id) {
@@ -871,6 +872,33 @@ impl AppState {
                         .entry(tid)
                         .and_modify(|prev| *prev = (*prev).max(offset))
                         .or_insert(offset);
+                }
+                if let Some(updates) = outcome.append_wait_buffer {
+                    for upd in updates {
+                        let still_waiting_on_task = self
+                            .plan_board_ui
+                            .board_sessions
+                            .iter()
+                            .find(|s| s.terminal_id == upd.waiter_tid)
+                            .is_some_and(|s| {
+                                s.waiting_on_tasks
+                                    .iter()
+                                    .any(|id| id.eq_ignore_ascii_case(&upd.entry.task_id))
+                            });
+                        if !still_waiting_on_task
+                            && let Some(reg) = self
+                                .plan_board_ui
+                                .plan_wait_registrations
+                                .get_mut(&upd.waiter_tid)
+                            && reg.wait_gen == upd.wait_gen
+                        {
+                            reg.record_outcome(
+                                &upd.entry.task_id,
+                                upd.entry.line,
+                                &upd.entry.touched_files,
+                            );
+                        }
+                    }
                 }
             } else {
                 self.rollback_settle_waiter_for_terminal(

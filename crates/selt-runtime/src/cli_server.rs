@@ -731,7 +731,7 @@ fn handle_cli_client(
 /// the arguments represent a legitimate GUI launch (empty args, `--project`, `--snap`,
 /// `--scene`, `--tree`, `--size`, or macOS LaunchServices `-psn_*`).
 pub const CLI_USAGE: &str = "Usage:\n  selt open <path[:line[:col]]> [--no-focus]\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions (list|read|search|send|close|spawn) ...\n  selt board (read|post|delete|task|dispatch) ...\n  selt claims (list|acquire|release) ...\n  selt inbox [--peek] [--json]\n  selt preview ...\n  selt verify [--wait] [--json]\n  selt attention\n  selt tools [--json | --skill [name] | --install-skill]\n  selt --help | --version";
-const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--expected-revision <n>] [--notify <tid>]... [--broadcast | --no-broadcast] [--json] (--stdin | <message...>)\n  selt board delete (--id <note-id> | --topic <t>) [--json]\n  selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--model <m>] [--replace] [--json] (--tasks-json <json> | --stdin | <text...>)\n  selt board task claim (--id <id> | --index <n> | --text <t>) [--json]\n  selt board task claim-next [--json]\n  selt board task wait --task-id <id>... [--reason <r>] [--json]\n  selt board task review (--id <id> | --index <n> | --text <t>) [--reviewer <tid>] [--json] [--stdin | <summary...>]\n  selt board task complete (--id <id> | --index <n> | --text <t>) [--outcome done|reopen|blocked] [--reason <r>] [--message <m>] [--notify-on-done | --no-notify-on-done] [--json]\n  selt board task dispatch [--target <agent|claude|codex|grok|gemini|agy|muse>] [--id <id> | --index <n> | --text <t>] [--model <m>] [--effort <e>] [--focus] [--json]\n  selt board dispatch [same flags as 'selt board task dispatch']";
+const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--expected-revision <n>] [--notify <tid>]... [--broadcast | --no-broadcast] [--json] (--stdin | <message...>)\n  selt board delete (--id <note-id> | --topic <t>) [--json]\n  selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--model <m>] [--replace] [--json] (--tasks-json <json> | --stdin | <text...>)\n  selt board task claim (--id <id> | --index <n> | --text <t>) [--json]\n  selt board task claim-next [--json]\n  selt board task wait --task-id <id>... [--mode all|any] [--until done|review] [--reason <r>] [--json]\n  selt board task review (--id <id> | --index <n> | --text <t>) [--reviewer <tid>] [--json] [--stdin | <summary...>]\n  selt board task complete (--id <id> | --index <n> | --text <t>) [--outcome done|reopen|blocked] [--reason <r>] [--message <m>] [--notify-on-done | --no-notify-on-done] [--json]\n  selt board task dispatch [--target <agent|claude|codex|grok|gemini|agy|muse>] [--id <id> | --index <n> | --text <t>] [--model <m>] [--effort <e>] [--focus] [--json]\n  selt board dispatch [same flags as 'selt board task dispatch']";
 const CLAIMS_USAGE: &str = "Usage:\n  selt claims list [--json]\n  selt claims acquire [--reason <r>] [--json] <path>...\n  selt claims release [--json] [path...]";
 const INBOX_USAGE: &str = "Usage:\n  selt inbox [--peek] [--json]";
 const HANDOFF_USAGE: &str = "Usage:\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--provider <id>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions spawn [same flags] (--stdin | <prompt...>)";
@@ -1324,6 +1324,8 @@ fn parse_board_task_subcommand<F: FnOnce() -> Result<String, String>>(
         }
         "wait" => {
             let mut task_ids: Vec<String> = Vec::new();
+            let mut mode: Option<&str> = None;
+            let mut until: Option<&str> = None;
             let mut reason: Option<&str> = None;
             let mut want_json = false;
             let mut after_double_dash = false;
@@ -1349,6 +1351,24 @@ fn parse_board_task_subcommand<F: FnOnce() -> Result<String, String>>(
                     "--task-id" | "--id" => {
                         let v = take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?;
                         task_ids.push(v.to_string());
+                    }
+                    "--mode" => {
+                        let v = take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?;
+                        if !v.eq_ignore_ascii_case("all") && !v.eq_ignore_ascii_case("any") {
+                            return Err(format!(
+                                "Invalid --mode '{v}' (expected all or any)\n{BOARD_USAGE}"
+                            ));
+                        }
+                        mode = Some(v);
+                    }
+                    "--until" => {
+                        let v = take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?;
+                        if !v.eq_ignore_ascii_case("done") && !v.eq_ignore_ascii_case("review") {
+                            return Err(format!(
+                                "Invalid --until '{v}' (expected done or review)\n{BOARD_USAGE}"
+                            ));
+                        }
+                        until = Some(v);
                     }
                     "--reason" => reason = Some(take_flag_value(rest, &mut i, flag, inline)?),
                     "--json" if inline.is_none() => {
@@ -1379,6 +1399,12 @@ fn parse_board_task_subcommand<F: FnOnce() -> Result<String, String>>(
             obj.insert("type".into(), json!("plan_task_wait"));
             obj.insert("taskIds".into(), json!(task_ids));
             obj.insert("json".into(), json!(want_json));
+            if let Some(m) = mode {
+                obj.insert("mode".into(), json!(m.to_ascii_lowercase()));
+            }
+            if let Some(u) = until {
+                obj.insert("until".into(), json!(u.to_ascii_lowercase()));
+            }
             if let Some(r) = reason {
                 obj.insert("reason".into(), json!(r));
             }
@@ -3360,6 +3386,10 @@ mod tests {
             "wait",
             "--task-id",
             "t-schema",
+            "--mode",
+            "any",
+            "--until",
+            "review",
             "--reason",
             "waiting",
         ]))
@@ -3367,6 +3397,8 @@ mod tests {
         .unwrap();
         assert_eq!(wait["type"], "plan_task_wait");
         assert_eq!(wait["taskIds"], json!(["t-schema"]));
+        assert_eq!(wait["mode"], "any");
+        assert_eq!(wait["until"], "review");
 
         let review = parse_cli_subcommand(&s(&[
             "board",

@@ -486,6 +486,7 @@ impl AppState {
                         entry.status = BoardSessionStatus::Working;
                         entry.waiting_on_tasks.clear();
                     }
+                    self.clear_plan_wait_registration(&tid);
                 }
                 changed = true;
             }

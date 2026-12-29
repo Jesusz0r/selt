@@ -158,8 +158,10 @@ pub const EXTERNAL_TOOL_SPECS: &[ExternalToolSpec] = &[
     ExternalToolSpec {
         mcp_tool: "plan_wait",
         category: "Plan Board",
-        cli_command: Some("selt board task wait --task-id <id>... [--reason <r>]"),
-        summary: "Enter StandBy waiting on prerequisite task IDs until they complete.",
+        cli_command: Some(
+            "selt board task wait --task-id <id>... [--mode all|any] [--until done|review] [--reason <r>]",
+        ),
+        summary: "Enter StandBy waiting on a batch of task IDs (mode=all|any, until=done|review) with consolidated fan-in wake.",
         mutating: true,
     },
     ExternalToolSpec {
@@ -454,7 +456,7 @@ fn write_selt_tools_skill_body(out: &mut String) {
     );
     out.push_str("## Multi-Agent Coordination Rules\n\n");
     out.push_str(
-        "1. **Contract-first, failure invariants & shared-package hygiene:** Before parallel fan-out, publish exact shared interfaces via `board_post` (`kind=\"contract\"`, `topic=\"contract:<area>\"`) pinning exported signatures, file ownership, distinct test-helper prefixes, **and cross-module failure/consistency invariants** (e.g., durability write-order & rollback on disk error, snapshot LSN/epoch watermarks, shutdown drain semantics, error precedence) so parallel workers never create seam bugs or break sibling builds. If blocked by a sibling's in-flight edit, never touch their files — enter StandBy via `plan_wait` on the blocking `task_id` (no polling loops). Use `kind=\"status\"` with `broadcast=false` for passive updates and `notify_terminals` for targeted notices.\n",
+        "1. **Contract-first, failure invariants & shared-package hygiene:** Before parallel fan-out, publish exact shared interfaces via `board_post` (`kind=\"contract\"`, `topic=\"contract:<area>\"`) pinning exported signatures, file ownership, distinct test-helper prefixes, **and cross-module failure/consistency invariants** (e.g., durability write-order & rollback on disk error, snapshot LSN/epoch watermarks, shutdown drain semantics, error precedence) so parallel workers never create seam bugs or break sibling builds. After dispatching a parallel batch, coordinators can enter StandBy via `plan_wait(task_ids=[...], mode=\"all\", until=\"review\")` to wake once with a consolidated summary (or early on failures/blocks) instead of burning separate turns per worker; workers blocked on a prerequisite wait with `plan_wait(task_ids=[...], until=\"done\")` (no polling loops). Use `kind=\"status\"` with `broadcast=false` for passive updates and `notify_terminals` for targeted notices.\n",
     );
     out.push_str(
         "2. **Required worker brief (`handoff` / `plan_dispatch`):** Every delegated brief must state the exact `task_id`, disjoint owned `paths` (and not to edit outside them), the `contract:*` topic(s) to follow verbatim, a concrete test deliverable (unit + edge cases + race/concurrency tests, exit 0 — never settle for only a pre-existing smoke test), and to hand back via `plan_submit_review`.\n",

@@ -231,6 +231,22 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    props.insert(
+        "mode".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    props.insert(
+        "until".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
     let mut task_item_props = BTreeMap::new();
     task_item_props.insert(
         "text".to_string(),
@@ -362,6 +378,16 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                         "type": "array",
                         "items": { "type": "string", "minLength": 1 },
                         "description": "Plan Board task IDs to wait on for plan_wait (1..=8)."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["all", "any"],
+                        "description": "Fan-in mode for plan_wait: 'all' (default) waits for every listed task and wakes once with a consolidated summary (suppressing intermediate sibling wakes); 'any' wakes as soon as any task reaches the target state. Both modes wake early if a waited task becomes blocked or its worker exits/fails."
+                    },
+                    "until": {
+                        "type": "string",
+                        "enum": ["done", "review"],
+                        "description": "Target task state for plan_wait: 'done' (default, for workers waiting on prerequisite tasks) or 'review' (satisfies on review or done, for coordinators batch-waiting on parallel worker reviews)."
                     },
                     "tasks": {
                         "type": "array",
@@ -2859,6 +2885,42 @@ fn run_sessions_plan_wait(
             "error: sessions plan_wait reason must not contain NUL bytes",
         );
     }
+    let mode = match input.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let norm = s.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                None
+            } else if matches!(norm.as_str(), "all" | "any") {
+                Some(norm)
+            } else {
+                return ToolExecResult::refused(format!(
+                    "error: invalid sessions plan_wait mode '{s}' (expected all or any)"
+                ));
+            }
+        }
+        Some(_) => {
+            return ToolExecResult::refused("error: sessions plan_wait mode must be a string");
+        }
+    };
+    let until = match input.get("until") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let norm = s.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                None
+            } else if matches!(norm.as_str(), "done" | "review") {
+                Some(norm)
+            } else {
+                return ToolExecResult::refused(format!(
+                    "error: invalid sessions plan_wait until '{s}' (expected done or review)"
+                ));
+            }
+        }
+        Some(_) => {
+            return ToolExecResult::refused("error: sessions plan_wait until must be a string");
+        }
+    };
 
     let Some(target) = cli_target else {
         return ToolExecResult::err(
@@ -2870,6 +2932,12 @@ fn run_sessions_plan_wait(
         "taskIds": task_ids,
     });
     if let Some(obj) = cmd.as_object_mut() {
+        if let Some(m) = mode {
+            obj.insert("mode".into(), json!(m));
+        }
+        if let Some(u) = until {
+            obj.insert("until".into(), json!(u));
+        }
         if let Some(r) = reason {
             obj.insert("reason".into(), json!(r));
         }
@@ -4713,6 +4781,24 @@ mod tests {
             run_sessions_plan_wait(
                 &ctx,
                 &json!({ "action": "plan_wait", "task_ids": ["t-\0"] }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(
+            run_sessions_plan_wait(
+                &ctx,
+                &json!({ "action": "plan_wait", "task_ids": ["t-1"], "mode": "bogus" }),
+                None,
+                Some("term-1"),
+            )
+            .is_error
+        );
+        assert!(
+            run_sessions_plan_wait(
+                &ctx,
+                &json!({ "action": "plan_wait", "task_ids": ["t-1"], "until": "bogus" }),
                 None,
                 Some("term-1"),
             )

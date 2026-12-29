@@ -814,7 +814,7 @@ pub(super) fn submit_inbox_turn_to_actor(
             matches!(
                 m.kind,
                 SessionInboxKind::SubagentCompleted | SessionInboxKind::HandoffCompleted
-            )
+            ) || (m.kind == SessionInboxKind::TaskUnblocked && !m.touched_paths.is_empty())
         })
         .cloned()
         .collect();

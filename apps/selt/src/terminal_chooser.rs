@@ -1160,6 +1160,8 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
             entry.status = selt_runtime::plan_board::BoardSessionStatus::Done;
             entry.waiting_on_tasks.clear();
         }
+        state.clear_plan_wait_registration(&msg.terminal_id);
+        state.wake_plan_waiters_for_exited_terminal(&msg.terminal_id, "exited");
         return true;
     }
     // Track background subagents (e.g. Muse's post-Stop `goal-reminder`) so their

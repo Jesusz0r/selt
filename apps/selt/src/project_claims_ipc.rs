@@ -179,6 +179,7 @@ impl AppState {
                                         record_review_sidecar_offset: None,
                                         advance_round_sidecar_offset: None,
                                         reset_round_evidence_tid: None,
+                                        append_wait_buffer: None,
                                     });
                                     let _ = reply_tx.send(CliControlResponse::err(err));
                                 }
@@ -213,6 +214,7 @@ impl AppState {
                                                 advance_round_sidecar_offset: (round_eof > 0)
                                                     .then_some((notify.target_tid, round_eof)),
                                                 reset_round_evidence_tid: None,
+                                                append_wait_buffer: None,
                                             });
                                             let _ = reply_tx.send(ok_resp);
                                         }
@@ -236,6 +238,7 @@ impl AppState {
                                                 record_review_sidecar_offset: None,
                                                 advance_round_sidecar_offset: None,
                                                 reset_round_evidence_tid: None,
+                                                append_wait_buffer: None,
                                             });
                                             let _ = reply_tx.send(ok_resp);
                                         }

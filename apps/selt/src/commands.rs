@@ -574,12 +574,14 @@ impl AppState {
         for wid in &removed_wids {
             self.plan_board_ui.workers.remove(wid);
         }
-        for task in self.plan_board_ui.tasks.iter_mut().chain(
-            self.plan_board_ui
-                .project_tasks
-                .values_mut()
-                .flat_map(|(_, tasks)| tasks.iter_mut()),
-        ) {
+        let active_proj = self.active_project_key();
+        let mut closed_owned_tasks: Vec<(
+            String,
+            String,
+            String,
+            selt_runtime::plan_board::PlanTaskState,
+        )> = Vec::new();
+        for task in self.plan_board_ui.tasks.iter_mut() {
             if !removed_wids.is_empty()
                 && task
                     .worker_id
@@ -593,6 +595,16 @@ impl AppState {
                 }
             }
             if task.owner_terminal_id.as_deref() == Some(tid.as_str()) {
+                if task.state != selt_runtime::plan_board::PlanTaskState::Done
+                    && let Some(ref task_id) = task.id
+                {
+                    closed_owned_tasks.push((
+                        active_proj.clone(),
+                        task_id.clone(),
+                        task.text.clone(),
+                        task.state,
+                    ));
+                }
                 task.owner_terminal_id = None;
                 task.owner_session_id = None;
                 if task.state == selt_runtime::plan_board::PlanTaskState::Active {
@@ -603,6 +615,47 @@ impl AppState {
             if task.reviewer_terminal_id.as_deref() == Some(tid.as_str()) {
                 task.reviewer_terminal_id = None;
             }
+        }
+        for (proj_key, (_, tasks)) in self.plan_board_ui.project_tasks.iter_mut() {
+            for task in tasks.iter_mut() {
+                if !removed_wids.is_empty()
+                    && task
+                        .worker_id
+                        .as_deref()
+                        .is_some_and(|wid| removed_wids.iter().any(|r| r == wid))
+                {
+                    task.worker_id = None;
+                    task.claimed = None;
+                    if task.state == selt_runtime::plan_board::PlanTaskState::Active {
+                        task.state = selt_runtime::plan_board::PlanTaskState::Pending;
+                    }
+                }
+                if task.owner_terminal_id.as_deref() == Some(tid.as_str()) {
+                    if task.state != selt_runtime::plan_board::PlanTaskState::Done
+                        && let Some(ref task_id) = task.id
+                    {
+                        closed_owned_tasks.push((
+                            proj_key.clone(),
+                            task_id.clone(),
+                            task.text.clone(),
+                            task.state,
+                        ));
+                    }
+                    task.owner_terminal_id = None;
+                    task.owner_session_id = None;
+                    if task.state == selt_runtime::plan_board::PlanTaskState::Active {
+                        task.state = selt_runtime::plan_board::PlanTaskState::Pending;
+                        task.blocked_reason = None;
+                    }
+                }
+                if task.reviewer_terminal_id.as_deref() == Some(tid.as_str()) {
+                    task.reviewer_terminal_id = None;
+                }
+            }
+        }
+        self.clear_plan_wait_registration(tid);
+        if !closed_owned_tasks.is_empty() {
+            self.wake_plan_waiters_on_owner_exit(tid, "closed", &closed_owned_tasks);
         }
         self.plan_board_ui
             .recent_session_sends

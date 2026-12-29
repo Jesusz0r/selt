@@ -7228,3 +7228,358 @@ fn plan_submit_review_attaches_host_verified_evidence_rounds_and_preserves_exter
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn plan_wait_batch_fan_in_suppresses_intermediate_wakes_supports_any_and_wakes_early_on_block_or_failure()
+ {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::BoardSessionStatus;
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("plan-wait-fanin-data");
+    let proj_dir = temp_dir("plan-wait-fanin-proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::write(proj_dir.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(proj_dir.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+
+    let t_coord = state.terminals.seed_demo_tab("agent", b"coord\r\n");
+    let t_w1 = state.terminals.seed_demo_tab("agent", b"w1\r\n");
+    let t_w2 = state.terminals.seed_demo_tab("agent", b"w2\r\n");
+    let t_w3 = state.terminals.seed_demo_tab("agent", b"w3\r\n");
+    for (tid, sid) in [
+        (&t_coord, "s-coord"),
+        (&t_w1, "s-w1"),
+        (&t_w2, "s-w2"),
+        (&t_w3, "s-w3"),
+    ] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.cwd = proj_dir.clone();
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+    for wtid in [&t_w1, &t_w2, &t_w3] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *wtid) {
+            tab.handoff_parent = Some(TerminalHandoffParent {
+                terminal_id: t_coord.clone(),
+                session_id: Some("s-coord".into()),
+                notify_on_settle: true,
+            });
+        }
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    let add = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": t_coord,
+            "replace": true,
+            "tasks": [
+                { "id": "a", "text": "Build A", "paths": ["src/a.rs"] },
+                { "id": "b", "text": "Build B", "paths": ["src/b.rs"] },
+                { "id": "c", "text": "Build C", "paths": ["src/c.rs"] },
+                { "id": "d", "text": "Build D", "paths": ["src/d.rs"] },
+            ],
+        }),
+    );
+    assert!(add.ok, "{:?}", add.error);
+
+    for (wtid, task_id) in [(&t_w1, "a"), (&t_w2, "b"), (&t_w3, "c"), (&t_w3, "d")] {
+        let c = send_cmd(
+            &mut state,
+            json!({ "type": "plan_task_claim", "sourceTerminalId": wtid, "taskId": task_id }),
+        );
+        assert!(c.ok, "{:?}", c.error);
+    }
+
+    // Self-wait on own task is rejected upfront.
+    let self_wait = send_cmd(
+        &mut state,
+        json!({ "type": "plan_task_wait", "sourceTerminalId": t_w1, "taskIds": ["a"] }),
+    );
+    assert!(!self_wait.ok);
+    assert!(
+        self_wait
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("owned by this session")
+    );
+
+    // 1. Coordinator enters batch fan-in StandBy (`mode="all"`, `until="review"`) for ["a", "b"].
+    let wait_all = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_coord,
+            "taskIds": ["a", "b"],
+            "mode": "all",
+            "until": "review",
+        }),
+    );
+    assert!(wait_all.ok, "{:?}", wait_all.error);
+    assert_eq!(wait_all.data.as_ref().unwrap()["standBy"], true);
+    assert_eq!(wait_all.data.as_ref().unwrap()["mode"], "all");
+    assert_eq!(wait_all.data.as_ref().unwrap()["until"], "review");
+
+    // Worker 1 edits src/a.rs, runs passing check, submits review -> buffered, NO wake yet!
+    fs::write(
+        events_dir.join(format!("{t_w1}.jsonl")),
+        [
+            json!({ "type": "tool_end", "name": "edit_file", "ok": true, "path": proj_dir.join("src/a.rs").to_string_lossy() }),
+            json!({ "type": "tool_end", "name": "bash", "ok": true }),
+        ]
+        .into_iter()
+        .map(|v| serde_json::to_string(&v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+    let rev1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_w1,
+            "taskId": "a",
+            "reviewerTerminalId": t_coord,
+            "summary": "A ready",
+        }),
+    );
+    assert!(rev1.ok, "{:?}", rev1.error);
+    assert_eq!(rev1.data.as_ref().unwrap()["batchedForWaiter"], true);
+    assert_eq!(rev1.data.as_ref().unwrap()["notifiedReviewer"], false);
+    assert_eq!(rev1.data.as_ref().unwrap()["remainingBatchTasks"], 1);
+    assert!(drain_session_inbox(&events_dir, &t_coord, "test").is_empty());
+
+    // Re-submitting already-submitted "a" while coord still awaits "b" stays suppressed and refreshes buffer.
+    let rev1_again = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_w1,
+            "taskId": "a",
+            "reviewerTerminalId": t_coord,
+            "summary": "A ready (updated summary)",
+        }),
+    );
+    assert!(rev1_again.ok, "{:?}", rev1_again.error);
+    assert_eq!(rev1_again.data.as_ref().unwrap()["batchedForWaiter"], true);
+    assert!(drain_session_inbox(&events_dir, &t_coord, "test").is_empty());
+
+    // Worker 1 settles cleanly -> intermediate HandoffCompleted is SUPPRESSED (and disarmed)!
+    assert!(!state.notify_handoff_parent_if_armed(&t_w1, "success"));
+    assert!(drain_session_inbox(&events_dir, &t_coord, "test").is_empty());
+    assert_eq!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.terminal_id == t_coord)
+            .unwrap()
+            .status,
+        BoardSessionStatus::StandBy
+    );
+
+    // Worker 2 edits src/b.rs with 0 checks and submits review -> wakes coord ONCE with consolidated summary!
+    fs::write(
+        events_dir.join(format!("{t_w2}.jsonl")),
+        serde_json::to_string(&json!({
+            "type": "tool_end",
+            "name": "edit_file",
+            "ok": true,
+            "path": proj_dir.join("src/b.rs").to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rev2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_w2,
+            "taskId": "b",
+            "reviewerTerminalId": t_coord,
+            "summary": "B ready",
+        }),
+    );
+    assert!(rev2.ok, "{:?}", rev2.error);
+    assert_eq!(rev2.data.as_ref().unwrap()["batchCompleted"], true);
+    assert_eq!(rev2.data.as_ref().unwrap()["notifiedReviewer"], true);
+    assert_eq!(
+        rev2.data.as_ref().unwrap()["unblockedTerminals"],
+        json!([t_coord])
+    );
+
+    // Post-batch settle of Worker 2 does NOT fire a duplicate HandoffCompleted!
+    assert!(!state.notify_handoff_parent_if_armed(&t_w2, "success"));
+
+    let coord_msgs = drain_session_inbox(&events_dir, &t_coord, "test");
+    assert_eq!(coord_msgs.len(), 1);
+    assert_eq!(coord_msgs[0].kind, SessionInboxKind::TaskUnblocked);
+    assert_eq!(coord_msgs[0].touched_paths, vec!["src/a.rs", "src/b.rs"]);
+    assert!(coord_msgs[0].body.contains("A ready (updated summary)"));
+    assert!(coord_msgs[0].body.contains("[b] review"));
+    assert!(coord_msgs[0].body.contains("WARNING: 0 passing checks"));
+
+    // 2. `mode="any"` wakes immediately on the first satisfied task (and alreadySatisfied works).
+    let already_any = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_coord,
+            "taskIds": ["a", "c"],
+            "mode": "any",
+            "until": "review",
+        }),
+    );
+    assert!(already_any.ok, "{:?}", already_any.error);
+    assert_eq!(already_any.data.as_ref().unwrap()["standBy"], false);
+    assert_eq!(already_any.data.as_ref().unwrap()["alreadySatisfied"], true);
+    assert_eq!(
+        already_any.data.as_ref().unwrap()["satisfiedTasks"],
+        json!(["a"])
+    );
+
+    // Wait with `mode="any"`, `until="done"` on ["a", "b", "c"], then finish "a" -> wakes immediately!
+    let wait_any = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_coord,
+            "taskIds": ["a", "b", "c"],
+            "mode": "any",
+            "until": "done",
+        }),
+    );
+    assert!(wait_any.ok, "{:?}", wait_any.error);
+    assert_eq!(wait_any.data.as_ref().unwrap()["standBy"], true);
+    let done_a = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_w1,
+            "taskId": "a",
+            "outcome": "done",
+        }),
+    );
+    assert!(done_a.ok, "{:?}", done_a.error);
+    let any_msgs = drain_session_inbox(&events_dir, &t_coord, "test");
+    assert_eq!(any_msgs.len(), 1);
+    assert_eq!(any_msgs[0].kind, SessionInboxKind::TaskUnblocked);
+    assert!(any_msgs[0].body.contains("mode=any"));
+    assert!(any_msgs[0].body.contains("Still in progress: b, c"));
+
+    // 3. Early wake when a waited task transitions to Blocked (even in mode="all").
+    let wait_block = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_coord,
+            "taskIds": ["b", "c"],
+            "mode": "all",
+            "until": "done",
+        }),
+    );
+    assert!(wait_block.ok, "{:?}", wait_block.error);
+    let block_c = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_w3,
+            "taskId": "c",
+            "outcome": "blocked",
+            "reason": "Missing schema field",
+        }),
+    );
+    assert!(block_c.ok, "{:?}", block_c.error);
+    assert_eq!(
+        block_c.data.as_ref().unwrap()["unblockedTerminals"],
+        json!([t_coord])
+    );
+    let block_msgs = drain_session_inbox(&events_dir, &t_coord, "test");
+    assert_eq!(block_msgs.len(), 1);
+    assert_eq!(block_msgs[0].kind, SessionInboxKind::TaskUnblocked);
+    assert!(
+        block_msgs[0]
+            .body
+            .contains("became blocked: Missing schema field")
+    );
+
+    // 3b. Calling plan_wait on an already-blocked task does NOT deadlock in StandBy.
+    let wait_already_blocked = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_coord,
+            "taskIds": ["c", "d"],
+            "mode": "all",
+            "until": "review",
+        }),
+    );
+    assert!(wait_already_blocked.ok, "{:?}", wait_already_blocked.error);
+    assert_eq!(
+        wait_already_blocked.data.as_ref().unwrap()["standBy"],
+        false
+    );
+    assert_eq!(
+        wait_already_blocked.data.as_ref().unwrap()["blockedEarly"],
+        true
+    );
+
+    // 4. Deadlock guard: worker settling WITHOUT submitting unblocked waited task "d" wakes StandBy parent immediately
+    //    AND preserves buffered sibling review outcomes from the batch!
+    let wait_guard = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_coord,
+            "taskIds": ["b", "d"],
+            "mode": "all",
+            "until": "review",
+        }),
+    );
+    assert!(wait_guard.ok, "{:?}", wait_guard.error);
+    assert_eq!(wait_guard.data.as_ref().unwrap()["standBy"], true);
+    assert!(state.notify_handoff_parent_if_armed(&t_w3, "success"));
+    assert_eq!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.terminal_id == t_coord)
+            .unwrap()
+            .status,
+        BoardSessionStatus::Working
+    );
+    let guard_msgs = drain_session_inbox(&events_dir, &t_coord, "test");
+    assert_eq!(guard_msgs.len(), 1);
+    assert_eq!(guard_msgs[0].kind, SessionInboxKind::HandoffCompleted);
+    assert!(
+        guard_msgs[0]
+            .body
+            .contains("Previously completed in batch:")
+    );
+    assert!(guard_msgs[0].body.contains("- [b] review"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

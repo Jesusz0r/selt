@@ -694,6 +694,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         }
                     }
                 }
+                SessionInboxKind::TaskUnblocked if !msg.touched_paths.is_empty() => {
+                    self.turn_has_delegated_completion = true;
+                    self.pending_delegated_integration_check = true;
+                    self.awaiting_more_handoff_siblings = false;
+                }
                 SessionInboxKind::SubagentCompleted => {
                     self.turn_has_delegated_completion = true;
                     if !msg.touched_paths.is_empty() {

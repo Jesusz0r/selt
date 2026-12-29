@@ -17,7 +17,7 @@ use selt_runtime::external_cli::transcript::{
 use selt_runtime::plan_board::{
     BoardNote, BoardNoteKind, BoardNoteUpsertError, BoardSessionEntry, BoardSessionStatus,
     MAX_BOARD_NOTE_BODY_CHARS, MAX_BOARD_SESSION_PATHS, MAX_TASK_DEPS, NewPlanTaskSpec, PlanTask,
-    PlanTaskCompleteOutcome, PlanTaskState, add_plan_tasks,
+    PlanTaskCompleteOutcome, PlanTaskState, PlanWaitMode, PlanWaitTarget, add_plan_tasks,
     blocking_dependencies_for_pending_tasks, claim_plan_task, complete_plan_task,
     compute_dag_parallel_width, delete_board_note, format_contract_notes_summary,
     is_contract_or_decision_note, normalize_task_id, ready_plan_task_indices,
@@ -45,9 +45,11 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::plan_board_panel::{
     BgInboxReadResult, BgSessionCloseCheck, BgSessionSendOutcome, PeerExchangeEvent,
-    ReopenBoardWorkingUpdate,
+    PlanWaitRegistration, ReopenBoardWorkingUpdate, WaitBufferEntry, WaitBufferUpdate,
 };
 use crate::project_claims_ipc::BgReopenNotifyOp;
+
+static NEXT_PLAN_WAIT_GEN: AtomicU64 = AtomicU64::new(1);
 
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
 const MAX_RECENT_SESSION_SENDS: usize = 32;
@@ -378,6 +380,80 @@ fn build_review_inbox_body(
         &suffix,
         MAX_SESSION_INBOX_BODY_CHARS,
         max_body_bytes.max(prefix.len().saturating_add(suffix.len())),
+    )
+}
+
+fn format_review_batch_item(
+    task_id: &str,
+    task: &PlanTask,
+    summary: &str,
+    evidence: &VerifiedWorkEvidence,
+) -> String {
+    let clean_summary = truncate_text_to_budget(&sanitize_inbox_untrusted_text(summary), 240, 512);
+    let round_tag = if task.review_round > 0 {
+        format!(" (round {})", task.review_round)
+    } else {
+        String::new()
+    };
+    let mut line = format!("- [{task_id}] review{round_tag}: {clean_summary}");
+    if !evidence.touched_files.is_empty() {
+        line.push_str(&format!(
+            " | {}",
+            format_touched_paths_summary_bounded("files", &evidence.touched_files, 320)
+        ));
+    }
+    if evidence.checks_passed > 0 || evidence.checks_failed > 0 {
+        line.push_str(&format!(
+            " | checks: {} passed, {} failed",
+            evidence.checks_passed, evidence.checks_failed
+        ));
+    } else if evidence.unverified_edits_warning {
+        line.push_str(" | WARNING: 0 passing checks observed after edits");
+    }
+    line
+}
+
+fn format_consolidated_wait_wake_body(
+    headline: &str,
+    buffered_outcomes: &[(String, String)],
+    remaining_ids: &[String],
+    contracts_suffix: &str,
+    touched_paths: &[String],
+) -> String {
+    let mut body = headline.to_string();
+    if !buffered_outcomes.is_empty() {
+        body.push_str("\n\nBatch results:");
+        for (_, line) in buffered_outcomes {
+            body.push('\n');
+            body.push_str(line);
+        }
+    }
+    if !remaining_ids.is_empty() {
+        body.push_str(&format!(
+            "\n\nStill in progress: {}",
+            remaining_ids.join(", ")
+        ));
+    }
+    let touched_json_bytes: usize = touched_paths
+        .iter()
+        .map(|p| p.len().saturating_add(4))
+        .sum();
+    let max_body_bytes = MAX_INBOX_BODY_BYTES.min(
+        26_usize
+            .saturating_mul(1024)
+            .saturating_sub(touched_json_bytes),
+    );
+    let safe_contracts = if contracts_suffix.len() > max_body_bytes / 2 {
+        ""
+    } else {
+        contracts_suffix
+    };
+    bound_middle_preserving_affixes(
+        "",
+        &body,
+        safe_contracts,
+        MAX_SESSION_INBOX_BODY_CHARS,
+        max_body_bytes.max(safe_contracts.len()),
     )
 }
 
@@ -975,6 +1051,7 @@ impl AppState {
                         record_review_sidecar_offset: None,
                         advance_round_sidecar_offset,
                         reset_round_evidence_tid,
+                        append_wait_buffer: None,
                     });
                     let _ = reply_tx.send(resp);
                     wake();
@@ -2866,6 +2943,361 @@ impl AppState {
                 messageable,
             });
         }
+        self.clear_plan_wait_registration(terminal_id);
+    }
+
+    pub(crate) fn take_plan_wait_registration(
+        &mut self,
+        terminal_id: &str,
+    ) -> Option<PlanWaitRegistration> {
+        let mut reg = self
+            .plan_board_ui
+            .plan_wait_registrations
+            .remove(terminal_id)?;
+        if let Ok(mut pending) = self.plan_board_ui.plan_wait_pending_evidence.lock()
+            && let Some(entries) = pending.remove(&(terminal_id.to_string(), reg.wait_gen))
+        {
+            for entry in entries {
+                reg.record_outcome(&entry.task_id, entry.line, &entry.touched_files);
+            }
+        }
+        Some(reg)
+    }
+
+    pub(crate) fn clear_plan_wait_registration(&mut self, terminal_id: &str) {
+        let Some(removed) = self
+            .plan_board_ui
+            .plan_wait_registrations
+            .remove(terminal_id)
+        else {
+            return;
+        };
+        let key = (terminal_id.to_string(), removed.wait_gen);
+        let pending_evidence = self.plan_board_ui.plan_wait_pending_evidence.clone();
+        let cleanup = move || {
+            if let Ok(mut map) = pending_evidence.lock() {
+                map.remove(&key);
+            }
+        };
+        if self.bg_wake.is_some() {
+            let _ = self.enqueue_ordered_after_claims(cleanup);
+        } else {
+            cleanup();
+        }
+    }
+
+    fn disarm_settle_waiter_for_parent(&mut self, child_tid: &str, parent_tid: &str) {
+        let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == child_tid) else {
+            return;
+        };
+        if let Some(ref mut hp) = tab.handoff_parent
+            && hp.terminal_id == parent_tid
+        {
+            hp.notify_on_settle = false;
+        }
+        tab.settle_waiters.retain(|w| w.terminal_id != parent_tid);
+    }
+
+    fn disarm_satisfied_batch_owners_for_waiter(
+        &mut self,
+        project_key: &str,
+        waiter_tid: &str,
+        initial_task_ids: &[String],
+        remaining_ids: &[String],
+        extra_owner_tid: Option<&str>,
+    ) {
+        let tasks = self.tasks_for_project(project_key);
+        let remaining_owners: HashSet<String> = remaining_ids
+            .iter()
+            .filter_map(|rid| {
+                tasks
+                    .iter()
+                    .find(|t| {
+                        t.id.as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(rid))
+                    })
+                    .and_then(|t| t.owner_terminal_id.clone())
+            })
+            .collect();
+        let mut owners_to_disarm: HashSet<String> = initial_task_ids
+            .iter()
+            .filter(|iid| !remaining_ids.iter().any(|r| r.eq_ignore_ascii_case(iid)))
+            .filter_map(|iid| {
+                tasks
+                    .iter()
+                    .find(|t| {
+                        t.id.as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(iid))
+                    })
+                    .and_then(|t| t.owner_terminal_id.clone())
+            })
+            .filter(|owner| !remaining_owners.contains(owner))
+            .collect();
+        if let Some(extra) = extra_owner_tid
+            && !remaining_owners.contains(extra)
+        {
+            owners_to_disarm.insert(extra.to_string());
+        }
+        for owner_tid in owners_to_disarm {
+            self.disarm_settle_waiter_for_parent(&owner_tid, waiter_tid);
+        }
+    }
+
+    fn is_live_plan_wait_recipient(&self, terminal_id: &str, project_key: &str) -> bool {
+        self.terminals.tabs.iter().any(|t| {
+            t.id == terminal_id
+                && t.project_key == project_key
+                && t.exited_code.is_none()
+                && !t.session_ending
+                && !matches!(t.kind, TerminalTabKind::Shell { .. })
+                && !self.worldlines.is_candidate_terminal(&t.id)
+        })
+    }
+
+    pub(crate) fn reconcile_plan_waiters_after_task_removal(
+        &mut self,
+        project_key: &str,
+        removed_ids: &[String],
+    ) {
+        struct TaskRemovedWake {
+            tid: String,
+            trigger_id: String,
+            buffered: Vec<(String, String)>,
+            touched: Vec<String>,
+        }
+
+        if removed_ids.is_empty() {
+            return;
+        }
+        let mut wakes: Vec<TaskRemovedWake> = Vec::new();
+        for idx in 0..self.plan_board_ui.board_sessions.len() {
+            let (tid, status, proj) = {
+                let entry = &self.plan_board_ui.board_sessions[idx];
+                (
+                    entry.terminal_id.clone(),
+                    entry.status,
+                    entry.project_key.clone(),
+                )
+            };
+            if proj != project_key || status != BoardSessionStatus::StandBy {
+                continue;
+            }
+            let entry = &mut self.plan_board_ui.board_sessions[idx];
+            let before = entry.waiting_on_tasks.len();
+            let mut hit_id: Option<String> = None;
+            entry.waiting_on_tasks.retain(|id| {
+                let removed = removed_ids.iter().any(|r| r.eq_ignore_ascii_case(id));
+                if removed && hit_id.is_none() {
+                    hit_id = Some(id.clone());
+                }
+                !removed
+            });
+            if entry.waiting_on_tasks.len() < before && entry.waiting_on_tasks.is_empty() {
+                let reg = self.take_plan_wait_registration(&tid);
+                if self.is_live_plan_wait_recipient(&tid, project_key) {
+                    self.plan_board_ui.board_sessions[idx].status = BoardSessionStatus::Working;
+                    let (buffered, touched) = reg
+                        .map(|r| (r.buffered_outcomes, r.buffered_touched_paths))
+                        .unwrap_or_default();
+                    wakes.push(TaskRemovedWake {
+                        tid,
+                        trigger_id: hit_id.unwrap_or_else(|| removed_ids[0].clone()),
+                        buffered,
+                        touched,
+                    });
+                }
+            }
+        }
+        if wakes.is_empty() {
+            return;
+        }
+        if let Some(events_dir) = self.terminals.events_dir().cloned() {
+            self.ensure_board_notes_loaded_for_project(project_key);
+            let contracts_suffix = format_contract_notes_summary(
+                &self.plan_board_ui.board_notes,
+                project_key,
+                MAX_CLAIM_CONTRACTS_BYTES,
+            )
+            .map(|s| format!("\n\n{s}"))
+            .unwrap_or_default();
+            let mut writes = Vec::with_capacity(wakes.len());
+            for wake in wakes {
+                let bounded_touched = bound_inbox_touched_paths(&wake.touched);
+                let headline = format!(
+                    "Waited task [{}] was removed from the Plan Board; resuming.",
+                    wake.trigger_id
+                );
+                let body = format_consolidated_wait_wake_body(
+                    &headline,
+                    &wake.buffered,
+                    &[],
+                    &contracts_suffix,
+                    &bounded_touched,
+                );
+                let mut msg = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
+                msg.hop = 0;
+                msg.topic = Some(wake.trigger_id);
+                msg.touched_paths = bounded_touched;
+                writes.push((wake.tid, msg));
+            }
+            self.dispatch_inbox_writes(
+                "selt-task-removed-wake",
+                Some(project_key),
+                events_dir,
+                writes,
+            );
+        }
+    }
+
+    pub(crate) fn wake_plan_waiters_on_owner_exit(
+        &mut self,
+        exited_tid: &str,
+        exit_label: &str,
+        owned_tasks: &[(String, String, String, PlanTaskState)],
+    ) {
+        struct OwnerExitWake {
+            waiter_tid: String,
+            trigger_id: String,
+            trigger_text: String,
+            buffered: Vec<(String, String)>,
+            remaining: Vec<String>,
+            touched: Vec<String>,
+        }
+
+        if owned_tasks.is_empty() {
+            return;
+        }
+        let mut by_project: std::collections::BTreeMap<String, Vec<OwnerExitWake>> =
+            std::collections::BTreeMap::new();
+        for idx in 0..self.plan_board_ui.board_sessions.len() {
+            let (waiter_tid, status, proj) = {
+                let entry = &self.plan_board_ui.board_sessions[idx];
+                (
+                    entry.terminal_id.clone(),
+                    entry.status,
+                    entry.project_key.clone(),
+                )
+            };
+            if status != BoardSessionStatus::StandBy || waiter_tid == exited_tid {
+                continue;
+            }
+            let target = self
+                .plan_board_ui
+                .plan_wait_registrations
+                .get(&waiter_tid)
+                .map(|r| r.target)
+                .unwrap_or_default();
+            let hit = owned_tasks.iter().find(|(pk, task_id, _, task_state)| {
+                pk == &proj
+                    && !target.is_satisfied(*task_state)
+                    && self.plan_board_ui.board_sessions[idx]
+                        .waiting_on_tasks
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(task_id))
+            });
+            let Some((_, trigger_id, trigger_text, _)) = hit else {
+                continue;
+            };
+            let remaining: Vec<String> = self.plan_board_ui.board_sessions[idx]
+                .waiting_on_tasks
+                .iter()
+                .filter(|w| !w.eq_ignore_ascii_case(trigger_id))
+                .cloned()
+                .collect();
+            self.plan_board_ui.board_sessions[idx]
+                .waiting_on_tasks
+                .clear();
+            let reg = self.take_plan_wait_registration(&waiter_tid);
+            if self.is_live_plan_wait_recipient(&waiter_tid, &proj) {
+                self.plan_board_ui.board_sessions[idx].status = BoardSessionStatus::Working;
+                let (buffered, touched) = reg
+                    .map(|r| (r.buffered_outcomes, r.buffered_touched_paths))
+                    .unwrap_or_default();
+                by_project.entry(proj).or_default().push(OwnerExitWake {
+                    waiter_tid,
+                    trigger_id: trigger_id.clone(),
+                    trigger_text: trigger_text.clone(),
+                    buffered,
+                    remaining,
+                    touched,
+                });
+            }
+        }
+        let Some(events_dir) = self.terminals.events_dir().cloned() else {
+            return;
+        };
+        for (proj, wakes) in by_project {
+            self.ensure_board_notes_loaded_for_project(&proj);
+            let contracts_suffix = format_contract_notes_summary(
+                &self.plan_board_ui.board_notes,
+                &proj,
+                MAX_CLAIM_CONTRACTS_BYTES,
+            )
+            .map(|s| format!("\n\n{s}"))
+            .unwrap_or_default();
+            let mut writes = Vec::with_capacity(wakes.len());
+            for wake in wakes {
+                let bounded_touched = bound_inbox_touched_paths(&wake.touched);
+                let headline = format!(
+                    "Early wake — waited task [{}] ({}) owner tab {exited_tid} {exit_label} before completion.",
+                    wake.trigger_id, wake.trigger_text
+                );
+                let body = format_consolidated_wait_wake_body(
+                    &headline,
+                    &wake.buffered,
+                    &wake.remaining,
+                    &contracts_suffix,
+                    &bounded_touched,
+                );
+                let mut msg = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
+                msg.hop = 0;
+                msg.topic = Some(wake.trigger_id);
+                msg.from_terminal_id = Some(exited_tid.to_string());
+                msg.touched_paths = bounded_touched;
+                writes.push((wake.waiter_tid, msg));
+            }
+            self.dispatch_inbox_writes(
+                "selt-task-owner-exit-wake",
+                Some(&proj),
+                events_dir.clone(),
+                writes,
+            );
+        }
+    }
+
+    pub(crate) fn wake_plan_waiters_for_exited_terminal(
+        &mut self,
+        exited_tid: &str,
+        exit_label: &str,
+    ) {
+        let active_proj = self.active_project_key();
+        let mut owned = Vec::new();
+        for task in &self.plan_board_ui.tasks {
+            if task.owner_terminal_id.as_deref() == Some(exited_tid)
+                && task.state != PlanTaskState::Done
+                && let Some(ref id) = task.id
+            {
+                owned.push((
+                    active_proj.clone(),
+                    id.clone(),
+                    task.text.clone(),
+                    task.state,
+                ));
+            }
+        }
+        for (proj_key, (_, tasks)) in &self.plan_board_ui.project_tasks {
+            for task in tasks {
+                if task.owner_terminal_id.as_deref() == Some(exited_tid)
+                    && task.state != PlanTaskState::Done
+                    && let Some(ref id) = task.id
+                {
+                    owned.push((proj_key.clone(), id.clone(), task.text.clone(), task.state));
+                }
+            }
+        }
+        if !owned.is_empty() {
+            self.wake_plan_waiters_on_owner_exit(exited_tid, exit_label, &owned);
+        }
     }
 
     pub(crate) fn handle_cli_plan_task_add(&mut self, pending: PendingCliCommand) {
@@ -2880,14 +3312,22 @@ impl AppState {
             };
         let replace = cmd.get("replace").and_then(Value::as_bool).unwrap_or(false);
         self.ensure_plan_tasks_loaded_for_project(&source_project);
-        let replaced_texts: Vec<String> = if replace {
-            self.tasks_for_project(&source_project)
+        let (replaced_texts, replaced_ids): (Vec<String>, Vec<String>) = if replace {
+            let texts = self
+                .tasks_for_project(&source_project)
                 .iter()
                 .filter(|t| t.source.is_none())
                 .map(|t| t.text.clone())
-                .collect()
+                .collect();
+            let ids = self
+                .tasks_for_project(&source_project)
+                .iter()
+                .filter(|t| t.source.is_none())
+                .filter_map(|t| t.id.clone())
+                .collect();
+            (texts, ids)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let Some(raw_tasks) = cmd.get("tasks").and_then(Value::as_array) else {
             let _ = pending.reply_tx.send(CliControlResponse::err(
@@ -3012,6 +3452,20 @@ impl AppState {
         };
         if !added_indices.is_empty() {
             self.set_external_no_progress_hops(&source_tid, 0);
+        }
+        if replace && !replaced_ids.is_empty() {
+            let surviving_ids: HashSet<String> = self
+                .tasks_for_project(&source_project)
+                .iter()
+                .filter_map(|t| t.id.as_deref().map(str::to_ascii_lowercase))
+                .collect();
+            let removed_ids: Vec<String> = replaced_ids
+                .into_iter()
+                .filter(|id| !surviving_ids.contains(&id.to_ascii_lowercase()))
+                .collect();
+            if !removed_ids.is_empty() {
+                self.reconcile_plan_waiters_after_task_removal(&source_project, &removed_ids);
+            }
         }
         if source_project == self.active_project_key() {
             self.sync_plan_scheduler();
@@ -3199,6 +3653,42 @@ impl AppState {
             )));
             return;
         }
+        let mode = match cmd.get("mode") {
+            None | Some(Value::Null) => PlanWaitMode::All,
+            Some(Value::String(raw)) => match PlanWaitMode::parse(raw) {
+                Some(m) => m,
+                None => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "invalid mode '{raw}' (expected all or any)"
+                    )));
+                    return;
+                }
+            },
+            Some(_) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "mode must be a string (all or any)",
+                ));
+                return;
+            }
+        };
+        let target = match cmd.get("until") {
+            None | Some(Value::Null) => PlanWaitTarget::Done,
+            Some(Value::String(raw)) => match PlanWaitTarget::parse(raw) {
+                Some(u) => u,
+                None => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "invalid until '{raw}' (expected done or review)"
+                    )));
+                    return;
+                }
+            },
+            Some(_) => {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "until must be a string (done or review)",
+                ));
+                return;
+            }
+        };
         let mut normalized_ids = Vec::with_capacity(raw_ids.len());
         for raw in raw_ids {
             let Some(s) = raw.as_str() else {
@@ -3214,13 +3704,34 @@ impl AppState {
                     return;
                 }
             };
-            if !normalized_ids.contains(&norm) {
+            if !normalized_ids
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&norm))
+            {
                 normalized_ids.push(norm);
             }
         }
 
+        let mut satisfied_ids = Vec::new();
+        let mut pre_satisfied_outcomes: Vec<(String, String)> = Vec::new();
         let mut pending_wait_ids = Vec::new();
         let mut blocking_owners = Vec::new();
+        let mut blocked_ids = Vec::new();
+        let mut dead_owner_ids = Vec::new();
+        let mut unowned_ids = Vec::new();
+        let other_live_sessions = self
+            .terminals
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.id != source_tid
+                    && t.project_key == source_project
+                    && t.exited_code.is_none()
+                    && !t.session_ending
+                    && !matches!(t.kind, TerminalTabKind::Shell { .. })
+                    && !self.worldlines.is_candidate_terminal(&t.id)
+            })
+            .count();
         {
             let tasks = self.tasks_for_project(&source_project);
             for id in &normalized_ids {
@@ -3233,28 +3744,126 @@ impl AppState {
                     )));
                     return;
                 };
-                if task.state != PlanTaskState::Done {
+                if target.is_satisfied(task.state) {
+                    satisfied_ids.push(id.clone());
+                    let state_str = match task.state {
+                        PlanTaskState::Done => "done",
+                        PlanTaskState::Review => "review",
+                        PlanTaskState::Active => "active",
+                        PlanTaskState::Pending => "pending",
+                    };
+                    pre_satisfied_outcomes.push((
+                        id.to_ascii_lowercase(),
+                        format!("- [{id}] {state_str}: {}", task.text),
+                    ));
+                } else {
+                    if task.owner_terminal_id.as_deref() == Some(source_tid.as_str()) {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                            "Cannot wait on task '{id}' because it is owned by this session ({source_tid})"
+                        )));
+                        return;
+                    }
+                    if task.blocked_reason.is_some() {
+                        blocked_ids.push(id.clone());
+                    } else if task.state != PlanTaskState::Review
+                        && let Some(ref owner_tid) = task.owner_terminal_id
+                    {
+                        if !self.is_live_plan_wait_recipient(owner_tid, &source_project) {
+                            dead_owner_ids.push(id.clone());
+                        }
+                    } else if task.state == PlanTaskState::Pending && other_live_sessions == 0 {
+                        unowned_ids.push(id.clone());
+                    }
                     pending_wait_ids.push(id.clone());
                     blocking_owners.push(json!({
                         "taskId": id,
                         "taskIndex": idx,
                         "taskText": task.text,
+                        "state": match task.state {
+                            PlanTaskState::Pending => "pending",
+                            PlanTaskState::Active => "active",
+                            PlanTaskState::Review => "review",
+                            PlanTaskState::Done => "done",
+                        },
                         "ownerTerminalId": task.owner_terminal_id,
                         "ownerSessionId": task.owner_session_id,
+                        "blockedReason": task.blocked_reason,
                     }));
                 }
             }
         }
 
-        if pending_wait_ids.is_empty() {
+        let already_satisfied = match mode {
+            PlanWaitMode::All => pending_wait_ids.is_empty(),
+            PlanWaitMode::Any => !satisfied_ids.is_empty(),
+        };
+        if already_satisfied {
             let ready_count =
                 ready_plan_task_indices(self.tasks_for_project(&source_project)).len();
+            let msg = if pending_wait_ids.is_empty() {
+                if target == PlanWaitTarget::Review {
+                    "All requested tasks are already in review or done".to_string()
+                } else {
+                    "All requested tasks are already done".to_string()
+                }
+            } else {
+                format!(
+                    "Wait condition (mode=any, until={}) already satisfied by: {}",
+                    target.as_str(),
+                    satisfied_ids.join(", ")
+                )
+            };
             let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
-                "All requested tasks are already done",
+                msg,
                 Some(json!({
                     "standBy": false,
-                    "alreadyDone": true,
+                    "alreadyDone": pending_wait_ids.is_empty(),
+                    "alreadySatisfied": true,
+                    "mode": mode.as_str(),
+                    "until": target.as_str(),
+                    "satisfiedTasks": satisfied_ids,
+                    "remainingTasks": pending_wait_ids,
                     "readyCount": ready_count,
+                })),
+            ));
+            return;
+        }
+
+        let unresolvable_count = blocked_ids.len() + dead_owner_ids.len() + unowned_ids.len();
+        let cannot_standby = match mode {
+            PlanWaitMode::All => unresolvable_count > 0,
+            PlanWaitMode::Any => unresolvable_count >= pending_wait_ids.len(),
+        };
+        if cannot_standby {
+            let mut reasons = Vec::new();
+            if !blocked_ids.is_empty() {
+                reasons.push(format!("blocked: {}", blocked_ids.join(", ")));
+            }
+            if !dead_owner_ids.is_empty() {
+                reasons.push(format!("owner exited: {}", dead_owner_ids.join(", ")));
+            }
+            if !unowned_ids.is_empty() {
+                reasons.push(format!(
+                    "unowned with no other live sessions: {}",
+                    unowned_ids.join(", ")
+                ));
+            }
+            let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                format!(
+                    "Did not enter StandBy because waited task(s) cannot progress ({})",
+                    reasons.join("; ")
+                ),
+                Some(json!({
+                    "standBy": false,
+                    "blockedEarly": !blocked_ids.is_empty(),
+                    "mode": mode.as_str(),
+                    "until": target.as_str(),
+                    "blockedTasks": blocked_ids,
+                    "deadOwnerTasks": dead_owner_ids,
+                    "unownedTasks": unowned_ids,
+                    "waitingOnTasks": pending_wait_ids,
+                    "alreadySatisfiedTasks": satisfied_ids,
+                    "blockingOwners": blocking_owners,
                 })),
             ));
             return;
@@ -3277,8 +3886,8 @@ impl AppState {
                 .find(|t| t.id == source_tid)
                 .is_some_and(tab_can_receive_inbox);
             self.plan_board_ui.board_sessions.push(BoardSessionEntry {
-                terminal_id: source_tid,
-                project_key: source_project,
+                terminal_id: source_tid.clone(),
+                project_key: source_project.clone(),
                 session_id: source_sid,
                 title: source_title,
                 parent_terminal_id: parent_tid,
@@ -3289,12 +3898,40 @@ impl AppState {
                 messageable,
             });
         }
+        self.clear_plan_wait_registration(&source_tid);
+        self.plan_board_ui.plan_wait_registrations.insert(
+            source_tid,
+            PlanWaitRegistration {
+                wait_gen: NEXT_PLAN_WAIT_GEN.fetch_add(1, Ordering::Relaxed),
+                mode,
+                target,
+                initial_task_ids: normalized_ids,
+                buffered_outcomes: pre_satisfied_outcomes,
+                buffered_touched_paths: Vec::new(),
+            },
+        );
 
+        let mode_hint = if mode == PlanWaitMode::Any {
+            " (mode=any)"
+        } else {
+            ""
+        };
+        let target_hint = if target == PlanWaitTarget::Review {
+            " until review"
+        } else {
+            ""
+        };
         let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
-            format!("Standing by for task(s): {}", pending_wait_ids.join(", ")),
+            format!(
+                "Standing by{mode_hint} for task(s){target_hint}: {}",
+                pending_wait_ids.join(", ")
+            ),
             Some(json!({
                 "standBy": true,
+                "mode": mode.as_str(),
+                "until": target.as_str(),
                 "waitingOnTasks": pending_wait_ids,
+                "alreadySatisfiedTasks": satisfied_ids,
                 "blockingOwners": blocking_owners,
             })),
         ));
@@ -3587,7 +4224,121 @@ impl AppState {
 
         let evidence_src = self.snapshot_work_evidence_source(&source_tid, &source_project);
         let review_round = task_snapshot.review_round;
-        let notify_target = if !self.is_collab_paused(&source_project)
+        let submitted_task_id = task_snapshot.id.clone();
+
+        // Check if any StandBy session is batch-waiting with `until=review` on this task.
+        let mut still_waiting_review_waiters: Vec<(String, u64)> = Vec::new();
+        let mut waking_review_waiters: Vec<(String, PlanWaitRegistration, Vec<String>)> =
+            Vec::new();
+        if let Some(ref tid_id) = submitted_task_id {
+            let placeholder_line = format!(
+                "- [{tid_id}] review (round {review_round}): {}",
+                truncate_text_to_budget(&sanitize_inbox_untrusted_text(&summary), 200, 400)
+            );
+            for bs_idx in 0..self.plan_board_ui.board_sessions.len() {
+                let (waiter_tid, status, proj) = {
+                    let entry = &self.plan_board_ui.board_sessions[bs_idx];
+                    (
+                        entry.terminal_id.clone(),
+                        entry.status,
+                        entry.project_key.clone(),
+                    )
+                };
+                if proj != source_project
+                    || status != BoardSessionStatus::StandBy
+                    || waiter_tid == source_tid
+                {
+                    continue;
+                }
+                let Some((wait_gen, wait_mode, wait_target, in_initial_batch)) = self
+                    .plan_board_ui
+                    .plan_wait_registrations
+                    .get(&waiter_tid)
+                    .map(|r| {
+                        (
+                            r.wait_gen,
+                            r.mode,
+                            r.target,
+                            r.initial_task_ids
+                                .iter()
+                                .any(|id| id.eq_ignore_ascii_case(tid_id)),
+                        )
+                    })
+                else {
+                    continue;
+                };
+                if wait_target != PlanWaitTarget::Review {
+                    continue;
+                }
+                let entry = &mut self.plan_board_ui.board_sessions[bs_idx];
+                let before = entry.waiting_on_tasks.len();
+                entry
+                    .waiting_on_tasks
+                    .retain(|id| !id.eq_ignore_ascii_case(tid_id));
+                let removed_from_waiting = entry.waiting_on_tasks.len() < before;
+                if !removed_from_waiting && (!in_initial_batch || entry.waiting_on_tasks.is_empty())
+                {
+                    continue;
+                }
+                let should_wake = removed_from_waiting
+                    && (wait_mode == PlanWaitMode::Any || entry.waiting_on_tasks.is_empty());
+                if should_wake {
+                    let remaining = std::mem::take(&mut entry.waiting_on_tasks);
+                    let reg = self.take_plan_wait_registration(&waiter_tid);
+                    if self.is_live_plan_wait_recipient(&waiter_tid, &source_project)
+                        && let Some(reg) = reg
+                    {
+                        self.plan_board_ui.board_sessions[bs_idx].status =
+                            BoardSessionStatus::Working;
+                        self.disarm_satisfied_batch_owners_for_waiter(
+                            &source_project,
+                            &waiter_tid,
+                            &reg.initial_task_ids,
+                            &remaining,
+                            Some(&source_tid),
+                        );
+                        waking_review_waiters.push((waiter_tid, reg, remaining));
+                    }
+                } else {
+                    if let Some(reg) = self
+                        .plan_board_ui
+                        .plan_wait_registrations
+                        .get_mut(&waiter_tid)
+                    {
+                        reg.record_outcome(tid_id, placeholder_line.clone(), &[]);
+                    }
+                    still_waiting_review_waiters.push((waiter_tid, wait_gen));
+                }
+            }
+        }
+
+        let reviewer_batched_still_waiting = reviewer_tid
+            .as_deref()
+            .is_some_and(|rtid| still_waiting_review_waiters.iter().any(|(w, _)| w == rtid));
+        let reviewer_woken_by_batch = reviewer_tid
+            .as_deref()
+            .is_some_and(|rtid| waking_review_waiters.iter().any(|(w, _, _)| w == rtid));
+        let remaining_batch_tasks = if reviewer_batched_still_waiting {
+            reviewer_tid.as_deref().and_then(|rtid| {
+                self.plan_board_ui
+                    .board_sessions
+                    .iter()
+                    .find(|s| s.terminal_id == rtid && s.status == BoardSessionStatus::StandBy)
+                    .map(|s| s.waiting_on_tasks.len())
+            })
+        } else {
+            None
+        };
+        let unblocked_terminals: Vec<String> = waking_review_waiters
+            .iter()
+            .map(|(w, _, _)| w.clone())
+            .collect();
+        let reviewer_title_for_batch: Option<String> =
+            reviewer_info.as_ref().map(|(_, title)| title.clone());
+
+        let notify_target = if !reviewer_batched_still_waiting
+            && !reviewer_woken_by_batch
+            && !self.is_collab_paused(&source_project)
             && let Some(events_dir) = self.terminals.events_dir().cloned()
             && let Some((rtid, rtitle)) = reviewer_info
         {
@@ -3595,136 +4346,294 @@ impl AppState {
         } else {
             None
         };
+        let events_dir_for_batch = self.terminals.events_dir().cloned();
+        let contracts_suffix = if !waking_review_waiters.is_empty() {
+            self.ensure_board_notes_loaded_for_project(&source_project);
+            format_contract_notes_summary(
+                &self.plan_board_ui.board_notes,
+                &source_project,
+                MAX_CLAIM_CONTRACTS_BYTES,
+            )
+            .map(|s| format!("\n\n{s}"))
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         if let Some(wake) = self.bg_wake.clone() {
             let reply_tx = pending.reply_tx;
             let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
-            if let Some((events_dir, rtid, rtitle)) = notify_target {
+            let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
+            let pending_evidence = self.plan_board_ui.plan_wait_pending_evidence.clone();
+            let mut tracked_in_flight: Vec<String> = Vec::new();
+            if let Some((_, ref rtid, _)) = notify_target {
                 self.arm_collab_grace(&source_project);
-                self.inc_pending_inbox_write(&rtid);
-                let rtid_rollback = rtid.clone();
-                let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
-                let reply_tx_err = reply_tx.clone();
-                // Enqueue on the FIFO claims writer thread so `release_project_claims_for_terminal`'s
-                // snapshot update lands on disk strictly before the reviewer wakes up or reply returns.
-                let queued = self.enqueue_ordered_after_claims(move || {
-                    let evidence = collect_verified_work_evidence(&evidence_src);
-                    let worker_had_edits = !evidence.touched_files.is_empty();
+                self.inc_pending_inbox_write(rtid);
+                tracked_in_flight.push(rtid.clone());
+            }
+            if events_dir_for_batch.is_some() && !waking_review_waiters.is_empty() {
+                self.arm_collab_grace(&source_project);
+                for (wtid, _, _) in &waking_review_waiters {
+                    self.inc_pending_inbox_write(wtid);
+                    tracked_in_flight.push(wtid.clone());
+                }
+            }
+            let reply_tx_err = reply_tx.clone();
+            let reviewer_tid_for_job = reviewer_tid.clone();
+            // Enqueue on the FIFO claims writer thread so `release_project_claims_for_terminal`'s
+            // snapshot update lands on disk strictly before any reviewer/waiter wakes up or reply returns.
+            let queued = self.enqueue_ordered_after_claims(move || {
+                let evidence = collect_verified_work_evidence(&evidence_src);
+                let worker_had_edits = !evidence.touched_files.is_empty();
+                let mut notified_reviewer = false;
+                let mut notify_err: Option<String> = None;
+                let mut peer_exchange: Option<PeerExchangeEvent> = None;
+                let mut reset_reviewer_hops_tid: Option<String> = None;
+                let mut external_hop_record: Option<(String, String, u8)> = None;
+
+                if let Some((events_dir, rtid, rtitle)) = notify_target {
                     let body = build_review_inbox_body(idx, &task_snapshot, &summary, &evidence);
                     let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, body);
                     msg.from_terminal_id = Some(source_tid.clone());
-                    msg.from_session_id = source_sid;
+                    msg.from_session_id = source_sid.clone();
                     msg.from_title = Some(source_title.clone());
                     msg.touched_paths = evidence.touched_files.clone();
-                    // Real worker file edits represent forward progress; do not penalize a pure
-                    // reviewer/coordinator's no-progress hop counter across multi-round reviews.
                     msg.hop = if worker_had_edits { 0 } else { hop };
-                    let (notified_reviewer, notify_err) =
-                        match append_session_inbox_message(&events_dir, &rtid, &msg) {
-                            Ok(_) => (true, None),
-                            Err(err) => (false, Some(err)),
+                    match append_session_inbox_message(&events_dir, &rtid, &msg) {
+                        Ok(_) => {
+                            notified_reviewer = true;
+                            let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                                terminal_id: rtid.clone(),
+                                added: 1,
+                                enqueued_at: Instant::now(),
+                            });
+                            peer_exchange = Some(PeerExchangeEvent::new(
+                                source_project.clone(),
+                                Some(source_tid.clone()),
+                                source_title.clone(),
+                                rtid.clone(),
+                                rtitle,
+                                &format!(
+                                    "review task #{} (round {review_round}): {summary}",
+                                    idx + 1
+                                ),
+                            ));
+                            if source_is_external {
+                                external_hop_record =
+                                    Some((source_tid.clone(), review_target_key.clone(), hop));
+                            }
+                            if worker_had_edits {
+                                reset_reviewer_hops_tid = Some(rtid);
+                            }
+                        }
+                        Err(err) => {
+                            notify_err = Some(err);
+                            let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                                terminal_id: rtid,
+                                added: 0,
+                                enqueued_at: Instant::now(),
+                            });
+                        }
+                    }
+                }
+
+                let batch_item_line = submitted_task_id.as_deref().map(|tid_id| {
+                    format_review_batch_item(tid_id, &task_snapshot, &summary, &evidence)
+                });
+                let append_wait_buffer = if let (Some(tid_id), Some(line)) =
+                    (submitted_task_id.as_deref(), batch_item_line.as_deref())
+                    && !still_waiting_review_waiters.is_empty()
+                {
+                    let mut updates = Vec::with_capacity(still_waiting_review_waiters.len());
+                    let mut pending_guard = pending_evidence.lock().ok();
+                    for (wtid, wait_gen) in still_waiting_review_waiters {
+                        let entry = WaitBufferEntry {
+                            task_id: tid_id.to_string(),
+                            line: line.to_string(),
+                            touched_files: evidence.touched_files.clone(),
                         };
-                    let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
-                        terminal_id: rtid.clone(),
-                        added: usize::from(notified_reviewer),
-                        enqueued_at: Instant::now(),
-                    });
-                    let peer_exchange = notified_reviewer.then(|| {
-                        PeerExchangeEvent::new(
-                            source_project.clone(),
-                            Some(source_tid.clone()),
-                            source_title,
-                            rtid.clone(),
-                            rtitle,
-                            &format!("review task #{} (round {review_round}): {summary}", idx + 1),
-                        )
-                    });
+                        if let Some(ref mut map) = pending_guard {
+                            map.entry((wtid.clone(), wait_gen))
+                                .or_default()
+                                .push(entry.clone());
+                        }
+                        updates.push(WaitBufferUpdate {
+                            waiter_tid: wtid,
+                            wait_gen,
+                            entry,
+                        });
+                    }
+                    Some(updates)
+                } else {
+                    None
+                };
+
+                if let Some(ref events_dir) = events_dir_for_batch
+                    && let Some(ref tid_id) = submitted_task_id
+                    && let Some(ref item_line) = batch_item_line
+                {
+                    for (wtid, mut reg, remaining) in waking_review_waiters {
+                        if let Ok(mut map) = pending_evidence.lock()
+                            && let Some(entries) = map.remove(&(wtid.clone(), reg.wait_gen))
+                        {
+                            for entry in entries {
+                                reg.record_outcome(
+                                    &entry.task_id,
+                                    entry.line,
+                                    &entry.touched_files,
+                                );
+                            }
+                        }
+                        reg.record_outcome(tid_id, item_line.clone(), &evidence.touched_files);
+                        let bounded_touched =
+                            bound_inbox_touched_paths(&reg.buffered_touched_paths);
+                        let headline = if reg.mode == PlanWaitMode::Any && !remaining.is_empty() {
+                            format!(
+                                "Task [{tid_id}] ready for review (mode=any): {}",
+                                task_snapshot.text
+                            )
+                        } else if reg.initial_task_ids.len() > 1 {
+                            format!(
+                                "Batch ready for review ({} task(s), completed by [{tid_id}]).",
+                                reg.initial_task_ids.len()
+                            )
+                        } else {
+                            format!("Task [{tid_id}] ready for review: {}", task_snapshot.text)
+                        };
+                        let body = format_consolidated_wait_wake_body(
+                            &headline,
+                            &reg.buffered_outcomes,
+                            &remaining,
+                            &contracts_suffix,
+                            &bounded_touched,
+                        );
+                        let mut msg =
+                            SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
+                        msg.hop = 0;
+                        msg.topic = Some(tid_id.clone());
+                        msg.from_terminal_id = Some(source_tid.clone());
+                        msg.from_session_id = source_sid.clone();
+                        msg.from_title = Some(source_title.clone());
+                        msg.touched_paths = bounded_touched;
+                        match append_session_inbox_message(events_dir, &wtid, &msg) {
+                            Ok(_) => {
+                                let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                                    terminal_id: wtid.clone(),
+                                    added: 1,
+                                    enqueued_at: Instant::now(),
+                                });
+                                if reviewer_tid_for_job.as_deref() == Some(wtid.as_str()) {
+                                    notified_reviewer = true;
+                                    peer_exchange = Some(PeerExchangeEvent::new(
+                                        source_project.clone(),
+                                        Some(source_tid.clone()),
+                                        source_title.clone(),
+                                        wtid.clone(),
+                                        reviewer_title_for_batch
+                                            .clone()
+                                            .unwrap_or_else(|| wtid.clone()),
+                                        &format!(
+                                            "review batch completed by task #{} (round {review_round}): {summary}",
+                                            idx + 1
+                                        ),
+                                    ));
+                                    if source_is_external {
+                                        external_hop_record = Some((
+                                            source_tid.clone(),
+                                            review_target_key.clone(),
+                                            hop,
+                                        ));
+                                    }
+                                    if !reg.buffered_touched_paths.is_empty() {
+                                        reset_reviewer_hops_tid = Some(wtid);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                                    terminal_id: wtid.clone(),
+                                    added: 0,
+                                    enqueued_at: Instant::now(),
+                                });
+                                if reviewer_tid_for_job.as_deref() == Some(wtid.as_str()) {
+                                    notify_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if peer_exchange.is_some()
+                    || external_hop_record.is_some()
+                    || reset_reviewer_hops_tid.is_some()
+                    || evidence.sidecar_end_offset.is_some()
+                    || append_wait_buffer.is_some()
+                {
                     let _ = outcome_tx.send(BgSessionSendOutcome {
                         ok: true,
-                        target_tid: rtid.clone(),
+                        target_tid: source_tid.clone(),
                         dedupe_key: None,
                         rollback_waiter_tid: None,
                         disarm_parent_tid: None,
                         peer_exchange,
                         reopen_working: None,
-                        external_hop_record: (notified_reviewer && source_is_external)
-                            .then(|| (source_tid.clone(), review_target_key, hop)),
-                        reset_reviewer_hops_tid: (notified_reviewer && worker_had_edits)
-                            .then_some(rtid),
+                        external_hop_record,
+                        reset_reviewer_hops_tid,
                         record_review_sidecar_offset: evidence
                             .sidecar_end_offset
                             .map(|off| (source_tid, off)),
                         advance_round_sidecar_offset: None,
                         reset_round_evidence_tid: None,
+                        append_wait_buffer,
                     });
-                    let mut data = json!({
-                        "taskIndex": idx,
-                        "task": task_snapshot,
-                        "reviewRound": review_round,
-                        "releasedClaims": released_claims,
-                        "notifiedReviewer": notified_reviewer,
-                        "evidence": evidence.to_json(),
-                    });
-                    let mut resp_msg = format!(
-                        "Submitted plan task #{} for review (round {review_round})",
-                        idx + 1
-                    );
-                    if let Some(err) = notify_err {
-                        if let Some(obj) = data.as_object_mut() {
-                            obj.insert("notifyError".into(), json!(err));
+                }
+
+                let mut data = json!({
+                    "taskIndex": idx,
+                    "task": task_snapshot,
+                    "reviewRound": review_round,
+                    "releasedClaims": released_claims,
+                    "notifiedReviewer": notified_reviewer,
+                    "evidence": evidence.to_json(),
+                });
+                if reviewer_batched_still_waiting {
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("batchedForWaiter".into(), json!(true));
+                        if let Some(rem) = remaining_batch_tasks {
+                            obj.insert("remainingBatchTasks".into(), json!(rem));
                         }
-                        resp_msg.push_str(&format!(" — failed to notify reviewer: {err}"));
                     }
-                    let _ = reply_tx.send(CliControlResponse::ok_msg(resp_msg, Some(data)));
-                    wake();
-                });
-                if !queued {
-                    self.dec_pending_inbox_write(&rtid_rollback);
-                    let _ = reply_tx_err.send(CliControlResponse::err(
-                        "project claims writer thread is unavailable",
+                } else if !unblocked_terminals.is_empty()
+                    && let Some(obj) = data.as_object_mut()
+                {
+                    obj.insert("batchCompleted".into(), json!(reviewer_woken_by_batch));
+                    obj.insert("unblockedTerminals".into(), json!(unblocked_terminals));
+                }
+                let mut resp_msg = format!(
+                    "Submitted plan task #{} for review (round {review_round})",
+                    idx + 1
+                );
+                if reviewer_batched_still_waiting && let Some(rem) = remaining_batch_tasks {
+                    resp_msg.push_str(&format!(
+                        " — buffered for batch-waiting reviewer ({rem} sibling task(s) remaining)"
                     ));
                 }
-            } else {
-                let reply_tx_err = reply_tx.clone();
-                let queued = self.enqueue_ordered_after_claims(move || {
-                    let evidence = collect_verified_work_evidence(&evidence_src);
-                    if let Some(off) = evidence.sidecar_end_offset {
-                        let _ = outcome_tx.send(BgSessionSendOutcome {
-                            ok: true,
-                            target_tid: source_tid.clone(),
-                            dedupe_key: None,
-                            rollback_waiter_tid: None,
-                            disarm_parent_tid: None,
-                            peer_exchange: None,
-                            reopen_working: None,
-                            external_hop_record: None,
-                            reset_reviewer_hops_tid: None,
-                            record_review_sidecar_offset: Some((source_tid, off)),
-                            advance_round_sidecar_offset: None,
-                            reset_round_evidence_tid: None,
-                        });
+                if let Some(err) = notify_err {
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("notifyError".into(), json!(err));
                     }
-                    let _ = reply_tx.send(CliControlResponse::ok_msg(
-                        format!(
-                            "Submitted plan task #{} for review (round {review_round})",
-                            idx + 1
-                        ),
-                        Some(json!({
-                            "taskIndex": idx,
-                            "task": task_snapshot,
-                            "reviewRound": review_round,
-                            "releasedClaims": released_claims,
-                            "notifiedReviewer": false,
-                            "evidence": evidence.to_json(),
-                        })),
-                    ));
-                    wake();
-                });
-                if !queued {
-                    let _ = reply_tx_err.send(CliControlResponse::err(
-                        "project claims writer thread is unavailable",
-                    ));
+                    resp_msg.push_str(&format!(" — failed to notify reviewer: {err}"));
                 }
+                let _ = reply_tx.send(CliControlResponse::ok_msg(resp_msg, Some(data)));
+                wake();
+            });
+            if !queued {
+                for tid in &tracked_in_flight {
+                    self.dec_pending_inbox_write(tid);
+                }
+                let _ = reply_tx_err.send(CliControlResponse::err(
+                    "project claims writer thread is unavailable",
+                ));
             }
         } else {
             let evidence = collect_verified_work_evidence(&evidence_src);
@@ -3742,7 +4651,7 @@ impl AppState {
                 let body = build_review_inbox_body(idx, &task_snapshot, &summary, &evidence);
                 let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, body);
                 msg.from_terminal_id = Some(source_tid.clone());
-                msg.from_session_id = source_sid;
+                msg.from_session_id = source_sid.clone();
                 msg.from_title = Some(source_title.clone());
                 msg.touched_paths = evidence.touched_files.clone();
                 msg.hop = if worker_had_edits { 0 } else { hop };
@@ -3755,7 +4664,7 @@ impl AppState {
                         self.record_peer_exchange(PeerExchangeEvent::new(
                             source_project.clone(),
                             Some(source_tid.clone()),
-                            source_title,
+                            source_title.clone(),
                             rtid,
                             rtitle,
                             &format!("review task #{} (round {review_round}): {summary}", idx + 1),
@@ -3770,6 +4679,88 @@ impl AppState {
                     }
                 }
             }
+            if let Some(ref tid_id) = submitted_task_id {
+                let item_line =
+                    format_review_batch_item(tid_id, &task_snapshot, &summary, &evidence);
+                for (wtid, wait_gen) in &still_waiting_review_waiters {
+                    if let Some(reg) = self.plan_board_ui.plan_wait_registrations.get_mut(wtid)
+                        && reg.wait_gen == *wait_gen
+                    {
+                        reg.record_outcome(tid_id, item_line.clone(), &evidence.touched_files);
+                    }
+                }
+                if let Some(ref events_dir) = events_dir_for_batch {
+                    for (wtid, mut reg, remaining) in waking_review_waiters {
+                        reg.record_outcome(tid_id, item_line.clone(), &evidence.touched_files);
+                        let bounded_touched =
+                            bound_inbox_touched_paths(&reg.buffered_touched_paths);
+                        let headline = if reg.mode == PlanWaitMode::Any && !remaining.is_empty() {
+                            format!(
+                                "Task [{tid_id}] ready for review (mode=any): {}",
+                                task_snapshot.text
+                            )
+                        } else if reg.initial_task_ids.len() > 1 {
+                            format!(
+                                "Batch ready for review ({} task(s), completed by [{tid_id}]).",
+                                reg.initial_task_ids.len()
+                            )
+                        } else {
+                            format!("Task [{tid_id}] ready for review: {}", task_snapshot.text)
+                        };
+                        let body = format_consolidated_wait_wake_body(
+                            &headline,
+                            &reg.buffered_outcomes,
+                            &remaining,
+                            &contracts_suffix,
+                            &bounded_touched,
+                        );
+                        let mut msg =
+                            SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
+                        msg.hop = 0;
+                        msg.topic = Some(tid_id.clone());
+                        msg.from_terminal_id = Some(source_tid.clone());
+                        msg.from_session_id = source_sid.clone();
+                        msg.from_title = Some(source_title.clone());
+                        msg.touched_paths = bounded_touched;
+                        match append_session_inbox_message(events_dir, &wtid, &msg) {
+                            Ok(_) => {
+                                self.note_external_inbox_enqueued(&wtid, 1);
+                                if reviewer_tid.as_deref() == Some(wtid.as_str()) {
+                                    notified_reviewer = true;
+                                    self.record_peer_exchange(PeerExchangeEvent::new(
+                                        source_project.clone(),
+                                        Some(source_tid.clone()),
+                                        source_title.clone(),
+                                        wtid.clone(),
+                                        reviewer_title_for_batch
+                                            .clone()
+                                            .unwrap_or_else(|| wtid.clone()),
+                                        &format!(
+                                            "review batch completed by task #{} (round {review_round}): {summary}",
+                                            idx + 1
+                                        ),
+                                    ));
+                                    if source_is_external {
+                                        self.record_external_target_hop(
+                                            &source_tid,
+                                            &review_target_key,
+                                            hop,
+                                        );
+                                    }
+                                    if !reg.buffered_touched_paths.is_empty() {
+                                        self.set_external_no_progress_hops(&wtid, 0);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if reviewer_tid.as_deref() == Some(wtid.as_str()) {
+                                    notify_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut data = json!({
                 "taskIndex": idx,
                 "task": task_snapshot,
@@ -3778,10 +4769,28 @@ impl AppState {
                 "notifiedReviewer": notified_reviewer,
                 "evidence": evidence.to_json(),
             });
+            if reviewer_batched_still_waiting {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("batchedForWaiter".into(), json!(true));
+                    if let Some(rem) = remaining_batch_tasks {
+                        obj.insert("remainingBatchTasks".into(), json!(rem));
+                    }
+                }
+            } else if !unblocked_terminals.is_empty()
+                && let Some(obj) = data.as_object_mut()
+            {
+                obj.insert("batchCompleted".into(), json!(reviewer_woken_by_batch));
+                obj.insert("unblockedTerminals".into(), json!(unblocked_terminals));
+            }
             let mut resp_msg = format!(
                 "Submitted plan task #{} for review (round {review_round})",
                 idx + 1
             );
+            if reviewer_batched_still_waiting && let Some(rem) = remaining_batch_tasks {
+                resp_msg.push_str(&format!(
+                    " — buffered for batch-waiting reviewer ({rem} sibling task(s) remaining)"
+                ));
+            }
             if let Some(err) = notify_err {
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert("notifyError".into(), json!(err));
@@ -3978,34 +4987,90 @@ impl AppState {
                     self.sync_plan_scheduler();
                 }
                 if let Some(ref completed_id) = task_snapshot.id {
-                    let mut wake_tids = Vec::new();
-                    for entry in &mut self.plan_board_ui.board_sessions {
-                        if entry.project_key != source_project
-                            || entry.status != BoardSessionStatus::StandBy
-                        {
+                    struct TaskDoneWake {
+                        tid: String,
+                        wait_mode: PlanWaitMode,
+                        buffered: Vec<(String, String)>,
+                        remaining: Vec<String>,
+                        touched: Vec<String>,
+                    }
+
+                    let done_line = format!("- [{completed_id}] done: {}", task_snapshot.text);
+                    let mut wake_entries: Vec<TaskDoneWake> = Vec::new();
+                    for bs_idx in 0..self.plan_board_ui.board_sessions.len() {
+                        let (waiter_tid, status, proj) = {
+                            let entry = &self.plan_board_ui.board_sessions[bs_idx];
+                            (
+                                entry.terminal_id.clone(),
+                                entry.status,
+                                entry.project_key.clone(),
+                            )
+                        };
+                        if proj != source_project || status != BoardSessionStatus::StandBy {
                             continue;
                         }
+                        let wait_mode = self
+                            .plan_board_ui
+                            .plan_wait_registrations
+                            .get(&waiter_tid)
+                            .map(|r| r.mode)
+                            .unwrap_or_default();
+                        let entry = &mut self.plan_board_ui.board_sessions[bs_idx];
                         let before = entry.waiting_on_tasks.len();
-                        entry.waiting_on_tasks.retain(|id| id != completed_id);
-                        if entry.waiting_on_tasks.len() < before
-                            && entry.waiting_on_tasks.is_empty()
-                        {
-                            let is_live_session = self.terminals.tabs.iter().any(|t| {
-                                t.id == entry.terminal_id
-                                    && t.project_key == source_project
-                                    && t.exited_code.is_none()
-                                    && !t.session_ending
-                                    && !matches!(t.kind, TerminalTabKind::Shell { .. })
-                                    && !self.worldlines.is_candidate_terminal(&t.id)
-                            });
-                            if is_live_session {
-                                entry.status = BoardSessionStatus::Working;
-                                wake_tids.push(entry.terminal_id.clone());
+                        entry
+                            .waiting_on_tasks
+                            .retain(|id| !id.eq_ignore_ascii_case(completed_id));
+                        if entry.waiting_on_tasks.len() == before {
+                            continue;
+                        }
+                        let should_wake =
+                            wait_mode == PlanWaitMode::Any || entry.waiting_on_tasks.is_empty();
+                        if should_wake {
+                            let remaining = std::mem::take(&mut entry.waiting_on_tasks);
+                            let reg = self.take_plan_wait_registration(&waiter_tid);
+                            if self.is_live_plan_wait_recipient(&waiter_tid, &source_project) {
+                                self.plan_board_ui.board_sessions[bs_idx].status =
+                                    BoardSessionStatus::Working;
+                                if let Some(ref reg_ref) = reg {
+                                    self.disarm_satisfied_batch_owners_for_waiter(
+                                        &source_project,
+                                        &waiter_tid,
+                                        &reg_ref.initial_task_ids,
+                                        &remaining,
+                                        task_snapshot.owner_terminal_id.as_deref(),
+                                    );
+                                }
+                                let (mut buffered, touched) = reg
+                                    .map(|r| (r.buffered_outcomes, r.buffered_touched_paths))
+                                    .unwrap_or_default();
+                                if !buffered.is_empty() || wait_mode == PlanWaitMode::Any {
+                                    let key = completed_id.to_ascii_lowercase();
+                                    if let Some((_, existing)) =
+                                        buffered.iter_mut().find(|(k, _)| *k == key)
+                                    {
+                                        *existing = done_line.clone();
+                                    } else {
+                                        buffered.push((key, done_line.clone()));
+                                    }
+                                }
+                                wake_entries.push(TaskDoneWake {
+                                    tid: waiter_tid,
+                                    wait_mode,
+                                    buffered,
+                                    remaining,
+                                    touched,
+                                });
                             }
+                        } else if let Some(reg) = self
+                            .plan_board_ui
+                            .plan_wait_registrations
+                            .get_mut(&waiter_tid)
+                        {
+                            reg.record_outcome(completed_id, done_line.clone(), &[]);
                         }
                     }
-                    if !wake_tids.is_empty() {
-                        unblocked_terminals = wake_tids.clone();
+                    if !wake_entries.is_empty() {
+                        unblocked_terminals = wake_entries.iter().map(|w| w.tid.clone()).collect();
                         if let Some(events_dir) = self.terminals.events_dir().cloned() {
                             self.ensure_board_notes_loaded_for_project(&source_project);
                             let contracts_suffix = format_contract_notes_summary(
@@ -4015,21 +5080,39 @@ impl AppState {
                             )
                             .map(|summary| format!("\n\n{summary}"))
                             .unwrap_or_default();
-                            let body = bound_inbox_body(format!(
-                                "Task [{completed_id}] completed: {}{contracts_suffix}",
-                                task_snapshot.text
-                            ));
-                            let mut msg =
-                                SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
-                            msg.hop = 0;
-                            msg.topic = Some(completed_id.clone());
-                            msg.from_terminal_id = Some(source_tid.clone());
-                            msg.from_session_id = source_sid.clone();
-                            msg.from_title = Some(source_title.clone());
-                            let writes = wake_tids
-                                .into_iter()
-                                .map(|tid| (tid, msg.clone()))
-                                .collect();
+                            let mut writes = Vec::with_capacity(wake_entries.len());
+                            for wake in wake_entries {
+                                let bounded_touched = bound_inbox_touched_paths(&wake.touched);
+                                let headline = if wake.wait_mode == PlanWaitMode::Any
+                                    && !wake.remaining.is_empty()
+                                {
+                                    format!(
+                                        "Task [{completed_id}] completed (mode=any): {}",
+                                        task_snapshot.text
+                                    )
+                                } else {
+                                    format!(
+                                        "Task [{completed_id}] completed: {}",
+                                        task_snapshot.text
+                                    )
+                                };
+                                let body = format_consolidated_wait_wake_body(
+                                    &headline,
+                                    &wake.buffered,
+                                    &wake.remaining,
+                                    &contracts_suffix,
+                                    &bounded_touched,
+                                );
+                                let mut msg =
+                                    SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
+                                msg.hop = 0;
+                                msg.topic = Some(completed_id.clone());
+                                msg.from_terminal_id = Some(source_tid.clone());
+                                msg.from_session_id = source_sid.clone();
+                                msg.from_title = Some(source_title.clone());
+                                msg.touched_paths = bounded_touched;
+                                writes.push((wake.tid, msg));
+                            }
                             self.dispatch_inbox_writes(
                                 "selt-task-unblocked",
                                 Some(&source_project),
@@ -4299,9 +5382,166 @@ impl AppState {
                         self.sync_plan_scheduler();
                     }
                 }
+                // If any StandBy(until=review) waiter already buffered this task in its batch,
+                // put the reopened task back into `waiting_on_tasks` and drop the stale summary.
+                if let Some(ref reopened_id) = task_snapshot.id {
+                    let mut prune_pending: Vec<(String, u64)> = Vec::new();
+                    for entry in &mut self.plan_board_ui.board_sessions {
+                        if entry.project_key != source_project
+                            || entry.status != BoardSessionStatus::StandBy
+                        {
+                            continue;
+                        }
+                        if let Some(reg) = self
+                            .plan_board_ui
+                            .plan_wait_registrations
+                            .get_mut(&entry.terminal_id)
+                            && reg.target == PlanWaitTarget::Review
+                            && reg
+                                .initial_task_ids
+                                .iter()
+                                .any(|id| id.eq_ignore_ascii_case(reopened_id))
+                        {
+                            reg.remove_outcome(reopened_id);
+                            if !entry
+                                .waiting_on_tasks
+                                .iter()
+                                .any(|id| id.eq_ignore_ascii_case(reopened_id))
+                            {
+                                entry.waiting_on_tasks.push(reopened_id.clone());
+                            }
+                            prune_pending.push((entry.terminal_id.clone(), reg.wait_gen));
+                        }
+                    }
+                    if !prune_pending.is_empty() {
+                        let pending_evidence =
+                            self.plan_board_ui.plan_wait_pending_evidence.clone();
+                        let reopened_owned = reopened_id.clone();
+                        let prune = move || {
+                            if let Ok(mut map) = pending_evidence.lock() {
+                                for key in prune_pending {
+                                    if let Some(entries) = map.get_mut(&key) {
+                                        entries.retain(|e| {
+                                            !e.task_id.eq_ignore_ascii_case(&reopened_owned)
+                                        });
+                                    }
+                                }
+                            }
+                        };
+                        if self.bg_wake.is_some() {
+                            let _ = self.enqueue_ordered_after_claims(prune);
+                        } else {
+                            prune();
+                        }
+                    }
+                }
                 self.sync_attention_and_notifications();
             }
             PlanTaskCompleteOutcome::Blocked => {
+                // Early wake any StandBy waiters blocked on this task so they never stall.
+                if let Some(ref blocked_id) = task_snapshot.id {
+                    struct TaskBlockedWake {
+                        tid: String,
+                        buffered: Vec<(String, String)>,
+                        remaining: Vec<String>,
+                        touched: Vec<String>,
+                    }
+
+                    let reason_text = task_snapshot
+                        .blocked_reason
+                        .as_deref()
+                        .unwrap_or("unspecified blocker");
+                    let mut early_wakes: Vec<TaskBlockedWake> = Vec::new();
+                    for bs_idx in 0..self.plan_board_ui.board_sessions.len() {
+                        let (waiter_tid, status, proj) = {
+                            let entry = &self.plan_board_ui.board_sessions[bs_idx];
+                            (
+                                entry.terminal_id.clone(),
+                                entry.status,
+                                entry.project_key.clone(),
+                            )
+                        };
+                        if proj != source_project
+                            || status != BoardSessionStatus::StandBy
+                            || waiter_tid == source_tid
+                        {
+                            continue;
+                        }
+                        if !self.plan_board_ui.board_sessions[bs_idx]
+                            .waiting_on_tasks
+                            .iter()
+                            .any(|id| id.eq_ignore_ascii_case(blocked_id))
+                        {
+                            continue;
+                        }
+                        let remaining: Vec<String> = self.plan_board_ui.board_sessions[bs_idx]
+                            .waiting_on_tasks
+                            .iter()
+                            .filter(|id| !id.eq_ignore_ascii_case(blocked_id))
+                            .cloned()
+                            .collect();
+                        self.plan_board_ui.board_sessions[bs_idx]
+                            .waiting_on_tasks
+                            .clear();
+                        let reg = self.take_plan_wait_registration(&waiter_tid);
+                        if self.is_live_plan_wait_recipient(&waiter_tid, &source_project) {
+                            self.plan_board_ui.board_sessions[bs_idx].status =
+                                BoardSessionStatus::Working;
+                            let (buffered, touched) = reg
+                                .map(|r| (r.buffered_outcomes, r.buffered_touched_paths))
+                                .unwrap_or_default();
+                            early_wakes.push(TaskBlockedWake {
+                                tid: waiter_tid,
+                                buffered,
+                                remaining,
+                                touched,
+                            });
+                        }
+                    }
+                    if !early_wakes.is_empty() {
+                        unblocked_terminals = early_wakes.iter().map(|w| w.tid.clone()).collect();
+                        if let Some(events_dir) = self.terminals.events_dir().cloned() {
+                            self.ensure_board_notes_loaded_for_project(&source_project);
+                            let contracts_suffix = format_contract_notes_summary(
+                                &self.plan_board_ui.board_notes,
+                                &source_project,
+                                MAX_CLAIM_CONTRACTS_BYTES,
+                            )
+                            .map(|s| format!("\n\n{s}"))
+                            .unwrap_or_default();
+                            let headline = format!(
+                                "Early wake — waited task [{blocked_id}] ({}) became blocked: {reason_text}",
+                                task_snapshot.text
+                            );
+                            let mut writes = Vec::with_capacity(early_wakes.len());
+                            for wake in early_wakes {
+                                let bounded_touched = bound_inbox_touched_paths(&wake.touched);
+                                let body = format_consolidated_wait_wake_body(
+                                    &headline,
+                                    &wake.buffered,
+                                    &wake.remaining,
+                                    &contracts_suffix,
+                                    &bounded_touched,
+                                );
+                                let mut msg =
+                                    SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
+                                msg.hop = 0;
+                                msg.topic = Some(blocked_id.clone());
+                                msg.from_terminal_id = Some(source_tid.clone());
+                                msg.from_session_id = source_sid.clone();
+                                msg.from_title = Some(source_title.clone());
+                                msg.touched_paths = bounded_touched;
+                                writes.push((wake.tid, msg));
+                            }
+                            self.dispatch_inbox_writes(
+                                "selt-task-blocked-wake",
+                                Some(&source_project),
+                                events_dir,
+                                writes,
+                            );
+                        }
+                    }
+                }
                 self.sync_attention_and_notifications();
             }
         }
@@ -4610,6 +5850,7 @@ impl AppState {
             };
             entry.waiting_on_tasks.clear();
         }
+        self.clear_plan_wait_registration(child_tid);
 
         let Some(child_idx) = self.terminals.tabs.iter().position(|t| t.id == child_tid) else {
             return false;
@@ -4729,20 +5970,83 @@ impl AppState {
         let test_data_dir = self.workspace.data_dir().to_path_buf();
         let redactor = self.secret_vault.redactor();
 
-        let live_recipients: Vec<(String, Option<usize>)> = raw_recipients
-            .into_iter()
-            .filter(|(rtid, _)| {
-                self.terminals
-                    .tabs
+        struct HandoffNotifyRecipient {
+            terminal_id: String,
+            remaining_siblings: Option<usize>,
+            early_wait_reg: Option<PlanWaitRegistration>,
+        }
+
+        let mut live_recipients: Vec<HandoffNotifyRecipient> = Vec::new();
+        for (rtid, is_primary) in raw_recipients {
+            if !self
+                .terminals
+                .tabs
+                .iter()
+                .any(|t| t.id == rtid && tab_can_receive_inbox(t))
+            {
+                continue;
+            }
+            // If this recipient is intentionally sleeping in StandBy on a plan_wait batch:
+            // - Suppress redundant intermediate HandoffCompleted wakes when `outcome == "success"`,
+            //   the child participated in the batch, and the child owns NO still-unsatisfied waited task.
+            // - Otherwise (worker failed/crashed, OR settled without submitting its waited task),
+            //   wake the recipient immediately, clear StandBy, and preserve any buffered batch results.
+            let standby_wait_state = self
+                .plan_board_ui
+                .board_sessions
+                .iter()
+                .position(|s| {
+                    s.terminal_id == rtid
+                        && s.project_key == child_proj_key
+                        && s.status == BoardSessionStatus::StandBy
+                        && !s.waiting_on_tasks.is_empty()
+                })
+                .and_then(|bs_idx| {
+                    self.plan_board_ui
+                        .plan_wait_registrations
+                        .get(&rtid)
+                        .map(|reg| (bs_idx, reg.clone()))
+                });
+            let mut early_wait_reg = None;
+            if let Some((bs_idx, reg)) = standby_wait_state {
+                let tasks = self.tasks_for_project(&child_proj_key);
+                let child_owns_unsatisfied = self.plan_board_ui.board_sessions[bs_idx]
+                    .waiting_on_tasks
                     .iter()
-                    .any(|t| t.id == *rtid && tab_can_receive_inbox(t))
-            })
-            .map(|(rtid, is_primary)| {
-                let remaining =
-                    is_primary.then(|| self.terminals.remaining_handoff_siblings(&rtid, child_tid));
-                (rtid, remaining)
-            })
-            .collect();
+                    .any(|wid| {
+                        tasks.iter().any(|t| {
+                            t.id.as_deref()
+                                .is_some_and(|id| id.eq_ignore_ascii_case(wid))
+                                && t.owner_terminal_id.as_deref() == Some(child_tid)
+                                && !reg.target.is_satisfied(t.state)
+                        })
+                    });
+                let child_in_batch = reg.initial_task_ids.iter().any(|iid| {
+                    tasks.iter().any(|t| {
+                        t.id.as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(iid))
+                            && t.owner_terminal_id.as_deref() == Some(child_tid)
+                    })
+                });
+                if outcome == "success" && child_in_batch && !child_owns_unsatisfied {
+                    continue;
+                }
+                if outcome != "success" || child_owns_unsatisfied {
+                    self.plan_board_ui.board_sessions[bs_idx].status = BoardSessionStatus::Working;
+                    self.plan_board_ui.board_sessions[bs_idx]
+                        .waiting_on_tasks
+                        .clear();
+                    early_wait_reg = self.take_plan_wait_registration(&rtid);
+                }
+            }
+            let remaining_siblings =
+                is_primary.then(|| self.terminals.remaining_handoff_siblings(&rtid, child_tid));
+            live_recipients.push(HandoffNotifyRecipient {
+                terminal_id: rtid,
+                remaining_siblings,
+                early_wait_reg,
+            });
+        }
         if live_recipients.is_empty() {
             return false;
         }
@@ -4760,6 +6064,63 @@ impl AppState {
         let child_tid_owned = child_tid.to_string();
         let child_title_for_msg = child_title.clone();
         let outcome_owned = outcome.to_string();
+        let pending_evidence = self.plan_board_ui.plan_wait_pending_evidence.clone();
+        let finalize_for_recipient =
+            move |base_body: &str,
+                  base_touched: &[String],
+                  recipient_tid: &str,
+                  early_wait_reg: Option<PlanWaitRegistration>| {
+                let Some(mut reg) = early_wait_reg else {
+                    return (base_body.to_string(), base_touched.to_vec());
+                };
+                if let Ok(mut map) = pending_evidence.lock()
+                    && let Some(entries) = map.remove(&(recipient_tid.to_string(), reg.wait_gen))
+                {
+                    for entry in entries {
+                        reg.record_outcome(&entry.task_id, entry.line, &entry.touched_files);
+                    }
+                }
+                if reg.buffered_outcomes.is_empty() && reg.buffered_touched_paths.is_empty() {
+                    return (base_body.to_string(), base_touched.to_vec());
+                }
+                let mut merged_touched = base_touched.to_vec();
+                for path in &reg.buffered_touched_paths {
+                    if !merged_touched.contains(path) {
+                        merged_touched.push(path.clone());
+                    }
+                }
+                let bounded_touched = bound_inbox_touched_paths(&merged_touched);
+                let mut batch_suffix = String::new();
+                if !reg.buffered_outcomes.is_empty() {
+                    batch_suffix.push_str("\n\nPreviously completed in batch:");
+                    for (_, line) in &reg.buffered_outcomes {
+                        batch_suffix.push('\n');
+                        batch_suffix.push_str(line);
+                    }
+                }
+                let touched_json_bytes: usize = bounded_touched
+                    .iter()
+                    .map(|p| p.len().saturating_add(4))
+                    .sum();
+                let max_body_bytes = MAX_INBOX_BODY_BYTES.min(
+                    26_usize
+                        .saturating_mul(1024)
+                        .saturating_sub(touched_json_bytes),
+                );
+                let bounded_suffix = truncate_text_to_budget(
+                    &batch_suffix,
+                    MAX_SESSION_INBOX_BODY_CHARS / 2,
+                    max_body_bytes / 2,
+                );
+                let final_body = bound_middle_preserving_affixes(
+                    "",
+                    base_body,
+                    &bounded_suffix,
+                    MAX_SESSION_INBOX_BODY_CHARS,
+                    max_body_bytes.max(bounded_suffix.len()),
+                );
+                (final_body, bounded_touched)
+            };
         let build_payload = move || {
             let body = if let Some(cli_kind) = child_external_cli {
                 #[cfg_attr(not(test), allow(unused_mut))]
@@ -4841,8 +6202,10 @@ impl AppState {
 
         if let Some(wake) = self.bg_wake.clone() {
             self.arm_collab_grace(&child_proj_key);
-            let tracked_tids: Vec<String> =
-                live_recipients.iter().map(|(tid, _)| tid.clone()).collect();
+            let tracked_tids: Vec<String> = live_recipients
+                .iter()
+                .map(|r| r.terminal_id.clone())
+                .collect();
             for tid in &tracked_tids {
                 self.inc_pending_inbox_write(tid);
             }
@@ -4866,28 +6229,37 @@ impl AppState {
                             record_review_sidecar_offset: Some((child_tid_owned.clone(), off)),
                             advance_round_sidecar_offset: None,
                             reset_round_evidence_tid: None,
+                            append_wait_buffer: None,
                         });
                     }
-                    for (recipient_tid, remaining_siblings) in live_recipients {
+                    for recipient in live_recipients {
+                        let (recipient_body, recipient_touched) = finalize_for_recipient(
+                            &body,
+                            &touched,
+                            &recipient.terminal_id,
+                            recipient.early_wait_reg,
+                        );
                         let mut msg = SessionInboxMessage::new(
                             SessionInboxKind::HandoffCompleted,
-                            body.clone(),
+                            recipient_body,
                         );
                         msg.from_session_id = child_sid.clone();
                         msg.from_terminal_id = Some(child_tid_owned.clone());
                         msg.from_title = Some(child_title_for_msg.clone());
                         msg.outcome = Some(outcome_owned.clone());
-                        msg.remaining_siblings = remaining_siblings;
-                        msg.touched_paths = touched.clone();
+                        msg.remaining_siblings = recipient.remaining_siblings;
+                        msg.touched_paths = recipient_touched;
                         // Only roll up child usage to the primary handoff parent, never to peer waiters.
-                        if primary_tid_for_usage.as_deref() == Some(recipient_tid.as_str()) {
+                        if primary_tid_for_usage.as_deref() == Some(recipient.terminal_id.as_str())
+                        {
                             msg.usage = child_usage_totals;
                         }
                         let added = usize::from(
-                            append_session_inbox_message(&events_dir, &recipient_tid, &msg).is_ok(),
+                            append_session_inbox_message(&events_dir, &recipient.terminal_id, &msg)
+                                .is_ok(),
                         );
                         let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
-                            terminal_id: recipient_tid,
+                            terminal_id: recipient.terminal_id,
                             added,
                             enqueued_at: Instant::now(),
                         });
@@ -4908,20 +6280,26 @@ impl AppState {
                     .and_modify(|prev| *prev = (*prev).max(off))
                     .or_insert(off);
             }
-            for (recipient_tid, remaining_siblings) in live_recipients {
+            for recipient in live_recipients {
+                let (recipient_body, recipient_touched) = finalize_for_recipient(
+                    &body,
+                    &touched,
+                    &recipient.terminal_id,
+                    recipient.early_wait_reg,
+                );
                 let mut msg =
-                    SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, body.clone());
+                    SessionInboxMessage::new(SessionInboxKind::HandoffCompleted, recipient_body);
                 msg.from_session_id = child_sid.clone();
                 msg.from_terminal_id = Some(child_tid_owned.clone());
                 msg.from_title = Some(child_title_for_msg.clone());
                 msg.outcome = Some(outcome_owned.clone());
-                msg.remaining_siblings = remaining_siblings;
-                msg.touched_paths = touched.clone();
-                if primary_tid_for_usage.as_deref() == Some(recipient_tid.as_str()) {
+                msg.remaining_siblings = recipient.remaining_siblings;
+                msg.touched_paths = recipient_touched;
+                if primary_tid_for_usage.as_deref() == Some(recipient.terminal_id.as_str()) {
                     msg.usage = child_usage_totals;
                 }
-                if append_session_inbox_message(&events_dir, &recipient_tid, &msg).is_ok() {
-                    self.note_external_inbox_enqueued(&recipient_tid, 1);
+                if append_session_inbox_message(&events_dir, &recipient.terminal_id, &msg).is_ok() {
+                    self.note_external_inbox_enqueued(&recipient.terminal_id, 1);
                 }
             }
         }
@@ -4953,7 +6331,9 @@ impl AppState {
             }
         }
         let mut affected_projects = std::collections::BTreeSet::new();
+        let mut exited_for_waiters: Vec<(String, i32)> = Vec::new();
         for (tid, code, proj_key) in exited_for_board {
+            exited_for_waiters.push((tid.clone(), code));
             if let Some(entry) = self
                 .plan_board_ui
                 .board_sessions
@@ -4969,6 +6349,7 @@ impl AppState {
                     } else {
                         BoardSessionStatus::Failed
                     };
+                    entry.waiting_on_tasks.clear();
                     affected_projects.insert(proj_key);
                 }
             } else if self.plan_board_ui.board_notes.iter().any(|n| {
@@ -4977,6 +6358,7 @@ impl AppState {
             }) {
                 affected_projects.insert(proj_key);
             }
+            self.clear_plan_wait_registration(&tid);
         }
         let mut notified_projects = std::collections::BTreeSet::new();
         for (tid, proj_key, code_opt, is_external) in exited_armed {
@@ -4990,6 +6372,9 @@ impl AppState {
             } else {
                 affected_projects.insert(proj_key);
             }
+        }
+        for (tid, code) in exited_for_waiters {
+            self.wake_plan_waiters_for_exited_terminal(&tid, &format!("exited (code {code})"));
         }
         for pk in affected_projects {
             if !notified_projects.contains(&pk) {

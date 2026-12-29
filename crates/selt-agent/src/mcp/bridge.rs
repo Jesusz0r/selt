@@ -385,11 +385,13 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "plan_wait",
-                "description": "Enter StandBy waiting on prerequisite Plan Board task IDs; wakes automatically when they complete.",
+                "description": "Enter StandBy waiting on Plan Board task IDs with fan-in mode ('all' or 'any') and target ('done' or 'review'); suppresses redundant intermediate sibling wakes and wakes once with a consolidated summary (or early on blocked/failed tasks).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "task_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Prerequisite task IDs to wait on." },
+                        "task_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Task IDs to wait on (1..=8)." },
+                        "mode": { "type": "string", "enum": ["all", "any"], "description": "Batch fan-in mode: 'all' (default) waits for every task; 'any' wakes on the first satisfied task." },
+                        "until": { "type": "string", "enum": ["done", "review"], "description": "Target state: 'done' (default) or 'review' (satisfies on review or done; use after parallel worker dispatch)." },
                         "reason": { "type": "string", "description": "Optional human-readable wait reason." }
                     },
                     "required": ["task_ids"],
@@ -727,6 +729,22 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
             }
             cmd.insert("type".into(), json!("plan_task_wait"));
             cmd.insert("taskIds".into(), json!(ids));
+            if let Some(mode) = parse_opt_string(args, "mode")? {
+                let norm = mode.to_ascii_lowercase();
+                if !matches!(norm.as_str(), "all" | "any") {
+                    return Err(format!("Invalid 'mode' '{mode}' (expected all or any)"));
+                }
+                cmd.insert("mode".into(), json!(norm));
+            }
+            if let Some(until) = parse_opt_string(args, "until")? {
+                let norm = until.to_ascii_lowercase();
+                if !matches!(norm.as_str(), "done" | "review") {
+                    return Err(format!(
+                        "Invalid 'until' '{until}' (expected done or review)"
+                    ));
+                }
+                cmd.insert("until".into(), json!(norm));
+            }
             if let Some(reason) = parse_opt_string(args, "reason")? {
                 cmd.insert("reason".into(), json!(reason));
             }
@@ -1941,6 +1959,31 @@ mod tests {
         assert_eq!(reopen_cmd["outcome"], "reopen");
         assert_eq!(reopen_cmd["message"], "fix validation");
         assert_eq!(reopen_cmd["notifyOnDone"], false);
+        assert!(
+            build_tool_command(
+                "plan_wait",
+                &json!({ "task_ids": ["a"], "mode": "nope" }),
+                &env
+            )
+            .is_err()
+        );
+        assert!(
+            build_tool_command(
+                "plan_wait",
+                &json!({ "task_ids": ["a"], "until": "nope" }),
+                &env
+            )
+            .is_err()
+        );
+        let wait_cmd = build_tool_command(
+            "plan_wait",
+            &json!({ "task_ids": ["a", "b"], "mode": "any", "until": "review" }),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(wait_cmd["type"], "plan_task_wait");
+        assert_eq!(wait_cmd["mode"], "any");
+        assert_eq!(wait_cmd["until"], "review");
 
         let wl_env = |k: &str| match k {
             "SELT_PROJECT_KEY" => Some("proj-1".to_string()),

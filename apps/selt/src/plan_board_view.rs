@@ -1097,7 +1097,16 @@ fn render_session_row(
     {
         let pill_text =
             if sess.status == BoardSessionStatus::StandBy && !sess.waiting_on_tasks.is_empty() {
-                format!("Stand-by · {}", sess.waiting_on_tasks.join(", "))
+                let any_tag = state
+                    .plan_board_ui
+                    .plan_wait_registrations
+                    .get(&sess.terminal_id)
+                    .is_some_and(|r| r.mode == selt_runtime::plan_board::PlanWaitMode::Any);
+                if any_tag {
+                    format!("Stand-by (any) · {}", sess.waiting_on_tasks.join(", "))
+                } else {
+                    format!("Stand-by · {}", sess.waiting_on_tasks.join(", "))
+                }
             } else {
                 status_word.to_string()
             };
