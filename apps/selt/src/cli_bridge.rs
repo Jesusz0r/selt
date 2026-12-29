@@ -2500,6 +2500,18 @@ mod tests {
             )
         );
 
+        // The prior `agent_tid -> ext_tid` zero-edit send counted hop 1 on the canonical
+        // symmetric pair `(agent_tid, ext_tid)`; reset the pair before exercising a full
+        // 1..=MAX_NO_PROGRESS_HOPS outbound ramp + overflow check.
+        assert_eq!(
+            state
+                .plan_board_ui
+                .peer_hop_tracker
+                .effective_hop_for_peer(&agent_tid, &ext_tid),
+            1
+        );
+        state.reset_external_peer_pair_hops(&agent_tid, &ext_tid);
+
         // Host-side hop guard enforces MAX_NO_PROGRESS_HOPS across varied outbound sends.
         for i in 1..=MAX_NO_PROGRESS_HOPS {
             let (tx, rx) = mpsc::channel();

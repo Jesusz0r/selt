@@ -6678,6 +6678,17 @@ fn plan_complete_reopen_atomically_reacquires_claims_rearms_wake_and_handles_con
     let _ = drain_session_inbox(&events_dir, &t_worker, "test");
 
     // 2b. Reopen without message leaves StandBy worker status & waiting_on_tasks intact.
+    //     Worker applies a real disk edit before resubmitting round 3 so the symmetric
+    //     per-pair no-progress hop guard resets cleanly.
+    state.handle_sidecar_workflow_event(&SidecarEvent {
+        terminal_id: t_worker.clone(),
+        generation: 1,
+        kind: SidecarEventKind::ToolEnd {
+            name: "edit_file".into(),
+            ok: true,
+            path: Some("src/api.rs".into()),
+        },
+    });
     let submit2b = send_cmd(
         &mut state,
         json!({
