@@ -5,6 +5,7 @@ pub mod commands;
 pub mod crash_log;
 pub mod desktop_use;
 pub mod durable_write;
+pub mod external_tools;
 pub mod frame_shm;
 pub mod fsync;
 pub mod github_ref;

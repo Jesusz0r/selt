@@ -7,6 +7,7 @@
 use std::io::{self, BufRead, ErrorKind, Write};
 use std::time::Duration;
 
+use selt_shared::external_tools::mcp_bridge_instructions;
 use selt_shared::project_keys::canonicalize_project_key;
 use serde_json::{Value, json};
 
@@ -18,10 +19,14 @@ use crate::tools::preview::{
     frame_preview_output, parse_preview_request_with_env, preview_cmd_uses_secret_handle,
     preview_input_schema, preview_request_timeout, send_cli_request,
 };
+use crate::tools::schedule::{
+    SCHEDULE_TOOL_NAME, build_schedule_cli_payload, schedule_tool_definition,
+};
 use crate::tools::sessions::{MAX_OUTPUT_BYTES, bound_board_read_json, bound_utf8};
 
 const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
 const BRIDGE_CLIENT_TIMEOUT: Duration = Duration::from_secs(28);
+const VERIFY_WAIT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(305);
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -121,6 +126,15 @@ fn tool_definitions() -> Value {
         .and_then(Value::as_str)
         .unwrap_or("Open a new visible interactive Selt terminal tab in the running Selt desktop instance.");
     let handoff_schema = handoff_wire
+        .get("input_schema")
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "object" }));
+    let schedule_wire = schedule_tool_definition().wire_definition;
+    let schedule_desc = schedule_wire
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("Manage persistent scheduled agent tasks in Selt desktop.");
+    let schedule_schema = schedule_wire
         .get("input_schema")
         .cloned()
         .unwrap_or_else(|| json!({ "type": "object" }));
@@ -445,6 +459,51 @@ fn tool_definitions() -> Value {
                     "additionalProperties": false
                 },
                 "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "open",
+                "description": "Open a file (optionally at line and column) or project directory in the Selt desktop editor.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "minLength": 1, "description": "Absolute or workspace-relative file or directory path." },
+                        "line": { "type": "integer", "minimum": 1, "description": "Optional 1-based line number to jump to." },
+                        "col": { "type": "integer", "minimum": 1, "description": "Optional 1-based column number (default: 1)." },
+                        "no_focus": { "type": "boolean", "description": "Open without stealing focus from the current pane (default: false)." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "verify",
+                "description": "Run Selt's configured Verify checks for the active terminal (optionally waiting up to 5 minutes for completion).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "wait": { "type": "boolean", "description": "Wait for Verify to finish before returning (default: false)." },
+                        "json": { "type": "boolean", "description": "Return structured Verify status JSON (default: true)." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "attention",
+                "description": "List active attention items across open Selt projects (blocked runs, failed checks, pending approvals, missed schedules).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "openWorldHint": false }
+            },
+            {
+                "name": SCHEDULE_TOOL_NAME,
+                "description": schedule_desc,
+                "inputSchema": schedule_schema,
+                "annotations": { "readOnlyHint": false, "openWorldHint": false }
             }
         ]
     })
@@ -540,6 +599,12 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
+    let is_schedule_list = tool_name == SCHEDULE_TOOL_NAME
+        && args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|a| a.eq_ignore_ascii_case("list"));
     let is_mutating = matches!(
         tool_name,
         "board_post"
@@ -557,7 +622,9 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
             | "sessions_send"
             | "sessions_close"
             | HANDOFF_TOOL_NAME
-    );
+            | "open"
+            | "verify"
+    ) || (tool_name == SCHEDULE_TOOL_NAME && !is_schedule_list);
     let project_key = get_env("SELT_PROJECT_KEY");
     let terminal_id = get_env("SELT_TERMINAL_ID");
     let worldline_candidate = get_env("SELT_WORLDLINE_CANDIDATE").as_deref() == Some("1");
@@ -859,6 +926,58 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
                 cmd.insert("paths".into(), json!(req.paths));
             }
         }
+        "open" => {
+            let Some(raw_path) = parse_opt_string(args, "path")? else {
+                return Err("open requires non-empty 'path'".to_string());
+            };
+            let line = parse_opt_u64(args, "line")?;
+            if line == Some(0) {
+                return Err("'line' must be >= 1".to_string());
+            }
+            let col = parse_opt_u64(args, "col")?;
+            if col == Some(0) {
+                return Err("'col' must be >= 1".to_string());
+            }
+            let no_focus = parse_opt_bool(args, "no_focus")?;
+            let expanded = selt_shared::expand_tilde_path(raw_path);
+            let abs = if expanded.is_absolute() {
+                expanded
+            } else if let Ok(dir) = std::env::current_dir() {
+                dir.join(expanded)
+            } else {
+                expanded
+            };
+            cmd.insert("type".into(), json!("open"));
+            cmd.insert("path".into(), json!(abs.to_string_lossy().to_string()));
+            if let Some(l) = line {
+                cmd.insert("line".into(), json!(l));
+            }
+            if let Some(c) = col {
+                cmd.insert("col".into(), json!(c));
+            }
+            if let Some(nf) = no_focus {
+                cmd.insert("noFocus".into(), json!(nf));
+            }
+        }
+        "verify" => {
+            let wait = parse_opt_bool(args, "wait")?.unwrap_or(false);
+            let want_json = parse_opt_bool(args, "json")?.unwrap_or(true);
+            cmd.insert("type".into(), json!("verify"));
+            cmd.insert("wait".into(), json!(wait));
+            cmd.insert("json".into(), json!(want_json));
+        }
+        "attention" => {
+            cmd.insert("type".into(), json!("attention"));
+        }
+        SCHEDULE_TOOL_NAME => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let (_, payload) = build_schedule_cli_payload(args, &cwd)?;
+            if let Value::Object(mut map) = payload {
+                // Strip process-env terminalId so canonical scope is stamped strictly from `env_lookup`.
+                map.remove("terminalId");
+                cmd = map;
+            }
+        }
         other => return Err(format!("Unknown tool: {other}")),
     }
 
@@ -954,9 +1073,21 @@ where
         Ok(c) => c,
         Err(err) => return mcp_tool_err(err),
     };
-    match dispatch(&cmd, BRIDGE_CLIENT_TIMEOUT) {
+    let timeout = if name == "verify" && cmd.get("wait").and_then(Value::as_bool) == Some(true) {
+        VERIFY_WAIT_BRIDGE_TIMEOUT
+    } else {
+        BRIDGE_CLIENT_TIMEOUT
+    };
+    match dispatch(&cmd, timeout) {
         Ok(resp) if resp.ok => {
-            let text = if matches!(name, HANDOFF_TOOL_NAME | "plan_claim" | "plan_claim_next") {
+            let text = if matches!(
+                name,
+                HANDOFF_TOOL_NAME
+                    | "plan_claim"
+                    | "plan_claim_next"
+                    | SCHEDULE_TOOL_NAME
+                    | "attention"
+            ) {
                 let msg = resp.message.unwrap_or_else(|| "ok".to_string());
                 match resp.data {
                     Some(data) => bound_utf8(
@@ -1046,6 +1177,7 @@ where
                         "name": "selt",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
+                    "instructions": mcp_bridge_instructions(),
                 }),
             ))
         }
@@ -1205,6 +1337,9 @@ mod tests {
         assert_eq!(resps.len(), 5);
         assert_eq!(resps[0]["id"], 1);
         assert_eq!(resps[0]["result"]["protocolVersion"], "2024-11-05");
+        let instructions = resps[0]["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("board_read"));
+        assert!(instructions.contains("selt tools"));
         assert_eq!(resps[1]["id"], "init-2");
         assert_eq!(
             resps[1]["result"]["protocolVersion"],
@@ -1214,7 +1349,10 @@ mod tests {
         assert_eq!(resps[2]["result"], json!({}));
 
         let tools = resps[3]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(
+            tools.len(),
+            selt_shared::external_tools::EXTERNAL_TOOL_SPECS.len()
+        );
         for t in tools {
             assert!(t.get("inputSchema").is_some());
             assert!(t.get("input_schema").is_none());
@@ -1236,21 +1374,21 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        for expected in [
-            "board_delete",
-            "plan_add",
-            "plan_claim",
-            "plan_claim_next",
-            "plan_wait",
-            "plan_submit_review",
-            "plan_complete",
-            "plan_dispatch",
-            "claims_list",
-            "claims_acquire",
-            "claims_release",
-            "inbox_read",
-        ] {
-            assert!(names.contains(&expected), "missing MCP tool {expected}");
+        let manifest_names: Vec<&str> = selt_shared::external_tools::EXTERNAL_TOOL_SPECS
+            .iter()
+            .map(|spec| spec.mcp_tool)
+            .collect();
+        for expected in &manifest_names {
+            assert!(
+                names.contains(expected),
+                "MCP tools/list missing tool declared in EXTERNAL_TOOL_SPECS: {expected}"
+            );
+        }
+        for exposed in &names {
+            assert!(
+                manifest_names.contains(exposed),
+                "EXTERNAL_TOOL_SPECS missing tool exposed by MCP tools/list: {exposed}"
+            );
         }
         assert_eq!(resps[4]["error"]["code"], -32601);
     }
@@ -1694,11 +1832,135 @@ mod tests {
             "plan_dispatch",
             "claims_acquire",
             "inbox_read",
+            "open",
+            "verify",
         ] {
             assert!(
                 build_tool_command(tool, &json!({}), &wl_env).is_err(),
                 "{tool} must be blocked in Worldline candidates"
             );
         }
+    }
+
+    #[test]
+    fn workspace_and_schedule_tools_dispatch_with_timeouts_and_worldline_guards() {
+        let seen = RefCell::new(Vec::<(Value, Duration)>::new());
+        let env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-w".to_string()),
+            "SELT_TERMINAL_ID" => Some("term-7".to_string()),
+            _ => None,
+        };
+        let (code, resps) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "open", "arguments": {"path": "/tmp/demo.rs", "line": 12, "col": 4, "no_focus": true}}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "open", "arguments": {"path": "/tmp/demo.rs", "line": 0}}}),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "verify", "arguments": {"wait": true}}}),
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "verify", "arguments": {}}}),
+                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "attention", "arguments": {}}}),
+                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "schedule", "arguments": {"action": "create", "kind": "daily", "time": "09:00", "title": "Audit", "prompt": "Check logs"}}}),
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "schedule", "arguments": {"action": "list"}}}),
+            ],
+            env,
+            |cmd, timeout| {
+                seen.borrow_mut().push((cmd.clone(), timeout));
+                match cmd["type"].as_str() {
+                    Some("open") => Ok(CliResponseEnvelope {
+                        ok: true,
+                        exit_code: 0,
+                        message: Some("Opened /tmp/demo.rs".into()),
+                        error: None,
+                        data: None,
+                    }),
+                    Some("attention") => Ok(CliResponseEnvelope {
+                        ok: true,
+                        exit_code: 0,
+                        message: Some("0 attention item(s)".into()),
+                        error: None,
+                        data: Some(json!([])),
+                    }),
+                    Some("schedule") => Ok(CliResponseEnvelope {
+                        ok: true,
+                        exit_code: 0,
+                        message: Some("Scheduled 'Audit' (sched-1)".into()),
+                        error: None,
+                        data: Some(json!({"id": "sched-1"})),
+                    }),
+                    _ => Ok(CliResponseEnvelope {
+                        ok: true,
+                        exit_code: 0,
+                        message: Some("ok".into()),
+                        error: None,
+                        data: Some(json!({"state": "passed"})),
+                    }),
+                }
+            },
+        );
+        assert_eq!(code, 0);
+        assert_eq!(resps[0]["result"]["isError"], false);
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[2]["result"]["isError"], false);
+        assert_eq!(resps[3]["result"]["isError"], false);
+        assert_eq!(resps[4]["result"]["isError"], false);
+        assert!(
+            resps[4]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("0 attention item(s)")
+        );
+        assert_eq!(resps[5]["result"]["isError"], false);
+        assert!(
+            resps[5]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("sched-1")
+        );
+        assert_eq!(resps[6]["result"]["isError"], false);
+
+        let sent = seen.into_inner();
+        assert_eq!(sent.len(), 6);
+        assert_eq!(sent[0].0["type"], "open");
+        assert_eq!(sent[0].0["path"], "/tmp/demo.rs");
+        assert_eq!(sent[0].0["line"], 12);
+        assert_eq!(sent[0].0["col"], 4);
+        assert_eq!(sent[0].0["noFocus"], true);
+        assert_eq!(sent[1].0["type"], "verify");
+        assert_eq!(sent[1].0["wait"], true);
+        assert_eq!(sent[1].1, VERIFY_WAIT_BRIDGE_TIMEOUT);
+        assert_eq!(sent[2].0["type"], "verify");
+        assert_eq!(sent[2].0["wait"], false);
+        assert_eq!(sent[2].1, BRIDGE_CLIENT_TIMEOUT);
+        assert_eq!(sent[3].0["type"], "attention");
+        assert_eq!(sent[4].0["type"], "schedule");
+        assert_eq!(sent[4].0["action"], "create");
+        assert_eq!(sent[4].0["kind"], "daily");
+        assert_eq!(sent[4].0["terminalId"], "term-7");
+        assert_eq!(sent[5].0["type"], "schedule");
+        assert_eq!(sent[5].0["action"], "list");
+
+        // Worldline candidates can read attention and list schedules, but cannot create/delete schedules.
+        let wl_env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-w".to_string()),
+            "SELT_TERMINAL_ID" => Some("term-wl".to_string()),
+            "SELT_WORLDLINE_CANDIDATE" => Some("1".to_string()),
+            _ => None,
+        };
+        assert!(build_tool_command("attention", &json!({}), &wl_env).is_ok());
+        assert!(build_tool_command("schedule", &json!({"action": "list"}), &wl_env).is_ok());
+        assert!(
+            build_tool_command(
+                "schedule",
+                &json!({"action": "create", "kind": "daily", "time": "09:00", "prompt": "x"}),
+                &wl_env
+            )
+            .is_err()
+        );
+        assert!(
+            build_tool_command(
+                "schedule",
+                &json!({"action": "delete", "id": "s1"}),
+                &wl_env
+            )
+            .is_err()
+        );
     }
 }

@@ -92,11 +92,7 @@ const HEAD = 32 * 1024;
 const TAIL = 16 * 1024;
 const MAX_REPLY_BYTES = 128 * 1024;
 
-const SELT_CONTEXT =
-  "You are running inside Selt desktop. Use the Selt MCP tools (if attached) or the `selt` CLI on PATH for this workspace:\n" +
-  "- Web Preview: `selt preview <url|open|status|screenshot|snapshot|click|fill|type|press|wait|scroll|viewport|logs|handoff|close>` (`selt preview --help`).\n" +
-  "- Plan Board, claims & delegation: `selt board read|post|delete|dispatch`, `selt board task add|claim|claim-next|wait|review|complete|dispatch`, `selt claims list|acquire|release`, `selt handoff`.\n" +
-  "- Sessions & inbox: `selt sessions list|read|search|send|spawn|close`, `selt inbox [--peek]`, `selt open <path[:line]>`, `selt verify [--wait]`, `selt attention`.";
+const SELT_CONTEXT = __SELT_CONTEXT_JSON__;
 
 function extractEventName(text) {
   const hint = process.env.SELT_HOOK_EVENT || "";
@@ -284,11 +280,18 @@ pub fn external_cli_hook_command(cli: ExternalCli, command: &str) -> String {
     format!("SELT_EXTERNAL_CLI={} {command}", cli.id())
 }
 
+pub fn render_hook_script() -> String {
+    let context_json = serde_json::to_string(&selt_shared::external_tools::hook_session_context())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    HOOK_SCRIPT.replace("__SELT_CONTEXT_JSON__", &context_json)
+}
+
 pub fn write_hook_script(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create hook dir: {e}"))?;
     }
-    durable_atomic_write(path, HOOK_SCRIPT.as_bytes())
+    let rendered = render_hook_script();
+    durable_atomic_write(path, rendered.as_bytes())
         .map_err(|e| format!("write hook script: {e}"))?;
     #[cfg(unix)]
     {
@@ -725,9 +728,13 @@ mod tests {
             muse_hooks["hooks"]["ToolUseStart"][0]["hooks"][0]["async"],
             Value::Bool(true)
         );
-        assert!(HOOK_SCRIPT.contains("inboxMode"));
-        assert!(HOOK_SCRIPT.contains("additionalContext"));
-        assert!(HOOK_SCRIPT.contains("injectSteps"));
+        let rendered_hook = render_hook_script();
+        assert!(!rendered_hook.contains("__SELT_CONTEXT_JSON__"));
+        assert!(rendered_hook.contains("selt tools"));
+        assert!(rendered_hook.contains("inboxMode"));
+        assert!(rendered_hook.contains("additionalContext"));
+        assert!(rendered_hook.contains("injectSteps"));
+        assert_eq!(fs::read_to_string(&script).unwrap(), rendered_hook);
 
         // Legacy `termina-hooks.json` managed_hooks_path migrates cleanly to `selt-hooks.json`.
         let legacy_muse = home.join("legacy-muse");

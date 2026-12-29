@@ -417,13 +417,41 @@ fn format_cli_response_output(
     }
 }
 
+fn run_cli_tools_subcommand(args: &[String]) -> i32 {
+    let mut want_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => want_json = true,
+            "-h" | "--help" | "help" => {
+                println!("Usage: selt tools [--json]");
+                return 0;
+            }
+            other => {
+                eprintln!("Unknown flag for 'selt tools': {other}\nUsage: selt tools [--json]");
+                return 2;
+            }
+        }
+    }
+    if want_json {
+        let payload = selt_shared::external_tools::cli_tools_json();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+        );
+    } else {
+        println!("{}", selt_shared::external_tools::format_cli_tools_text());
+    }
+    0
+}
+
 /// If the process was invoked as a `selt` CLI subcommand (`open`, `verify`, `preview`,
-/// `attention`, `board`, `sessions`), dispatch it to the running Selt desktop instance and return the exit code.
+/// `attention`, `board`, `sessions`, `tools`), dispatch it and return the exit code.
 /// Returns `None` when the process should launch the Rune desktop GUI normally.
 pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("mcp-bridge") => return Some(selt_agent::mcp::bridge::run_mcp_bridge()),
+        Some("tools") => return Some(run_cli_tools_subcommand(&args[1..])),
         Some("-h" | "--help" | "help") => {
             println!("{CLI_USAGE}");
             return Some(0);
@@ -3068,5 +3096,13 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cli_tools_subcommand_accepts_text_json_help_and_rejects_unknown_flags() {
+        assert_eq!(run_cli_tools_subcommand(&[]), 0);
+        assert_eq!(run_cli_tools_subcommand(&["--json".to_string()]), 0);
+        assert_eq!(run_cli_tools_subcommand(&["--help".to_string()]), 0);
+        assert_eq!(run_cli_tools_subcommand(&["--bogus".to_string()]), 2);
     }
 }
