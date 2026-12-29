@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use selt_shared::is_pid_alive;
+use selt_shared::subagent_wire::open_regular_readonly_nofollow;
 use serde_json::Value;
 
 const MAX_READ_BYTES_PER_POLL: usize = 256 * 1024;
@@ -25,14 +26,16 @@ fn sidecar_file_lock() -> &'static Mutex<()> {
 }
 
 fn last_producer_pid(path: &Path) -> Option<u32> {
-    let mut file = File::open(path).ok()?;
+    let mut file = open_regular_readonly_nofollow(path).ok()?;
     let len = file.metadata().ok()?.len();
     let tail_len = len.min(64 * 1024);
     if len > tail_len {
         file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
     }
     let mut buf = Vec::with_capacity(tail_len as usize);
-    file.read_to_end(&mut buf).ok()?;
+    file.take(tail_len.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
     let text = String::from_utf8_lossy(&buf);
     for line in text.lines().rev() {
         let trimmed = line.trim();
@@ -272,7 +275,7 @@ impl SidecarTailer {
 
             // Open lazily if we don't currently hold an active handle.
             if cursor.file.is_none() {
-                let Ok(mut file) = File::open(path) else {
+                let Ok(mut file) = open_regular_readonly_nofollow(path) else {
                     continue;
                 };
                 #[cfg(unix)]
@@ -345,17 +348,20 @@ impl SidecarTailer {
                     .and_then(|f| f.metadata().ok())
                     .is_some_and(|m| m.len() < cursor.offset);
                 #[cfg(unix)]
-                let rotated = match fs::metadata(path) {
-                    Ok(path_meta) => cursor.file_id != Some((path_meta.dev(), path_meta.ino())),
-                    Err(_) => true,
+                let rotated = match fs::symlink_metadata(path) {
+                    Ok(path_meta) if path_meta.file_type().is_file() => {
+                        cursor.file_id != Some((path_meta.dev(), path_meta.ino()))
+                    }
+                    _ => true,
                 };
                 #[cfg(not(unix))]
-                let rotated = !path.exists();
+                let rotated = !fs::symlink_metadata(path)
+                    .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
 
                 if truncated || rotated {
                     let reopen_path = cursor.path.clone();
                     cursor.reset_stream();
-                    if let Ok(mut file) = File::open(&reopen_path) {
+                    if let Ok(mut file) = open_regular_readonly_nofollow(&reopen_path) {
                         #[cfg(unix)]
                         {
                             cursor.file_id = file.metadata().ok().map(|m| (m.dev(), m.ino()));

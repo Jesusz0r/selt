@@ -1,10 +1,9 @@
 //! Canonical JSONL sidecar event writer compatible with `selt-runtime::sidecar::SidecarTailer`.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use selt_shared::subagent_wire::append_line_0600_nofollow;
 use serde_json::{Value, json};
 
 /// Appends sequenced, generation-fenced JSONL sidecar events for `SELT_EVENTS_DIR/<terminal_id>.jsonl`.
@@ -40,16 +39,11 @@ impl SidecarWriter {
         let Some(path) = self.sidecar_path() else {
             return;
         };
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         obj.insert("generation".into(), json!(self.generation));
         obj.insert("producerPid".into(), json!(std::process::id()));
         obj.insert("seq".into(), json!(seq));
+        obj.insert("ts".into(), json!(selt_shared::now_ms()));
 
         let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) else {
             return;
@@ -59,9 +53,7 @@ impl SidecarWriter {
         // Ephemeral live IPC between `selt-agent` and `SidecarTailer`: POSIX `write` is
         // immediately visible through the unified kernel page cache, so omit `sync_data`
         // to avoid an SSD journal commit on every single sidecar event.
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = file.write_all(line.as_bytes());
-        }
+        let _ = append_line_0600_nofollow(&path, line.as_bytes());
     }
 
     pub fn emit_agent_start(&self, run_id: &str) {

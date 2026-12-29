@@ -35,9 +35,10 @@ use selt_shared::session_inbox::{
 };
 use selt_shared::session_meta::read_last_assistant_message_from_bundle;
 use selt_shared::subagent_wire::{
-    remove_subagent_marker, subagent_cancel_file_name, subagent_commit_lock_name,
-    subagent_decision_file_name, subagent_inbox_file_name, subagent_live_file_name,
-    subagent_outbox_file_name, subagent_result_file_name, subagent_settling_file_name,
+    archive_subagent_result_file, remove_subagent_marker, subagent_cancel_file_name,
+    subagent_commit_lock_name, subagent_decision_file_name, subagent_inbox_file_name,
+    subagent_live_file_name, subagent_marker_exists, subagent_outbox_file_name,
+    subagent_result_file_name, subagent_settling_file_name,
 };
 use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
 use serde_json::{Value, json};
@@ -7719,15 +7720,15 @@ impl AppState {
                 // Synchronous fan-in in the active parent turn owns `result.json`.
                 // Keep queued only while `result.json` has not been consumed yet;
                 // never delete it out from under a running turn.
-                if events_dir.join(&result_name).exists() {
+                if subagent_marker_exists(&events_dir, Some(&result_name)) {
                     still_pending.push((parent_tid, res, queued_at));
                 }
                 continue;
             }
             let deliver = move || {
-                let result_path = events_dir.join(&result_name);
-                // Gate delivery on winning the removal so synchronous fan-in never double-delivers.
-                if std::fs::remove_file(&result_path).is_err() {
+                // Gate delivery on winning the atomic rename (`result.json` -> `settled.json`)
+                // so synchronous fan-in never double-delivers while preserving inspector access.
+                if !archive_subagent_result_file(&events_dir, &parent_tid, &res.run_id) {
                     return;
                 }
                 remove_subagent_marker(

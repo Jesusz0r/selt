@@ -69,6 +69,26 @@ pub(crate) fn child_has_exited_unreaped(pid: u32) -> bool {
     child_exit_unreaped(pid).is_some()
 }
 
+/// Block until direct child `pid` exits WITHOUT reaping it (`waitid(..., WEXITED | WNOWAIT)`),
+/// retrying on `EINTR`. Keeps the PID reserved as a zombie so callers can clear shared PID state
+/// and signal any surviving grandchildren in `-pid` before `child.wait()` reaps it.
+#[cfg(unix)]
+pub(crate) fn wait_child_unreaped_blocking(pid: u32) {
+    let id = libc::id_t::from(pid);
+    loop {
+        // SAFETY: `siginfo_t` is POD and zero-initialized before passing to POSIX `waitid`.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: Blocks until direct child `pid` exits without reaping it.
+        let rc = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
 pub(crate) fn format_exit_kind(kind: ChildExitKind) -> String {
     match kind {
         ChildExitKind::Exited(code) => format!("exit code {code}"),

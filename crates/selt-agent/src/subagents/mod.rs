@@ -16,15 +16,16 @@ pub use selt_shared::subagent_wire::{
     MAX_SUBAGENT_MESSAGE_CHARS, MAX_SUBAGENT_RESULT_CHARS, MAX_SUBAGENT_TASK_CHARS,
     MAX_SUBAGENT_TOUCHED, SUBAGENT_CANCEL_RECORD, SUBAGENT_RESULT_PREFIX, SUBAGENT_SPAWN_RECORD,
     SubagentDecisionRead, SubagentOutcome, SubagentResultFile, SubagentResultFrame, SubagentScan,
-    SubagentTaskFile, clear_subagent_pre_spawn_artifacts, format_subagent_result_frame,
-    is_valid_run_id, is_valid_terminal_id, normalize_claim_path, parse_subagent_result_frame,
-    read_subagent_decision_file, read_subagent_result_file, read_subagent_task_file,
+    SubagentTaskFile, archive_subagent_result_file, clear_subagent_pre_spawn_artifacts,
+    format_subagent_result_frame, is_valid_run_id, is_valid_terminal_id, normalize_claim_path,
+    parse_subagent_result_frame, read_subagent_decision_file, read_subagent_result_file,
+    read_subagent_result_or_settled, read_subagent_settled_file, read_subagent_task_file,
     remove_subagent_marker, scan_subagent_output, subagent_cancel_file_name, subagent_child_tid,
     subagent_commit_lock_name, subagent_decision_file_name, subagent_inbox_file_name,
     subagent_live_file_name, subagent_marker_exists, subagent_outbox_file_name,
-    subagent_paths_overlap, subagent_result_file_name, subagent_settling_file_name,
-    subagent_task_file_name, truncate_utf8, write_subagent_cancel_marker, write_subagent_marker,
-    write_subagent_task_file,
+    subagent_paths_overlap, subagent_result_file_name, subagent_settled_file_name,
+    subagent_settling_file_name, subagent_task_file_name, truncate_utf8,
+    write_subagent_cancel_marker, write_subagent_marker, write_subagent_task_file,
 };
 use serde_json::{Value, json};
 
@@ -818,7 +819,12 @@ pub fn reconcile_subagent_runs(
         .collect();
     let mut settled = Vec::new();
     for run_id in active_ids {
-        let Ok(Some(file)) = read_subagent_result_file(events_dir, parent_tid, &run_id) else {
+        // Atomically claim single-winner ownership via `rename(result.json -> settled.json)`
+        // before reading so `poll_pending_async_subagent_wakeups` cannot double-deliver.
+        if !archive_subagent_result_file(events_dir, parent_tid, &run_id) {
+            continue;
+        }
+        let Ok(Some(file)) = read_subagent_settled_file(events_dir, parent_tid, &run_id) else {
             continue;
         };
         if let Ok(done) = registry.settle_run_with_details(
@@ -829,9 +835,6 @@ pub fn reconcile_subagent_runs(
             file.usage,
             file.touched,
         ) {
-            if let Some(name) = subagent_result_file_name(parent_tid, &run_id) {
-                let _ = std::fs::remove_file(events_dir.join(name));
-            }
             settled.push(done);
         }
     }
@@ -839,8 +842,15 @@ pub fn reconcile_subagent_runs(
 }
 
 pub fn consume_subagent_result_file(events_dir: &Path, parent_tid: &str, run_id: &str) {
-    clear_subagent_pre_spawn_artifacts(events_dir, parent_tid, run_id);
+    // Preserve `.settled.json`, `.task.json`, `.trace.jsonl`, and `<child_tid>.jsonl` so
+    // TUI and Desktop inspectors can still view finished runs until terminal close.
+    let _ = archive_subagent_result_file(events_dir, parent_tid, run_id);
     for marker in [
+        subagent_inbox_file_name(parent_tid, run_id),
+        subagent_outbox_file_name(parent_tid, run_id),
+        subagent_live_file_name(parent_tid, run_id),
+        subagent_cancel_file_name(parent_tid, run_id),
+        subagent_settling_file_name(parent_tid, run_id),
         subagent_decision_file_name(parent_tid, run_id),
         subagent_commit_lock_name(parent_tid, run_id),
     ] {
@@ -932,7 +942,10 @@ mod tests {
     #[test]
     fn reconcile_subagent_runs_removes_result_file_and_keeps_outbox_until_consumed() {
         use crate::subagents::protocol::append_subagent_outbox_message;
-        use selt_shared::subagent_wire::{SUBAGENT_RESULT_VERSION, write_subagent_result_file};
+        use selt_shared::subagent_wire::{
+            SUBAGENT_RESULT_VERSION, append_subagent_trace_event, subagent_trace_file_name,
+            write_subagent_result_file,
+        };
 
         let dir = std::env::temp_dir().join(format!(
             "selt-reconcile-consume-{}",
@@ -952,6 +965,7 @@ mod tests {
             .unwrap();
 
         append_subagent_outbox_message(&dir, tid, &run.id, "working step 1").unwrap();
+        append_subagent_trace_event(&dir, tid, &run.id, "assistant", None, "final trace", None);
         let res = SubagentResultFile {
             version: SUBAGENT_RESULT_VERSION,
             run_id: run.id.clone(),
@@ -965,18 +979,27 @@ mod tests {
         };
         write_subagent_result_file(&dir, tid, &res).unwrap();
         let result_path = dir.join(subagent_result_file_name(tid, &run.id).unwrap());
+        let settled_path = dir.join(subagent_settled_file_name(tid, &run.id).unwrap());
+        let trace_path = dir.join(subagent_trace_file_name(tid, &run.id).unwrap());
         let outbox_path = dir.join(subagent_outbox_file_name(tid, &run.id).unwrap());
         assert!(result_path.exists());
         assert!(outbox_path.exists());
+        assert!(trace_path.exists());
 
         let settled = reconcile_subagent_runs(&dir, tid, &mut reg);
         assert_eq!(settled.len(), 1);
         assert!(!result_path.exists());
+        assert!(settled_path.exists());
         assert!(outbox_path.exists());
         assert!(reg.has_undelivered_results());
 
         consume_subagent_result_file(&dir, tid, &run.id);
         assert!(!outbox_path.exists());
+        assert!(
+            settled_path.exists(),
+            "settled.json must remain inspectable"
+        );
+        assert!(trace_path.exists(), "trace.jsonl must remain inspectable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

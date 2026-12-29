@@ -15,11 +15,12 @@ use selt_shared::now_ms;
 use selt_shared::subagent_wire::{
     MAX_SUBAGENT_BRIEF_CHARS, MAX_SUBAGENT_TOUCHED, SUBAGENT_RESULT_PREFIX, SubagentClaimSet,
     SubagentOutcome, SubagentResultFile, SubagentTaskFile, commit_subagent_admission,
-    is_valid_run_id, parse_subagent_result_frame, read_subagent_result_file,
-    read_subagent_task_file, remove_subagent_marker, scan_subagent_output, subagent_child_tid,
-    subagent_live_file_name, subagent_paths_overlap, subagent_settling_file_name,
-    subagent_task_file_name, truncate_utf8, write_subagent_claims_file, write_subagent_marker,
-    write_subagent_result_file, write_subagent_task_file,
+    is_valid_run_id, open_regular_readonly_nofollow, parse_subagent_result_frame,
+    read_subagent_result_or_settled, read_subagent_task_file, remove_subagent_marker,
+    scan_subagent_output, subagent_child_tid, subagent_live_file_name, subagent_paths_overlap,
+    subagent_settling_file_name, subagent_task_file_name, truncate_utf8,
+    write_subagent_claims_file, write_subagent_marker, write_subagent_result_file,
+    write_subagent_task_file,
 };
 
 pub const SUBAGENT_MAX_ATTEMPTS: usize = 3;
@@ -234,7 +235,7 @@ impl SubagentHost {
                 .ok()
                 .and_then(|st| st.settled.get(&prev_key).cloned())
                 .or_else(|| {
-                    read_subagent_result_file(events_dir, parent_tid, prev_id)
+                    read_subagent_result_or_settled(events_dir, parent_tid, prev_id)
                         .ok()
                         .flatten()
                 });
@@ -434,6 +435,10 @@ impl SubagentHost {
                 &dir_owned,
                 subagent_live_file_name(&tid_owned, &run_owned).as_deref(),
             );
+            remove_subagent_marker(
+                &dir_owned,
+                subagent_settling_file_name(&tid_owned, &run_owned).as_deref(),
+            );
             if let Ok(mut st) = state_arc.lock() {
                 st.settling.remove(&key);
                 st.record_settled(key, res_file.clone());
@@ -465,19 +470,55 @@ impl SubagentHost {
         if let Ok(mut r) = kill_reason.lock() {
             *r = Some(reason.to_string());
         }
-        // Synchronize `killed` publication with `child_pid` so `run_supervised_child`
-        // cannot miss a kill signal between `spawn()` and blocking `wait()`.
-        let pid_opt = {
-            let g = pid_arc.lock().ok();
-            killed.store(true, Ordering::Release);
-            g.and_then(|v| *v)
-        };
         write_subagent_marker(
             &events_dir,
             subagent_settling_file_name(parent_tid, run_id).as_deref(),
         );
-        if let Some(pid) = pid_opt {
-            let _ = selt_shared::kill_process_group(pid, true);
+        // Hold `pid_arc` across signaling so `run_supervised_child` cannot reap `pid`
+        // (and allow OS PID recycling) while the signal is delivered. On Unix, send
+        // graceful SIGTERM first so the child can reap any background commands, then
+        // escalate to SIGKILL after a brief grace window if still unreaped.
+        #[cfg(unix)]
+        let signaled_pid = if let Ok(g) = pid_arc.lock() {
+            killed.store(true, Ordering::Release);
+            if let Some(pid) = *g {
+                let _ = selt_shared::kill_process_group(pid, false);
+                Some(pid)
+            } else {
+                None
+            }
+        } else {
+            killed.store(true, Ordering::Release);
+            None
+        };
+        #[cfg(unix)]
+        if let Some(pid) = signaled_pid {
+            let pid_arc_escalate = Arc::clone(&pid_arc);
+            if std::thread::Builder::new()
+                .name("selt-subagent-kill-escalate".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Ok(g) = pid_arc_escalate.lock()
+                        && *g == Some(pid)
+                    {
+                        let _ = selt_shared::kill_process_group(pid, true);
+                    }
+                })
+                .is_err()
+                && let Ok(g) = pid_arc.lock()
+                && *g == Some(pid)
+            {
+                let _ = selt_shared::kill_process_group(pid, true);
+            }
+        }
+        #[cfg(not(unix))]
+        if let Ok(g) = pid_arc.lock() {
+            killed.store(true, Ordering::Release);
+            if let Some(pid) = *g {
+                let _ = selt_shared::kill_process_group(pid, true);
+            }
+        } else {
+            killed.store(true, Ordering::Release);
         }
         true
     }
@@ -506,7 +547,9 @@ impl SubagentHost {
             let still_running = st.runs.contains_key(&key) || st.settling.contains(&key);
             if !still_running {
                 drop(st);
-                if let Ok(Some(res)) = read_subagent_result_file(events_dir, parent_tid, run_id) {
+                if let Ok(Some(res)) =
+                    read_subagent_result_or_settled(events_dir, parent_tid, run_id)
+                {
                     return Some(res);
                 }
                 let now = Instant::now();
@@ -759,17 +802,31 @@ fn run_supervised_child(
             let _ = selt_shared::kill_process_group(child_id, true);
             let _ = child.kill();
         }
-        // Block directly in `wait()` instead of 50 Hz `try_wait()` polling;
-        // `kill_run` signals the child process group directly to unblock `wait()`.
-        let status = child.wait();
-        if let Ok(mut g) = child_pid.lock() {
-            *g = None;
-        }
-        if killed.load(Ordering::Acquire) {
-            // Reap any surviving grandchildren in the child's process group so
-            // inherited stdout/stderr pipes close immediately before joining readers.
-            let _ = selt_shared::kill_process_group(child_id, true);
-        }
+        // Block in non-reaping `waitid(..., WEXITED | WNOWAIT)` on Unix so `child_id`
+        // stays reserved until we clear `child_pid` and reap any surviving grandchildren
+        // in `-child_id`, eliminating any PID-reuse window with `kill_run`.
+        #[cfg(unix)]
+        let status = {
+            crate::process_cleanup::wait_child_unreaped_blocking(child_id);
+            if let Ok(mut g) = child_pid.lock() {
+                *g = None;
+            }
+            if killed.load(Ordering::Acquire) {
+                let _ = selt_shared::kill_process_group(child_id, true);
+            }
+            child.wait()
+        };
+        #[cfg(not(unix))]
+        let status = {
+            let status = child.wait();
+            if let Ok(mut g) = child_pid.lock() {
+                *g = None;
+            }
+            if killed.load(Ordering::Acquire) {
+                let _ = selt_shared::kill_process_group(child_id, true);
+            }
+            status
+        };
         let stdout = h_out.and_then(|h| h.join().ok()).unwrap_or_default();
         let stderr = h_err.and_then(|h| h.join().ok()).unwrap_or_default();
 
@@ -860,8 +917,19 @@ pub fn collect_child_last_usage(
     events_dir: &Path,
     child_tid: &str,
 ) -> Option<selt_shared::usage::UsageTotals> {
+    const MAX_USAGE_TAIL_BYTES: u64 = 256 * 1024;
     let path = events_dir.join(format!("{child_tid}.jsonl"));
-    let raw = fs::read_to_string(&path).ok()?;
+    let mut file = open_regular_readonly_nofollow(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > MAX_USAGE_TAIL_BYTES {
+        file.seek(SeekFrom::Start(len - MAX_USAGE_TAIL_BYTES))
+            .ok()?;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_USAGE_TAIL_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    let raw = String::from_utf8_lossy(&buf);
     for line in raw.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -970,7 +1038,7 @@ pub fn is_likely_test_path(rel_path: &str) -> bool {
 /// `<events_dir>/<child_tid>.jsonl`, rewinding past any trailing incomplete write.
 pub fn sidecar_complete_eof_offset(events_dir: &Path, child_tid: &str) -> u64 {
     let path = events_dir.join(format!("{child_tid}.jsonl"));
-    let Ok(mut file) = fs::File::open(&path) else {
+    let Ok(mut file) = open_regular_readonly_nofollow(&path) else {
         return 0;
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -983,7 +1051,12 @@ pub fn sidecar_complete_eof_offset(events_dir: &Path, child_tid: &str) -> u64 {
         return 0;
     }
     let mut buf = Vec::with_capacity(tail_len as usize);
-    if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+    if file
+        .take(tail_len.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.is_empty()
+    {
         return tail_start;
     }
     tail_start.saturating_add(complete_jsonl_consumed_len(&buf))
@@ -1088,21 +1161,29 @@ pub fn collect_child_sidecar_summary_from_offset(
     workspace_root: Option<&Path>,
     byte_offset: u64,
 ) -> ChildSidecarSummary {
+    const MAX_SIDECAR_SCAN_BYTES: u64 = 4 * 1024 * 1024;
     let path = events_dir.join(format!("{child_tid}.jsonl"));
-    let Ok(mut file) = fs::File::open(&path) else {
+    let Ok(mut file) = open_regular_readonly_nofollow(&path) else {
         return ChildSidecarSummary::default();
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start_offset = if byte_offset > 0 && byte_offset <= file_len {
+    let mut start_offset = if byte_offset > 0 && byte_offset <= file_len {
         byte_offset
     } else {
         0
     };
+    if file_len.saturating_sub(start_offset) > MAX_SIDECAR_SCAN_BYTES {
+        start_offset = file_len - MAX_SIDECAR_SCAN_BYTES;
+    }
     if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
         return ChildSidecarSummary::default();
     }
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    if file
+        .take(MAX_SIDECAR_SCAN_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return ChildSidecarSummary::default();
     }
     let end_offset = start_offset.saturating_add(complete_jsonl_consumed_len(&bytes));

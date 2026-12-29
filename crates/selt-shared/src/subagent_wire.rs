@@ -2,13 +2,13 @@
 //! for background subagents (`v0.1.80:agent-core/subagents.ts`).
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read as _};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::durable_write::durable_atomic_write;
+use crate::durable_write::{atomic_write_no_sync, durable_atomic_write};
 
 pub const MAX_SUBAGENT_DEPTH: u32 = 1;
 pub const MAX_SUBAGENT_TASK_CHARS: usize = 8_000;
@@ -192,6 +192,9 @@ pub fn subagent_task_file_name(tid: &str, run_id: &str) -> Option<String> {
 }
 pub fn subagent_result_file_name(tid: &str, run_id: &str) -> Option<String> {
     leaf_name(tid, run_id, "result.json")
+}
+pub fn subagent_settled_file_name(tid: &str, run_id: &str) -> Option<String> {
+    leaf_name(tid, run_id, "settled.json")
 }
 pub fn subagent_decision_file_name(tid: &str, run_id: &str) -> Option<String> {
     leaf_name(tid, run_id, "decision.json")
@@ -388,7 +391,8 @@ pub fn atomic_write_json_0600(dir: &Path, name: &str, body: &str) -> Result<(), 
     durable_atomic_write(&target, body.as_bytes()).map_err(|e| e.to_string())
 }
 
-pub fn read_bounded_file(path: &Path, max_bytes: usize) -> BoundedRead {
+/// Open a regular file read-only without following symlinks or blocking on FIFOs.
+pub fn open_regular_readonly_nofollow(path: &Path) -> std::io::Result<fs::File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -396,17 +400,55 @@ pub fn read_bounded_file(path: &Path, max_bytes: usize) -> BoundedRead {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let f = match opts.open(path) {
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Append a single line to a regular `0o600` file without following symlinks or blocking on FIFOs.
+pub fn append_line_0600_nofollow(path: &Path, line: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    file.write_all(line)
+}
+
+pub fn read_bounded_file(path: &Path, max_bytes: usize) -> BoundedRead {
+    let f = match open_regular_readonly_nofollow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return BoundedRead::Missing,
+        Err(e) if e.kind() == ErrorKind::InvalidInput => {
+            return BoundedRead::Invalid("not a regular file".to_string());
+        }
         Err(_) => return BoundedRead::Invalid("file is unreadable".to_string()),
     };
     let Ok(meta) = f.metadata() else {
         return BoundedRead::Invalid("file is unreadable".to_string());
     };
-    if !meta.is_file() {
-        return BoundedRead::Invalid("not a regular file".to_string());
-    }
     if meta.len() > max_bytes as u64 {
         return BoundedRead::Invalid("file exceeds byte budget".to_string());
     }
@@ -500,15 +542,11 @@ pub fn write_subagent_result_file(
     atomic_write_json_0600(events_dir, &name, &body)
 }
 
-pub fn read_subagent_result_file(
-    events_dir: &Path,
-    parent_tid: &str,
+fn read_subagent_result_at_path(
+    path: &Path,
     run_id: &str,
 ) -> Result<Option<SubagentResultFile>, String> {
-    let Some(name) = subagent_result_file_name(parent_tid, run_id) else {
-        return Ok(None);
-    };
-    let raw = match read_bounded_file(&events_dir.join(name), MAX_SUBAGENT_FILE_BYTES) {
+    let raw = match read_bounded_file(path, MAX_SUBAGENT_FILE_BYTES) {
         BoundedRead::Missing => return Ok(None),
         BoundedRead::Invalid(e) => return Err(e),
         BoundedRead::Ok(s) => s,
@@ -532,6 +570,62 @@ pub fn read_subagent_result_file(
         return Err("subagent result touched exceeds cap".to_string());
     }
     Ok(Some(file))
+}
+
+pub fn read_subagent_result_file(
+    events_dir: &Path,
+    parent_tid: &str,
+    run_id: &str,
+) -> Result<Option<SubagentResultFile>, String> {
+    let Some(name) = subagent_result_file_name(parent_tid, run_id) else {
+        return Ok(None);
+    };
+    read_subagent_result_at_path(&events_dir.join(name), run_id)
+}
+
+/// Read an archived `subagent-<tid>-<run_id>.settled.json` preserved after result
+/// delivery so TUI and Desktop inspectors can still view completed subagent results.
+pub fn read_subagent_settled_file(
+    events_dir: &Path,
+    parent_tid: &str,
+    run_id: &str,
+) -> Result<Option<SubagentResultFile>, String> {
+    let Some(name) = subagent_settled_file_name(parent_tid, run_id) else {
+        return Ok(None);
+    };
+    read_subagent_result_at_path(&events_dir.join(name), run_id)
+}
+
+/// Read either an unconsumed `.result.json` or an archived `.settled.json` for `(parent_tid, run_id)`.
+pub fn read_subagent_result_or_settled(
+    events_dir: &Path,
+    parent_tid: &str,
+    run_id: &str,
+) -> Result<Option<SubagentResultFile>, String> {
+    match read_subagent_result_file(events_dir, parent_tid, run_id)? {
+        Some(res) => Ok(Some(res)),
+        None => read_subagent_settled_file(events_dir, parent_tid, run_id),
+    }
+}
+
+/// Atomically consume `subagent-<tid>-<run_id>.result.json` by renaming it to
+/// `.settled.json`. Preserves single-winner consumption between synchronous fan-in
+/// and async host wakeup while retaining result/usage/touched metadata for inspection
+/// until `clear_terminal_events_artifacts` runs on terminal close.
+pub fn archive_subagent_result_file(events_dir: &Path, parent_tid: &str, run_id: &str) -> bool {
+    let (Some(src_name), Some(dst_name)) = (
+        subagent_result_file_name(parent_tid, run_id),
+        subagent_settled_file_name(parent_tid, run_id),
+    ) else {
+        return false;
+    };
+    let src = events_dir.join(src_name);
+    let is_regular = fs::symlink_metadata(&src)
+        .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
+    if !is_regular {
+        return false;
+    }
+    fs::rename(&src, events_dir.join(dst_name)).is_ok()
 }
 
 pub fn write_subagent_claims_file(
@@ -602,7 +696,10 @@ pub fn write_subagent_marker(events_dir: &Path, name: Option<&str>) -> bool {
 }
 
 pub fn subagent_marker_exists(events_dir: &Path, name: Option<&str>) -> bool {
-    name.is_some_and(|n| events_dir.join(n).exists())
+    name.is_some_and(|n| {
+        fs::symlink_metadata(events_dir.join(n))
+            .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+    })
 }
 
 pub fn remove_subagent_marker(events_dir: &Path, name: Option<&str>) {
@@ -614,6 +711,10 @@ pub fn remove_subagent_marker(events_dir: &Path, name: Option<&str>) {
 /// Append one bounded live trace event (`assistant` turn text or `tool_output` snippet)
 /// to `subagent-<parent_tid>-<run_id>.trace.jsonl` so live inspectors in both the TUI and
 /// desktop UI can stream subagent reasoning and tool outputs in real time.
+///
+/// Uses rolling tail compaction once the file reaches `MAX_SUBAGENT_TRACE_FILE_BYTES`
+/// (retaining the newest half aligned to a newline boundary) so long-running subagents
+/// continue streaming fresh events instead of freezing after ~64 entries.
 pub fn append_subagent_trace_event(
     events_dir: &Path,
     parent_tid: &str,
@@ -623,8 +724,6 @@ pub fn append_subagent_trace_event(
     text: &str,
     ok: Option<bool>,
 ) {
-    use std::io::Write as _;
-
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return;
@@ -636,13 +735,6 @@ pub fn append_subagent_trace_event(
         return;
     }
     let path = events_dir.join(name);
-    if let Ok(meta) = fs::symlink_metadata(&path)
-        && (meta.file_type().is_symlink()
-            || !meta.file_type().is_file()
-            || meta.len() >= MAX_SUBAGENT_TRACE_FILE_BYTES as u64)
-    {
-        return;
-    }
     let bounded = truncate_utf8(trimmed, MAX_SUBAGENT_TRACE_ENTRY_BYTES);
     let mut obj = serde_json::Map::new();
     obj.insert("ts".into(), json!(crate::now_ms()));
@@ -658,26 +750,58 @@ pub fn append_subagent_trace_event(
         return;
     };
     line.push('\n');
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
+
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return;
+        }
+        if meta.len().saturating_add(line.len() as u64) > MAX_SUBAGENT_TRACE_FILE_BYTES as u64 {
+            let keep_bytes = (MAX_SUBAGENT_TRACE_FILE_BYTES / 2)
+                .saturating_sub(line.len())
+                .max(1024);
+            let mut tail_buf = Vec::with_capacity(keep_bytes);
+            let mut kept_ok = false;
+            if let Ok(mut f) = open_regular_readonly_nofollow(&path)
+                && let Ok(fmeta) = f.metadata()
+            {
+                let cur_len = fmeta.len();
+                let start = cur_len.saturating_sub(keep_bytes as u64);
+                if (start == 0 || f.seek(SeekFrom::Start(start)).is_ok())
+                    && f.take((keep_bytes as u64).saturating_add(1))
+                        .read_to_end(&mut tail_buf)
+                        .is_ok()
+                {
+                    if start > 0 {
+                        if let Some(nl) = tail_buf.iter().position(|&b| b == b'\n') {
+                            tail_buf.drain(..=nl);
+                            kept_ok = true;
+                        }
+                    } else {
+                        kept_ok = true;
+                    }
+                }
+            }
+            if !kept_ok {
+                tail_buf.clear();
+            } else if !tail_buf.is_empty() && !tail_buf.ends_with(b"\n") {
+                tail_buf.push(b'\n');
+            }
+            tail_buf.extend_from_slice(line.as_bytes());
+            let _ = atomic_write_no_sync(&path, &tail_buf);
+            return;
+        }
     }
-    if let Ok(mut f) = opts.open(&path) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    let _ = append_line_0600_nofollow(&path, line.as_bytes());
 }
 
-/// Remove leftover per-run state files (`result`, `inbox`, `outbox`, `trace`, `live`,
-/// `cancel`, `settling`) for `(parent_tid, run_id)` before publishing a brand-new
-/// `SubagentTaskFile`. Intentionally preserves `commit_lock` (for `flock` mutual exclusion)
-/// and `decision` (which is superseded atomically via `SubagentDecisionRead::Stale`).
+/// Remove leftover per-run state files (`result`, `settled`, `inbox`, `outbox`, `trace`,
+/// `live`, `cancel`, `settling`, and `<child_tid>.jsonl`) for `(parent_tid, run_id)` before
+/// publishing a brand-new `SubagentTaskFile`. Intentionally preserves `commit_lock` (for `flock`
+/// mutual exclusion) and `decision` (which is superseded atomically via `SubagentDecisionRead::Stale`).
 pub fn clear_subagent_pre_spawn_artifacts(events_dir: &Path, parent_tid: &str, run_id: &str) {
     for marker in [
         subagent_result_file_name(parent_tid, run_id),
+        subagent_settled_file_name(parent_tid, run_id),
         subagent_inbox_file_name(parent_tid, run_id),
         subagent_outbox_file_name(parent_tid, run_id),
         subagent_trace_file_name(parent_tid, run_id),
@@ -686,6 +810,10 @@ pub fn clear_subagent_pre_spawn_artifacts(events_dir: &Path, parent_tid: &str, r
         subagent_settling_file_name(parent_tid, run_id),
     ] {
         remove_subagent_marker(events_dir, marker.as_deref());
+    }
+    if is_valid_terminal_id(parent_tid) && is_valid_run_id(run_id) {
+        let sidecar = format!("{}.jsonl", subagent_child_tid(parent_tid, run_id));
+        remove_subagent_marker(events_dir, Some(&sidecar));
     }
 }
 
@@ -1371,6 +1499,70 @@ mod tests {
             assert!(dir.join(f).exists(), "expected {f} to be preserved");
         }
         assert!(inbox10.exists(), "expected inbox-term-10 to be preserved");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_subagent_result_is_single_winner_and_trace_rolls_past_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "selt-archive-trace-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let res = SubagentResultFile {
+            version: SUBAGENT_RESULT_VERSION,
+            run_id: "bg-1".into(),
+            outcome: SubagentOutcome::Settled,
+            result: "final answer".into(),
+            error: None,
+            flags: Vec::new(),
+            touched: vec!["src/main.rs".into()],
+            settled_at: 42,
+            usage: None,
+        };
+        write_subagent_result_file(&dir, "term-1", &res).unwrap();
+        assert!(archive_subagent_result_file(&dir, "term-1", "bg-1"));
+        assert!(!archive_subagent_result_file(&dir, "term-1", "bg-1"));
+        assert!(
+            read_subagent_result_file(&dir, "term-1", "bg-1")
+                .unwrap()
+                .is_none()
+        );
+        let settled = read_subagent_settled_file(&dir, "term-1", "bg-1")
+            .unwrap()
+            .expect("archived settled.json should be readable");
+        assert_eq!(settled.result, "final answer");
+
+        // Rolling compaction keeps newest trace events beyond MAX_SUBAGENT_TRACE_FILE_BYTES.
+        let chunk = "x".repeat(3_500);
+        for i in 0..90 {
+            append_subagent_trace_event(
+                &dir,
+                "term-1",
+                "bg-1",
+                "tool_output",
+                Some("bash"),
+                &format!("entry-{i}-{chunk}"),
+                Some(true),
+            );
+        }
+        let trace_path = dir.join(subagent_trace_file_name("term-1", "bg-1").unwrap());
+        let trace_meta = fs::metadata(&trace_path).unwrap();
+        assert!(trace_meta.len() <= MAX_SUBAGENT_TRACE_FILE_BYTES as u64);
+        let trace_raw = fs::read_to_string(&trace_path).unwrap();
+        assert!(trace_raw.contains("entry-89-"));
+        assert!(!trace_raw.contains("entry-0-"));
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real.txt");
+            fs::write(&target, "hi").unwrap();
+            let link_name = subagent_live_file_name("term-1", "bg-9").unwrap();
+            std::os::unix::fs::symlink(&target, dir.join(&link_name)).unwrap();
+            assert!(!subagent_marker_exists(&dir, Some(&link_name)));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

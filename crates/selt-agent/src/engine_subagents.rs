@@ -24,9 +24,10 @@ use crate::subagents::{
     SubagentDecisionRead, SubagentOutcome, SubagentParent, SubagentRegistry, SubagentRunState,
     SubagentSpawnRequest, SubagentTaskFile, clear_subagent_pre_spawn_artifacts,
     consume_subagent_result_file, format_resumed_subagent_brief, format_subagent_brief,
-    permission_mode_str, protocol_str, read_subagent_decision_file, read_subagent_result_file,
-    reconcile_subagent_runs, subagent_live_file_name, subagent_marker_exists,
-    subagent_settling_file_name, write_subagent_cancel_marker, write_subagent_task_file,
+    permission_mode_str, protocol_str, read_subagent_decision_file,
+    read_subagent_result_or_settled, reconcile_subagent_runs, subagent_live_file_name,
+    subagent_marker_exists, subagent_settling_file_name, write_subagent_cancel_marker,
+    write_subagent_task_file,
 };
 use crate::tool_dispatch::decode_tool_call_arguments;
 use crate::tools::ToolExecResult;
@@ -432,7 +433,7 @@ pub(crate) fn execute_message_subagent(
         }
         return settling_error(run_id);
     }
-    if let Ok(Some(res)) = read_subagent_result_file(events_dir, tid, run_id) {
+    if let Ok(Some(res)) = read_subagent_result_or_settled(events_dir, tid, run_id) {
         if let Some(err) = reconciled_finished_error(events_dir, tid, run_id, registry) {
             return err;
         }
@@ -463,10 +464,12 @@ pub(crate) fn execute_message_subagent(
     if subagent_marker_exists(
         events_dir,
         subagent_settling_file_name(tid, run_id).as_deref(),
-    ) || matches!(
-        read_subagent_result_file(events_dir, tid, run_id),
-        Ok(Some(_))
-    ) {
+    ) || !subagent_marker_exists(events_dir, subagent_live_file_name(tid, run_id).as_deref())
+        || matches!(
+            read_subagent_result_or_settled(events_dir, tid, run_id),
+            Ok(Some(_))
+        )
+    {
         rewind_subagent_inbox_message(events_dir, tid, run_id, seq);
         if let Some(err) = reconciled_finished_error(events_dir, tid, run_id, registry) {
             return err;
