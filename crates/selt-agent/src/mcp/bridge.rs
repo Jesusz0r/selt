@@ -183,369 +183,368 @@ fn tool_definitions() -> Value {
     let handoff_entry = builtin_tool_mcp_entry(handoff_tool_definition(), false, false);
     let schedule_entry = builtin_tool_mcp_entry(schedule_tool_definition(), false, false);
     let desktop_entry = builtin_tool_mcp_entry(desktop_tool_definition(), false, true);
-    json!({
-        "tools": [
-            {
-                "name": "board_read",
-                "description": "Read the current project's Selt Plan Board (active peer sessions, open tasks, and shared notes).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "topic": { "type": "string", "description": "Optional case-insensitive topic substring filter." },
-                        "kind": { "type": "string", "enum": ["contract", "decision", "question", "status", "blocker"], "description": "Optional note kind filter." }
+    let tools = vec![
+        json!({
+            "name": "board_read",
+            "description": "Read the current project's Selt Plan Board (active peer sessions, open tasks, and shared notes).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "description": "Optional case-insensitive topic substring filter." },
+                    "kind": { "type": "string", "enum": ["contract", "decision", "question", "status", "blocker"], "description": "Optional note kind filter." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "board_post",
+            "description": "Post or upsert a shared note on the current project's Selt Plan Board. Named topics upsert case-insensitively (updating a 'contract' note at v2+ automatically broadcasts CONTRACT UPDATED to active peers; use kind='question' to escalate contract ambiguities); 'general' appends.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "description": "Note topic (default: 'general')." },
+                    "kind": { "type": "string", "enum": ["contract", "decision", "question", "status", "blocker"], "description": "Optional note kind." },
+                    "message": { "type": "string", "description": "Note body text." },
+                    "broadcast": { "type": "boolean", "description": "Whether to notify active peers (default: true, except kind=status defaults to false). Pass false for passive status notes." },
+                    "expected_revision": { "type": "integer", "minimum": 0, "description": "Optional optimistic concurrency revision check (CAS)." },
+                    "notify_terminals": { "type": "array", "items": { "type": "string" }, "description": "Optional list of specific terminal IDs to notify instead of broadcasting to all peers." }
+                },
+                "required": ["message"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "sessions_list",
+            "description": "List live Selt agent, external CLI, and shell sessions in the current project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "sessions_read",
+            "description": "Read a Selt agent or live external CLI session transcript in the current project by session_id or live terminal_id (with terminal buffer fallback when an external CLI has no transcript file yet; defaults to the most recent messages; pass offset to paginate and include_tool_results=true to inspect tool outputs).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Target session ID (mutually exclusive with terminal_id)." },
+                    "terminal_id": { "type": "string", "description": "Target live Selt agent or external CLI terminal ID (mutually exclusive with session_id)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max messages to return (default 20)." },
+                    "offset": { "type": "integer", "minimum": 0, "description": "0-based message index (omit for latest messages)." },
+                    "include_tool_results": { "type": "boolean", "description": "Include truncated tool outputs (default false)." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "sessions_search",
+            "description": "Search saved Selt agent session transcripts in the current project for space-separated terms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Space-separated search terms." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max hits to return (default 20)." }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "sessions_send",
+            "description": "Send a message to a live Selt agent or hook-backed external CLI session (e.g. Claude) in the current project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "terminal_id": { "type": "string", "description": "Target terminal ID (mutually exclusive with session_id)." },
+                    "session_id": { "type": "string", "description": "Target session ID (mutually exclusive with terminal_id)." },
+                    "message": { "type": "string", "description": "Message body to send." },
+                    "notify_on_done": { "type": "boolean", "description": "Ask to be notified when the target settles (requires an inbox-capable caller)." }
+                },
+                "required": ["message"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "sessions_close",
+            "description": "Close a descendant or orphaned session tab in the current project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "terminal_id": { "type": "string", "description": "Target terminal ID." },
+                    "session_id": { "type": "string", "description": "Target session ID." },
+                    "force": { "type": "boolean", "description": "Force close even if running or holding unread mail (default: false)." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "openWorldHint": false
+            }
+        }),
+        handoff_entry,
+        json!({
+            "name": PREVIEW_TOOL_NAME,
+            "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, drag, batch, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). Prefer action='batch' for multi-step UI flows with adaptive settle and observe='delta'|'screenshot'. action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Close unneeded tabs when done.",
+            "inputSchema": preview_input_schema(),
+            "annotations": {
+                "readOnlyHint": false,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "board_delete",
+            "description": "Delete a shared note from the current project's Selt Plan Board by note_id or topic.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "string", "description": "Exact note ID to delete." },
+                    "topic": { "type": "string", "description": "Topic name to delete (case-insensitive)." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "plan_add",
+            "description": "Add (or replace) structured DAG tasks on the current project's Selt Plan Board.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": { "type": "string", "description": "Task description." },
+                                "id": { "type": "string", "description": "Optional stable DAG task ID." },
+                                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional file/directory paths this task owns." },
+                                "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite task IDs." },
+                                "invariants": { "type": "array", "items": { "type": "string" }, "description": "Optional concrete invariants (1..=8) that must hold before review/done; surfaced on claim, dispatch, review, and reopen." },
+                                "model": { "type": "string", "description": "Optional preferred model for dispatch." },
+                                "reviewer_target": { "type": "string", "enum": ["agent", "claude", "codex", "grok", "gemini", "agy", "muse"], "description": "Optional distinct reviewer runtime/CLI target; auto-routes/spawns a cross-model reviewer tab on plan_submit_review." },
+                                "reviewer_model": { "type": "string", "description": "Optional preferred model for the cross-model reviewer tab." }
+                            },
+                            "required": ["text"],
+                            "additionalProperties": false
+                        }
                     },
-                    "additionalProperties": false
+                    "replace": { "type": "boolean", "description": "Replace existing non-external tasks instead of appending (default: false)." }
                 },
-                "annotations": {
-                    "readOnlyHint": true,
-                    "openWorldHint": false
-                }
+                "required": ["tasks"],
+                "additionalProperties": false
             },
-            {
-                "name": "board_post",
-                "description": "Post or upsert a shared note on the current project's Selt Plan Board. Named topics upsert case-insensitively (updating a 'contract' note at v2+ automatically broadcasts CONTRACT UPDATED to active peers; use kind='question' to escalate contract ambiguities); 'general' appends.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "topic": { "type": "string", "description": "Note topic (default: 'general')." },
-                        "kind": { "type": "string", "enum": ["contract", "decision", "question", "status", "blocker"], "description": "Optional note kind." },
-                        "message": { "type": "string", "description": "Note body text." },
-                        "broadcast": { "type": "boolean", "description": "Whether to notify active peers (default: true, except kind=status defaults to false). Pass false for passive status notes." },
-                        "expected_revision": { "type": "integer", "minimum": 0, "description": "Optional optimistic concurrency revision check (CAS)." },
-                        "notify_terminals": { "type": "array", "items": { "type": "string" }, "description": "Optional list of specific terminal IDs to notify instead of broadcasting to all peers." }
-                    },
-                    "required": ["message"],
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "plan_claim",
+            "description": "Claim a specific pending Plan Board task (acquiring its file claims and returning published contracts).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Task DAG ID." },
+                    "task_index": { "type": "integer", "minimum": 0, "description": "0-based task index." },
+                    "task_text": { "type": "string", "description": "Task text substring." }
                 },
-                "annotations": {
-                    "readOnlyHint": false,
-                    "openWorldHint": false
-                }
+                "additionalProperties": false
             },
-            {
-                "name": "sessions_list",
-                "description": "List live Selt agent, external CLI, and shell sessions in the current project.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "plan_claim_next",
+            "description": "Claim the next ready, unclaimed Plan Board DAG task (returns contracts or blocking dependencies).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "plan_wait",
+            "description": "Enter StandBy waiting on Plan Board task IDs with fan-in mode ('all' or 'any') and target ('done' or 'review'); suppresses redundant intermediate sibling wakes and wakes once with a consolidated summary (or early on blocked/failed tasks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Task IDs to wait on (1..=8)." },
+                    "mode": { "type": "string", "enum": ["all", "any"], "description": "Batch fan-in mode: 'all' (default) waits for every task; 'any' wakes on the first satisfied task." },
+                    "until": { "type": "string", "enum": ["done", "review"], "description": "Target state: 'done' (default) or 'review' (satisfies on review or done; use after parallel worker dispatch)." },
+                    "reason": { "type": "string", "description": "Optional human-readable wait reason." }
                 },
-                "annotations": {
-                    "readOnlyHint": true,
-                    "openWorldHint": false
-                }
+                "required": ["task_ids"],
+                "additionalProperties": false
             },
-            {
-                "name": "sessions_read",
-                "description": "Read a Selt agent or live external CLI session transcript in the current project by session_id or live terminal_id (with terminal buffer fallback when an external CLI has no transcript file yet; defaults to the most recent messages; pass offset to paginate and include_tool_results=true to inspect tool outputs).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "session_id": { "type": "string", "description": "Target session ID (mutually exclusive with terminal_id)." },
-                        "terminal_id": { "type": "string", "description": "Target live Selt agent or external CLI terminal ID (mutually exclusive with session_id)." },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max messages to return (default 20)." },
-                        "offset": { "type": "integer", "minimum": 0, "description": "0-based message index (omit for latest messages)." },
-                        "include_tool_results": { "type": "boolean", "description": "Include truncated tool outputs (default false)." }
-                    },
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "plan_submit_review",
+            "description": "Submit a claimed Plan Board task for review, releasing its file claims, attaching host-verified evidence (modified files, observed shell checks, unverified-edit warning, and review round), and optionally notifying a reviewer session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "task_index": { "type": "integer", "minimum": 0 },
+                    "task_text": { "type": "string" },
+                    "reviewer_terminal_id": { "type": "string", "description": "Optional peer terminal ID to notify for review." },
+                    "summary": { "type": "string", "description": "Short review summary." },
+                    "message": { "type": "string", "description": "Alias for summary." }
                 },
-                "annotations": {
-                    "readOnlyHint": true,
-                    "openWorldHint": false
-                }
+                "additionalProperties": false
             },
-            {
-                "name": "sessions_search",
-                "description": "Search saved Selt agent session transcripts in the current project for space-separated terms.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Space-separated search terms." },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max hits to return (default 20)." }
-                    },
-                    "required": ["query"],
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "plan_complete",
+            "description": "Mark a Plan Board task done, reopen it with reviewer feedback (atomically re-acquiring file claims, re-arming settle wake notification, and notifying the owning worker in one call), or mark it blocked; wakes waiting peers on done.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "task_index": { "type": "integer", "minimum": 0 },
+                    "task_text": { "type": "string" },
+                    "outcome": { "type": "string", "enum": ["done", "reopen", "blocked"], "description": "Task transition outcome (default: done)." },
+                    "reason": { "type": "string", "description": "Optional reason (required/helpful for blocked)." },
+                    "message": { "type": "string", "description": "Feedback message delivered to the owning worker tab when outcome='reopen' (no separate sessions_send needed)." },
+                    "notify_on_done": { "type": "boolean", "description": "When outcome='reopen' with message, re-arm settle wake notification for this reviewer (default: true)." }
                 },
-                "annotations": {
-                    "readOnlyHint": true,
-                    "openWorldHint": false
-                }
+                "additionalProperties": false
             },
-            {
-                "name": "sessions_send",
-                "description": "Send a message to a live Selt agent or hook-backed external CLI session (e.g. Claude) in the current project.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "terminal_id": { "type": "string", "description": "Target terminal ID (mutually exclusive with session_id)." },
-                        "session_id": { "type": "string", "description": "Target session ID (mutually exclusive with terminal_id)." },
-                        "message": { "type": "string", "description": "Message body to send." },
-                        "notify_on_done": { "type": "boolean", "description": "Ask to be notified when the target settles (requires an inbox-capable caller)." }
-                    },
-                    "required": ["message"],
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "plan_dispatch",
+            "description": "Dispatch one Plan Board task (by selector) or the next non-overlapping ready batch as live worker tab(s) using Selt agent or an external CLI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "enum": ["agent", "claude", "codex", "grok", "gemini", "agy", "muse"], "description": "Worker runtime target (defaults to Plan Board target setting)." },
+                    "task_id": { "type": "string", "description": "Optional single task ID to dispatch (omit to dispatch a ready batch)." },
+                    "task_index": { "type": "integer", "minimum": 0, "description": "Optional 0-based task index." },
+                    "task_text": { "type": "string", "description": "Optional task text." },
+                    "model": { "type": "string", "description": "Optional model override for dispatched worker(s)." },
+                    "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "max"], "description": "Optional reasoning effort override." },
+                    "focus": { "type": "boolean", "description": "Whether to focus the spawned tab (default: false)." }
                 },
-                "annotations": {
-                    "readOnlyHint": false,
-                    "openWorldHint": false
-                }
+                "additionalProperties": false
             },
-            {
-                "name": "sessions_close",
-                "description": "Close a descendant or orphaned session tab in the current project.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "terminal_id": { "type": "string", "description": "Target terminal ID." },
-                        "session_id": { "type": "string", "description": "Target session ID." },
-                        "force": { "type": "boolean", "description": "Force close even if running or holding unread mail (default: false)." }
-                    },
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "claims_list",
+            "description": "List active project file/directory ownership claims held by live sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "claims_acquire",
+            "description": "Acquire exclusive project file/directory ownership claims for this session before editing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Relative file or directory paths to claim." },
+                    "reason": { "type": "string", "description": "Optional claim reason." }
                 },
-                "annotations": {
-                    "readOnlyHint": false,
-                    "openWorldHint": false
-                }
+                "required": ["paths"],
+                "additionalProperties": false
             },
-            handoff_entry,
-            {
-                "name": PREVIEW_TOOL_NAME,
-                "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, drag, batch, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). Prefer action='batch' for multi-step UI flows with adaptive settle and observe='delta'|'screenshot'. action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Close unneeded tabs when done.",
-                "inputSchema": preview_input_schema(),
-                "annotations": {
-                    "readOnlyHint": false,
-                    "openWorldHint": true
-                }
-            },
-            {
-                "name": "board_delete",
-                "description": "Delete a shared note from the current project's Selt Plan Board by note_id or topic.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "note_id": { "type": "string", "description": "Exact note ID to delete." },
-                        "topic": { "type": "string", "description": "Topic name to delete (case-insensitive)." }
-                    },
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "claims_release",
+            "description": "Release project file/directory claims held by this session (omit paths to release all).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional specific paths to release; omit to release all." }
                 },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+                "additionalProperties": false
             },
-            {
-                "name": "plan_add",
-                "description": "Add (or replace) structured DAG tasks on the current project's Selt Plan Board.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "tasks": {
-                            "type": "array",
-                            "minItems": 1,
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "text": { "type": "string", "description": "Task description." },
-                                    "id": { "type": "string", "description": "Optional stable DAG task ID." },
-                                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional file/directory paths this task owns." },
-                                    "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite task IDs." },
-                                    "invariants": { "type": "array", "items": { "type": "string" }, "description": "Optional concrete invariants (1..=8) that must hold before review/done; surfaced on claim, dispatch, review, and reopen." },
-                                    "model": { "type": "string", "description": "Optional preferred model for dispatch." },
-                                    "reviewer_target": { "type": "string", "enum": ["agent", "claude", "codex", "grok", "gemini", "agy", "muse"], "description": "Optional distinct reviewer runtime/CLI target; auto-routes/spawns a cross-model reviewer tab on plan_submit_review." },
-                                    "reviewer_model": { "type": "string", "description": "Optional preferred model for the cross-model reviewer tab." }
-                                },
-                                "required": ["text"],
-                                "additionalProperties": false
-                            }
-                        },
-                        "replace": { "type": "boolean", "description": "Replace existing non-external tasks instead of appending (default: false)." }
-                    },
-                    "required": ["tasks"],
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "inbox_read",
+            "description": "Read (and optionally drain) unread peer messages, Plan Board broadcasts, handoff completions, and task-unblocked notifications queued for this session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "drain": { "type": "boolean", "description": "Consume messages after reading (default: true). Pass false to peek without draining." }
                 },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+                "additionalProperties": false
             },
-            {
-                "name": "plan_claim",
-                "description": "Claim a specific pending Plan Board task (acquiring its file claims and returning published contracts).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "task_id": { "type": "string", "description": "Task DAG ID." },
-                        "task_index": { "type": "integer", "minimum": 0, "description": "0-based task index." },
-                        "task_text": { "type": "string", "description": "Task text substring." }
-                    },
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "open",
+            "description": "Open a file (optionally at line and column) or project directory in the Selt desktop editor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1, "description": "Absolute or workspace-relative file or directory path." },
+                    "line": { "type": "integer", "minimum": 1, "description": "Optional 1-based line number to jump to." },
+                    "col": { "type": "integer", "minimum": 1, "description": "Optional 1-based column number (default: 1)." },
+                    "no_focus": { "type": "boolean", "description": "Open without stealing focus from the current pane (default: false)." }
                 },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+                "required": ["path"],
+                "additionalProperties": false
             },
-            {
-                "name": "plan_claim_next",
-                "description": "Claim the next ready, unclaimed Plan Board DAG task (returns contracts or blocking dependencies).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "verify",
+            "description": "Run Selt's configured Verify checks for the active terminal (optionally waiting up to 5 minutes for completion).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wait": { "type": "boolean", "description": "Wait for Verify to finish before returning (default: false)." },
+                    "json": { "type": "boolean", "description": "Return structured Verify status JSON (default: true)." }
                 },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+                "additionalProperties": false
             },
-            {
-                "name": "plan_wait",
-                "description": "Enter StandBy waiting on Plan Board task IDs with fan-in mode ('all' or 'any') and target ('done' or 'review'); suppresses redundant intermediate sibling wakes and wakes once with a consolidated summary (or early on blocked/failed tasks).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "task_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Task IDs to wait on (1..=8)." },
-                        "mode": { "type": "string", "enum": ["all", "any"], "description": "Batch fan-in mode: 'all' (default) waits for every task; 'any' wakes on the first satisfied task." },
-                        "until": { "type": "string", "enum": ["done", "review"], "description": "Target state: 'done' (default) or 'review' (satisfies on review or done; use after parallel worker dispatch)." },
-                        "reason": { "type": "string", "description": "Optional human-readable wait reason." }
-                    },
-                    "required": ["task_ids"],
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "attention",
+            "description": "List active attention items across open Selt projects (blocked runs, failed checks, pending approvals, missed schedules).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
             },
-            {
-                "name": "plan_submit_review",
-                "description": "Submit a claimed Plan Board task for review, releasing its file claims, attaching host-verified evidence (modified files, observed shell checks, unverified-edit warning, and review round), and optionally notifying a reviewer session.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "task_id": { "type": "string" },
-                        "task_index": { "type": "integer", "minimum": 0 },
-                        "task_text": { "type": "string" },
-                        "reviewer_terminal_id": { "type": "string", "description": "Optional peer terminal ID to notify for review." },
-                        "summary": { "type": "string", "description": "Short review summary." },
-                        "message": { "type": "string", "description": "Alias for summary." }
-                    },
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            },
-            {
-                "name": "plan_complete",
-                "description": "Mark a Plan Board task done, reopen it with reviewer feedback (atomically re-acquiring file claims, re-arming settle wake notification, and notifying the owning worker in one call), or mark it blocked; wakes waiting peers on done.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "task_id": { "type": "string" },
-                        "task_index": { "type": "integer", "minimum": 0 },
-                        "task_text": { "type": "string" },
-                        "outcome": { "type": "string", "enum": ["done", "reopen", "blocked"], "description": "Task transition outcome (default: done)." },
-                        "reason": { "type": "string", "description": "Optional reason (required/helpful for blocked)." },
-                        "message": { "type": "string", "description": "Feedback message delivered to the owning worker tab when outcome='reopen' (no separate sessions_send needed)." },
-                        "notify_on_done": { "type": "boolean", "description": "When outcome='reopen' with message, re-arm settle wake notification for this reviewer (default: true)." }
-                    },
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            },
-            {
-                "name": "plan_dispatch",
-                "description": "Dispatch one Plan Board task (by selector) or the next non-overlapping ready batch as live worker tab(s) using Selt agent or an external CLI.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string", "enum": ["agent", "claude", "codex", "grok", "gemini", "agy", "muse"], "description": "Worker runtime target (defaults to Plan Board target setting)." },
-                        "task_id": { "type": "string", "description": "Optional single task ID to dispatch (omit to dispatch a ready batch)." },
-                        "task_index": { "type": "integer", "minimum": 0, "description": "Optional 0-based task index." },
-                        "task_text": { "type": "string", "description": "Optional task text." },
-                        "model": { "type": "string", "description": "Optional model override for dispatched worker(s)." },
-                        "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "max"], "description": "Optional reasoning effort override." },
-                        "focus": { "type": "boolean", "description": "Whether to focus the spawned tab (default: false)." }
-                    },
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            },
-            {
-                "name": "claims_list",
-                "description": "List active project file/directory ownership claims held by live sessions.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": true, "openWorldHint": false }
-            },
-            {
-                "name": "claims_acquire",
-                "description": "Acquire exclusive project file/directory ownership claims for this session before editing.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Relative file or directory paths to claim." },
-                        "reason": { "type": "string", "description": "Optional claim reason." }
-                    },
-                    "required": ["paths"],
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            },
-            {
-                "name": "claims_release",
-                "description": "Release project file/directory claims held by this session (omit paths to release all).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional specific paths to release; omit to release all." }
-                    },
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            },
-            {
-                "name": "inbox_read",
-                "description": "Read (and optionally drain) unread peer messages, Plan Board broadcasts, handoff completions, and task-unblocked notifications queued for this session.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "drain": { "type": "boolean", "description": "Consume messages after reading (default: true). Pass false to peek without draining." }
-                    },
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            },
-            {
-                "name": "open",
-                "description": "Open a file (optionally at line and column) or project directory in the Selt desktop editor.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "minLength": 1, "description": "Absolute or workspace-relative file or directory path." },
-                        "line": { "type": "integer", "minimum": 1, "description": "Optional 1-based line number to jump to." },
-                        "col": { "type": "integer", "minimum": 1, "description": "Optional 1-based column number (default: 1)." },
-                        "no_focus": { "type": "boolean", "description": "Open without stealing focus from the current pane (default: false)." }
-                    },
-                    "required": ["path"],
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            },
-            {
-                "name": "verify",
-                "description": "Run Selt's configured Verify checks for the active terminal (optionally waiting up to 5 minutes for completion).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "wait": { "type": "boolean", "description": "Wait for Verify to finish before returning (default: false)." },
-                        "json": { "type": "boolean", "description": "Return structured Verify status JSON (default: true)." }
-                    },
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            },
-            {
-                "name": "attention",
-                "description": "List active attention items across open Selt projects (blocked runs, failed checks, pending approvals, missed schedules).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": true, "openWorldHint": false }
-            },
-            schedule_entry,
-            desktop_entry
-        ]
-    })
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        schedule_entry,
+        desktop_entry,
+    ];
+    json!({ "tools": tools })
 }
 
 fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
