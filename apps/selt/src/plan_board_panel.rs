@@ -261,6 +261,14 @@ impl PeerExchangeEvent {
     }
 }
 
+pub(crate) struct ReopenBoardWorkingUpdate {
+    pub(crate) project_key: String,
+    pub(crate) terminal_id: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) title: String,
+    pub(crate) task: PlanTask,
+}
+
 pub(crate) struct BgSessionSendOutcome {
     pub(crate) ok: bool,
     pub(crate) target_tid: String,
@@ -268,6 +276,8 @@ pub(crate) struct BgSessionSendOutcome {
     pub(crate) rollback_waiter_tid: Option<String>,
     pub(crate) disarm_parent_tid: Option<String>,
     pub(crate) peer_exchange: Option<PeerExchangeEvent>,
+    pub(crate) reopen_working: Option<ReopenBoardWorkingUpdate>,
+    pub(crate) external_hop_record: Option<(String, String, u8)>,
 }
 
 pub(crate) struct BgSessionCloseCheck {
@@ -328,6 +338,7 @@ pub(crate) struct PlanBoardUiState {
     pub(crate) external_no_progress_hops: BTreeMap<String, u8>,
     pub(crate) external_no_progress_hops_by_target: BTreeMap<(String, String), u8>,
     pub(crate) external_inbox_on_disk: BTreeMap<String, usize>,
+    pub(crate) pending_inbox_writes: BTreeMap<String, usize>,
     pub(crate) external_inbox_last_enqueued_at: BTreeMap<String, Instant>,
     pub(crate) external_deferred_settle_outcome: BTreeMap<String, String>,
     pub(crate) external_pending_delivery: BTreeMap<String, Vec<SessionInboxMessage>>,
@@ -408,6 +419,7 @@ impl Default for PlanBoardUiState {
             external_no_progress_hops: BTreeMap::new(),
             external_no_progress_hops_by_target: BTreeMap::new(),
             external_inbox_on_disk: BTreeMap::new(),
+            pending_inbox_writes: BTreeMap::new(),
             external_inbox_last_enqueued_at: BTreeMap::new(),
             external_deferred_settle_outcome: BTreeMap::new(),
             external_pending_delivery: BTreeMap::new(),

@@ -396,7 +396,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     "outcome": {
                         "type": "string",
                         "enum": ["done", "reopen", "blocked"],
-                        "description": "Completion outcome for plan_complete (default 'done')."
+                        "description": "Completion outcome for plan_complete (default 'done'). On 'reopen' with 'message', atomically re-acquires task file claims, re-arms settle notification for this reviewer, and delivers the feedback to the owning worker tab."
                     },
                     "session_id": {
                         "type": "string",
@@ -436,7 +436,7 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                     },
                     "notify_on_done": {
                         "type": "boolean",
-                        "description": "When true on send, automatically notify this session when the target finishes responding (default false)."
+                        "description": "Automatically notify this session when the target finishes responding (send: default false; plan_complete with outcome='reopen' and message: default true)."
                     },
                     "query": {
                         "type": "string",
@@ -3081,11 +3081,28 @@ fn run_sessions_plan_complete(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let Some(m) = message {
+        if m.contains('\0') {
+            return ToolExecResult::refused("error: message must not contain NUL bytes");
+        }
+        if m.chars().count() > MAX_SESSION_INBOX_BODY_CHARS {
+            return ToolExecResult::refused(format!(
+                "error: message exceeds {MAX_SESSION_INBOX_BODY_CHARS} characters"
+            ));
+        }
+    }
     let reason = input
         .get("reason")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let notify_on_done = match input.get("notify_on_done") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return ToolExecResult::refused("error: notify_on_done must be a boolean");
+        }
+    };
     if outcome == "blocked" && reason.is_none() {
         return ToolExecResult::refused("error: blocked outcome requires a non-empty reason");
     }
@@ -3115,6 +3132,9 @@ fn run_sessions_plan_complete(
         }
         if let Some(m) = message {
             obj.insert("message".into(), json!(m));
+        }
+        if let Some(notify) = notify_on_done {
+            obj.insert("notifyOnDone".into(), json!(notify));
         }
         if let Some(src_tid) = env_tid {
             obj.insert("sourceTerminalId".into(), json!(src_tid));
@@ -4554,6 +4574,27 @@ mod tests {
         );
         assert!(missing_reason.is_error);
         assert!(missing_reason.content.contains("reason"));
+
+        // plan_complete rejects non-boolean notify_on_done and NUL bytes in message.
+        let bad_notify = run_sessions_plan_complete(
+            &ctx,
+            &json!({ "action": "plan_complete", "task_index": 0, "outcome": "reopen", "message": "fix", "notify_on_done": "yes" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(bad_notify.is_error);
+        assert!(bad_notify.content.contains("notify_on_done"));
+
+        let nul_msg = run_sessions_plan_complete(
+            &ctx,
+            &json!({ "action": "plan_complete", "task_index": 0, "outcome": "reopen", "message": "bad\0msg" }),
+            None,
+            0,
+            Some("term-1"),
+        );
+        assert!(nul_msg.is_error);
+        assert!(nul_msg.content.contains("NUL"));
 
         // plan_submit_review with reviewer enforces hop guard.
         let hop_guard = run_sessions_plan_submit_review(

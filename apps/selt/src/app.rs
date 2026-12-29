@@ -1364,6 +1364,7 @@ impl AppState {
         if self.poll_secret_clipboard_clear() {
             changed = true;
         }
+        changed |= self.drain_bg_session_send_outcomes();
         changed |= self.drain_external_inbox_enqueued_notifications();
         if crate::terminal_chooser::poll_external_hooks(self) {
             self.sync_attention_and_notifications();

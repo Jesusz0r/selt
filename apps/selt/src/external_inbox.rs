@@ -74,10 +74,42 @@ impl AppState {
             )
     }
 
+    pub(crate) fn inc_pending_inbox_write(&mut self, terminal_id: &str) {
+        let entry = self
+            .plan_board_ui
+            .pending_inbox_writes
+            .entry(terminal_id.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    pub(crate) fn dec_pending_inbox_write(&mut self, terminal_id: &str) {
+        let remove =
+            if let Some(count) = self.plan_board_ui.pending_inbox_writes.get_mut(terminal_id) {
+                *count = count.saturating_sub(1);
+                *count == 0
+            } else {
+                false
+            };
+        if remove {
+            self.plan_board_ui.pending_inbox_writes.remove(terminal_id);
+        }
+    }
+
+    pub(crate) fn has_pending_inbox_write(&self, terminal_id: &str) -> bool {
+        self.plan_board_ui
+            .pending_inbox_writes
+            .get(terminal_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
     /// Purely in-memory check for whether an external CLI tab has any queued,
-    /// draining, or Stage-2-pending inbox work.
+    /// draining, in-flight write, or Stage-2-pending inbox work.
     pub(crate) fn external_tab_has_pending_inbox_work(&self, terminal_id: &str) -> bool {
         self.external_queued_inbox_count(terminal_id) > 0
+            || self.has_pending_inbox_write(terminal_id)
             || self
                 .plan_board_ui
                 .external_pending_submits
@@ -141,6 +173,7 @@ impl AppState {
                 .copied()
                 .unwrap_or(0);
             return on_disk > 0
+                || self.has_pending_inbox_write(terminal_id)
                 || self.external_has_deliverable_in_memory(terminal_id)
                 || self
                     .plan_board_ui
@@ -190,6 +223,7 @@ impl AppState {
     pub(crate) fn drain_external_inbox_enqueued_notifications(&mut self) -> bool {
         let mut changed = false;
         while let Ok(enq) = self.plan_board_ui.bg_external_inbox_rx.try_recv() {
+            self.dec_pending_inbox_write(&enq.terminal_id);
             self.note_external_inbox_enqueued_at(&enq.terminal_id, enq.added, enq.enqueued_at);
             changed = true;
         }
@@ -210,21 +244,31 @@ impl AppState {
             if let Some(pk) = project_key {
                 self.arm_collab_grace(pk);
             }
+            let tracked_tids: Vec<String> = writes.iter().map(|(tid, _)| tid.clone()).collect();
+            for tid in &tracked_tids {
+                self.inc_pending_inbox_write(tid);
+            }
             let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
-            let _ = std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name(thread_name.to_string())
                 .spawn(move || {
                     for (tid, msg) in writes {
-                        if append_session_inbox_message(&events_dir, &tid, &msg).is_ok() {
-                            let _ = inbox_tx.send(BgInboxEnqueued {
-                                terminal_id: tid,
-                                added: 1,
-                                enqueued_at: Instant::now(),
-                            });
-                        }
+                        let added = usize::from(
+                            append_session_inbox_message(&events_dir, &tid, &msg).is_ok(),
+                        );
+                        let _ = inbox_tx.send(BgInboxEnqueued {
+                            terminal_id: tid,
+                            added,
+                            enqueued_at: Instant::now(),
+                        });
                     }
                     wake();
                 });
+            if spawn_res.is_err() {
+                for tid in &tracked_tids {
+                    self.dec_pending_inbox_write(tid);
+                }
+            }
         } else {
             for (tid, msg) in writes {
                 if append_session_inbox_message(&events_dir, &tid, &msg).is_ok() {

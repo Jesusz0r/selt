@@ -416,7 +416,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "plan_complete",
-                "description": "Mark a Plan Board task done, reopen it with reviewer feedback, or mark it blocked; wakes waiting peers on done.",
+                "description": "Mark a Plan Board task done, reopen it with reviewer feedback (atomically re-acquiring file claims, re-arming settle wake notification, and notifying the owning worker in one call), or mark it blocked; wakes waiting peers on done.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -425,7 +425,8 @@ fn tool_definitions() -> Value {
                         "task_text": { "type": "string" },
                         "outcome": { "type": "string", "enum": ["done", "reopen", "blocked"], "description": "Task transition outcome (default: done)." },
                         "reason": { "type": "string", "description": "Optional reason (required/helpful for blocked)." },
-                        "message": { "type": "string", "description": "Optional feedback message sent to owner when outcome='reopen'." }
+                        "message": { "type": "string", "description": "Feedback message delivered to the owning worker tab when outcome='reopen' (no separate sessions_send needed)." },
+                        "notify_on_done": { "type": "boolean", "description": "When outcome='reopen' with message, re-arm settle wake notification for this reviewer (default: true)." }
                     },
                     "additionalProperties": false
                 },
@@ -755,6 +756,9 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
             }
             if let Some(m) = parse_opt_string(args, "message")? {
                 cmd.insert("message".into(), json!(m));
+            }
+            if let Some(notify) = parse_opt_bool(args, "notify_on_done")? {
+                cmd.insert("notifyOnDone".into(), json!(notify));
             }
         }
         "plan_dispatch" => {
@@ -1914,6 +1918,29 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            build_tool_command(
+                "plan_complete",
+                &json!({ "task_id": "t1", "outcome": "reopen", "notify_on_done": "yes" }),
+                &env
+            )
+            .is_err()
+        );
+        let reopen_cmd = build_tool_command(
+            "plan_complete",
+            &json!({
+                "task_id": "t1",
+                "outcome": "reopen",
+                "message": "fix validation",
+                "notify_on_done": false
+            }),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(reopen_cmd["type"], "plan_task_complete");
+        assert_eq!(reopen_cmd["outcome"], "reopen");
+        assert_eq!(reopen_cmd["message"], "fix validation");
+        assert_eq!(reopen_cmd["notifyOnDone"], false);
 
         let wl_env = |k: &str| match k {
             "SELT_PROJECT_KEY" => Some("proj-1".to_string()),

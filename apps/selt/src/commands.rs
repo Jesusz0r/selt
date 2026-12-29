@@ -609,6 +609,7 @@ impl AppState {
             .retain(|(src, dst, _, _)| src != tid && dst != tid);
         self.set_external_no_progress_hops(tid, 0);
         self.plan_board_ui.external_inbox_on_disk.remove(tid);
+        self.plan_board_ui.pending_inbox_writes.remove(tid);
         self.plan_board_ui
             .external_inbox_last_enqueued_at
             .remove(tid);

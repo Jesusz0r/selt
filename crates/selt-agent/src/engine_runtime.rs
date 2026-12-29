@@ -1451,9 +1451,15 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 let res =
                     crate::tools::sessions::run_sessions_with_hop(&tool_ctx, &inp, effective_hop);
                 let duration_ms = started.elapsed().as_millis() as u64;
-                if !res.is_error
-                    && let Some(key) = target_key
-                {
+                let should_count_hop = !res.is_error
+                    && if inp.get("action").and_then(Value::as_str).map(str::trim)
+                        == Some("plan_complete")
+                    {
+                        plan_complete_reopen_notified_owner(&inp, &res.content)
+                    } else {
+                        true
+                    };
+                if should_count_hop && let Some(key) = target_key {
                     let next = effective_hop
                         .saturating_add(1)
                         .min(selt_shared::session_inbox::MAX_NO_PROGRESS_HOPS);
@@ -1494,6 +1500,29 @@ impl<T: ProviderTransport> AgentEngine<T> {
             steered: steered_now,
         }
     }
+}
+
+/// Returns `true` only when a `sessions(action="plan_complete", outcome="reopen", message=...)`
+/// call actually notified the owning worker tab (failing closed unless the response JSON
+/// explicitly reports `"notifiedOwner": true`).
+pub(crate) fn plan_complete_reopen_notified_owner(input: &Value, res_content: &str) -> bool {
+    let is_reopen_with_msg = input.get("action").and_then(Value::as_str).map(str::trim)
+        == Some("plan_complete")
+        && input.get("outcome").and_then(Value::as_str).map(str::trim) == Some("reopen")
+        && input
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    if !is_reopen_with_msg {
+        return false;
+    }
+    res_content
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .and_then(|v| v.get("notifiedOwner").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// Whether a successful tool result counts as orchestration progress that
@@ -2205,5 +2234,28 @@ mod tests {
         ] {
             assert_eq!(sessions_hop_target_key(&inp).as_deref(), expected, "{inp}");
         }
+
+        let reopen_inp = json!({
+            "action": "plan_complete",
+            "outcome": "reopen",
+            "message": "fix validation",
+            "task_id": "t-1"
+        });
+        assert!(plan_complete_reopen_notified_owner(
+            &reopen_inp,
+            "Updated plan task #1 (reopen)\n{\"notifiedOwner\":true}"
+        ));
+        assert!(!plan_complete_reopen_notified_owner(
+            &reopen_inp,
+            "Updated plan task #1 (reopen)\n{\"notifiedOwner\":false}"
+        ));
+        assert!(!plan_complete_reopen_notified_owner(
+            &reopen_inp,
+            "Updated plan task #1 (reopen)"
+        ));
+        assert!(!plan_complete_reopen_notified_owner(
+            &json!({ "action": "plan_complete", "outcome": "done", "task_id": "t-1" }),
+            "Updated plan task #1 (done)\n{\"notifiedOwner\":true}"
+        ));
     }
 }

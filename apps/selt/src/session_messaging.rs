@@ -25,6 +25,7 @@ use selt_runtime::plan_board::{
     validate_claim_plan_task,
 };
 use selt_runtime::project_claims::AcquireClaimError;
+use selt_shared::project_claims::normalize_claim_path;
 use selt_shared::project_keys::canonicalize_project_key;
 use selt_shared::session_inbox::{
     InboxPromptFooterStyle, MAX_NO_PROGRESS_HOPS, MAX_SESSION_INBOX_BODY_CHARS, SessionInboxKind,
@@ -44,7 +45,9 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::plan_board_panel::{
     BgInboxReadResult, BgSessionCloseCheck, BgSessionSendOutcome, PeerExchangeEvent,
+    ReopenBoardWorkingUpdate,
 };
+use crate::project_claims_ipc::BgReopenNotifyOp;
 
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 4_000;
 const MAX_RECENT_SESSION_SENDS: usize = 32;
@@ -630,11 +633,16 @@ impl AppState {
         };
         if let Some(wake) = self.bg_wake.clone() {
             self.arm_collab_grace(&source_project);
+            self.inc_pending_inbox_write(&target_tid);
+            let target_tid_rollback = target_tid.clone();
+            let disarm_parent_rollback = disarm_parent_tid.clone();
+            let rollback_waiter_rollback = rollback_waiter_tid.clone();
             let reply_tx = pending.reply_tx;
             let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
             let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
             let target_tid_for_outcome = target_tid.clone();
-            let _ = std::thread::Builder::new()
+            let reply_tx_err = reply_tx.clone();
+            let spawn_res = std::thread::Builder::new()
                 .name("selt-session-send".into())
                 .spawn(move || {
                     let (ok, resp) =
@@ -657,7 +665,14 @@ impl AppState {
                                 }
                                 (true, CliControlResponse::ok_msg(ok_msg_text, Some(payload)))
                             }
-                            Err(err) => (false, CliControlResponse::err(err)),
+                            Err(err) => {
+                                let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                                    terminal_id: target_tid.clone(),
+                                    added: 0,
+                                    enqueued_at: Instant::now(),
+                                });
+                                (false, CliControlResponse::err(err))
+                            }
                         };
                     let _ = outcome_tx.send(BgSessionSendOutcome {
                         ok,
@@ -666,10 +681,23 @@ impl AppState {
                         rollback_waiter_tid,
                         disarm_parent_tid,
                         peer_exchange: ok.then_some(peer_exchange),
+                        reopen_working: None,
+                        external_hop_record: None,
                     });
                     let _ = reply_tx.send(resp);
                     wake();
                 });
+            if spawn_res.is_err() {
+                self.dec_pending_inbox_write(&target_tid_rollback);
+                self.rollback_settle_waiter_for_terminal(
+                    &target_tid_rollback,
+                    disarm_parent_rollback.as_deref(),
+                    rollback_waiter_rollback.as_deref(),
+                );
+                let _ = reply_tx_err.send(CliControlResponse::err(
+                    "failed to spawn session send thread",
+                ));
+            }
         } else {
             let resp = match append_session_inbox_message(&events_dir, &target_tid, &msg) {
                 Ok(msg_id) => {
@@ -2393,7 +2421,7 @@ impl AppState {
         Ok(PlanTaskSelector { index, id, text })
     }
 
-    fn mark_board_session_working_on_task(
+    pub(crate) fn mark_board_session_working_on_task(
         &mut self,
         project_key: &str,
         terminal_id: &str,
@@ -3248,7 +3276,35 @@ impl AppState {
         let raw_reason = non_empty_trimmed(cmd.get("reason"));
         let redacted_reason = raw_reason.map(|r| self.secret_vault.redact_str(r));
         let raw_message = non_empty_trimmed(cmd.get("message"));
+        if let Some(m) = raw_message {
+            if m.contains('\0') {
+                let _ = pending.reply_tx.send(CliControlResponse::err(
+                    "message must not contain NUL bytes",
+                ));
+                return;
+            }
+            if m.chars().count() > MAX_SESSION_INBOX_BODY_CHARS {
+                let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                    "message exceeds {MAX_SESSION_INBOX_BODY_CHARS} characters"
+                )));
+                return;
+            }
+        }
         let redacted_message = raw_message.map(|m| self.secret_vault.redact_str(m));
+        let notify_on_done = match cmd
+            .get("notifyOnDone")
+            .filter(|v| !v.is_null())
+            .or_else(|| cmd.get("notify_on_done"))
+        {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                let _ = pending
+                    .reply_tx
+                    .send(CliControlResponse::err("notifyOnDone must be a boolean"));
+                return;
+            }
+        };
         let hop: u8 = match cmd.get("hop") {
             None => 1,
             Some(v) => match v.as_u64() {
@@ -3285,9 +3341,12 @@ impl AppState {
                 .and_then(|t| t.owner_terminal_id.as_deref())
                 .is_some_and(|owner_tid| {
                     owner_tid != source_tid
+                        && !self.worldlines.is_candidate_terminal(owner_tid)
                         && self.terminals.tabs.iter().any(|t| {
                             t.id == owner_tid
                                 && t.project_key == source_project
+                                && t.exited_code.is_none()
+                                && !t.session_ending
                                 && tab_can_receive_inbox(t)
                         })
                 });
@@ -3318,7 +3377,7 @@ impl AppState {
             .tasks_for_project(&source_project)
             .get(idx)
             .and_then(|t| t.worker_id.clone());
-        let task_snapshot = match complete_plan_task(
+        let mut task_snapshot = match complete_plan_task(
             self.tasks_for_project_mut(&source_project),
             idx,
             &source_tid,
@@ -3338,6 +3397,14 @@ impl AppState {
         }
 
         let mut notified_owner = false;
+        let mut armed_notify_on_done = false;
+        let mut reacquired_claims: Vec<String> = Vec::new();
+        let mut claim_conflicts: Vec<Value> = Vec::new();
+        let mut owner_tab_alive: Option<bool> = None;
+        let mut prev_dead_owner_tid: Option<String> = None;
+        let mut skip_notify_reason: Option<&'static str> = None;
+        let mut owner_hooks_seen: Option<bool> = None;
+        let mut pending_reopen_notify: Option<(std::path::PathBuf, BgReopenNotifyOp)> = None;
         let mut unblocked_terminals: Vec<String> = Vec::new();
         match outcome {
             PlanTaskCompleteOutcome::Done => {
@@ -3420,48 +3487,282 @@ impl AppState {
                 self.sync_attention_and_notifications();
             }
             PlanTaskCompleteOutcome::Reopen => {
-                if let Some(ref feedback) = redacted_message
-                    && let Some(ref owner_tid) = task_snapshot.owner_terminal_id
-                    && *owner_tid != source_tid
-                    && !self.is_collab_paused(&source_project)
-                    && let Some(owner_tab) = self.terminals.tabs.iter().find(|t| {
-                        t.id == *owner_tid
-                            && t.project_key == source_project
-                            && tab_can_receive_inbox(t)
-                    })
-                    && let Some(events_dir) = self.terminals.events_dir().cloned()
+                let prev_owner_tid = task_snapshot.owner_terminal_id.clone();
+                let owner_info = prev_owner_tid.as_deref().and_then(|owner_tid| {
+                    self.terminals
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == owner_tid && t.project_key == source_project)
+                        .and_then(|tab| {
+                            let alive = tab.exited_code.is_none()
+                                && !tab.session_ending
+                                && !self.worldlines.is_candidate_terminal(owner_tid);
+                            if !alive {
+                                return None;
+                            }
+                            let sid = match &tab.kind {
+                                TerminalTabKind::Agent { session_id, .. }
+                                | TerminalTabKind::ExternalCli { session_id, .. } => {
+                                    session_id.clone()
+                                }
+                                TerminalTabKind::Shell { .. } => None,
+                            };
+                            let hooks_seen =
+                                matches!(tab.kind, TerminalTabKind::ExternalCli { .. })
+                                    .then_some(tab.hooks_seen);
+                            Some((
+                                owner_tid.to_string(),
+                                tab.title.clone(),
+                                sid,
+                                tab_can_receive_inbox(tab),
+                                hooks_seen,
+                            ))
+                        })
+                });
+                owner_tab_alive = Some(owner_info.is_some());
+
+                if let Some((
+                    owner_tid_owned,
+                    owner_title,
+                    owner_sid,
+                    owner_can_receive_inbox,
+                    hooks_seen,
+                )) = owner_info
                 {
-                    let owner_tid_owned = owner_tid.clone();
-                    let owner_title = owner_tab.title.clone();
-                    let body = format!(
-                        "Plan task #{} reopened from review: {}\n{}",
-                        idx + 1,
-                        task_snapshot.text,
-                        feedback
-                    );
-                    let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, &body);
-                    msg.from_terminal_id = Some(source_tid.clone());
-                    msg.from_session_id = source_sid;
-                    msg.from_title = Some(source_title.clone());
-                    msg.hop = hop;
-                    self.record_peer_exchange(PeerExchangeEvent::new(
-                        source_project.clone(),
-                        Some(source_tid.clone()),
-                        source_title,
-                        owner_tid_owned.clone(),
-                        owner_title,
-                        &format!("reopened task #{}: {feedback}", idx + 1),
-                    ));
-                    self.dispatch_inbox_writes(
-                        "selt-plan-reopen-notify",
-                        Some(&source_project),
-                        events_dir,
-                        vec![(owner_tid_owned, msg)],
-                    );
-                    if source_is_external {
-                        self.record_external_target_hop(&source_tid, &reopen_target_key, hop);
+                    let mut claim_conflict_notes: Vec<String> = Vec::new();
+                    let mut seen_conflicts: HashSet<(String, String, String, Option<String>)> =
+                        HashSet::new();
+                    if !task_snapshot.paths.is_empty() {
+                        let claim_reason = Some(format!("plan task #{} (reopened)", idx + 1));
+                        for raw_path in &task_snapshot.paths {
+                            let norm_raw =
+                                normalize_claim_path(raw_path).unwrap_or_else(|_| raw_path.clone());
+                            match self.acquire_project_claims_for_terminal(
+                                &source_project,
+                                &owner_tid_owned,
+                                &owner_title,
+                                std::slice::from_ref(raw_path),
+                                claim_reason.clone(),
+                            ) {
+                                Ok(_) => {
+                                    if !reacquired_claims.contains(&norm_raw) {
+                                        reacquired_claims.push(norm_raw);
+                                    }
+                                }
+                                Err(AcquireClaimError::Conflict(c)) => {
+                                    let dedupe_key = (
+                                        norm_raw.clone(),
+                                        c.path.clone(),
+                                        c.held_by_terminal_id.clone(),
+                                        c.held_by_run_id.clone(),
+                                    );
+                                    if !seen_conflicts.insert(dedupe_key) {
+                                        continue;
+                                    }
+                                    let holder = match c.held_by_run_id.as_deref() {
+                                        Some(run_id) => format!(
+                                            "{} / {} (subagent {run_id})",
+                                            c.held_by_title, c.held_by_terminal_id
+                                        ),
+                                        None => format!(
+                                            "{} / {}",
+                                            c.held_by_title, c.held_by_terminal_id
+                                        ),
+                                    };
+                                    let path_label = if c.path == norm_raw {
+                                        c.path.clone()
+                                    } else {
+                                        format!("{norm_raw} (overlaps {})", c.path)
+                                    };
+                                    claim_conflict_notes
+                                        .push(format!("{path_label} (held by {holder})"));
+                                    claim_conflicts.push(json!({
+                                        "requestedPath": norm_raw,
+                                        "path": c.path,
+                                        "heldByTerminalId": c.held_by_terminal_id,
+                                        "heldByRunId": c.held_by_run_id,
+                                        "heldByTitle": c.held_by_title,
+                                        "autoAcquired": c.auto_acquired,
+                                    }));
+                                }
+                                Err(AcquireClaimError::Invalid(err)) => {
+                                    claim_conflict_notes.push(format!("{raw_path} ({err})"));
+                                    claim_conflicts.push(json!({
+                                        "requestedPath": raw_path,
+                                        "path": raw_path,
+                                        "error": err,
+                                    }));
+                                }
+                            }
+                        }
                     }
-                    notified_owner = true;
+
+                    if owner_tid_owned == source_tid {
+                        self.mark_board_session_working_on_task(
+                            &source_project,
+                            &owner_tid_owned,
+                            owner_sid.as_deref(),
+                            &owner_title,
+                            &task_snapshot,
+                        );
+                    } else if let Some(ref feedback) = redacted_message {
+                        if self.is_collab_paused(&source_project) {
+                            skip_notify_reason =
+                                Some("collaboration is paused; owner was not notified");
+                        } else if !owner_can_receive_inbox {
+                            skip_notify_reason = Some(
+                                "owner tab does not support inbox delivery; coordinate via Plan Board notes",
+                            );
+                        } else if let Some(events_dir) = self.terminals.events_dir().cloned() {
+                            owner_hooks_seen = hooks_seen;
+                            let source_can_receive_done = self
+                                .terminals
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == source_tid)
+                                .is_some_and(tab_can_receive_inbox);
+                            let (disarm_parent_tid, rollback_waiter_tid) = if notify_on_done
+                                && source_can_receive_done
+                                && let Some(owner_tab) = self
+                                    .terminals
+                                    .tabs
+                                    .iter_mut()
+                                    .find(|t| t.id == owner_tid_owned)
+                            {
+                                let was_any_armed = owner_tab
+                                    .handoff_parent
+                                    .as_ref()
+                                    .is_some_and(|hp| hp.notify_on_settle)
+                                    || owner_tab.settle_waiters.iter().any(|w| w.notify_on_settle);
+                                let already_waiter = owner_tab
+                                    .settle_waiters
+                                    .iter()
+                                    .any(|w| w.terminal_id == source_tid);
+                                let was_primary_armed =
+                                    owner_tab.handoff_parent.as_ref().is_some_and(|hp| {
+                                        hp.terminal_id == source_tid && hp.notify_on_settle
+                                    });
+                                let (armed, rearmed_primary) = owner_tab
+                                    .rearm_or_add_settle_waiter(TerminalHandoffParent {
+                                        terminal_id: source_tid.clone(),
+                                        session_id: source_sid.clone(),
+                                        notify_on_settle: true,
+                                    });
+                                let disarm_parent = (rearmed_primary && !was_primary_armed)
+                                    .then(|| source_tid.clone());
+                                let rollback_waiter =
+                                    (armed && !rearmed_primary && !already_waiter)
+                                        .then(|| source_tid.clone());
+                                if armed {
+                                    armed_notify_on_done = true;
+                                    if !was_any_armed {
+                                        self.plan_board_ui
+                                            .external_handoff_touched
+                                            .remove(&owner_tid_owned);
+                                        self.plan_board_ui
+                                            .external_handoff_bash_checks
+                                            .remove(&owner_tid_owned);
+                                    }
+                                }
+                                (disarm_parent, rollback_waiter)
+                            } else {
+                                (None, None)
+                            };
+
+                            let task_tag = task_snapshot
+                                .id
+                                .as_deref()
+                                .map(|id| format!(" [{id}]"))
+                                .unwrap_or_default();
+                            let prefix = format!(
+                                "Plan task #{}{task_tag} reopened from review: {}\n",
+                                idx + 1,
+                                task_snapshot.text
+                            );
+                            let mut suffix = String::new();
+                            if !reacquired_claims.is_empty() {
+                                suffix.push_str(&format!(
+                                    "\nRe-acquired file claims: {}",
+                                    reacquired_claims.join(", ")
+                                ));
+                            }
+                            if !claim_conflict_notes.is_empty() {
+                                suffix.push_str(&format!(
+                                    "\nWarning — could not re-acquire file claims: {}",
+                                    claim_conflict_notes.join("; ")
+                                ));
+                            }
+                            suffix.push_str(
+                                "\nApply the requested fixes in your owned files, re-verify with tests, and call plan_submit_review when ready.",
+                            );
+                            let reserved = prefix.chars().count() + suffix.chars().count();
+                            let feedback_budget =
+                                MAX_SESSION_INBOX_BODY_CHARS.saturating_sub(reserved);
+                            let bounded_feedback = if feedback.chars().count() > feedback_budget {
+                                let keep = feedback_budget.saturating_sub(1);
+                                let mut s: String = feedback.chars().take(keep).collect();
+                                if feedback_budget > 0 {
+                                    s.push('…');
+                                }
+                                s
+                            } else {
+                                feedback.clone()
+                            };
+                            let body =
+                                bound_inbox_body(format!("{prefix}{bounded_feedback}{suffix}"));
+                            let mut msg =
+                                SessionInboxMessage::new(SessionInboxKind::SessionMessage, body);
+                            msg.from_terminal_id = Some(source_tid.clone());
+                            msg.from_session_id = source_sid;
+                            msg.from_title = Some(source_title.clone());
+                            msg.hop = hop;
+                            let peer_exchange = PeerExchangeEvent::new(
+                                source_project.clone(),
+                                Some(source_tid.clone()),
+                                source_title,
+                                owner_tid_owned.clone(),
+                                owner_title.clone(),
+                                &format!("reopened task #{}: {feedback}", idx + 1),
+                            );
+                            let reopen_working = Some(ReopenBoardWorkingUpdate {
+                                project_key: source_project.clone(),
+                                terminal_id: owner_tid_owned.clone(),
+                                session_id: owner_sid,
+                                title: owner_title,
+                                task: task_snapshot.clone(),
+                            });
+                            let external_hop_record = source_is_external
+                                .then(|| (source_tid.clone(), reopen_target_key, hop));
+                            pending_reopen_notify = Some((
+                                events_dir,
+                                BgReopenNotifyOp {
+                                    target_tid: owner_tid_owned,
+                                    msg,
+                                    rollback_waiter_tid,
+                                    disarm_parent_tid,
+                                    peer_exchange,
+                                    reopen_working,
+                                    external_hop_record,
+                                },
+                            ));
+                            notified_owner = true;
+                        }
+                    }
+                } else {
+                    // No live owner tab remains: reset task to Pending so it can be immediately
+                    // re-dispatched or claimed instead of staying wedged in Active.
+                    prev_dead_owner_tid = prev_owner_tid;
+                    if let Some(task) = self.tasks_for_project_mut(&source_project).get_mut(idx) {
+                        task.state = PlanTaskState::Pending;
+                        task.owner_terminal_id = None;
+                        task.owner_session_id = None;
+                        task.worker_id = None;
+                        task.claimed = None;
+                        task_snapshot = task.clone();
+                    }
+                    if source_project == self.active_project_key() {
+                        self.sync_plan_scheduler();
+                    }
                 }
                 self.sync_attention_and_notifications();
             }
@@ -3475,16 +3776,67 @@ impl AppState {
             PlanTaskCompleteOutcome::Reopen => "reopen",
             PlanTaskCompleteOutcome::Blocked => "blocked",
         };
-        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
-            format!("Updated plan task #{} ({outcome_str})", idx + 1),
-            Some(json!({
-                "taskIndex": idx,
-                "outcome": outcome_str,
-                "task": task_snapshot,
-                "notifiedOwner": notified_owner,
-                "unblockedTerminals": unblocked_terminals,
-            })),
-        ));
+        let mut resp_msg = format!("Updated plan task #{} ({outcome_str})", idx + 1);
+        let mut data = json!({
+            "taskIndex": idx,
+            "outcome": outcome_str,
+            "task": task_snapshot,
+            "notifiedOwner": notified_owner,
+            "unblockedTerminals": unblocked_terminals,
+        });
+        if outcome == PlanTaskCompleteOutcome::Reopen {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("reacquiredClaims".into(), json!(reacquired_claims));
+                obj.insert("claimConflicts".into(), json!(claim_conflicts));
+                obj.insert("armedNotifyOnDone".into(), json!(armed_notify_on_done));
+                if let Some(alive) = owner_tab_alive {
+                    obj.insert("ownerTabAlive".into(), json!(alive));
+                }
+                if let Some(seen) = owner_hooks_seen {
+                    obj.insert("hooksSeen".into(), json!(seen));
+                }
+            }
+            if owner_tab_alive == Some(false) {
+                if let Some(ref dead_tid) = prev_dead_owner_tid {
+                    resp_msg.push_str(&format!(
+                        " — owner tab {dead_tid} is no longer open; task reset to pending for re-dispatch or claim"
+                    ));
+                } else {
+                    resp_msg.push_str(
+                        " — task has no live owner tab; reset to pending for re-dispatch or claim",
+                    );
+                }
+            } else {
+                if !claim_conflicts.is_empty() {
+                    resp_msg.push_str(&format!(
+                        " — warning: {} file claim conflict(s) prevented full re-acquisition",
+                        claim_conflicts.len()
+                    ));
+                }
+                if let Some(reason) = skip_notify_reason {
+                    resp_msg.push_str(&format!(" — {reason}"));
+                } else if owner_hooks_seen == Some(false) {
+                    resp_msg.push_str(
+                        " — note: external CLI has not reported any hooks yet (ensure hooks are trusted/active or have it run 'selt inbox')",
+                    );
+                }
+            }
+        }
+        let ok_resp = CliControlResponse::ok_msg(resp_msg, Some(data));
+        if let Some((events_dir, notify)) = pending_reopen_notify {
+            self.persist_claims_and_notify_reopen(
+                &source_project,
+                !reacquired_claims.is_empty(),
+                events_dir,
+                notify,
+                pending.reply_tx,
+                ok_resp,
+            );
+        } else if !reacquired_claims.is_empty() {
+            self.persist_project_claims_with_reply(&source_project, pending.reply_tx, ok_resp);
+        } else {
+            let _ = pending.reply_tx.send(ok_resp);
+        }
     }
 
     pub(crate) fn handle_cli_inbox_read(&mut self, pending: PendingCliCommand) {
@@ -3735,9 +4087,11 @@ impl AppState {
             let has_pending = if is_external_child {
                 self.external_tab_has_deliverable_inbox(child_tid)
             } else {
-                self.terminals
-                    .events_dir()
-                    .is_some_and(|events_dir| has_pending_session_inbox(events_dir, child_tid))
+                self.has_pending_inbox_write(child_tid)
+                    || self
+                        .terminals
+                        .events_dir()
+                        .is_some_and(|events_dir| has_pending_session_inbox(events_dir, child_tid))
             };
             if has_pending {
                 if is_external_child {
@@ -3988,8 +4342,13 @@ impl AppState {
 
         if let Some(wake) = self.bg_wake.clone() {
             self.arm_collab_grace(&child_proj_key);
+            let tracked_tids: Vec<String> =
+                live_recipients.iter().map(|(tid, _)| tid.clone()).collect();
+            for tid in &tracked_tids {
+                self.inc_pending_inbox_write(tid);
+            }
             let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
-            let _ = std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name("selt-handoff-notify".into())
                 .spawn(move || {
                     let (body, touched) = build_payload();
@@ -4008,16 +4367,22 @@ impl AppState {
                         if primary_tid_for_usage.as_deref() == Some(recipient_tid.as_str()) {
                             msg.usage = child_usage_totals;
                         }
-                        if append_session_inbox_message(&events_dir, &recipient_tid, &msg).is_ok() {
-                            let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
-                                terminal_id: recipient_tid,
-                                added: 1,
-                                enqueued_at: Instant::now(),
-                            });
-                        }
+                        let added = usize::from(
+                            append_session_inbox_message(&events_dir, &recipient_tid, &msg).is_ok(),
+                        );
+                        let _ = inbox_tx.send(crate::external_inbox::BgInboxEnqueued {
+                            terminal_id: recipient_tid,
+                            added,
+                            enqueued_at: Instant::now(),
+                        });
                     }
                     wake();
                 });
+            if spawn_res.is_err() {
+                for tid in &tracked_tids {
+                    self.dec_pending_inbox_write(tid);
+                }
+            }
         } else {
             let (body, touched) = build_payload();
             for (recipient_tid, remaining_siblings) in live_recipients {

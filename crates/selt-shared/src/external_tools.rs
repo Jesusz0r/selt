@@ -175,9 +175,9 @@ pub const EXTERNAL_TOOL_SPECS: &[ExternalToolSpec] = &[
         mcp_tool: "plan_complete",
         category: "Plan Board",
         cli_command: Some(
-            "selt board task complete (--id <id> | --index <n>) [--outcome done|reopen|blocked]",
+            "selt board task complete (--id <id> | --index <n>) [--outcome done|reopen|blocked] [--message <m>] [--no-notify-on-done]",
         ),
-        summary: "Mark a task done, reopen it with feedback, or mark it blocked.",
+        summary: "Mark a task done, atomically reopen it with feedback (re-acquiring claims and arming wake notification), or mark it blocked.",
         mutating: true,
     },
     ExternalToolSpec {
@@ -335,7 +335,7 @@ pub fn mcp_bridge_instructions() -> String {
     );
     [
         "You are connected to Selt desktop for this project via the `selt` MCP server.",
-        "- Coordination: use `board_read`, `plan_add`, `board_post` (`kind=\"contract\"`), `plan_claim_next`, `plan_dispatch`/`handoff`, and `claims_acquire`. Workers submit via `plan_submit_review` (never self-approve); reviewers keep worker tabs open, audit code/tests on disk, send fixes via `sessions_send` + `plan_complete(outcome=\"reopen\")`, and close verified tabs via `sessions_close`. Read mail with `inbox_read`.",
+        "- Coordination: use `board_read`, `plan_add`, `board_post` (`kind=\"contract\"`), `plan_claim_next`, `plan_dispatch`/`handoff`, and `claims_acquire`. Workers submit via `plan_submit_review` (never self-approve); reviewers keep worker tabs open, audit code/tests on disk, reopen with concrete feedback via a single `plan_complete(outcome=\"reopen\", message=\"...\")` call (re-acquires claims and re-arms settle wake automatically), and close verified tabs via `sessions_close`. Read mail with `inbox_read`.",
         "- Automation & workspace: use `preview` (web UIs), `desktop` (native macOS apps), `verify`, `open`, `attention`, and `schedule`.",
         playbooks.as_str(),
     ]
@@ -463,7 +463,7 @@ fn write_selt_tools_skill_body(out: &mut String) {
         "3. **Submit vs. approve (`plan_submit_review` != `plan_complete`):** Workers claim ready tasks (`plan_claim_next` / `plan_claim`), acquire claims (`claims_acquire`), implement and test, then call `plan_submit_review` (releases claims and notifies the reviewer) and stay open for feedback. Only the coordinator/reviewer calls `plan_complete(outcome=\"done\" | \"reopen\")` after auditing.\n",
     );
     out.push_str(
-        "4. **Adversarial review loop (route fixes back to workers):** Keep worker tabs open, read the actual production and test files on disk line by line against the spec and contracts, and run full integration build/lint/test checks. Send concrete `file:line` findings and missing tests back to the owning worker tab (`sessions_send` with `notify_on_done=true` + `plan_complete` with `outcome=\"reopen\"`) rather than patching delegated modules directly (patch directly only for cross-module glue or closed tabs). Cap fix loops at 2–3 rounds per tab (respawn fresh or switch model/CLI if stuck).\n",
+        "4. **Adversarial review loop (route fixes back to workers):** Keep worker tabs open, read the actual production and test files on disk line by line against the spec and contracts, and run full integration build/lint/test checks. Send concrete `file:line` findings and missing tests back to the owning worker tab in one atomic `plan_complete(outcome=\"reopen\", message=\"...\")` call (which automatically re-acquires task file claims, re-arms settle notification for the reviewer, and delivers the review findings — no separate `sessions_send` needed) rather than patching delegated modules directly (patch directly only for cross-module glue or closed tabs). Cap fix loops at 2–3 rounds per tab (respawn fresh or switch model/CLI if stuck).\n",
     );
     out.push_str(
         "5. **Tab closure & cleanup:** Close descendant worker tabs (`sessions_close`) only after tasks are marked `done` and full verification passes; reserve `force=true` for cancellations. Delete stale Plan Board notes (`board_delete`) when wrapping up.\n\n",

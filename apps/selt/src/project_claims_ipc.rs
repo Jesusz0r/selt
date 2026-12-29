@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use selt_runtime::cli_server::{CliControlResponse, PendingCliCommand};
 use selt_runtime::project_claims::AcquireClaimError;
@@ -14,9 +15,34 @@ use selt_shared::project_claims::{
     remove_project_claims_file, write_project_claims_file,
 };
 use selt_shared::project_keys::canonicalize_project_key;
+use selt_shared::session_inbox::{SessionInboxMessage, append_session_inbox_message};
 use serde_json::{Value, json};
 
 use crate::app::AppState;
+use crate::external_inbox::BgInboxEnqueued;
+use crate::plan_board_panel::{BgSessionSendOutcome, PeerExchangeEvent, ReopenBoardWorkingUpdate};
+
+pub(crate) struct BgReopenNotifyOp {
+    pub(crate) target_tid: String,
+    pub(crate) msg: SessionInboxMessage,
+    pub(crate) rollback_waiter_tid: Option<String>,
+    pub(crate) disarm_parent_tid: Option<String>,
+    pub(crate) peer_exchange: PeerExchangeEvent,
+    pub(crate) reopen_working: Option<ReopenBoardWorkingUpdate>,
+    pub(crate) external_hop_record: Option<(String, String, u8)>,
+}
+
+pub(crate) struct BgWriteAndNotifyOp {
+    pub(crate) events_dir: PathBuf,
+    pub(crate) project_key: String,
+    pub(crate) claims: Option<Vec<ProjectPathClaim>>,
+    pub(crate) notify: BgReopenNotifyOp,
+    pub(crate) inbox_tx: mpsc::Sender<BgInboxEnqueued>,
+    pub(crate) outcome_tx: mpsc::Sender<BgSessionSendOutcome>,
+    pub(crate) reply_tx: mpsc::Sender<CliControlResponse>,
+    pub(crate) ok_resp: CliControlResponse,
+    pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
+}
 
 pub(crate) enum BgProjectClaimsOp {
     ReapStale {
@@ -29,10 +55,24 @@ pub(crate) enum BgProjectClaimsOp {
         claims: Vec<ProjectPathClaim>,
         reply: Option<(mpsc::Sender<CliControlResponse>, CliControlResponse)>,
     },
+    WriteAndNotify(Box<BgWriteAndNotifyOp>),
     Remove {
         events_dir: PathBuf,
         project_key: String,
     },
+}
+
+fn mark_reopen_notify_failed(resp: &mut CliControlResponse, err: &str) {
+    if let Some(obj) = resp.data.as_mut().and_then(Value::as_object_mut) {
+        obj.insert("notifiedOwner".into(), json!(false));
+        obj.insert("armedNotifyOnDone".into(), json!(false));
+        obj.insert("notifyError".into(), json!(err));
+    }
+    let suffix = format!(" — failed to notify owner: {err}");
+    match resp.message.as_mut() {
+        Some(msg) => msg.push_str(&suffix),
+        None => resp.message = Some(format!("Reopened task{suffix}")),
+    }
 }
 
 fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
@@ -99,6 +139,89 @@ impl AppState {
                                 };
                                 let _ = reply_tx.send(resp);
                             }
+                        }
+                        BgProjectClaimsOp::WriteAndNotify(op) => {
+                            let BgWriteAndNotifyOp {
+                                events_dir,
+                                project_key,
+                                claims,
+                                notify,
+                                inbox_tx,
+                                outcome_tx,
+                                reply_tx,
+                                mut ok_resp,
+                                wake,
+                            } = *op;
+                            let claims_res = match claims {
+                                Some(list) => {
+                                    write_project_claims_file(&events_dir, &project_key, &list)
+                                }
+                                None => Ok(()),
+                            };
+                            match claims_res {
+                                Err(err) => {
+                                    let _ = inbox_tx.send(BgInboxEnqueued {
+                                        terminal_id: notify.target_tid.clone(),
+                                        added: 0,
+                                        enqueued_at: Instant::now(),
+                                    });
+                                    let _ = outcome_tx.send(BgSessionSendOutcome {
+                                        ok: false,
+                                        target_tid: notify.target_tid,
+                                        dedupe_key: None,
+                                        rollback_waiter_tid: notify.rollback_waiter_tid,
+                                        disarm_parent_tid: notify.disarm_parent_tid,
+                                        peer_exchange: None,
+                                        reopen_working: None,
+                                        external_hop_record: None,
+                                    });
+                                    let _ = reply_tx.send(CliControlResponse::err(err));
+                                }
+                                Ok(()) => match append_session_inbox_message(
+                                    &events_dir,
+                                    &notify.target_tid,
+                                    &notify.msg,
+                                ) {
+                                    Ok(_) => {
+                                        let _ = inbox_tx.send(BgInboxEnqueued {
+                                            terminal_id: notify.target_tid.clone(),
+                                            added: 1,
+                                            enqueued_at: Instant::now(),
+                                        });
+                                        let _ = outcome_tx.send(BgSessionSendOutcome {
+                                            ok: true,
+                                            target_tid: notify.target_tid,
+                                            dedupe_key: None,
+                                            rollback_waiter_tid: None,
+                                            disarm_parent_tid: None,
+                                            peer_exchange: Some(notify.peer_exchange),
+                                            reopen_working: notify.reopen_working,
+                                            external_hop_record: notify.external_hop_record,
+                                        });
+                                        let _ = reply_tx.send(ok_resp);
+                                    }
+                                    Err(err) => {
+                                        mark_reopen_notify_failed(&mut ok_resp, &err);
+                                        let _ = inbox_tx.send(BgInboxEnqueued {
+                                            terminal_id: notify.target_tid.clone(),
+                                            added: 0,
+                                            enqueued_at: Instant::now(),
+                                        });
+                                        let _ = outcome_tx.send(BgSessionSendOutcome {
+                                            ok: false,
+                                            target_tid: notify.target_tid,
+                                            dedupe_key: None,
+                                            rollback_waiter_tid: notify.rollback_waiter_tid,
+                                            disarm_parent_tid: notify.disarm_parent_tid,
+                                            peer_exchange: None,
+                                            reopen_working: None,
+                                            external_hop_record: None,
+                                        });
+                                        let _ = reply_tx.send(ok_resp);
+                                    }
+                                },
+                            }
+                            wake();
                         }
                         BgProjectClaimsOp::Remove {
                             events_dir,
@@ -180,6 +303,123 @@ impl AppState {
                 Err(err) => CliControlResponse::err(err),
             };
             let _ = reply_tx.send(resp);
+        }
+    }
+
+    pub(crate) fn rollback_settle_waiter_for_terminal(
+        &mut self,
+        target_tid: &str,
+        disarm_parent_tid: Option<&str>,
+        rollback_waiter_tid: Option<&str>,
+    ) {
+        if let Some(target) = self.terminals.tabs.iter_mut().find(|t| t.id == target_tid) {
+            if let Some(tid) = disarm_parent_tid
+                && let Some(ref mut hp) = target.handoff_parent
+                && hp.terminal_id == tid
+            {
+                hp.notify_on_settle = false;
+            }
+            if let Some(rtid) = rollback_waiter_tid {
+                target.settle_waiters.retain(|w| w.terminal_id != rtid);
+            }
+        }
+    }
+
+    /// Persist re-acquired file claims (when `persist_claims` is true) BEFORE delivering
+    /// the reopen inbox message on the ordered FIFO claims writer thread, ensuring the
+    /// reopened worker cannot wake before `project-claims-<hash>.json` lands on disk and
+    /// rolling back settle waiters if either step fails.
+    pub(crate) fn persist_claims_and_notify_reopen(
+        &mut self,
+        project_key: &str,
+        persist_claims: bool,
+        events_dir: PathBuf,
+        notify: BgReopenNotifyOp,
+        reply_tx: mpsc::Sender<CliControlResponse>,
+        mut ok_resp: CliControlResponse,
+    ) {
+        let pk = canonicalize_project_key(project_key);
+        let claims = persist_claims.then(|| {
+            self.plan_board_ui
+                .project_claims
+                .list_for_project(project_key)
+        });
+        if let Some(wake) = self.bg_wake.clone() {
+            self.arm_collab_grace(&pk);
+            let target_tid = notify.target_tid.clone();
+            let disarm_parent_tid = notify.disarm_parent_tid.clone();
+            let rollback_waiter_tid = notify.rollback_waiter_tid.clone();
+            self.inc_pending_inbox_write(&target_tid);
+            let inbox_tx = self.plan_board_ui.bg_external_inbox_tx.clone();
+            let outcome_tx = self.plan_board_ui.bg_session_send_tx.clone();
+            let tx = self.ensure_claims_writer();
+            if tx
+                .send(BgProjectClaimsOp::WriteAndNotify(Box::new(
+                    BgWriteAndNotifyOp {
+                        events_dir,
+                        project_key: pk,
+                        claims,
+                        notify,
+                        inbox_tx,
+                        outcome_tx,
+                        reply_tx: reply_tx.clone(),
+                        ok_resp,
+                        wake,
+                    },
+                )))
+                .is_err()
+            {
+                self.dec_pending_inbox_write(&target_tid);
+                self.rollback_settle_waiter_for_terminal(
+                    &target_tid,
+                    disarm_parent_tid.as_deref(),
+                    rollback_waiter_tid.as_deref(),
+                );
+                let _ = reply_tx.send(CliControlResponse::err(
+                    "project claims writer thread is unavailable",
+                ));
+            }
+            return;
+        }
+
+        if let Some(list) = claims
+            && let Err(err) = write_project_claims_file(&events_dir, &pk, &list)
+        {
+            self.rollback_settle_waiter_for_terminal(
+                &notify.target_tid,
+                notify.disarm_parent_tid.as_deref(),
+                notify.rollback_waiter_tid.as_deref(),
+            );
+            let _ = reply_tx.send(CliControlResponse::err(err));
+            return;
+        }
+        match append_session_inbox_message(&events_dir, &notify.target_tid, &notify.msg) {
+            Ok(_) => {
+                self.note_external_inbox_enqueued(&notify.target_tid, 1);
+                self.record_peer_exchange(notify.peer_exchange);
+                if let Some(rw) = notify.reopen_working {
+                    self.mark_board_session_working_on_task(
+                        &rw.project_key,
+                        &rw.terminal_id,
+                        rw.session_id.as_deref(),
+                        &rw.title,
+                        &rw.task,
+                    );
+                }
+                if let Some((src, key, hop)) = notify.external_hop_record {
+                    self.record_external_target_hop(&src, &key, hop);
+                }
+                let _ = reply_tx.send(ok_resp);
+            }
+            Err(err) => {
+                mark_reopen_notify_failed(&mut ok_resp, &err);
+                self.rollback_settle_waiter_for_terminal(
+                    &notify.target_tid,
+                    notify.disarm_parent_tid.as_deref(),
+                    notify.rollback_waiter_tid.as_deref(),
+                );
+                let _ = reply_tx.send(ok_resp);
+            }
         }
     }
 

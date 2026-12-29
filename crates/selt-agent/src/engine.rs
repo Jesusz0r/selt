@@ -761,6 +761,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
         name: &str,
         input: &Value,
         record: &ToolOutcomeRecord,
+        result_content: &str,
         outcomes: &mut Vec<ToolOutcomeRecord>,
         bash_refused_since_last_edit: &mut bool,
     ) {
@@ -792,8 +793,11 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 self.reset_no_progress_hops();
             }
         }
+        let is_plan_reopen_handoff = name == "sessions"
+            && crate::engine_runtime::plan_complete_reopen_notified_owner(input, result_content);
         if !record.is_error
             && (name == "handoff"
+                || is_plan_reopen_handoff
                 || (name == "sessions"
                     && matches!(
                         input.get("action").and_then(Value::as_str),
@@ -1703,6 +1707,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                         name,
                         input,
                         &record,
+                        &res.content,
                         &mut outcomes,
                         &mut bash_refused_since_last_edit,
                     );
@@ -2632,6 +2637,32 @@ mod tests {
             "sessions",
             &json!({ "action": "send", "terminal_id": "term-2", "message": "fix import" }),
             &send_ok,
+            "",
+            &mut outcomes,
+            &mut bash_refused,
+        );
+        assert_eq!(outcomes, vec![local_edit.clone()]);
+        assert!(engine.pending_delegated_integration_check);
+
+        // Reopen with notifiedOwner: false must NOT bypass No Quiet Wins by stripping delegated_edit.
+        outcomes.push(delegated_edit.clone());
+        engine.record_tool_outcome_side_effects(
+            "sessions",
+            &json!({ "action": "plan_complete", "task_id": "t-1", "outcome": "reopen", "message": "fix edge case" }),
+            &send_ok,
+            "Updated plan task #1 (reopen)\n{\"notifiedOwner\":false}",
+            &mut outcomes,
+            &mut bash_refused,
+        );
+        assert_eq!(outcomes, vec![local_edit.clone(), delegated_edit.clone()]);
+        assert!(engine.pending_delegated_integration_check);
+
+        // Reopen with notifiedOwner: true strips delegated_edit while keeping pending_delegated_integration_check.
+        engine.record_tool_outcome_side_effects(
+            "sessions",
+            &json!({ "action": "plan_complete", "task_id": "t-1", "outcome": "reopen", "message": "fix edge case" }),
+            &send_ok,
+            "Updated plan task #1 (reopen)\n{\"notifiedOwner\":true}",
             &mut outcomes,
             &mut bash_refused,
         );
@@ -2643,6 +2674,7 @@ mod tests {
             "handoff",
             &json!({ "prompt": "fix build" }),
             &handoff_ok,
+            "",
             &mut outcomes,
             &mut bash_refused,
         );
@@ -2659,6 +2691,7 @@ mod tests {
             "bash",
             &json!({ "command": "cargo test" }),
             &bash_ok,
+            "",
             &mut outcomes,
             &mut bash_refused,
         );
@@ -2773,6 +2806,7 @@ mod tests {
                 name,
                 &input,
                 &ok,
+                "",
                 &mut outcomes,
                 &mut bash_refused,
             );
@@ -2786,6 +2820,7 @@ mod tests {
             "sessions",
             &json!({ "action": "plan_complete", "outcome": "reopen", "message": "again" }),
             &ok,
+            "Updated plan task #1 (reopen)\n{\"notifiedOwner\":true}",
             &mut outcomes,
             &mut bash_refused,
         );

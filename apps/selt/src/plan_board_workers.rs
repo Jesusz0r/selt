@@ -785,44 +785,7 @@ impl AppState {
         if self.poll_companion_server() {
             changed = true;
         }
-        while let Ok(outcome) = self.plan_board_ui.bg_session_send_rx.try_recv() {
-            if outcome.ok {
-                if let Some(key) = outcome.dedupe_key {
-                    let now = Instant::now();
-                    self.plan_board_ui
-                        .recent_session_sends
-                        .retain(|(_, _, _, ts)| {
-                            now.saturating_duration_since(*ts) < SESSION_SEND_DEDUPE_TTL
-                        });
-                    while self.plan_board_ui.recent_session_sends.len() >= MAX_RECENT_SESSION_SENDS
-                    {
-                        self.plan_board_ui.recent_session_sends.pop_front();
-                    }
-                    self.plan_board_ui
-                        .recent_session_sends
-                        .push_back((key.0, key.1, key.2, now));
-                }
-                if let Some(ex) = outcome.peer_exchange {
-                    self.record_peer_exchange(ex);
-                }
-            } else if let Some(target) = self
-                .terminals
-                .tabs
-                .iter_mut()
-                .find(|t| t.id == outcome.target_tid)
-            {
-                if let Some(tid) = outcome.disarm_parent_tid
-                    && let Some(ref mut hp) = target.handoff_parent
-                    && hp.terminal_id == tid
-                {
-                    hp.notify_on_settle = false;
-                }
-                if let Some(rtid) = outcome.rollback_waiter_tid {
-                    target.settle_waiters.retain(|w| w.terminal_id != rtid);
-                }
-            }
-            changed = true;
-        }
+        changed |= self.drain_bg_session_send_outcomes();
 
         while let Ok(check) = self.plan_board_ui.bg_session_close_rx.try_recv() {
             self.complete_bg_session_close_check(check);
@@ -846,6 +809,52 @@ impl AppState {
             }
         }
 
+        changed
+    }
+
+    pub(crate) fn drain_bg_session_send_outcomes(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(outcome) = self.plan_board_ui.bg_session_send_rx.try_recv() {
+            if outcome.ok {
+                if let Some(key) = outcome.dedupe_key {
+                    let now = Instant::now();
+                    self.plan_board_ui
+                        .recent_session_sends
+                        .retain(|(_, _, _, ts)| {
+                            now.saturating_duration_since(*ts) < SESSION_SEND_DEDUPE_TTL
+                        });
+                    while self.plan_board_ui.recent_session_sends.len() >= MAX_RECENT_SESSION_SENDS
+                    {
+                        self.plan_board_ui.recent_session_sends.pop_front();
+                    }
+                    self.plan_board_ui
+                        .recent_session_sends
+                        .push_back((key.0, key.1, key.2, now));
+                }
+                if let Some(ex) = outcome.peer_exchange {
+                    self.record_peer_exchange(ex);
+                }
+                if let Some(rw) = outcome.reopen_working {
+                    self.mark_board_session_working_on_task(
+                        &rw.project_key,
+                        &rw.terminal_id,
+                        rw.session_id.as_deref(),
+                        &rw.title,
+                        &rw.task,
+                    );
+                }
+                if let Some((src, key, hop)) = outcome.external_hop_record {
+                    self.record_external_target_hop(&src, &key, hop);
+                }
+            } else {
+                self.rollback_settle_waiter_for_terminal(
+                    &outcome.target_tid,
+                    outcome.disarm_parent_tid.as_deref(),
+                    outcome.rollback_waiter_tid.as_deref(),
+                );
+            }
+            changed = true;
+        }
         changed
     }
 

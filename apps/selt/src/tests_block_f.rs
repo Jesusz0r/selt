@@ -6419,3 +6419,519 @@ fn plan_claim_and_task_unblocked_include_contract_bodies_and_handoff_records_ver
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn plan_complete_reopen_atomically_reacquires_claims_rearms_wake_and_handles_conflicts() {
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{BoardSessionStatus, PlanTaskState};
+    use selt_shared::project_claims::read_project_claims_file;
+    use selt_shared::session_inbox::{SessionInboxKind, drain_session_inbox};
+    use selt_terminal::state::{TerminalHandoffParent, TerminalTabKind};
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let data_dir = temp_dir("reopen-atomic-data");
+    let proj_dir = temp_dir("reopen-atomic-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let t_parent = state.terminals.seed_demo_tab("agent", b"lead\r\n");
+    let t_worker = state.terminals.seed_demo_tab("agent", b"worker\r\n");
+    let t_sibling = state.terminals.seed_demo_tab("agent", b"sibling\r\n");
+    for (tid, sid) in [
+        (&t_parent, "s-lead"),
+        (&t_worker, "s-worker"),
+        (&t_sibling, "s-sibling"),
+    ] {
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == *tid) {
+            tab.kind = TerminalTabKind::Agent {
+                session_id: Some(sid.into()),
+                session_file: None,
+            };
+        }
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_worker) {
+        tab.handoff_parent = Some(TerminalHandoffParent {
+            terminal_id: t_parent.clone(),
+            session_id: Some("s-lead".into()),
+            notify_on_settle: false,
+        });
+    }
+
+    let send_cmd = |state: &mut AppState, cmd: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        state.handle_cli_command(PendingCliCommand {
+            command: cmd,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    let add = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": t_parent,
+            "replace": true,
+            "tasks": [
+                { "id": "api", "text": "Build API", "paths": ["src/api.rs", "src/routes.rs"] },
+            ],
+        }),
+    );
+    assert!(add.ok, "{:?}", add.error);
+
+    let claim = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": t_worker,
+            "sourceSessionId": "s-worker",
+            "taskId": "api",
+        }),
+    );
+    assert!(claim.ok, "{:?}", claim.error);
+
+    let submit = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "sourceSessionId": "s-worker",
+            "taskId": "api",
+            "reviewerTerminalId": t_parent,
+            "summary": "Initial impl done",
+        }),
+    );
+    assert!(submit.ok, "{:?}", submit.error);
+    assert!(
+        state
+            .plan_board_ui
+            .project_claims
+            .list_for_project(&proj_key)
+            .is_empty()
+    );
+    let _ = drain_session_inbox(&events_dir, &t_parent, "test");
+
+    // Mark worker board session as Done to ensure reopen flips it back to Working.
+    if let Some(entry) = state
+        .plan_board_ui
+        .board_sessions
+        .iter_mut()
+        .find(|s| s.terminal_id == t_worker)
+    {
+        entry.status = BoardSessionStatus::Done;
+    }
+
+    // 1. Atomic reopen re-acquires claims, persists them, re-arms notify_on_settle,
+    //    flips board session back to Working, and delivers 1 structured inbox message.
+    let reopen = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_parent,
+            "sourceSessionId": "s-lead",
+            "taskId": "api",
+            "outcome": "reopen",
+            "message": "Handle 409 conflict on duplicate key",
+        }),
+    );
+    assert!(reopen.ok, "{:?}", reopen.error);
+    let data = reopen.data.as_ref().unwrap();
+    assert_eq!(data["notifiedOwner"], true);
+    assert_eq!(data["armedNotifyOnDone"], true);
+    assert_eq!(data["ownerTabAlive"], true);
+    assert_eq!(
+        data["reacquiredClaims"],
+        json!(["src/api.rs", "src/routes.rs"])
+    );
+    assert_eq!(data["claimConflicts"], json!([]));
+    assert_eq!(state.plan_board_ui.tasks[0].state, PlanTaskState::Active);
+
+    let active_claims = state
+        .plan_board_ui
+        .project_claims
+        .list_for_project(&proj_key);
+    assert_eq!(active_claims.len(), 1);
+    assert_eq!(active_claims[0].owner_terminal_id, t_worker);
+    assert_eq!(active_claims[0].paths, vec!["src/api.rs", "src/routes.rs"]);
+    let persisted = read_project_claims_file(&events_dir, &proj_key)
+        .unwrap()
+        .expect("reacquired claims persisted");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].paths, vec!["src/api.rs", "src/routes.rs"]);
+
+    let worker_tab = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == t_worker)
+        .unwrap();
+    assert!(
+        worker_tab
+            .handoff_parent
+            .as_ref()
+            .is_some_and(|hp| hp.terminal_id == t_parent && hp.notify_on_settle)
+    );
+    assert_eq!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .find(|s| s.terminal_id == t_worker)
+            .map(|s| s.status),
+        Some(BoardSessionStatus::Working)
+    );
+    let inbox = drain_session_inbox(&events_dir, &t_worker, "test");
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].kind, SessionInboxKind::SessionMessage);
+    assert!(inbox[0].body.contains("[api]"));
+    assert!(
+        inbox[0]
+            .body
+            .contains("Handle 409 conflict on duplicate key")
+    );
+    assert!(
+        inbox[0]
+            .body
+            .contains("Re-acquired file claims: src/api.rs, src/routes.rs")
+    );
+    assert!(inbox[0].body.contains("plan_submit_review"));
+
+    // 2. notifyOnDone: null + notify_on_done: false opt-out leaves settle notification disarmed
+    //    while still delivering, and NUL bytes in message are rejected upfront.
+    let nul_err = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_parent,
+            "taskId": "api",
+            "outcome": "reopen",
+            "message": "bad\0feedback",
+        }),
+    );
+    assert!(!nul_err.ok);
+    assert!(nul_err.error.as_deref().unwrap_or("").contains("NUL"));
+
+    let submit2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "api",
+            "reviewerTerminalId": t_parent,
+        }),
+    );
+    assert!(submit2.ok, "{:?}", submit2.error);
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_worker)
+        && let Some(hp) = tab.handoff_parent.as_mut()
+    {
+        hp.notify_on_settle = false;
+    }
+    let reopen_no_wake = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_parent,
+            "taskId": "api",
+            "outcome": "reopen",
+            "message": "Nit: rename helper",
+            "notifyOnDone": null,
+            "notify_on_done": false,
+        }),
+    );
+    assert!(reopen_no_wake.ok, "{:?}", reopen_no_wake.error);
+    assert_eq!(
+        reopen_no_wake.data.as_ref().unwrap()["armedNotifyOnDone"],
+        false
+    );
+    assert_eq!(reopen_no_wake.data.as_ref().unwrap()["notifiedOwner"], true);
+    assert!(
+        !state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == t_worker)
+            .unwrap()
+            .handoff_parent
+            .as_ref()
+            .unwrap()
+            .notify_on_settle
+    );
+    let _ = drain_session_inbox(&events_dir, &t_worker, "test");
+
+    // 2b. Reopen without message leaves StandBy worker status & waiting_on_tasks intact.
+    let submit2b = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "api",
+            "reviewerTerminalId": t_parent,
+        }),
+    );
+    assert!(submit2b.ok, "{:?}", submit2b.error);
+    if let Some(entry) = state
+        .plan_board_ui
+        .board_sessions
+        .iter_mut()
+        .find(|s| s.terminal_id == t_worker)
+    {
+        entry.status = BoardSessionStatus::StandBy;
+        entry.waiting_on_tasks = vec!["other-task".to_string()];
+    }
+    let reopen_no_msg = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_parent,
+            "taskId": "api",
+            "outcome": "reopen",
+        }),
+    );
+    assert!(reopen_no_msg.ok, "{:?}", reopen_no_msg.error);
+    assert_eq!(reopen_no_msg.data.as_ref().unwrap()["notifiedOwner"], false);
+    let worker_entry = state
+        .plan_board_ui
+        .board_sessions
+        .iter()
+        .find(|s| s.terminal_id == t_worker)
+        .unwrap();
+    assert_eq!(worker_entry.status, BoardSessionStatus::StandBy);
+    assert_eq!(worker_entry.waiting_on_tasks, vec!["other-task"]);
+
+    // 2c. In-flight pending_inbox_writes defers settle notification without disarming waiter
+    //     when the worker is Working, and fires once the in-flight write drains.
+    if let Some(entry) = state
+        .plan_board_ui
+        .board_sessions
+        .iter_mut()
+        .find(|s| s.terminal_id == t_worker)
+    {
+        entry.status = BoardSessionStatus::Working;
+        entry.waiting_on_tasks.clear();
+    }
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_worker)
+        && let Some(hp) = tab.handoff_parent.as_mut()
+    {
+        hp.notify_on_settle = true;
+    }
+    state.inc_pending_inbox_write(&t_worker);
+    assert!(!state.notify_handoff_parent_if_armed(&t_worker, "success"));
+    assert!(
+        state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == t_worker)
+            .unwrap()
+            .handoff_parent
+            .as_ref()
+            .unwrap()
+            .notify_on_settle
+    );
+    state.dec_pending_inbox_write(&t_worker);
+    assert!(!state.has_pending_inbox_write(&t_worker));
+    assert!(state.notify_handoff_parent_if_armed(&t_worker, "success"));
+    assert!(
+        !state
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == t_worker)
+            .unwrap()
+            .handoff_parent
+            .as_ref()
+            .unwrap()
+            .notify_on_settle
+    );
+    let _ = drain_session_inbox(&events_dir, &t_parent, "test");
+
+    // 3. Partial claim conflict + peer reviewer distinct from handoff_parent:
+    //    does NOT steal sibling's claim, re-acquires non-conflicting path, warns both caller & owner,
+    //    and adds peer reviewer to settle_waiters without overwriting handoff_parent.
+    let submit3 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "api",
+            "reviewerTerminalId": t_sibling,
+        }),
+    );
+    assert!(submit3.ok, "{:?}", submit3.error);
+    let sibling_claim = send_cmd(
+        &mut state,
+        json!({
+            "type": "claims_acquire",
+            "terminalId": t_sibling,
+            "paths": ["src/routes.rs"],
+            "reason": "sibling refactor",
+        }),
+    );
+    assert!(sibling_claim.ok, "{:?}", sibling_claim.error);
+
+    let reopen_conflict = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_sibling,
+            "sourceSessionId": "s-sibling",
+            "taskId": "api",
+            "outcome": "reopen",
+            "message": "Update handler signature",
+        }),
+    );
+    assert!(reopen_conflict.ok, "{:?}", reopen_conflict.error);
+    let cdata = reopen_conflict.data.as_ref().unwrap();
+    assert_eq!(cdata["reacquiredClaims"], json!(["src/api.rs"]));
+    assert_eq!(cdata["claimConflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(cdata["claimConflicts"][0]["requestedPath"], "src/routes.rs");
+    assert_eq!(cdata["claimConflicts"][0]["path"], "src/routes.rs");
+    assert_eq!(cdata["claimConflicts"][0]["heldByTerminalId"], t_sibling);
+    assert_eq!(cdata["armedNotifyOnDone"], true);
+    assert!(
+        reopen_conflict
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("claim conflict")
+    );
+    // Sibling still holds src/routes.rs; worker holds src/api.rs.
+    let claims_now = state
+        .plan_board_ui
+        .project_claims
+        .list_for_project(&proj_key);
+    assert!(
+        claims_now
+            .iter()
+            .any(|c| c.owner_terminal_id == t_sibling && c.paths == ["src/routes.rs"])
+    );
+    assert!(
+        claims_now
+            .iter()
+            .any(|c| c.owner_terminal_id == t_worker && c.paths == ["src/api.rs"])
+    );
+    let worker_tab = state
+        .terminals
+        .tabs
+        .iter()
+        .find(|t| t.id == t_worker)
+        .unwrap();
+    assert_eq!(
+        worker_tab.handoff_parent.as_ref().unwrap().terminal_id,
+        t_parent
+    );
+    assert!(
+        worker_tab
+            .settle_waiters
+            .iter()
+            .any(|w| w.terminal_id == t_sibling && w.notify_on_settle)
+    );
+    let conflict_inbox = drain_session_inbox(&events_dir, &t_worker, "test");
+    assert_eq!(conflict_inbox.len(), 1);
+    assert!(
+        conflict_inbox[0]
+            .body
+            .contains("Warning — could not re-acquire file claims: src/routes.rs")
+    );
+
+    // 4. Exited owner tab reports ownerTabAlive: false and resets task to Pending with no owner
+    //    so another worker can immediately re-claim or re-dispatch it.
+    let submit4 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "api",
+            "reviewerTerminalId": t_parent,
+        }),
+    );
+    assert!(submit4.ok, "{:?}", submit4.error);
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_worker) {
+        tab.exited_code = Some(0);
+    }
+    let reopen_dead = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_parent,
+            "taskId": "api",
+            "outcome": "reopen",
+            "message": "Try again",
+        }),
+    );
+    assert!(reopen_dead.ok, "{:?}", reopen_dead.error);
+    let ddata = reopen_dead.data.as_ref().unwrap();
+    assert_eq!(ddata["ownerTabAlive"], false);
+    assert_eq!(ddata["notifiedOwner"], false);
+    assert_eq!(ddata["armedNotifyOnDone"], false);
+    assert_eq!(ddata["reacquiredClaims"], json!([]));
+    assert_eq!(state.plan_board_ui.tasks[0].state, PlanTaskState::Pending);
+    assert_eq!(state.plan_board_ui.tasks[0].owner_terminal_id, None);
+    assert!(
+        reopen_dead
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("reset to pending")
+    );
+
+    // Sibling can immediately claim the reset task (release its old conflicting claim first).
+    let rel_sib = send_cmd(
+        &mut state,
+        json!({ "type": "claims_release", "terminalId": t_sibling }),
+    );
+    assert!(rel_sib.ok, "{:?}", rel_sib.error);
+    let reclaim = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": t_sibling,
+            "taskId": "api",
+        }),
+    );
+    assert!(reclaim.ok, "{:?}", reclaim.error);
+
+    // 5. Reopen when owner_terminal_id was already cleared (closed tab during Review) also
+    //    resets to Pending with ownerTabAlive: false instead of wedging in Active.
+    let submit5 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_sibling,
+            "taskId": "api",
+            "reviewerTerminalId": t_parent,
+        }),
+    );
+    assert!(submit5.ok, "{:?}", submit5.error);
+    state.plan_board_ui.tasks[0].owner_terminal_id = None;
+    let reopen_unowned = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_parent,
+            "taskId": "api",
+            "outcome": "reopen",
+            "message": "Re-assign",
+        }),
+    );
+    assert!(reopen_unowned.ok, "{:?}", reopen_unowned.error);
+    assert_eq!(
+        reopen_unowned.data.as_ref().unwrap()["ownerTabAlive"],
+        false
+    );
+    assert_eq!(state.plan_board_ui.tasks[0].state, PlanTaskState::Pending);
+    assert!(
+        reopen_unowned
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("no live owner tab")
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
