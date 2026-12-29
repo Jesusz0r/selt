@@ -228,6 +228,27 @@ fn format_plan_board_read_text(data: &Value) -> String {
                 {
                     line.push_str(&format!(" [id:{id}]"));
                 }
+                if let Some(rtid) = t
+                    .get("reviewerTerminalId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    line.push_str(&format!(" (reviewer: {rtid})"));
+                } else if let Some(rtgt) = t
+                    .get("reviewerTarget")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(rmod) = t
+                        .get("reviewerModel")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        line.push_str(&format!(" (reviewer: {rtgt}/{rmod})"));
+                    } else {
+                        line.push_str(&format!(" (reviewer: {rtgt})"));
+                    }
+                }
                 lines.push(line);
             }
         }

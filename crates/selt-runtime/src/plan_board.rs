@@ -96,6 +96,10 @@ pub struct PlanTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer_terminal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -163,6 +167,89 @@ pub fn parse_plan_model_marker(text: &str) -> Option<String> {
         return None;
     }
     Some(raw.to_string())
+}
+
+pub const MAX_REVIEWER_MODEL_CHARS: usize = 128;
+
+/// Normalize a Plan Board runtime/CLI target (`agent`, `claude`, `codex`, `grok`, `gemini`, `muse`).
+pub fn normalize_runtime_target(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("target must not contain NUL bytes".to_string());
+    }
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Err("target must not be empty".to_string());
+    }
+    match norm.as_str() {
+        "agent" | "selt" | "core" => Ok("agent".to_string()),
+        "gemini" | "agy" => Ok("gemini".to_string()),
+        "claude" | "codex" | "grok" | "muse" => Ok(norm),
+        _ => Err(format!(
+            "unsupported target '{norm}' (expected one of: agent, claude, codex, grok, gemini, agy, muse)"
+        )),
+    }
+}
+
+pub fn normalize_reviewer_model(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("reviewer_model must not contain NUL bytes".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("reviewer_model must not be empty".to_string());
+    }
+    if trimmed.len() > MAX_REVIEWER_MODEL_CHARS
+        || trimmed.starts_with('-')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    {
+        return Err(format!(
+            "reviewer_model must be 1..={MAX_REVIEWER_MODEL_CHARS} safe CLI characters ([A-Za-z0-9._:/-], not starting with '-')"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn reviewer_marker_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)@reviewer\s+(\S+)").expect("valid regex"))
+}
+
+pub fn strip_plan_task_reviewer_marker(body: &str) -> String {
+    reviewer_marker_re()
+        .replace_all(body, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parse an inline `@reviewer <target>[/<model>]` marker from a PLAN.md task line,
+/// e.g. `@reviewer claude`, `@reviewer claude/claude-opus-4-6`, or `@reviewer agent/openai/gpt-5.4`.
+pub fn parse_plan_reviewer_marker(text: &str) -> (Option<String>, Option<String>) {
+    let Some(raw) = reviewer_marker_re()
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim())
+    else {
+        return (None, None);
+    };
+    let raw = raw.trim_end_matches([',', ';', '.', ')', ']', '`', '"', '\'']);
+    if raw.is_empty() {
+        return (None, None);
+    }
+    if let Some((target_raw, model_raw)) = raw.split_once('/') {
+        let Ok(target) = normalize_runtime_target(target_raw) else {
+            return (None, None);
+        };
+        let model = normalize_reviewer_model(model_raw).ok();
+        (Some(target), model)
+    } else {
+        let Ok(target) = normalize_runtime_target(raw) else {
+            return (None, None);
+        };
+        (Some(target), None)
+    }
 }
 
 pub fn dispatch_worker_model(task: &PlanTask, ipc_model: Option<&str>) -> Option<String> {
@@ -343,6 +430,24 @@ fn parse_task_dag_markers(body: &str) -> (String, Option<String>, Vec<String>) {
 
 pub fn format_plan_task_markdown_body(task: &PlanTask) -> String {
     let mut out = task.text.trim().to_string();
+    if let Some(rtgt) = task
+        .reviewer_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && parse_plan_reviewer_marker(&out).0.is_none()
+    {
+        if let Some(rmod) = task
+            .reviewer_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(&format!(" @reviewer {rtgt}/{rmod}"));
+        } else {
+            out.push_str(&format!(" @reviewer {rtgt}"));
+        }
+    }
     if let Some(id) = task.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(&format!(" [id:{id}]"));
     }
@@ -353,8 +458,10 @@ pub fn format_plan_task_markdown_body(task: &PlanTask) -> String {
 }
 
 pub fn extract_task_paths(body: &str, cwd: Option<&Path>) -> Vec<String> {
+    static MARKER_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let without_dag = dag_marker_strip_re().replace_all(body, " ");
-    let re = Regex::new(r"(?i)@model\s+\S+").expect("valid regex");
+    let re = MARKER_RE
+        .get_or_init(|| Regex::new(r"(?i)@(?:model|reviewer)\s+\S+").expect("valid regex"));
     let stripped = re.replace_all(&without_dag, " ");
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -392,6 +499,7 @@ pub fn parse_plan_tasks(text: &str, cwd: Option<&Path>) -> Vec<PlanTask> {
             continue;
         }
         let model = parse_plan_model_marker(&entry.body);
+        let (reviewer_target, reviewer_model) = parse_plan_reviewer_marker(&entry.body);
         let paths = extract_task_paths(&entry.body, cwd);
         let (clean_text, id, depends_on) = parse_task_dag_markers(&entry.body);
         tasks.push(PlanTask {
@@ -411,6 +519,8 @@ pub fn parse_plan_tasks(text: &str, cwd: Option<&Path>) -> Vec<PlanTask> {
             owner_terminal_id: None,
             owner_session_id: None,
             reviewer_terminal_id: None,
+            reviewer_target,
+            reviewer_model,
             blocked_reason: None,
             id,
             depends_on,
@@ -643,6 +753,10 @@ pub struct NewPlanTaskSpec {
     pub invariants: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub reviewer_target: Option<String>,
+    #[serde(default)]
+    pub reviewer_model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -876,6 +990,8 @@ pub fn add_plan_tasks(
         depends_on: Vec<String>,
         invariants: Vec<String>,
         model: Option<String>,
+        reviewer_target: Option<String>,
+        reviewer_model: Option<String>,
     }
 
     let mut parsed_specs: Vec<ParsedPlanTaskSpec> = Vec::with_capacity(specs.len());
@@ -996,6 +1112,44 @@ pub fn add_plan_tasks(
             .map(ToString::to_string)
             .or_else(|| parse_plan_model_marker(trimmed));
 
+        let (inline_rev_target, inline_rev_model) = parse_plan_reviewer_marker(trimmed);
+        let explicit_rev_target = match spec.reviewer_target.as_deref() {
+            Some(raw) => {
+                if raw.contains('\0') {
+                    return Err("reviewer_target must not contain NUL bytes".to_string());
+                }
+                let t = raw.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(normalize_runtime_target(t)?)
+                }
+            }
+            None => None,
+        };
+        let explicit_rev_model = match spec.reviewer_model.as_deref() {
+            Some(raw) => {
+                if raw.contains('\0') {
+                    return Err("reviewer_model must not contain NUL bytes".to_string());
+                }
+                let m = raw.trim();
+                if m.is_empty() {
+                    None
+                } else {
+                    Some(normalize_reviewer_model(m)?)
+                }
+            }
+            None => None,
+        };
+        let (reviewer_target, reviewer_model) = match (explicit_rev_target, explicit_rev_model) {
+            (Some(t), m) => (Some(t), m),
+            (None, Some(m)) => (
+                Some(inline_rev_target.unwrap_or_else(|| "agent".to_string())),
+                Some(m),
+            ),
+            (None, None) => (inline_rev_target, inline_rev_model),
+        };
+
         parsed_specs.push(ParsedPlanTaskSpec {
             text: clean_text,
             id: explicit_id,
@@ -1003,6 +1157,8 @@ pub fn add_plan_tasks(
             depends_on: deps,
             invariants,
             model,
+            reviewer_target,
+            reviewer_model,
         });
     }
 
@@ -1016,6 +1172,8 @@ pub fn add_plan_tasks(
             depends_on,
             invariants,
             model,
+            reviewer_target,
+            reviewer_model,
         } = spec;
         let id = match explicit_id {
             Some(id) => id,
@@ -1041,6 +1199,8 @@ pub fn add_plan_tasks(
             owner_terminal_id: None,
             owner_session_id: None,
             reviewer_terminal_id: None,
+            reviewer_target,
+            reviewer_model,
             blocked_reason: None,
             id: Some(id),
             depends_on,
@@ -1293,6 +1453,17 @@ pub fn preserve_task_collab_metadata(next_tasks: &mut [PlanTask], previous: &[Pl
         next.owner_terminal_id = prev.owner_terminal_id.clone();
         next.owner_session_id = prev.owner_session_id.clone();
         next.reviewer_terminal_id = prev.reviewer_terminal_id.clone();
+        if next.reviewer_target.is_none() && prev.reviewer_target.is_some() {
+            next.reviewer_target = prev.reviewer_target.clone();
+            if next.reviewer_model.is_none() {
+                next.reviewer_model = prev.reviewer_model.clone();
+            }
+        } else if next.reviewer_target == prev.reviewer_target
+            && next.reviewer_model.is_none()
+            && prev.reviewer_model.is_some()
+        {
+            next.reviewer_model = prev.reviewer_model.clone();
+        }
         next.review_round = prev.review_round;
         if next.state != PlanTaskState::Done {
             if matches!(prev.state, PlanTaskState::Active | PlanTaskState::Review) {
@@ -2162,6 +2333,12 @@ pub fn format_board_peers_context_with_style(
             }
             if let Some(rtid) = task.reviewer_terminal_id.as_deref() {
                 extra.push_str(&format!(" (reviewer: {rtid})"));
+            } else if let Some(rtgt) = task.reviewer_target.as_deref() {
+                if let Some(rmod) = task.reviewer_model.as_deref() {
+                    extra.push_str(&format!(" (reviewer: {rtgt}/{rmod})"));
+                } else {
+                    extra.push_str(&format!(" (reviewer: {rtgt})"));
+                }
             }
             if task.state == PlanTaskState::Review && task.review_round > 0 {
                 extra.push_str(&format!(" (round {})", task.review_round));
@@ -2346,6 +2523,8 @@ mod tests {
             owner_terminal_id: None,
             owner_session_id: None,
             reviewer_terminal_id: None,
+            reviewer_target: None,
+            reviewer_model: None,
             blocked_reason: None,
             id: None,
             depends_on: Vec::new(),
@@ -3167,6 +3346,8 @@ mod tests {
                     depends_on: vec![],
                     invariants: vec![],
                     model: None,
+                    reviewer_target: None,
+                    reviewer_model: None,
                 },
                 NewPlanTaskSpec {
                     text: "Implement backend".to_string(),
@@ -3175,6 +3356,8 @@ mod tests {
                     depends_on: vec!["t2".to_string()],
                     invariants: vec![],
                     model: None,
+                    reviewer_target: None,
+                    reviewer_model: None,
                 },
                 NewPlanTaskSpec {
                     text: "Implement frontend".to_string(),
@@ -3183,6 +3366,8 @@ mod tests {
                     depends_on: vec!["t2".to_string()],
                     invariants: vec![],
                     model: None,
+                    reviewer_target: None,
+                    reviewer_model: None,
                 },
                 NewPlanTaskSpec {
                     text: "Wire integration".to_string(),
@@ -3191,6 +3376,8 @@ mod tests {
                     depends_on: vec!["be".to_string(), "fe".to_string()],
                     invariants: vec![],
                     model: None,
+                    reviewer_target: None,
+                    reviewer_model: None,
                 },
             ],
             None,
@@ -3236,6 +3423,8 @@ mod tests {
                 depends_on: vec!["nonexistent".to_string()],
                 invariants: vec![],
                 model: None,
+                reviewer_target: None,
+                reviewer_model: None,
             }],
             None,
             false,
@@ -3369,6 +3558,8 @@ mod tests {
                 depends_on: Vec::new(),
                 invariants: Vec::new(),
                 model: None,
+                reviewer_target: None,
+                reviewer_model: None,
             }],
             None,
             false,
@@ -3421,6 +3612,8 @@ mod tests {
                     "reject zero-length records".to_string(),
                 ],
                 model: None,
+                reviewer_target: None,
+                reviewer_model: None,
             }],
             None,
             false,
@@ -3460,6 +3653,8 @@ mod tests {
                     depends_on: vec![],
                     invariants: vec!["bad\0inv".to_string()],
                     model: None,
+                    reviewer_target: None,
+                    reviewer_model: None,
                 }],
                 None,
                 false,
@@ -3476,6 +3671,8 @@ mod tests {
                     depends_on: vec![],
                     invariants: vec!["\x07".to_string()],
                     model: None,
+                    reviewer_target: None,
+                    reviewer_model: None,
                 }],
                 None,
                 false,
@@ -3495,11 +3692,145 @@ mod tests {
                     depends_on: vec![],
                     invariants: too_many,
                     model: None,
+                    reviewer_target: None,
+                    reviewer_model: None,
                 }],
                 None,
                 false,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cross_model_reviewer_markers_validation_and_preservation() {
+        assert_eq!(normalize_runtime_target("CLAUDE").unwrap(), "claude");
+        assert_eq!(normalize_runtime_target("selt").unwrap(), "agent");
+        assert_eq!(normalize_runtime_target("agy").unwrap(), "gemini");
+        assert!(normalize_runtime_target("unknown").is_err());
+        assert!(normalize_reviewer_model("bad\0model").is_err());
+        assert!(normalize_reviewer_model("-leading-dash").is_err());
+        assert!(normalize_reviewer_model("model with spaces").is_err());
+        assert!(normalize_reviewer_model(&"a".repeat(MAX_REVIEWER_MODEL_CHARS + 1)).is_err());
+        assert_eq!(
+            normalize_reviewer_model("openai/gpt-5.4:high").unwrap(),
+            "openai/gpt-5.4:high"
+        );
+
+        // `@reviewer` markers parse cleanly and do not pollute extracted paths.
+        let parsed = parse_plan_tasks(
+            "## Plan\n- [ ] Build WAL in `src/wal.rs` @reviewer claude/claude-opus-4-6 [id:wal]\n- [ ] Build CLI @reviewer agent/openai/gpt-5.4\n",
+            None,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].paths, vec!["src/wal.rs"]);
+        assert_eq!(parsed[0].reviewer_target.as_deref(), Some("claude"));
+        assert_eq!(parsed[0].reviewer_model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(parsed[1].paths, Vec::<String>::new());
+        assert_eq!(parsed[1].reviewer_target.as_deref(), Some("agent"));
+        assert_eq!(parsed[1].reviewer_model.as_deref(), Some("openai/gpt-5.4"));
+
+        // `reviewer_model` without `reviewer_target` defaults target to `"agent"`.
+        let mut tasks = Vec::new();
+        add_plan_tasks(
+            &mut tasks,
+            &[
+                NewPlanTaskSpec {
+                    id: Some("t1".to_string()),
+                    text: "Implement parser".to_string(),
+                    paths: vec!["src/parser.rs".to_string()],
+                    depends_on: Vec::new(),
+                    invariants: Vec::new(),
+                    model: None,
+                    reviewer_target: None,
+                    reviewer_model: Some("openai/gpt-5.4".to_string()),
+                },
+                NewPlanTaskSpec {
+                    id: Some("t2".to_string()),
+                    text: "Implement store".to_string(),
+                    paths: vec!["src/store.rs".to_string()],
+                    depends_on: Vec::new(),
+                    invariants: Vec::new(),
+                    model: None,
+                    reviewer_target: Some("agy".to_string()),
+                    reviewer_model: None,
+                },
+            ],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tasks[0].reviewer_target.as_deref(), Some("agent"));
+        assert_eq!(tasks[0].reviewer_model.as_deref(), Some("openai/gpt-5.4"));
+        assert_eq!(tasks[1].reviewer_target.as_deref(), Some("gemini"));
+        assert_eq!(tasks[1].reviewer_model, None);
+
+        // Unknown target rejected.
+        assert!(
+            add_plan_tasks(
+                &mut tasks,
+                &[NewPlanTaskSpec {
+                    id: Some("bad".to_string()),
+                    text: "Bad".to_string(),
+                    paths: Vec::new(),
+                    depends_on: Vec::new(),
+                    invariants: Vec::new(),
+                    model: None,
+                    reviewer_target: Some("unknown".to_string()),
+                    reviewer_model: None,
+                }],
+                None,
+                false,
+            )
+            .is_err()
+        );
+
+        // Preserved across PLAN.md reloads without leaking model across target changes.
+        let mut reloaded = parse_plan_tasks(
+            "## Plan\n- [ ] Implement parser [id:t1]\n- [ ] Implement store @reviewer codex [id:t2]\n",
+            None,
+        );
+        preserve_task_collab_metadata(&mut reloaded, &tasks);
+        assert_eq!(reloaded[0].reviewer_target.as_deref(), Some("agent"));
+        assert_eq!(
+            reloaded[0].reviewer_model.as_deref(),
+            Some("openai/gpt-5.4")
+        );
+        assert_eq!(reloaded[1].reviewer_target.as_deref(), Some("codex"));
+        assert_eq!(reloaded[1].reviewer_model, None);
+
+        // PLAN.md format -> parse round-trip preserves reviewer_target & reviewer_model across restarts.
+        let md = format!(
+            "## Plan\n- [ ] {}\n- [ ] {}\n",
+            format_plan_task_markdown_body(&tasks[0]),
+            format_plan_task_markdown_body(&tasks[1])
+        );
+        let reparsed = parse_plan_tasks(&md, None);
+        assert_eq!(reparsed.len(), 2);
+        assert_eq!(reparsed[0].reviewer_target.as_deref(), Some("agent"));
+        assert_eq!(
+            reparsed[0].reviewer_model.as_deref(),
+            Some("openai/gpt-5.4")
+        );
+        assert_eq!(reparsed[1].reviewer_target.as_deref(), Some("gemini"));
+        assert_eq!(reparsed[1].reviewer_model, None);
+        assert_eq!(
+            strip_plan_task_reviewer_marker(&reparsed[0].text),
+            "Implement parser"
+        );
+
+        // Peers context renders configured reviewer target/model when no reviewer tab yet.
+        let ctx = format_board_peers_context_with_style(
+            &[],
+            &[],
+            &tasks,
+            "proj",
+            None,
+            None,
+            PeerContextStyle::NativeTool,
+        )
+        .unwrap();
+        assert!(ctx.contains("(reviewer: agent/openai/gpt-5.4)"));
+        assert!(ctx.contains("(reviewer: gemini)"));
     }
 }

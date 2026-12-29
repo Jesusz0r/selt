@@ -2198,6 +2198,15 @@ fn render_tasks_tab(state: &AppState, mut body: El, p: SeltPalette) -> El {
         if let Some(m) = &task.model {
             meta_parts.push(format!("@{m}"));
         }
+        if task.reviewer_terminal_id.is_none()
+            && let Some(rtgt) = task.reviewer_target.as_deref()
+        {
+            if let Some(rmod) = task.reviewer_model.as_deref() {
+                meta_parts.push(format!("reviewer:{rtgt}/{rmod}"));
+            } else {
+                meta_parts.push(format!("reviewer:{rtgt}"));
+            }
+        }
         if is_review_task(task) {
             meta_parts.push("@review".to_string());
         }

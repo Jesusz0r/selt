@@ -1789,6 +1789,8 @@ fn unified_notifications_dedup_preview_handoff_schedule_and_dispatch_os_targets(
         owner_terminal_id: Some(tid_bg.clone()),
         owner_session_id: None,
         reviewer_terminal_id: None,
+        reviewer_target: None,
+        reviewer_model: None,
         blocked_reason: None,
         review_round: 0,
     });

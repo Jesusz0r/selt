@@ -18,7 +18,7 @@ use selt_runtime::plan_board::{
     BoardNote, BoardNoteKind, BoardNotesStore, BoardSessionEntry, BoardSessionStatus, PlanTask,
     PlanTaskState, PlanWaitMode, PlanWaitTarget, format_plan_task_markdown_body,
     mark_plan_progress, parse_human_board_note_input, parse_plan_tasks,
-    preserve_task_collab_metadata, strip_plan_task_dag_markers,
+    preserve_task_collab_metadata, strip_plan_task_dag_markers, strip_plan_task_reviewer_marker,
 };
 use selt_runtime::project_claims::ProjectClaimsRegistry;
 use selt_runtime::scheduler::ScheduleRunner;
@@ -79,11 +79,13 @@ fn update_plan_markdown_preserving_prose(
                 .unwrap_or(rest)
                 .trim();
             let stripped_body = strip_plan_task_dag_markers(body);
+            let stripped_no_rev = strip_plan_task_reviewer_marker(&stripped_body);
             if let Some((tidx, task)) = tasks.iter().enumerate().find(|(i, t)| {
                 !matched[*i]
                     && (t.text.trim() == body
                         || format_plan_task_markdown_body(t) == body
-                        || t.text.trim() == stripped_body)
+                        || t.text.trim() == stripped_body
+                        || t.text.trim() == stripped_no_rev)
             }) {
                 matched[tidx] = true;
                 last_task_line = Some(lines.len());
@@ -96,10 +98,9 @@ fn update_plan_markdown_preserving_prose(
                     "{indent}- [{box_ch}] {}",
                     format_plan_task_markdown_body(task)
                 );
-            } else if removed_texts
-                .iter()
-                .any(|r| r.trim() == body || r.trim() == stripped_body)
-            {
+            } else if removed_texts.iter().any(|r| {
+                r.trim() == body || r.trim() == stripped_body || r.trim() == stripped_no_rev
+            }) {
                 continue;
             }
         }
@@ -338,6 +339,46 @@ pub(crate) struct BgSessionSendOutcome {
     pub(crate) append_wait_buffer: Option<Vec<WaitBufferUpdate>>,
 }
 
+pub(crate) struct BgReviewerSpawnRequest {
+    pub(crate) source_project: String,
+    pub(crate) source_tid: String,
+    pub(crate) source_sid: Option<String>,
+    pub(crate) source_title: String,
+    pub(crate) task_index: usize,
+    pub(crate) spawn_key: String,
+    pub(crate) task_snapshot: PlanTask,
+    pub(crate) review_round: u32,
+    pub(crate) summary: String,
+    pub(crate) evidence: crate::session_messaging::VerifiedWorkEvidence,
+    pub(crate) reviewer_target: String,
+    pub(crate) reviewer_model: Option<String>,
+    pub(crate) released_claims: usize,
+    pub(crate) source_is_external: bool,
+    pub(crate) review_target_key: String,
+    pub(crate) hop: u8,
+    pub(crate) reply_tx: mpsc::Sender<CliControlResponse>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct TestReviewerSpawnArgs {
+    pub(crate) project_key: String,
+    pub(crate) parent_tid: String,
+    pub(crate) target: String,
+    pub(crate) model: Option<String>,
+    pub(crate) title: String,
+    pub(crate) prompt: String,
+}
+
+#[cfg(test)]
+pub(crate) type TestReviewerSpawner = Box<
+    dyn FnMut(
+            &mut AppState,
+            &TestReviewerSpawnArgs,
+        ) -> Result<(String, Option<String>, String), String>
+        + Send,
+>;
+
 pub(crate) struct BgSessionCloseCheck {
     pub(crate) target_tid: String,
     pub(crate) source_project: String,
@@ -421,6 +462,11 @@ pub(crate) struct PlanBoardUiState {
     >,
     pub(crate) bg_session_send_tx: mpsc::Sender<BgSessionSendOutcome>,
     pub(crate) bg_session_send_rx: mpsc::Receiver<BgSessionSendOutcome>,
+    pub(crate) bg_reviewer_spawn_tx: mpsc::Sender<BgReviewerSpawnRequest>,
+    pub(crate) bg_reviewer_spawn_rx: mpsc::Receiver<BgReviewerSpawnRequest>,
+    pub(crate) pending_reviewer_spawns: HashSet<(String, String)>,
+    #[cfg(test)]
+    pub(crate) test_reviewer_spawner: Option<TestReviewerSpawner>,
     pub(crate) bg_session_close_tx: mpsc::Sender<BgSessionCloseCheck>,
     pub(crate) bg_session_close_rx: mpsc::Receiver<BgSessionCloseCheck>,
     pub(crate) bg_inbox_read_tx: mpsc::Sender<BgInboxReadResult>,
@@ -445,6 +491,7 @@ pub(crate) struct PlanBoardUiState {
 impl Default for PlanBoardUiState {
     fn default() -> Self {
         let (bg_session_send_tx, bg_session_send_rx) = mpsc::channel();
+        let (bg_reviewer_spawn_tx, bg_reviewer_spawn_rx) = mpsc::channel();
         let (bg_session_close_tx, bg_session_close_rx) = mpsc::channel();
         let (bg_inbox_read_tx, bg_inbox_read_rx) = mpsc::channel();
         let (bg_external_drain_tx, bg_external_drain_rx) = mpsc::channel();
@@ -503,6 +550,11 @@ impl Default for PlanBoardUiState {
             delegated_usage_by_parent: std::collections::HashMap::new(),
             bg_session_send_tx,
             bg_session_send_rx,
+            bg_reviewer_spawn_tx,
+            bg_reviewer_spawn_rx,
+            pending_reviewer_spawns: HashSet::new(),
+            #[cfg(test)]
+            test_reviewer_spawner: None,
             bg_session_close_tx,
             bg_session_close_rx,
             bg_inbox_read_tx,

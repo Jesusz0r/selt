@@ -48,6 +48,8 @@ fn plan_sidecar_extraction_merges_github_tasks_and_enforces_review_and_batch_dis
         owner_terminal_id: None,
         owner_session_id: None,
         reviewer_terminal_id: None,
+        reviewer_target: None,
+        reviewer_model: None,
         blocked_reason: None,
         review_round: 0,
     });
@@ -2543,6 +2545,8 @@ fn close_terminal_tab_cleans_board_state_and_resets_active_tasks() {
         owner_terminal_id: None,
         owner_session_id: None,
         reviewer_terminal_id: None,
+        reviewer_target: None,
+        reviewer_model: None,
         blocked_reason: None,
         review_round: 0,
     });
@@ -2965,6 +2969,8 @@ fn tool_end_cross_project_isolation_does_not_mark_active_project_task() {
         owner_terminal_id: None,
         owner_session_id: None,
         reviewer_terminal_id: None,
+        reviewer_target: None,
+        reviewer_model: None,
         blocked_reason: None,
         review_round: 0,
     });
@@ -7936,6 +7942,362 @@ fn contract_revision_broadcast_task_invariants_and_question_escalation() {
             .body
             .contains("reject zero-length records with Err(InvalidRecord)")
     );
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn plan_submit_review_cross_model_reviewer_spawns_reuses_and_respects_review_waiters() {
+    use selt_runtime::plan_board::BoardSessionStatus;
+    use selt_shared::session_inbox::drain_session_inbox;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    let data_dir = temp_dir("cross-model-reviewer-data");
+    let proj_dir = temp_dir("cross-model-reviewer-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let events_dir = state.terminals.events_dir().unwrap().clone();
+    fs::create_dir_all(&events_dir).unwrap();
+
+    let seed_agent_tab = |state: &mut AppState, title: &str, sid: &str| {
+        let tid = state.terminals.seed_demo_tab(title, b"ready\r\n");
+        if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+            tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(sid.to_string()),
+                session_file: None,
+            };
+            tab.cwd = proj_dir.clone();
+        }
+        tid
+    };
+
+    let t_lead = seed_agent_tab(&mut state, "Lead", "sess-lead");
+    let t_worker = seed_agent_tab(&mut state, "Worker", "sess-worker");
+    if let Some(tab) = state.terminals.tabs.iter_mut().find(|t| t.id == t_worker) {
+        tab.handoff_parent = Some(selt_terminal::state::TerminalHandoffParent {
+            terminal_id: t_lead.clone(),
+            session_id: Some("sess-lead".to_string()),
+            notify_on_settle: true,
+        });
+    }
+
+    let send_cmd = |state: &mut AppState, command: serde_json::Value| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.handle_cli_command(selt_runtime::cli_server::PendingCliCommand {
+            command,
+            reply_tx: tx,
+        });
+        rx.recv().unwrap()
+    };
+
+    // 1. Add two tasks with cross-model reviewer routing:
+    //    - `t1`: `reviewerTarget = "claude"`, `reviewerModel = "claude-opus-4-6"`, with invariant.
+    //    - `t2`: `reviewerTarget = "codex"` (will be gated by a StandBy(until="review") waiter first).
+    let add = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_add",
+            "sourceTerminalId": t_lead,
+            "tasks": [
+                {
+                    "id": "t1",
+                    "text": "Implement WAL writer",
+                    "paths": ["src/wal.rs"],
+                    "invariants": ["fsync before index update"],
+                    "reviewerTarget": "claude",
+                    "reviewerModel": "claude-opus-4-6"
+                },
+                {
+                    "id": "t2",
+                    "text": "Implement CLI flags",
+                    "paths": ["src/cli.rs"],
+                    "reviewerTarget": "codex"
+                }
+            ],
+            "replace": true,
+        }),
+    );
+    assert!(add.ok, "{:?}", add.error);
+    assert_eq!(
+        state.plan_board_ui.tasks[0].reviewer_target.as_deref(),
+        Some("claude")
+    );
+    assert_eq!(
+        state.plan_board_ui.tasks[0].reviewer_model.as_deref(),
+        Some("claude-opus-4-6")
+    );
+
+    // 2. Worker claims t1 and coordinator waits with `until="done"` (must NOT suppress auto-spawn!).
+    let claim1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": t_worker,
+            "taskId": "t1",
+        }),
+    );
+    assert!(claim1.ok, "{:?}", claim1.error);
+    let wait_done = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_lead,
+            "taskIds": ["t1"],
+            "until": "done",
+        }),
+    );
+    assert!(wait_done.ok, "{:?}", wait_done.error);
+    assert_eq!(wait_done.data.as_ref().unwrap()["standBy"], true);
+
+    // Install deterministic test reviewer spawner so tests never depend on host CLIs.
+    let spawn_log: Arc<Mutex<Vec<crate::plan_board_panel::TestReviewerSpawnArgs>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let spawn_log_clone = spawn_log.clone();
+    let proj_dir_for_spawner = proj_dir.clone();
+    state.plan_board_ui.test_reviewer_spawner = Some(Box::new(move |s, args| {
+        spawn_log_clone.lock().unwrap().push(args.clone());
+        let tid = s.terminals.seed_demo_tab(&args.title, b"reviewer\r\n");
+        let sid = format!("sess-rev-{}", spawn_log_clone.lock().unwrap().len());
+        if let Some(tab) = s.terminals.tabs.iter_mut().find(|t| t.id == tid) {
+            tab.kind = selt_terminal::state::TerminalTabKind::Agent {
+                session_id: Some(sid.clone()),
+                session_file: None,
+            };
+            tab.cwd = proj_dir_for_spawner.clone();
+        }
+        Ok((tid, Some(sid), args.title.clone()))
+    }));
+
+    // 3. Round 1 submit review without explicit reviewer (including legacy `hop: 0` from older client)
+    //    -> auto-spawns cross-model reviewer!
+    let r1 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "t1",
+            "hop": 0,
+            "summary": "Implemented WAL writer and unit tests",
+        }),
+    );
+    assert!(r1.ok, "{:?}", r1.error);
+    let r1_data = r1.data.as_ref().unwrap();
+    assert_eq!(r1_data["notifiedReviewer"], true);
+    assert_eq!(r1_data["reviewRound"], 1);
+    let spawned_rev = &r1_data["spawnedReviewer"];
+    let t_rev = spawned_rev["terminalId"].as_str().unwrap().to_string();
+    assert_eq!(spawned_rev["target"], "claude");
+    assert_eq!(spawned_rev["model"], "claude-opus-4-6");
+    assert_eq!(
+        state.plan_board_ui.tasks[0].reviewer_terminal_id.as_deref(),
+        Some(t_rev.as_str())
+    );
+
+    // Worker settling cleanly after handing off to the live cross-model reviewer MUST NOT
+    // prematurely wake coordinator `t_lead` waiting with `until="done"`.
+    assert!(!state.notify_handoff_parent_if_armed(&t_worker, "success"));
+    assert!(drain_session_inbox(&events_dir, &t_lead, "test").is_empty());
+    assert!(
+        state
+            .plan_board_ui
+            .board_sessions
+            .iter()
+            .any(|s| s.terminal_id == t_lead && s.status == BoardSessionStatus::StandBy)
+    );
+
+    // Verify reviewer tab is parented to coordinator (`t_lead`) with `notify_on_settle: false`.
+    let rev_tab = state.terminals.tabs.iter().find(|t| t.id == t_rev).unwrap();
+    let hp = rev_tab.handoff_parent.as_ref().unwrap();
+    assert_eq!(hp.terminal_id, t_lead);
+    assert!(!hp.notify_on_settle);
+
+    // Verify the initial prompt and all `TestReviewerSpawnArgs` fields.
+    {
+        let log = spawn_log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].project_key, state.active_project_key());
+        assert_eq!(log[0].parent_tid, t_lead);
+        assert_eq!(log[0].target, "claude");
+        assert_eq!(log[0].model.as_deref(), Some("claude-opus-4-6"));
+        assert!(log[0].title.contains("Review [t1]"));
+        assert!(log[0].prompt.contains("fsync before index update"));
+        assert!(
+            log[0]
+                .prompt
+                .contains("Implemented WAL writer and unit tests")
+        );
+        assert!(log[0].prompt.contains("plan_complete"));
+        assert!(log[0].prompt.contains("outcome=\"reopen\""));
+    }
+
+    // 4. Reviewer reopens t1 -> worker gets findings -> worker resubmits Round 2 (with `hop: 1`) ->
+    //    Priority 2 reuses the SAME live reviewer tab (NO second spawn!).
+    let reopen = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_rev,
+            "taskId": "t1",
+            "outcome": "reopen",
+            "message": "src/wal.rs:42 missing fsync before rename",
+        }),
+    );
+    assert!(reopen.ok, "{:?}", reopen.error);
+    let _ = drain_session_inbox(&events_dir, &t_worker, "test");
+
+    let r2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "t1",
+            "hop": 1,
+            "summary": "Added fsync before rename and regression test",
+        }),
+    );
+    assert!(r2.ok, "{:?}", r2.error);
+    let r2_data = r2.data.as_ref().unwrap();
+    assert_eq!(r2_data["notifiedReviewer"], true);
+    assert_eq!(r2_data["reviewRound"], 2);
+    assert!(r2_data.get("spawnedReviewer").is_none());
+    assert_eq!(spawn_log.lock().unwrap().len(), 1);
+    let rev_inbox = drain_session_inbox(&events_dir, &t_rev, "test");
+    assert_eq!(rev_inbox.len(), 1);
+    assert!(rev_inbox[0].body.contains("round 2"));
+    assert!(
+        rev_inbox[0]
+            .body
+            .contains("Added fsync before rename and regression test")
+    );
+
+    // 5. Reviewer marks t1 done -> coordinator waiting `until="done"` wakes up!
+    let done = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_rev,
+            "taskId": "t1",
+            "outcome": "done",
+        }),
+    );
+    assert!(done.ok, "{:?}", done.error);
+    let lead_inbox = drain_session_inbox(&events_dir, &t_lead, "test");
+    assert_eq!(lead_inbox.len(), 1);
+    assert!(lead_inbox[0].body.contains("t1"));
+
+    // 6. StandBy(until="review") waiter MUST suppress competing cross-model auto-spawn.
+    let claim2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_claim",
+            "sourceTerminalId": t_worker,
+            "taskId": "t2",
+        }),
+    );
+    assert!(claim2.ok, "{:?}", claim2.error);
+    let wait_rev = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_lead,
+            "taskIds": ["t2"],
+            "until": "review",
+        }),
+    );
+    assert!(wait_rev.ok, "{:?}", wait_rev.error);
+    assert_eq!(wait_rev.data.as_ref().unwrap()["standBy"], true);
+    let r_t2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "t2",
+            "hop": 1,
+            "summary": "Implemented CLI flags",
+        }),
+    );
+    assert!(r_t2.ok, "{:?}", r_t2.error);
+    assert!(r_t2.data.as_ref().unwrap().get("spawnedReviewer").is_none());
+    assert_eq!(spawn_log.lock().unwrap().len(), 1);
+    let lead_rev_wake = drain_session_inbox(&events_dir, &t_lead, "test");
+    assert_eq!(lead_rev_wake.len(), 1);
+    assert!(lead_rev_wake[0].body.contains("t2"));
+
+    // 7. Spawn failure is non-fatal AND wakes a coordinator waiting `until="done"` (no deadlock!).
+    let reopen2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_complete",
+            "sourceTerminalId": t_lead,
+            "taskId": "t2",
+            "outcome": "reopen",
+            "message": "Need help flag test",
+        }),
+    );
+    assert!(reopen2.ok, "{:?}", reopen2.error);
+    let _ = drain_session_inbox(&events_dir, &t_worker, "test");
+    let wait_done_t2 = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_lead,
+            "taskIds": ["t2"],
+            "until": "done",
+        }),
+    );
+    assert!(wait_done_t2.ok, "{:?}", wait_done_t2.error);
+    assert_eq!(wait_done_t2.data.as_ref().unwrap()["standBy"], true);
+
+    state.plan_board_ui.test_reviewer_spawner = Some(Box::new(|_, _| {
+        Err("External CLI 'codex' is not installed".to_string())
+    }));
+    let r_fail = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_submit_review",
+            "sourceTerminalId": t_worker,
+            "taskId": "t2",
+            "hop": 1,
+            "summary": "Added help flag test",
+        }),
+    );
+    assert!(r_fail.ok, "{:?}", r_fail.error);
+    let fail_data = r_fail.data.as_ref().unwrap();
+    assert_eq!(fail_data["notifiedReviewer"], false);
+    assert!(
+        fail_data["reviewerSpawnError"]
+            .as_str()
+            .unwrap()
+            .contains("not installed")
+    );
+    assert_eq!(state.plan_board_ui.tasks[1].state, PlanTaskState::Review);
+    let lead_fail_wake = drain_session_inbox(&events_dir, &t_lead, "test");
+    assert_eq!(lead_fail_wake.len(), 1);
+    assert!(
+        lead_fail_wake[0]
+            .body
+            .contains("reviewer spawn for 'codex' failed")
+    );
+
+    // 8. If an assigned reviewer tab exits while coordinator waits `until="done"`, wake coordinator!
+    state.plan_board_ui.tasks[1].reviewer_terminal_id = Some(t_rev.clone());
+    let wait_done_exit = send_cmd(
+        &mut state,
+        json!({
+            "type": "plan_task_wait",
+            "sourceTerminalId": t_lead,
+            "taskIds": ["t2"],
+            "until": "done",
+        }),
+    );
+    assert!(wait_done_exit.ok, "{:?}", wait_done_exit.error);
+    state.wake_plan_waiters_for_exited_terminal(&t_rev, "exited (code 1)");
+    let lead_exit_wake = drain_session_inbox(&events_dir, &t_lead, "test");
+    assert_eq!(lead_exit_wake.len(), 1);
+    assert!(lead_exit_wake[0].body.contains("reviewer tab"));
+    assert!(lead_exit_wake[0].body.contains("exited (code 1)"));
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

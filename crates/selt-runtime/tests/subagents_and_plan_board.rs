@@ -288,6 +288,8 @@ fn plan_board_parsing_dispatch_selection_and_finalization() {
         owner_terminal_id: None,
         owner_session_id: None,
         reviewer_terminal_id: None,
+        reviewer_target: None,
+        reviewer_model: None,
         blocked_reason: None,
         id: None,
         depends_on: Vec::new(),

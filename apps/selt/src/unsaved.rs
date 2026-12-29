@@ -942,6 +942,9 @@ impl AppState {
             self.plan_board_ui.loaded_note_projects.remove(&key);
             self.plan_board_ui.board_notes_load_errors.remove(&key);
             self.plan_board_ui.paused_collab_projects.remove(&key);
+            self.plan_board_ui
+                .pending_reviewer_spawns
+                .retain(|(pk, _)| pk != &key);
             if let Some(srv) = &self.hook_server {
                 srv.set_project_collab_paused(&key, false);
             }

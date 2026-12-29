@@ -731,7 +731,7 @@ fn handle_cli_client(
 /// the arguments represent a legitimate GUI launch (empty args, `--project`, `--snap`,
 /// `--scene`, `--tree`, `--size`, or macOS LaunchServices `-psn_*`).
 pub const CLI_USAGE: &str = "Usage:\n  selt open <path[:line[:col]]> [--no-focus]\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions (list|read|search|send|close|spawn) ...\n  selt board (read|post|delete|task|dispatch) ...\n  selt claims (list|acquire|release) ...\n  selt inbox [--peek] [--json]\n  selt preview ...\n  selt verify [--wait] [--json]\n  selt attention\n  selt tools [--json | --skill [name] | --install-skill]\n  selt --help | --version";
-const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--expected-revision <n>] [--notify <tid>]... [--broadcast | --no-broadcast] [--json] (--stdin | <message...>)\n  selt board delete (--id <note-id> | --topic <t>) [--json]\n  selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--invariant <text>]... [--model <m>] [--replace] [--json] (--tasks-json <json> | --stdin | <text...>)\n  selt board task claim (--id <id> | --index <n> | --text <t>) [--json]\n  selt board task claim-next [--json]\n  selt board task wait --task-id <id>... [--mode all|any] [--until done|review] [--reason <r>] [--json]\n  selt board task review (--id <id> | --index <n> | --text <t>) [--reviewer <tid>] [--json] [--stdin | <summary...>]\n  selt board task complete (--id <id> | --index <n> | --text <t>) [--outcome done|reopen|blocked] [--reason <r>] [--message <m>] [--notify-on-done | --no-notify-on-done] [--json]\n  selt board task dispatch [--target <agent|claude|codex|grok|gemini|agy|muse>] [--id <id> | --index <n> | --text <t>] [--model <m>] [--effort <e>] [--focus] [--json]\n  selt board dispatch [same flags as 'selt board task dispatch']";
+const BOARD_USAGE: &str = "Usage:\n  selt board read [--json] [--topic <t>] [--kind <k>]\n  selt board post [--topic <t>] [--kind <k>] [--expected-revision <n>] [--notify <tid>]... [--broadcast | --no-broadcast] [--json] (--stdin | <message...>)\n  selt board delete (--id <note-id> | --topic <t>) [--json]\n  selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--invariant <text>]... [--model <m>] [--reviewer-target <t>] [--reviewer-model <m>] [--replace] [--json] (--tasks-json <json> | --stdin | <text...>)\n  selt board task claim (--id <id> | --index <n> | --text <t>) [--json]\n  selt board task claim-next [--json]\n  selt board task wait --task-id <id>... [--mode all|any] [--until done|review] [--reason <r>] [--json]\n  selt board task review (--id <id> | --index <n> | --text <t>) [--reviewer <tid>] [--json] [--stdin | <summary...>]\n  selt board task complete (--id <id> | --index <n> | --text <t>) [--outcome done|reopen|blocked] [--reason <r>] [--message <m>] [--notify-on-done | --no-notify-on-done] [--json]\n  selt board task dispatch [--target <agent|claude|codex|grok|gemini|agy|muse>] [--id <id> | --index <n> | --text <t>] [--model <m>] [--effort <e>] [--focus] [--json]\n  selt board dispatch [same flags as 'selt board task dispatch']";
 const CLAIMS_USAGE: &str = "Usage:\n  selt claims list [--json]\n  selt claims acquire [--reason <r>] [--json] <path>...\n  selt claims release [--json] [path...]";
 const INBOX_USAGE: &str = "Usage:\n  selt inbox [--peek] [--json]";
 const HANDOFF_USAGE: &str = "Usage:\n  selt handoff [--target <agent|claude|codex|grok|gemini|agy|muse>] [--provider <id>] [--model <id>] [--effort <off|low|medium|high|max>] [--title <title>] [--no-focus] [--no-notify] [--path <p>]... [--cwd <dir>] [--json] (--stdin | <prompt...>)\n  selt sessions spawn [same flags] (--stdin | <prompt...>)";
@@ -1179,6 +1179,8 @@ fn parse_board_task_subcommand<F: FnOnce() -> Result<String, String>>(
             let mut depends_on: Vec<String> = Vec::new();
             let mut invariants: Vec<String> = Vec::new();
             let mut model: Option<String> = None;
+            let mut reviewer_target: Option<String> = None;
+            let mut reviewer_model: Option<String> = None;
             let mut replace = false;
             let mut want_json = false;
             let mut tasks_json: Option<String> = None;
@@ -1224,6 +1226,18 @@ fn parse_board_task_subcommand<F: FnOnce() -> Result<String, String>>(
                                 .to_string(),
                         );
                     }
+                    "--reviewer-target" => {
+                        let v = take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?;
+                        let norm = crate::plan_board::normalize_runtime_target(v)
+                            .map_err(|e| format!("{e}\n{BOARD_USAGE}"))?;
+                        reviewer_target = Some(norm);
+                    }
+                    "--reviewer-model" => {
+                        let v = take_non_empty_flag_value(rest, &mut i, flag, inline, BOARD_USAGE)?;
+                        let norm = crate::plan_board::normalize_reviewer_model(v)
+                            .map_err(|e| format!("{e}\n{BOARD_USAGE}"))?;
+                        reviewer_model = Some(norm);
+                    }
                     "--tasks-json" => {
                         tasks_json = Some(take_flag_value(rest, &mut i, flag, inline)?.to_string());
                     }
@@ -1256,11 +1270,13 @@ fn parse_board_task_subcommand<F: FnOnce() -> Result<String, String>>(
                     || !depends_on.is_empty()
                     || !invariants.is_empty()
                     || model.is_some()
+                    || reviewer_target.is_some()
+                    || reviewer_model.is_some()
                     || use_stdin
                     || !pos.is_empty()
                 {
                     return Err(format!(
-                        "--tasks-json cannot be combined with --id, --path, --depends-on, --invariant, --model, --stdin, or positional task text\n{BOARD_USAGE}"
+                        "--tasks-json cannot be combined with --id, --path, --depends-on, --invariant, --model, --reviewer-target, --reviewer-model, --stdin, or positional task text\n{BOARD_USAGE}"
                     ));
                 }
                 let parsed: Value = serde_json::from_str(&raw_json)
@@ -1292,6 +1308,12 @@ fn parse_board_task_subcommand<F: FnOnce() -> Result<String, String>>(
                 }
                 if let Some(m) = model {
                     item.insert("model".into(), json!(m));
+                }
+                if let Some(rt) = reviewer_target {
+                    item.insert("reviewerTarget".into(), json!(rt));
+                }
+                if let Some(rm) = reviewer_model {
+                    item.insert("reviewerModel".into(), json!(rm));
                 }
                 Value::Array(vec![Value::Object(item)])
             };
@@ -3542,6 +3564,10 @@ mod tests {
             "fsync before index",
             "--invariant",
             "reject zero-len",
+            "--reviewer-target",
+            "claude",
+            "--reviewer-model",
+            "claude-opus-4-6",
             "Build WAL",
         ]))
         .unwrap()
@@ -3550,6 +3576,32 @@ mod tests {
         assert_eq!(
             inv_add["tasks"][0]["invariants"],
             json!(["fsync before index", "reject zero-len"])
+        );
+        assert_eq!(inv_add["tasks"][0]["reviewerTarget"], "claude");
+        assert_eq!(inv_add["tasks"][0]["reviewerModel"], "claude-opus-4-6");
+        assert!(
+            parse_cli_subcommand(&s(&[
+                "board",
+                "task",
+                "add",
+                "--reviewer-target",
+                "unknown-cli",
+                "Build WAL",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            parse_cli_subcommand(&s(&[
+                "board",
+                "task",
+                "add",
+                "--reviewer-model",
+                "bad model with spaces",
+                "Build WAL",
+            ]))
+            .unwrap()
+            .is_err()
         );
         assert!(
             parse_cli_subcommand(&s(&[

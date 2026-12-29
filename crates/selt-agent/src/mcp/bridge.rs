@@ -347,7 +347,9 @@ fn tool_definitions() -> Value {
                                     "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional file/directory paths this task owns." },
                                     "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite task IDs." },
                                     "invariants": { "type": "array", "items": { "type": "string" }, "description": "Optional concrete invariants (1..=8) that must hold before review/done; surfaced on claim, dispatch, review, and reopen." },
-                                    "model": { "type": "string", "description": "Optional preferred model for dispatch." }
+                                    "model": { "type": "string", "description": "Optional preferred model for dispatch." },
+                                    "reviewer_target": { "type": "string", "enum": ["agent", "claude", "codex", "grok", "gemini", "agy", "muse"], "description": "Optional distinct reviewer runtime/CLI target; auto-routes/spawns a cross-model reviewer tab on plan_submit_review." },
+                                    "reviewer_model": { "type": "string", "description": "Optional preferred model for the cross-model reviewer tab." }
                                 },
                                 "required": ["text"],
                                 "additionalProperties": false
@@ -1873,7 +1875,9 @@ mod tests {
                 "tasks": [{
                     "text": "Build",
                     "id": "t1",
-                    "invariants": ["fsync before index"]
+                    "invariants": ["fsync before index"],
+                    "reviewer_target": "claude",
+                    "reviewer_model": "claude-opus-4-6"
                 }],
                 "replace": true
             }),
@@ -1883,6 +1887,8 @@ mod tests {
         assert_eq!(add["type"], "plan_task_add");
         assert_eq!(add["replace"], true);
         assert_eq!(add["tasks"][0]["invariants"], json!(["fsync before index"]));
+        assert_eq!(add["tasks"][0]["reviewer_target"], "claude");
+        assert_eq!(add["tasks"][0]["reviewer_model"], "claude-opus-4-6");
 
         let q_post = build_tool_command(
             "board_post",

@@ -136,9 +136,9 @@ pub const EXTERNAL_TOOL_SPECS: &[ExternalToolSpec] = &[
         mcp_tool: "plan_add",
         category: "Plan Board",
         cli_command: Some(
-            "selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--invariant <text>]... <text>",
+            "selt board task add [--id <id>] [--path <p>]... [--depends-on <id>]... [--invariant <text>]... [--reviewer-target <t>] [--reviewer-model <m>] <text>",
         ),
-        summary: "Add or replace structured DAG tasks with file ownership, dependencies, and required invariants.",
+        summary: "Add or replace structured DAG tasks with file ownership, dependencies, invariants, and optional cross-model reviewer routing.",
         mutating: true,
     },
     ExternalToolSpec {
@@ -465,7 +465,7 @@ fn write_selt_tools_skill_body(out: &mut String) {
         "3. **Submit vs. approve (`plan_submit_review` != `plan_complete`):** Workers claim ready tasks (`plan_claim_next` / `plan_claim`), acquire claims (`claims_acquire` — enforced on both Selt Agent tools and external CLI `PreToolUse` hooks so siblings cannot overwrite claimed files), implement and test, then call `plan_submit_review` (releases claims, attaches host-verified modified files, shell check counts, and review round, and notifies the reviewer) and stay open for feedback. Only the coordinator/reviewer calls `plan_complete(outcome=\"done\" | \"reopen\")` after auditing.\n",
     );
     out.push_str(
-        "4. **Adversarial review loop (route fixes back to workers):** Keep worker tabs open, read the actual production and test files on disk line by line against the spec and contracts, and run full integration build/lint/test checks. Send concrete `file:line` findings and missing tests back to the owning worker tab in one atomic `plan_complete(outcome=\"reopen\", message=\"...\")` call (which automatically re-acquires task file claims, re-arms settle notification for the reviewer, and delivers the review findings — no separate `sessions_send` needed) rather than patching delegated modules directly (patch directly only for cross-module glue or closed tabs). Cap fix loops at 2–3 rounds per tab (respawn fresh or switch model/CLI if stuck).\n",
+        "4. **Adversarial cross-model review loop (route fixes back to workers):** Keep worker tabs open, read the actual production and test files on disk line by line against the spec, invariants, and contracts, and run full integration build/lint/test checks. Set `reviewer_target` / `reviewer_model` on `plan_add` tasks to auto-spawn and reuse a dedicated cross-model reviewer tab on `plan_submit_review` (coordinators can wait with `plan_wait(until=\"done\")` while the reviewer audits). Send concrete `file:line` findings and missing tests back to the owning worker tab in one atomic `plan_complete(outcome=\"reopen\", message=\"...\")` call (which automatically re-acquires task file claims, re-arms settle notification for the reviewer, and delivers the review findings — no separate `sessions_send` needed) rather than patching delegated modules directly (patch directly only for cross-module glue or closed tabs). Cap fix loops at 2–3 rounds per tab (respawn fresh or switch model/CLI if stuck).\n",
     );
     out.push_str(
         "5. **Tab closure & cleanup:** Close descendant worker tabs (`sessions_close`) only after tasks are marked `done` and full verification passes; reserve `force=true` for cancellations. Delete stale Plan Board notes (`board_delete`) when wrapping up.\n\n",

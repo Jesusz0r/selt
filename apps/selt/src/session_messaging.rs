@@ -45,8 +45,9 @@ use serde_json::{Value, json};
 
 use crate::app::AppState;
 use crate::plan_board_panel::{
-    BgInboxReadResult, BgSessionCloseCheck, BgSessionSendOutcome, PeerExchangeEvent,
-    PlanWaitRegistration, ReopenBoardWorkingUpdate, WaitBufferEntry, WaitBufferUpdate,
+    BgInboxReadResult, BgReviewerSpawnRequest, BgSessionCloseCheck, BgSessionSendOutcome,
+    PeerExchangeEvent, PlanWaitRegistration, ReopenBoardWorkingUpdate, WaitBufferEntry,
+    WaitBufferUpdate,
 };
 use crate::project_claims_ipc::BgReopenNotifyOp;
 
@@ -256,13 +257,13 @@ struct WorkEvidenceSource {
 }
 
 #[derive(Debug, Clone, Default)]
-struct VerifiedWorkEvidence {
-    touched_files: Vec<String>,
-    test_files_touched: Vec<String>,
-    checks_passed: usize,
-    checks_failed: usize,
-    unverified_edits_warning: bool,
-    sidecar_end_offset: Option<u64>,
+pub(crate) struct VerifiedWorkEvidence {
+    pub(crate) touched_files: Vec<String>,
+    pub(crate) test_files_touched: Vec<String>,
+    pub(crate) checks_passed: usize,
+    pub(crate) checks_failed: usize,
+    pub(crate) unverified_edits_warning: bool,
+    pub(crate) sidecar_end_offset: Option<u64>,
 }
 
 impl VerifiedWorkEvidence {
@@ -396,11 +397,14 @@ fn format_bounded_invariants_suffix(invariants: &[String]) -> String {
     format!("\n\n{bounded}")
 }
 
-fn build_review_inbox_body(
+const MAX_CROSS_MODEL_REVIEWER_BODY_BYTES: usize = 8 * 1024;
+
+fn build_review_body_with_budget(
     idx: usize,
     task: &PlanTask,
     summary: &str,
     evidence: &VerifiedWorkEvidence,
+    max_body_bytes: usize,
 ) -> String {
     let task_tag = task
         .id
@@ -420,9 +424,6 @@ fn build_review_inbox_body(
     );
     let invariants_suffix = format_bounded_invariants_suffix(&task.invariants);
     let suffix = format!("{invariants_suffix}\n\n{}", evidence.format_review_block());
-    // Reserve JSON-escaped overhead for `touched_paths` + envelope so the serialized
-    // SessionInboxMessage stays strictly below `MAX_SESSION_INBOX_FILE_BYTES` (32 KiB).
-    let max_body_bytes = max_body_json_bytes_for_touched(&evidence.touched_files);
     let sanitized_summary = sanitize_inbox_untrusted_text(summary);
     bound_middle_preserving_affixes(
         &prefix,
@@ -431,6 +432,97 @@ fn build_review_inbox_body(
         MAX_SESSION_INBOX_BODY_CHARS,
         max_body_bytes,
     )
+}
+
+fn build_review_inbox_body(
+    idx: usize,
+    task: &PlanTask,
+    summary: &str,
+    evidence: &VerifiedWorkEvidence,
+) -> String {
+    // Reserve JSON-escaped overhead for `touched_paths` + envelope so the serialized
+    // SessionInboxMessage stays strictly below `MAX_SESSION_INBOX_FILE_BYTES` (32 KiB).
+    let max_body_bytes = max_body_json_bytes_for_touched(&evidence.touched_files);
+    build_review_body_with_budget(idx, task, summary, evidence, max_body_bytes)
+}
+
+fn reviewer_spawn_key(task_index: usize, task_id: Option<&str>) -> String {
+    match task_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => format!("id:{}", id.to_ascii_lowercase()),
+        None => format!("idx:{task_index}"),
+    }
+}
+
+fn build_cross_model_reviewer_prompt(
+    idx: usize,
+    task: &PlanTask,
+    source_tid: &str,
+    source_title: &str,
+    summary: &str,
+    evidence: &VerifiedWorkEvidence,
+    is_external_cli: bool,
+) -> String {
+    let task_tag = task
+        .id
+        .as_deref()
+        .map(|id| format!(" [{id}]"))
+        .unwrap_or_default();
+    let round_tag = if task.review_round > 0 {
+        format!(" (round {})", task.review_round)
+    } else {
+        String::new()
+    };
+    let clean_owner_title =
+        truncate_text_to_budget(&sanitize_inbox_untrusted_text(source_title), 80, 120);
+    let review_body = build_review_body_with_budget(
+        idx,
+        task,
+        summary,
+        evidence,
+        MAX_CROSS_MODEL_REVIEWER_BODY_BYTES,
+    );
+    let mut prompt = format!(
+        "You are the dedicated cross-model reviewer for Plan Board task #{}{task_tag}{round_tag}.\nTask owner: {clean_owner_title} (`{source_tid}`).\n",
+        idx + 1,
+    );
+    if !task.paths.is_empty() {
+        let paths: Vec<String> = task
+            .paths
+            .iter()
+            .map(|p| format!("`{}`", sanitize_inbox_untrusted_text(p)))
+            .collect();
+        prompt.push_str(&format!("Task paths: {}\n", paths.join(", ")));
+    }
+    prompt.push('\n');
+    prompt.push_str(&review_body);
+    prompt.push_str(
+        "\n\nReview protocol:\n\
+         - Read the modified production and test files on disk line by line against the task requirements, invariants, and published contracts (call `board_read` if any contract is truncated).\n\
+         - Run relevant build/lint/test checks if needed to verify correctness. Do not patch the worker's files directly — route fixes back to the owning worker.\n",
+    );
+    let selector_native = match task.id.as_deref() {
+        Some(id) => format!("task_id=\"{id}\""),
+        None => format!("task_index={idx}"),
+    };
+    let selector_cli = match task.id.as_deref() {
+        Some(id) => format!("--id {id}"),
+        None => format!("--index {idx}"),
+    };
+    let next_round = task.review_round.saturating_add(1);
+    if is_external_cli {
+        prompt.push_str(&format!(
+            "- If the implementation passes review: call MCP `plan_complete` ({selector_native}, outcome=\"done\") or run `selt board task complete {selector_cli} --outcome done`.\n\
+             - If defects or missing tests remain: call MCP `plan_complete` ({selector_native}, outcome=\"reopen\", message=\"<concrete file:line findings and missing tests>\") or run `selt board task complete {selector_cli} --outcome reopen --message \"<concrete file:line findings and missing tests>\"`.\n\
+             - Stay open after reopening: when `{source_tid}` resubmits for Round {next_round}, Selt routes it directly to your inbox."
+        ));
+    } else {
+        prompt.push_str(&format!(
+            "- If the implementation passes review: call `sessions(action=\"plan_complete\", {selector_native}, outcome=\"done\")`.\n\
+             - If defects or missing tests remain: call `sessions(action=\"plan_complete\", {selector_native}, outcome=\"reopen\", message=\"<concrete file:line findings and missing tests>\")`.\n\
+             - Stay open after reopening: when `{source_tid}` resubmits for Round {next_round}, Selt routes it directly to your inbox."
+        ));
+    }
+    prompt
 }
 
 fn format_review_batch_item(
@@ -553,6 +645,14 @@ pub(crate) struct PlanTaskSelector<'a> {
     pub(crate) index: Option<usize>,
     pub(crate) id: Option<&'a str>,
     pub(crate) text: Option<&'a str>,
+}
+
+pub(crate) struct ExitedPlanTaskParticipant {
+    pub(crate) project_key: String,
+    pub(crate) task_id: String,
+    pub(crate) task_text: String,
+    pub(crate) state: PlanTaskState,
+    pub(crate) role: &'static str,
 }
 
 pub(crate) fn tab_can_receive_inbox(tab: &selt_terminal::state::TerminalTab) -> bool {
@@ -3361,18 +3461,19 @@ impl AppState {
         &mut self,
         exited_tid: &str,
         exit_label: &str,
-        owned_tasks: &[(String, String, String, PlanTaskState)],
+        participants: &[ExitedPlanTaskParticipant],
     ) {
         struct OwnerExitWake {
             waiter_tid: String,
             trigger_id: String,
             trigger_text: String,
+            role: &'static str,
             buffered: Vec<(String, String)>,
             remaining: Vec<String>,
             touched: Vec<String>,
         }
 
-        if owned_tasks.is_empty() {
+        if participants.is_empty() {
             return;
         }
         let mut by_project: std::collections::BTreeMap<String, Vec<OwnerExitWake>> =
@@ -3395,17 +3496,20 @@ impl AppState {
                 .get(&waiter_tid)
                 .map(|r| r.target)
                 .unwrap_or_default();
-            let hit = owned_tasks.iter().find(|(pk, task_id, _, task_state)| {
-                pk == &proj
-                    && !target.is_satisfied(*task_state)
+            let hit = participants.iter().find(|p| {
+                p.project_key == proj
+                    && !target.is_satisfied(p.state)
                     && self.plan_board_ui.board_sessions[idx]
                         .waiting_on_tasks
                         .iter()
-                        .any(|w| w.eq_ignore_ascii_case(task_id))
+                        .any(|w| w.eq_ignore_ascii_case(&p.task_id))
             });
-            let Some((_, trigger_id, trigger_text, _)) = hit else {
+            let Some(hit) = hit else {
                 continue;
             };
+            let trigger_id = &hit.task_id;
+            let trigger_text = &hit.task_text;
+            let role = hit.role;
             let remaining: Vec<String> = self.plan_board_ui.board_sessions[idx]
                 .waiting_on_tasks
                 .iter()
@@ -3425,6 +3529,7 @@ impl AppState {
                     waiter_tid,
                     trigger_id: trigger_id.clone(),
                     trigger_text: trigger_text.clone(),
+                    role,
                     buffered,
                     remaining,
                     touched,
@@ -3446,10 +3551,17 @@ impl AppState {
             let mut writes = Vec::with_capacity(wakes.len());
             for wake in wakes {
                 let bounded_touched = bound_inbox_touched_paths(&wake.touched);
-                let headline = format!(
-                    "Early wake — waited task [{}] ({}) owner tab {exited_tid} {exit_label} before completion.",
-                    wake.trigger_id, wake.trigger_text
-                );
+                let headline = if exited_tid.is_empty() {
+                    format!(
+                        "Early wake — waited task [{}] ({}) {} {exit_label}.",
+                        wake.trigger_id, wake.trigger_text, wake.role
+                    )
+                } else {
+                    format!(
+                        "Early wake — waited task [{}] ({}) {} tab {exited_tid} {exit_label} before completion.",
+                        wake.trigger_id, wake.trigger_text, wake.role
+                    )
+                };
                 let body = format_consolidated_wait_wake_body(
                     &headline,
                     &wake.buffered,
@@ -3460,7 +3572,11 @@ impl AppState {
                 let mut msg = SessionInboxMessage::new(SessionInboxKind::TaskUnblocked, body);
                 msg.hop = 0;
                 msg.topic = Some(wake.trigger_id);
-                msg.from_terminal_id = Some(exited_tid.to_string());
+                if exited_tid.is_empty() {
+                    msg.from_title = Some("Selt".to_string());
+                } else {
+                    msg.from_terminal_id = Some(exited_tid.to_string());
+                }
                 msg.touched_paths = bounded_touched;
                 writes.push((wake.waiter_tid, msg));
             }
@@ -3479,32 +3595,61 @@ impl AppState {
         exit_label: &str,
     ) {
         let active_proj = self.active_project_key();
-        let mut owned = Vec::new();
+        let mut participants = Vec::new();
         for task in &self.plan_board_ui.tasks {
-            if task.owner_terminal_id.as_deref() == Some(exited_tid)
-                && task.state != PlanTaskState::Done
-                && let Some(ref id) = task.id
-            {
-                owned.push((
-                    active_proj.clone(),
-                    id.clone(),
-                    task.text.clone(),
-                    task.state,
-                ));
+            if let Some(ref id) = task.id {
+                if task.owner_terminal_id.as_deref() == Some(exited_tid)
+                    && task.state != PlanTaskState::Done
+                {
+                    participants.push(ExitedPlanTaskParticipant {
+                        project_key: active_proj.clone(),
+                        task_id: id.clone(),
+                        task_text: task.text.clone(),
+                        state: task.state,
+                        role: "owner",
+                    });
+                } else if task.reviewer_terminal_id.as_deref() == Some(exited_tid)
+                    && task.state == PlanTaskState::Review
+                {
+                    participants.push(ExitedPlanTaskParticipant {
+                        project_key: active_proj.clone(),
+                        task_id: id.clone(),
+                        task_text: task.text.clone(),
+                        state: task.state,
+                        role: "reviewer",
+                    });
+                }
             }
         }
         for (proj_key, (_, tasks)) in &self.plan_board_ui.project_tasks {
             for task in tasks {
-                if task.owner_terminal_id.as_deref() == Some(exited_tid)
-                    && task.state != PlanTaskState::Done
-                    && let Some(ref id) = task.id
-                {
-                    owned.push((proj_key.clone(), id.clone(), task.text.clone(), task.state));
+                if let Some(ref id) = task.id {
+                    if task.owner_terminal_id.as_deref() == Some(exited_tid)
+                        && task.state != PlanTaskState::Done
+                    {
+                        participants.push(ExitedPlanTaskParticipant {
+                            project_key: proj_key.clone(),
+                            task_id: id.clone(),
+                            task_text: task.text.clone(),
+                            state: task.state,
+                            role: "owner",
+                        });
+                    } else if task.reviewer_terminal_id.as_deref() == Some(exited_tid)
+                        && task.state == PlanTaskState::Review
+                    {
+                        participants.push(ExitedPlanTaskParticipant {
+                            project_key: proj_key.clone(),
+                            task_id: id.clone(),
+                            task_text: task.text.clone(),
+                            state: task.state,
+                            role: "reviewer",
+                        });
+                    }
                 }
             }
         }
-        if !owned.is_empty() {
-            self.wake_plan_waiters_on_owner_exit(exited_tid, exit_label, &owned);
+        if !participants.is_empty() {
+            self.wake_plan_waiters_on_owner_exit(exited_tid, exit_label, &participants);
         }
     }
 
@@ -3671,6 +3816,52 @@ impl AppState {
                     return;
                 }
             };
+            let reviewer_target = match obj
+                .get("reviewerTarget")
+                .filter(|v| !v.is_null())
+                .or_else(|| obj.get("reviewer_target"))
+            {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    if s.contains('\0') {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                            "tasks[{i}].reviewerTarget must not contain NUL bytes"
+                        )));
+                        return;
+                    }
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                Some(_) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "tasks[{i}].reviewerTarget must be a string"
+                    )));
+                    return;
+                }
+            };
+            let reviewer_model = match obj
+                .get("reviewerModel")
+                .filter(|v| !v.is_null())
+                .or_else(|| obj.get("reviewer_model"))
+            {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    if s.contains('\0') {
+                        let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                            "tasks[{i}].reviewerModel must not contain NUL bytes"
+                        )));
+                        return;
+                    }
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                Some(_) => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "tasks[{i}].reviewerModel must be a string"
+                    )));
+                    return;
+                }
+            };
             specs.push(NewPlanTaskSpec {
                 text: text.to_string(),
                 id,
@@ -3678,6 +3869,8 @@ impl AppState {
                 depends_on,
                 invariants,
                 model,
+                reviewer_target,
+                reviewer_model,
             });
         }
 
@@ -3696,6 +3889,11 @@ impl AppState {
         };
         if !added_indices.is_empty() {
             self.set_external_no_progress_hops(&source_tid, 0);
+        }
+        if replace {
+            self.plan_board_ui
+                .pending_reviewer_spawns
+                .retain(|(p, _)| p != &source_project);
         }
         if replace && !replaced_ids.is_empty() {
             let surviving_ids: HashSet<String> = self
@@ -4349,10 +4547,10 @@ impl AppState {
                 return;
             }
         };
-        let reviewer_tid =
+        let explicit_reviewer_tid =
             first_non_empty_trimmed(cmd, &["reviewerTerminalId", "reviewer_terminal_id"])
                 .map(ToString::to_string);
-        let reviewer_info = if let Some(ref rtid) = reviewer_tid {
+        let explicit_reviewer_info = if let Some(ref rtid) = explicit_reviewer_tid {
             let Some(rtab) = self.terminals.tabs.iter().find(|t| t.id == *rtid) else {
                 let _ = pending
                     .reply_tx
@@ -4387,19 +4585,6 @@ impl AppState {
         } else {
             None
         };
-        let hop: u8 = match cmd.get("hop") {
-            None => 1,
-            Some(v) => match v.as_u64() {
-                Some(n) if reviewer_info.is_none() && n <= u64::from(u8::MAX) => n as u8,
-                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
-                _ => {
-                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
-                        "hop must be an integer between 1 and {MAX_NO_PROGRESS_HOPS}"
-                    )));
-                    return;
-                }
-            },
-        };
         let raw_summary =
             first_non_empty_trimmed(cmd, &["summary", "message"]).unwrap_or("Ready for review");
         if raw_summary.contains('\0') {
@@ -4423,10 +4608,108 @@ impl AppState {
                 return;
             }
         };
-        let will_notify = reviewer_info.is_some()
+
+        // 3-tier reviewer resolution:
+        // 1. Explicit `reviewer_terminal_id` passed by caller.
+        // 2. Existing live inbox-capable `task.reviewer_terminal_id` (reused across Round 2+ after reopen).
+        // 3. Configured cross-model `task.reviewer_target` (auto-spawned when no `StandBy(until="review")`
+        //    batch waiter is waiting on this task and collaboration is not paused).
+        let (reviewer_tid, reviewer_info) = if let Some((rtid, rtitle)) = explicit_reviewer_info {
+            (Some(rtid.clone()), Some((rtid, rtitle)))
+        } else if let Some(prev_rtid) = self
+            .tasks_for_project(&source_project)
+            .get(idx)
+            .and_then(|t| t.reviewer_terminal_id.as_deref())
+            && prev_rtid != source_tid
+            && !self.worldlines.is_candidate_terminal(prev_rtid)
+            && let Some(rtab) = self.terminals.tabs.iter().find(|t| {
+                t.id == prev_rtid && t.project_key == source_project && tab_can_receive_inbox(t)
+            })
+        {
+            (
+                Some(prev_rtid.to_string()),
+                Some((prev_rtid.to_string(), rtab.title.clone())),
+            )
+        } else {
+            (None, None)
+        };
+
+        let has_standby_review_waiter = self
+            .tasks_for_project(&source_project)
+            .get(idx)
+            .and_then(|t| t.id.as_deref())
+            .is_some_and(|tid_id| {
+                self.plan_board_ui.board_sessions.iter().any(|entry| {
+                    entry.project_key == source_project
+                        && entry.status == BoardSessionStatus::StandBy
+                        && entry.terminal_id != source_tid
+                        && self.is_live_plan_wait_recipient(&entry.terminal_id, &source_project)
+                        && self
+                            .plan_board_ui
+                            .plan_wait_registrations
+                            .get(&entry.terminal_id)
+                            .is_some_and(|reg| {
+                                reg.target == PlanWaitTarget::Review
+                                    && (entry
+                                        .waiting_on_tasks
+                                        .iter()
+                                        .any(|id| id.eq_ignore_ascii_case(tid_id))
+                                        || (!entry.waiting_on_tasks.is_empty()
+                                            && reg
+                                                .initial_task_ids
+                                                .iter()
+                                                .any(|id| id.eq_ignore_ascii_case(tid_id))))
+                            })
+                })
+            });
+
+        let auto_spawn_reviewer = if reviewer_info.is_none()
+            && !has_standby_review_waiter
             && !self.is_collab_paused(&source_project)
-            && self.terminals.events_dir().is_some();
-        let review_target_key = format!("review:{}", reviewer_tid.as_deref().unwrap_or("unknown"));
+            && let Some(task) = self.tasks_for_project(&source_project).get(idx)
+            && let Some(ref rtgt) = task.reviewer_target
+        {
+            let spawn_key = reviewer_spawn_key(idx, task.id.as_deref());
+            if self
+                .plan_board_ui
+                .pending_reviewer_spawns
+                .contains(&(source_project.clone(), spawn_key.clone()))
+            {
+                None
+            } else {
+                Some((rtgt.clone(), task.reviewer_model.clone(), spawn_key))
+            }
+        } else {
+            None
+        };
+
+        let has_reviewer_route = reviewer_info.is_some() || auto_spawn_reviewer.is_some();
+        let hop: u8 = match cmd.get("hop") {
+            None => 1,
+            Some(v) => match v.as_u64() {
+                Some(0) if explicit_reviewer_tid.is_none() => 1,
+                Some(n) if !has_reviewer_route && n <= u64::from(u8::MAX) => n as u8,
+                Some(n) if (1..=u64::from(MAX_NO_PROGRESS_HOPS)).contains(&n) => n as u8,
+                _ => {
+                    let _ = pending.reply_tx.send(CliControlResponse::err(format!(
+                        "hop must be an integer between 1 and {MAX_NO_PROGRESS_HOPS}"
+                    )));
+                    return;
+                }
+            },
+        };
+
+        let will_notify = (reviewer_info.is_some()
+            && !self.is_collab_paused(&source_project)
+            && self.terminals.events_dir().is_some())
+            || auto_spawn_reviewer.is_some();
+        let review_target_key = if let Some(ref rtid) = reviewer_tid {
+            format!("review:{rtid}")
+        } else if let Some((ref rtgt, _, _)) = auto_spawn_reviewer {
+            format!("review-target:{rtgt}")
+        } else {
+            "review:unknown".to_string()
+        };
         let (source_is_external, hop) = if will_notify {
             match self.enforce_external_hop_limit(
                 &source_tid,
@@ -4611,6 +4894,73 @@ impl AppState {
         } else {
             String::new()
         };
+
+        if let Some((reviewer_target, reviewer_model, spawn_key)) = auto_spawn_reviewer {
+            self.plan_board_ui
+                .pending_reviewer_spawns
+                .insert((source_project.clone(), spawn_key.clone()));
+            if let Some(wake) = self.bg_wake.clone() {
+                self.arm_collab_grace(&source_project);
+                let spawn_tx = self.plan_board_ui.bg_reviewer_spawn_tx.clone();
+                let reply_tx = pending.reply_tx;
+                let reply_tx_err = reply_tx.clone();
+                let project_key_cleanup = source_project.clone();
+                let spawn_key_cleanup = spawn_key.clone();
+                let queued = self.enqueue_ordered_after_claims(move || {
+                    let evidence = collect_verified_work_evidence(&evidence_src);
+                    let _ = spawn_tx.send(BgReviewerSpawnRequest {
+                        source_project,
+                        source_tid,
+                        source_sid,
+                        source_title,
+                        task_index: idx,
+                        spawn_key,
+                        task_snapshot,
+                        review_round,
+                        summary,
+                        evidence,
+                        reviewer_target,
+                        reviewer_model,
+                        released_claims,
+                        source_is_external,
+                        review_target_key,
+                        hop,
+                        reply_tx,
+                    });
+                    wake();
+                });
+                if !queued {
+                    self.plan_board_ui
+                        .pending_reviewer_spawns
+                        .remove(&(project_key_cleanup, spawn_key_cleanup));
+                    let _ = reply_tx_err.send(CliControlResponse::err(
+                        "project claims writer thread is unavailable",
+                    ));
+                }
+            } else {
+                let evidence = collect_verified_work_evidence(&evidence_src);
+                self.finish_cross_model_reviewer_spawn(BgReviewerSpawnRequest {
+                    source_project,
+                    source_tid,
+                    source_sid,
+                    source_title,
+                    task_index: idx,
+                    spawn_key,
+                    task_snapshot,
+                    review_round,
+                    summary,
+                    evidence,
+                    reviewer_target,
+                    reviewer_model,
+                    released_claims,
+                    source_is_external,
+                    review_target_key,
+                    hop,
+                    reply_tx: pending.reply_tx,
+                });
+            }
+            return;
+        }
 
         if let Some(wake) = self.bg_wake.clone() {
             let reply_tx = pending.reply_tx;
@@ -5052,6 +5402,345 @@ impl AppState {
             let _ = pending
                 .reply_tx
                 .send(CliControlResponse::ok_msg(resp_msg, Some(data)));
+        }
+    }
+
+    pub(crate) fn finish_cross_model_reviewer_spawn(&mut self, req: BgReviewerSpawnRequest) {
+        self.plan_board_ui
+            .pending_reviewer_spawns
+            .remove(&(req.source_project.clone(), req.spawn_key.clone()));
+        if let Some(off) = req.evidence.sidecar_end_offset
+            && self.terminals.tabs.iter().any(|t| t.id == req.source_tid)
+        {
+            self.plan_board_ui
+                .terminal_last_review_sidecar_offset
+                .entry(req.source_tid.clone())
+                .and_modify(|prev| *prev = (*prev).max(off))
+                .or_insert(off);
+        }
+
+        let live_idx = {
+            let tasks = self.tasks_for_project(&req.source_project);
+            if let Some(ref tid_id) = req.task_snapshot.id {
+                tasks.iter().position(|t| {
+                    t.id.as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(tid_id))
+                })
+            } else {
+                tasks
+                    .get(req.task_index)
+                    .filter(|t| t.text.trim() == req.task_snapshot.text.trim())
+                    .map(|_| req.task_index)
+                    .or_else(|| {
+                        tasks
+                            .iter()
+                            .position(|t| t.text.trim() == req.task_snapshot.text.trim())
+                    })
+            }
+        };
+
+        let still_eligible = live_idx.is_some_and(|i| {
+            let t = &self.tasks_for_project(&req.source_project)[i];
+            t.state == PlanTaskState::Review
+                && t.review_round == req.review_round
+                && t.reviewer_terminal_id.is_none()
+                && t.text == req.task_snapshot.text
+                && t.owner_terminal_id == req.task_snapshot.owner_terminal_id
+                && t.reviewer_target.as_deref() == Some(req.reviewer_target.as_str())
+                && !self.is_collab_paused(&req.source_project)
+        });
+        if !still_eligible {
+            let current_task = live_idx
+                .and_then(|i| self.tasks_for_project(&req.source_project).get(i).cloned())
+                .unwrap_or(req.task_snapshot);
+            let _ = req.reply_tx.send(CliControlResponse::ok_msg(
+                format!(
+                    "Submitted plan task #{} for review (round {})",
+                    req.task_index + 1,
+                    req.review_round
+                ),
+                Some(json!({
+                    "taskIndex": live_idx.unwrap_or(req.task_index),
+                    "task": current_task,
+                    "reviewRound": req.review_round,
+                    "releasedClaims": req.released_claims,
+                    "notifiedReviewer": false,
+                    "reviewerSpawnSkipped": true,
+                    "evidence": req.evidence.to_json(),
+                })),
+            ));
+            return;
+        }
+        let slot_idx = live_idx.expect("eligible task index");
+
+        let parent_tid = self
+            .session_parent_terminal_id(&req.source_tid, &req.source_project)
+            .filter(|pid| {
+                self.terminals
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == *pid && t.project_key == req.source_project)
+            })
+            .unwrap_or_else(|| req.source_tid.clone());
+        let parent_sid = self
+            .terminals
+            .tabs
+            .iter()
+            .find(|t| t.id == parent_tid)
+            .and_then(|t| match &t.kind {
+                TerminalTabKind::Agent { session_id, .. }
+                | TerminalTabKind::ExternalCli { session_id, .. } => session_id.clone(),
+                TerminalTabKind::Shell { .. } => None,
+            })
+            .or_else(|| {
+                if parent_tid == req.source_tid {
+                    req.source_sid.clone()
+                } else {
+                    None
+                }
+            });
+
+        let is_external_cli = req.reviewer_target != "agent";
+        let target_label = if !is_external_cli {
+            "Agent".to_string()
+        } else if let Some(cli) = ExternalCli::from_id(&req.reviewer_target) {
+            cli.label().to_string()
+        } else {
+            req.reviewer_target.clone()
+        };
+        let task_label = req
+            .task_snapshot
+            .id
+            .as_deref()
+            .map(|id| format!("Review [{id}]"))
+            .unwrap_or_else(|| format!("Review #{}", slot_idx + 1));
+        let reviewer_title = format!("{target_label} · {task_label}");
+        let prompt = build_cross_model_reviewer_prompt(
+            slot_idx,
+            &req.task_snapshot,
+            &req.source_tid,
+            &req.source_title,
+            &req.summary,
+            &req.evidence,
+            is_external_cli,
+        );
+
+        let spawn_res: Result<(String, Option<String>, String), String> = {
+            #[cfg(test)]
+            let test_res =
+                if let Some(mut spawner) = self.plan_board_ui.test_reviewer_spawner.take() {
+                    let args = crate::plan_board_panel::TestReviewerSpawnArgs {
+                        project_key: req.source_project.clone(),
+                        parent_tid: parent_tid.clone(),
+                        target: req.reviewer_target.clone(),
+                        model: req.reviewer_model.clone(),
+                        title: reviewer_title.clone(),
+                        prompt: prompt.clone(),
+                    };
+                    let res = spawner(self, &args);
+                    self.plan_board_ui.test_reviewer_spawner = Some(spawner);
+                    Some(res)
+                } else {
+                    None
+                };
+            #[cfg(not(test))]
+            let test_res: Option<Result<(String, Option<String>, String), String>> = None;
+
+            if let Some(res) = test_res {
+                res
+            } else {
+                let cwd = self
+                    .project_root_for_key(&req.source_project)
+                    .unwrap_or_else(|| self.default_terminal_cwd());
+                if req.reviewer_target == "agent" {
+                    let (provider_override, model_override) = req
+                        .reviewer_model
+                        .as_deref()
+                        .map(crate::cli_bridge::split_provider_model)
+                        .map(|(p, m)| (p, Some(m)))
+                        .unwrap_or((None, None));
+                    self.spawn_core_agent_handoff(crate::terminal_chooser::CoreAgentHandoffOpts {
+                        cwd_override: Some(cwd),
+                        project_key_override: Some(req.source_project.clone()),
+                        source_terminal_id: Some(parent_tid.clone()),
+                        source_session_id: parent_sid.clone(),
+                        notify_parent: false,
+                        provider_override,
+                        model_override,
+                        effort_override: None,
+                        use_delegated_defaults: req.reviewer_model.is_none(),
+                        initial_prompt: prompt,
+                        title_override: Some(reviewer_title.clone()),
+                        focus: false,
+                    })
+                    .map(|(tid, sid)| {
+                        (
+                            tid,
+                            (!sid.is_empty()).then_some(sid),
+                            reviewer_title.clone(),
+                        )
+                    })
+                } else if let Some(cli) = ExternalCli::from_id(&req.reviewer_target) {
+                    crate::terminal_chooser::spawn_external_cli_handoff(
+                        self,
+                        crate::terminal_chooser::ExternalCliHandoff {
+                            cwd,
+                            project_key_override: Some(req.source_project.clone()),
+                            source_terminal_id: Some(parent_tid.clone()),
+                            source_session_id: parent_sid.clone(),
+                            notify_parent: false,
+                            cli,
+                            prompt: &prompt,
+                            model: req.reviewer_model.as_deref(),
+                            effort: None,
+                            title_override: Some(&reviewer_title),
+                            focus: false,
+                        },
+                    )
+                    .map(|tid| (tid, None, reviewer_title.clone()))
+                } else {
+                    Err(format!(
+                        "Unsupported reviewer target '{}'",
+                        req.reviewer_target
+                    ))
+                }
+            }
+        };
+
+        match spawn_res {
+            Ok((spawned_tid, spawned_sid, resolved_title)) => {
+                let mut actual_title = resolved_title;
+                let mut messageable = false;
+                if let Some(tab) = self.terminals.tabs.iter_mut().find(|t| t.id == spawned_tid) {
+                    if parent_tid != spawned_tid {
+                        tab.handoff_parent = Some(TerminalHandoffParent {
+                            terminal_id: parent_tid.clone(),
+                            session_id: parent_sid.clone(),
+                            notify_on_settle: false,
+                        });
+                    }
+                    actual_title = tab.title.clone();
+                    messageable = tab_can_receive_inbox(tab);
+                }
+                self.plan_board_ui
+                    .board_sessions
+                    .retain(|s| s.terminal_id != spawned_tid);
+                self.plan_board_ui.board_sessions.push(BoardSessionEntry {
+                    terminal_id: spawned_tid.clone(),
+                    project_key: req.source_project.clone(),
+                    session_id: spawned_sid.clone(),
+                    title: actual_title.clone(),
+                    parent_terminal_id: (parent_tid != spawned_tid).then_some(parent_tid.clone()),
+                    task_text: Some(format!(
+                        "Review: {}",
+                        truncate_text_to_budget(
+                            &sanitize_inbox_untrusted_text(&req.task_snapshot.text),
+                            120,
+                            200
+                        )
+                    )),
+                    paths: Vec::new(),
+                    status: BoardSessionStatus::Working,
+                    waiting_on_tasks: Vec::new(),
+                    messageable,
+                });
+                let updated_task = {
+                    let tasks = self.tasks_for_project_mut(&req.source_project);
+                    if let Some(slot) = tasks.get_mut(slot_idx) {
+                        slot.reviewer_terminal_id = Some(spawned_tid.clone());
+                        slot.clone()
+                    } else {
+                        let mut fallback = req.task_snapshot.clone();
+                        fallback.reviewer_terminal_id = Some(spawned_tid.clone());
+                        fallback
+                    }
+                };
+                self.record_peer_exchange(PeerExchangeEvent::new(
+                    req.source_project.clone(),
+                    Some(req.source_tid.clone()),
+                    req.source_title.clone(),
+                    spawned_tid.clone(),
+                    actual_title.clone(),
+                    &format!(
+                        "auto-routed review task #{} (round {}) to {}: {}",
+                        slot_idx + 1,
+                        req.review_round,
+                        req.reviewer_target,
+                        req.summary
+                    ),
+                ));
+                if req.source_is_external {
+                    self.record_external_target_hop(
+                        &req.source_tid,
+                        &req.review_target_key,
+                        req.hop,
+                    );
+                }
+                let data = json!({
+                    "taskIndex": slot_idx,
+                    "task": updated_task,
+                    "reviewRound": req.review_round,
+                    "releasedClaims": req.released_claims,
+                    "notifiedReviewer": true,
+                    "spawnedReviewer": {
+                        "terminalId": spawned_tid,
+                        "sessionId": spawned_sid,
+                        "target": req.reviewer_target,
+                        "model": req.reviewer_model,
+                        "title": actual_title,
+                    },
+                    "evidence": req.evidence.to_json(),
+                });
+                let _ = req.reply_tx.send(CliControlResponse::ok_msg(
+                    format!(
+                        "Submitted plan task #{} for review (round {}) — spawned {} reviewer ({})",
+                        slot_idx + 1,
+                        req.review_round,
+                        req.reviewer_target,
+                        spawned_tid
+                    ),
+                    Some(data),
+                ));
+            }
+            Err(err) => {
+                let current_task = self
+                    .tasks_for_project(&req.source_project)
+                    .get(slot_idx)
+                    .cloned()
+                    .unwrap_or(req.task_snapshot);
+                if let Some(ref task_id) = current_task.id {
+                    let failure = ExitedPlanTaskParticipant {
+                        project_key: req.source_project.clone(),
+                        task_id: task_id.clone(),
+                        task_text: current_task.text.clone(),
+                        state: current_task.state,
+                        role: "reviewer",
+                    };
+                    self.wake_plan_waiters_on_owner_exit(
+                        "",
+                        &format!("spawn for '{}' failed: {err}", req.reviewer_target),
+                        &[failure],
+                    );
+                }
+                let data = json!({
+                    "taskIndex": slot_idx,
+                    "task": current_task,
+                    "reviewRound": req.review_round,
+                    "releasedClaims": req.released_claims,
+                    "notifiedReviewer": false,
+                    "reviewerSpawnError": err,
+                    "evidence": req.evidence.to_json(),
+                });
+                let _ = req.reply_tx.send(CliControlResponse::ok_msg(
+                    format!(
+                        "Submitted plan task #{} for review (round {}) — failed to spawn {} reviewer: {err}",
+                        slot_idx + 1,
+                        req.review_round,
+                        req.reviewer_target
+                    ),
+                    Some(data),
+                ));
+            }
         }
     }
 
@@ -6267,15 +6956,36 @@ impl AppState {
             let mut early_wait_reg = None;
             if let Some((bs_idx, reg)) = standby_wait_state {
                 let tasks = self.tasks_for_project(&child_proj_key);
+                let has_active_reviewer_for_task = |task_idx: usize, t: &PlanTask| {
+                    if t.state != PlanTaskState::Review {
+                        return false;
+                    }
+                    let has_live_reviewer = t.reviewer_terminal_id.as_deref().is_some_and(|rtid| {
+                        self.terminals.tabs.iter().any(|tab| {
+                            tab.id == rtid
+                                && tab.project_key == child_proj_key
+                                && tab.exited_code.is_none()
+                                && !tab.session_ending
+                        })
+                    });
+                    if has_live_reviewer {
+                        return true;
+                    }
+                    let spawn_key = reviewer_spawn_key(task_idx, t.id.as_deref());
+                    self.plan_board_ui
+                        .pending_reviewer_spawns
+                        .contains(&(child_proj_key.clone(), spawn_key))
+                };
                 let child_owns_unsatisfied = self.plan_board_ui.board_sessions[bs_idx]
                     .waiting_on_tasks
                     .iter()
                     .any(|wid| {
-                        tasks.iter().any(|t| {
+                        tasks.iter().enumerate().any(|(tidx, t)| {
                             t.id.as_deref()
                                 .is_some_and(|id| id.eq_ignore_ascii_case(wid))
                                 && t.owner_terminal_id.as_deref() == Some(child_tid)
                                 && !reg.target.is_satisfied(t.state)
+                                && !(outcome == "success" && has_active_reviewer_for_task(tidx, t))
                         })
                     });
                 let child_in_batch = reg.initial_task_ids.iter().any(|iid| {

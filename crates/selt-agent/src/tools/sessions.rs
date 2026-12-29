@@ -311,6 +311,22 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
             ..Default::default()
         },
     );
+    task_item_props.insert(
+        "reviewer_target".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
+    task_item_props.insert(
+        "reviewer_model".to_string(),
+        ToolSchema {
+            kind: SchemaType::String,
+            min_length: Some(1),
+            ..Default::default()
+        },
+    );
     props.insert(
         "tasks".to_string(),
         ToolSchema {
@@ -416,7 +432,9 @@ pub fn sessions_tool_definition() -> BuiltinToolDef {
                                 "paths": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                                 "depends_on": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                                 "invariants": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Optional concrete invariants (1..=8) that must hold before review/done; surfaced automatically on claim, dispatch, review, and reopen." },
-                                "model": { "type": "string", "minLength": 1 }
+                                "model": { "type": "string", "minLength": 1 },
+                                "reviewer_target": { "type": "string", "enum": ["agent", "claude", "codex", "grok", "gemini", "agy", "muse"], "description": "Optional distinct reviewer CLI/runtime target; when plan_submit_review runs without an explicit reviewer_terminal_id or batch review waiter, Selt automatically routes/spawns a cross-model reviewer tab." },
+                                "reviewer_model": { "type": "string", "minLength": 1, "description": "Optional preferred model for the cross-model reviewer tab (defaults reviewer_target to 'agent' if omitted)." }
                             }
                         },
                         "description": "Plan Board tasks to append or replace for plan_add (1..=20)."
@@ -2810,6 +2828,46 @@ fn run_sessions_plan_add(
             }
             out_task.insert("model".to_string(), json!(model));
         }
+        if let Some(rt_val) = task_obj.get("reviewer_target").filter(|v| !v.is_null()) {
+            let Some(raw) = rt_val.as_str().map(str::trim) else {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] reviewer_target must be a string"
+                ));
+            };
+            let norm = match raw.to_ascii_lowercase().as_str() {
+                "agent" | "selt" | "core" => "agent",
+                "claude" => "claude",
+                "codex" => "codex",
+                "grok" => "grok",
+                "gemini" | "agy" => "gemini",
+                "muse" => "muse",
+                _ => {
+                    return ToolExecResult::refused(format!(
+                        "error: sessions plan_add task[{idx}] unsupported reviewer_target '{raw}' (expected agent, claude, codex, grok, gemini/agy, or muse)"
+                    ));
+                }
+            };
+            out_task.insert("reviewerTarget".to_string(), json!(norm));
+        }
+        if let Some(rm_val) = task_obj.get("reviewer_model").filter(|v| !v.is_null()) {
+            let Some(rm) = rm_val.as_str().map(str::trim) else {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] reviewer_model must be a string"
+                ));
+            };
+            if rm.is_empty()
+                || rm.len() > 128
+                || rm.starts_with('-')
+                || !rm
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+            {
+                return ToolExecResult::refused(format!(
+                    "error: sessions plan_add task[{idx}] reviewer_model must be 1..=128 safe CLI characters ([A-Za-z0-9._:/-], not starting with '-')"
+                ));
+            }
+            out_task.insert("reviewerModel".to_string(), json!(rm));
+        }
         normalized_tasks.push(Value::Object(out_task));
     }
 
@@ -3123,17 +3181,13 @@ fn run_sessions_plan_submit_review(
     {
         return ToolExecResult::refused("error: invalid reviewer_terminal_id");
     }
-    let hop_to_send = if reviewer_tid.is_some() {
-        let next_hop = current_hop.saturating_add(1);
-        if next_hop > MAX_NO_PROGRESS_HOPS {
-            return ToolExecResult::refused(format!(
-                "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits."
-            ));
-        }
-        next_hop
-    } else {
-        0
-    };
+    let next_hop = current_hop.saturating_add(1);
+    if reviewer_tid.is_some() && next_hop > MAX_NO_PROGRESS_HOPS {
+        return ToolExecResult::refused(format!(
+            "Loop guard: {MAX_NO_PROGRESS_HOPS} consecutive inter-session messages occurred with no local file edits."
+        ));
+    }
+    let hop_to_send = next_hop;
     let mut cmd = json!({
         "type": "plan_task_submit_review",
         "hop": hop_to_send,
@@ -5091,6 +5145,8 @@ mod tests {
                     "id": "wal",
                     "text": "Build WAL",
                     "invariants": ["fsync before index", "FSYNC BEFORE INDEX", "no partial writes"],
+                    "reviewer_target": "Claude",
+                    "reviewer_model": "claude-opus-4-6",
                 }],
             }),
             Some(CliDiscoveryTarget {
@@ -5110,6 +5166,25 @@ mod tests {
             env_inv["command"]["tasks"][0]["invariants"],
             json!(["fsync before index", "no partial writes"])
         );
+        assert_eq!(env_inv["command"]["tasks"][0]["reviewerTarget"], "claude");
+        assert_eq!(
+            env_inv["command"]["tasks"][0]["reviewerModel"],
+            "claude-opus-4-6"
+        );
+        let bad_rt = run_sessions_plan_add(
+            &ctx,
+            &json!({ "action": "plan_add", "tasks": [{ "text": "Bad", "reviewer_target": "unknown" }] }),
+            None,
+            Some("term-1"),
+        );
+        assert!(bad_rt.is_error);
+        let bad_rm = run_sessions_plan_add(
+            &ctx,
+            &json!({ "action": "plan_add", "tasks": [{ "text": "Bad", "reviewer_model": "-bad model" }] }),
+            None,
+            Some("term-1"),
+        );
+        assert!(bad_rm.is_error);
         let bad_inv = run_sessions_plan_add(
             &ctx,
             &json!({ "action": "plan_add", "tasks": [{ "text": "Bad", "invariants": ["x\0y"] }] }),

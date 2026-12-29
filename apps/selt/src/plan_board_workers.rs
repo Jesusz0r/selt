@@ -909,6 +909,10 @@ impl AppState {
             }
             changed = true;
         }
+        while let Ok(req) = self.plan_board_ui.bg_reviewer_spawn_rx.try_recv() {
+            self.finish_cross_model_reviewer_spawn(req);
+            changed = true;
+        }
         changed
     }
 
