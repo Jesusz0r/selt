@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0b0d11">
   <title>Selt v__VERSION__ | Desktop workspace for coding agents</title>
-  <meta name="description" content="Run coding agents in a real terminal on the left while reviewing diffs, inspecting localhost UI, and comparing forked runs on the right. Your Git repo stays untouched.">
+  <meta name="description" content="Coordinate Selt, Claude Code, Codex, Gemini CLI, and Muse in one desktop workspace with a shared Plan Board, live peer messaging, hunk diff review, and forked Worldlines. Your Git repo stays untouched.">
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg?v=__VERSION__">
   <link rel="icon" type="image/png" sizes="512x512" href="assets/icon.png?v=__VERSION__">
   <link rel="shortcut icon" href="favicon.ico?v=__VERSION__">
@@ -26,6 +26,7 @@
 
       <nav class="nav-links" aria-label="Primary">
         <a href="#cockpit">Workspace</a>
+        <a href="#coordination">Multi-Agent</a>
         <a href="#worldlines">Worldlines</a>
         <a href="#capabilities">Features</a>
         <a href="#safety">Safety</a>
@@ -70,9 +71,8 @@
 
           <div>
             <p class="hero-lead">
-              <strong>A real terminal on the left, a native GPU editor and diff review on the right.</strong>
-              Accept or revert individual hunks, click elements in your running dev server to send them to the agent,
-              paste GitHub issues into <code>⌘K</code>, and compare forked runs without touching <code>.git</code>.
+              <strong>Run and coordinate coding agents across CLIs in one native workspace.</strong>
+              Let Selt, Claude Code, Codex, Gemini CLI, and Muse share a Plan Board, publish API contracts, and send each other live messages — while you review every hunk, inspect localhost UI, and compare forked runs without touching <code>.git</code>.
             </p>
             <div class="hero-ctas">
               <a href="https://github.com/Jesusz0r/selt/releases/download/v__VERSION__/Selt-__VERSION__-arm64.dmg" class="btn btn-primary" id="hero-download">
@@ -92,6 +92,7 @@
         <div class="showcase-toolbar">
           <div class="seg mode-tabs" role="tablist" aria-label="Workspace modes">
             <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="true" data-mode="diff">Hunk review</button>
+            <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="false" data-mode="collab">Multi-Agent Board</button>
             <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="false" data-mode="worldlines">Worldlines</button>
             <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="false" data-mode="inspector">Inspector</button>
             <button type="button" class="seg-btn mode-tab" role="tab" aria-selected="false" data-mode="intake">GitHub + Companion</button>
@@ -198,6 +199,79 @@
                   <div class="commit-preview">
                     <span class="label">COMMIT SUBJECT</span>
                     <code id="commit-subject-out">fix(auth): enforce timing-safe S256 PKCE verifier</code>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- MODE 01B: MULTI-AGENT PLAN BOARD + CROSS-CLI MESSAGING -->
+            <div class="cockpit-stage" data-stage="collab">
+              <div class="pane pane-left">
+                <div class="pane-head">
+                  <span class="pane-tab"><span class="gdot"></span>Sessions · 3 CLIs active</span>
+                  <span class="pane-tag">MCP + CLI</span>
+                </div>
+                <div class="pane-body">
+                  <div class="collab-list">
+                    <div class="collab-row">
+                      <div class="collab-row-head">
+                        <span><strong>term-1</strong> · Claude Code</span>
+                        <span class="collab-pill working" id="collab-claude-state">working</span>
+                      </div>
+                      <div class="collab-row-sub">Claimed <code>internal/api/**</code> · live inbox connected</div>
+                    </div>
+                    <div class="collab-row">
+                      <div class="collab-row-head">
+                        <span><strong>term-2</strong> · Codex</span>
+                        <span class="collab-pill waiting" id="collab-codex-state">waiting contract</span>
+                      </div>
+                      <div class="collab-row-sub">Claimed <code>dashboard/src/mcp/**</code> · MCP bridge</div>
+                    </div>
+                    <div class="collab-row">
+                      <div class="collab-row-head">
+                        <span><strong>term-3</strong> · Selt agent</span>
+                        <span class="collab-pill idle" id="collab-selt-state">coordinator</span>
+                      </div>
+                      <div class="collab-row-sub">Runs integration verify once siblings settle</div>
+                    </div>
+                  </div>
+
+                  <div class="collab-actions">
+                    <button type="button" class="mini-btn" id="collab-post-contract">Post API contract</button>
+                    <button type="button" class="mini-btn" id="collab-send-msg">Message Claude</button>
+                  </div>
+
+                  <div class="tui-meta">
+                    <span>selt board post · selt sessions send</span>
+                    <span id="collab-claim-note">disjoint path claims</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pane">
+                <div class="pane-head">
+                  <span class="pane-tab">Plan Board · Contracts &amp; Messages</span>
+                  <span class="pane-tag" id="collab-board-badge">1 contract · 1 msg</span>
+                </div>
+                <div class="pane-body">
+                  <div class="snapshot-readout">
+                    <div class="sr-head" id="collab-contract-head">PINNED CONTRACT · contract:POST /mcp</div>
+                    <div class="tui-text" id="collab-contract-body">Bearer PAT required; returns <code>{ id, scope, permissions[] }</code>. Shared with Claude Code and Codex via <code>board_read</code>.</div>
+                  </div>
+
+                  <div class="collab-feed" id="collab-msg-feed">
+                    <div class="collab-msg">
+                      <div class="collab-msg-head">
+                        <span>Selt → Claude Code (term-1)</span>
+                        <span style="color:var(--green)">delivered</span>
+                      </div>
+                      <div class="tui-text">Token endpoint contract is pinned on the Plan Board. Implement handler and post when ready.</div>
+                    </div>
+                  </div>
+
+                  <div class="promote-banner" id="collab-status-banner">
+                    <span>Click an action on the left to test cross-CLI messaging.</span>
+                    <span style="color:var(--accent)">idle-safe inbox</span>
                   </div>
                 </div>
               </div>
@@ -392,7 +466,7 @@
           <div class="cockpit-statusbar">
             <div class="status-left">
               <span class="status-verify" id="cockpit-verify-pill">✓ Verify · tests green</span>
-              <span>selt open · selt verify · selt preview · selt attention</span>
+              <span>selt board · selt sessions send · selt handoff · selt verify</span>
             </div>
             <span>.git untouched</span>
           </div>
@@ -409,7 +483,7 @@
     <!-- ============ AGENTS STRIP ============ -->
     <section class="agents-strip" aria-label="Supported agents">
       <div class="container agents-inner">
-        <span class="agents-label">Runs the agents you already use</span>
+        <span class="agents-label">Run and coordinate the agents you already use</span>
         <ul class="agents-list">
           <li>Selt agent</li>
           <li>Claude Code</li>
@@ -435,9 +509,10 @@
             </p>
           </div>
           <dl class="spec-rows reveal">
+            <div class="spec-row"><dt>Coordination</dt><dd>Plan Board, peer messaging &amp; file claims</dd></div>
+            <div class="spec-row"><dt>Agents</dt><dd>Selt, Claude, Codex, Gemini, Muse, Grok</dd></div>
             <div class="spec-row"><dt>Snapshots</dt><dd>Rust engine, no git CLI</dd></div>
             <div class="spec-row"><dt>Sandboxing</dt><dd>macOS sandbox-exec + APFS CoW</dd></div>
-            <div class="spec-row"><dt>Agents</dt><dd>Built-in, Claude, Codex, Gemini, Grok</dd></div>
             <div class="spec-row"><dt>Git safety</dt><dd><code>.git</code> stays read-only</dd></div>
           </dl>
         </div>
@@ -478,6 +553,106 @@
           <div class="studio-note">
             <div class="k">Baseline diffs</div>
             <p>Selt tracks edits against the start of the run so you can review changes before staging anything in Git.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ MULTI-AGENT COORDINATION ============ -->
+    <section id="coordination" class="section">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div>
+            <span class="sec-eyebrow">Multi-Agent Coordination</span>
+            <h2>Coordinate Claude, Codex, Gemini, Muse, and Selt on one Plan Board.</h2>
+            <p class="sec-intro">
+              Stop copy-pasting API shapes and status updates between terminal tabs. Agents share contracts on the
+              <strong>Plan Board</strong>, claim non-overlapping files, hand off subtasks across CLIs, and send live peer
+              messages through Selt's built-in stdio MCP bridge or the <code>selt</code> CLI.
+            </p>
+          </div>
+          <a href="guide.html#plan" class="text-link">Coordination guide <span aria-hidden="true">→</span></a>
+        </div>
+
+        <div class="split-12">
+          <div class="card card-bordered wl-panel reveal">
+            <div class="card-head">
+              <span>Cross-CLI collaboration bus</span>
+              <span class="tag-purple">MCP + CLI</span>
+            </div>
+
+            <svg class="wl-svg" viewBox="0 0 600 290" fill="none" aria-label="Multi-agent coordination across CLIs via Plan Board and peer messaging">
+              <!-- Left CLI nodes -->
+              <rect x="16" y="18" width="162" height="52" rx="10" fill="#11141a" stroke="#3dd68c"/>
+              <text x="30" y="40" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">Claude Code</text>
+              <text x="30" y="57" fill="#3dd68c" font-family="ui-monospace, monospace" font-size="9.5">MCP bridge · live inbox</text>
+
+              <rect x="16" y="86" width="162" height="52" rx="10" fill="#11141a" stroke="#e8a849"/>
+              <text x="30" y="108" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">Selt agent</text>
+              <text x="30" y="125" fill="#e8a849" font-family="ui-monospace, monospace" font-size="9.5">native tools · live inbox</text>
+
+              <rect x="16" y="154" width="162" height="52" rx="10" fill="#11141a" stroke="#a78bfa"/>
+              <text x="30" y="176" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">Codex</text>
+              <text x="30" y="193" fill="#a78bfa" font-family="ui-monospace, monospace" font-size="9.5">stdio MCP · board &amp; handoff</text>
+
+              <rect x="16" y="222" width="162" height="52" rx="10" fill="#11141a" stroke="#323a49"/>
+              <text x="30" y="244" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">Gemini · Muse · Grok</text>
+              <text x="30" y="261" fill="#9aa4b6" font-family="ui-monospace, monospace" font-size="9.5">selt board / handoff CLI</text>
+
+              <!-- Connecting curves to Plan Board -->
+              <path d="M 178 44 C 216 44, 212 115, 246 115" stroke="#3dd68c" stroke-width="1.8"/>
+              <path d="M 178 112 C 210 112, 214 135, 246 135" stroke="#e8a849" stroke-width="1.8"/>
+              <path d="M 178 180 C 210 180, 214 155, 246 155" stroke="#a78bfa" stroke-width="1.8"/>
+              <path d="M 178 248 C 216 248, 212 175, 246 175" stroke="#6e788a" stroke-width="1.6"/>
+
+              <!-- Center Plan Board Hub -->
+              <rect x="246" y="54" width="184" height="182" rx="12" fill="#171b23" stroke="#e8a849"/>
+              <text x="262" y="80" fill="#e8a849" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">PLAN BOARD</text>
+              <text x="262" y="99" fill="#9aa4b6" font-family="ui-monospace, monospace" font-size="9.5" id="coord-svg-mode">Peer messages &amp; contracts</text>
+              <line x1="262" y1="112" x2="414" y2="112" stroke="#252b36"/>
+              <text x="262" y="134" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="10">• Shared contracts</text>
+              <text x="262" y="156" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="10">• Task queue &amp; deps</text>
+              <text x="262" y="178" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="10">• Direct peer messages</text>
+              <text x="262" y="200" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="10">• Exclusive path claims</text>
+              <text x="262" y="222" fill="#6e788a" font-family="ui-monospace, monospace" font-size="9">No global MCP config edited</text>
+
+              <!-- Right output to Verified Workspace -->
+              <path d="M 430 145 L 468 145" stroke="#3dd68c" stroke-width="1.8"/>
+              <rect x="468" y="96" width="116" height="98" rx="10" fill="#11141a" stroke="#3dd68c"/>
+              <text x="482" y="122" fill="#3dd68c" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600">WORKSPACE</text>
+              <text x="482" y="143" fill="#edf1f7" font-family="ui-monospace, monospace" font-size="9.5">Disjoint writes</text>
+              <text x="482" y="161" fill="#9aa4b6" font-family="ui-monospace, monospace" font-size="9.5">Auto Verify</text>
+              <text x="482" y="179" fill="#9aa4b6" font-family="ui-monospace, monospace" font-size="9.5">Single diff view</text>
+            </svg>
+
+            <p class="card-foot">
+              Claude Code and Codex receive Selt's 9-tool stdio MCP bridge automatically per launch. Gemini CLI, Muse, Grok, and shells use the same <code>selt</code> CLI commands.
+            </p>
+          </div>
+
+          <div class="wl-lab reveal">
+            <div class="lab-label">How agents coordinate in Selt</div>
+            <div class="challenge-pills" role="group" aria-label="Coordination workflows">
+              <button type="button" class="challenge-pill coord-pill" data-coord="messages" aria-pressed="true">Peer messages</button>
+              <button type="button" class="challenge-pill coord-pill" data-coord="contracts" aria-pressed="false">Contracts</button>
+              <button type="button" class="challenge-pill coord-pill" data-coord="handoff" aria-pressed="false">Cross-CLI handoff</button>
+              <button type="button" class="challenge-pill coord-pill" data-coord="mcp" aria-pressed="false">MCP bridge</button>
+            </div>
+
+            <p class="challenge-prompt" id="coord-prompt-text">Send a message straight to another live agent tab without interrupting your typing. Selt waits until the tab is idle, pastes safely, and can notify you when it settles.</p>
+
+            <div class="cmd coord-cmd">
+              <pre id="coord-cmd-out">selt sessions send --terminal term-1 --notify-on-done "API schema pinned — re-run integration tests"</pre>
+              <button type="button" class="copy-btn" data-copy="coord-cmd-out">Copy</button>
+            </div>
+
+            <table class="evidence-table" aria-label="Coordination details">
+              <tbody>
+                <tr><td>Works across</td><td class="val-strong" id="coord-meta-targets">Selt agent + hook-backed Claude Code</td></tr>
+                <tr><td>Delivery</td><td class="val-good" id="coord-meta-delivery">Idle-safe live inbox (cancels if you type)</td></tr>
+                <tr><td>Coordination</td><td id="coord-meta-safety">Project-scoped · auto-notifies caller on settle</td></tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>
@@ -581,11 +756,19 @@
 
         <div class="feature-grid">
           <article class="feature-card reveal">
+            <span class="feature-k">Multi-Agent</span>
+            <div class="feature-big">Plan Board</div>
+            <h3>Coordinate agents &amp; send messages</h3>
+            <p>Run Selt, Claude Code, Codex, Gemini CLI, and Muse side by side. Pin shared contracts, claim disjoint file paths, hand off tasks across CLIs, and deliver live peer messages to idle tabs.</p>
+            <div class="feature-foot">selt board · sessions send · handoff · MCP</div>
+          </article>
+
+          <article class="feature-card reveal">
             <span class="feature-k">Terminal</span>
-            <div class="feature-big">/plan</div>
+            <div class="feature-big">Cmd+T</div>
             <h3>Built-in agent or your own CLI</h3>
-            <p>Use the built-in agent with <code>/login</code>, <code>/models</code>, <code>/effort</code>, <code>/skills</code>, <code>/mcp</code>, and <code>/doctor</code>, or open Claude, Codex, Grok, Gemini, Muse, or a regular shell.</p>
-            <div class="feature-foot">Cmd/Ctrl+T · @file · paste screenshots</div>
+            <p>Use the built-in agent with <code>/login</code>, <code>/models</code>, <code>/effort</code>, <code>/skills</code>, <code>/mcp</code>, and <code>/plan</code>, or launch Claude, Codex, Grok, Gemini, Muse, or any shell from one chooser.</p>
+            <div class="feature-foot">Two-section chooser · @file · screenshots</div>
           </article>
 
           <article class="feature-card reveal">
@@ -600,32 +783,24 @@
             <span class="feature-k">Web preview</span>
             <div class="feature-big">Click → prompt</div>
             <h3>Click UI into the prompt</h3>
-            <p>Open your local dev server beside the terminal. Click any element to capture its selector, size, and source file, then send it to the agent.</p>
+            <p>Open your local dev server beside the terminal. Click any element to capture its selector, size, and source file, or let agents drive the isolated Chromium preview directly.</p>
             <div class="feature-foot">selt preview &lt;url&gt; · element picker</div>
           </article>
 
           <article class="feature-card reveal">
-            <span class="feature-k">GitHub</span>
+            <span class="feature-k">GitHub &amp; CLI</span>
             <div class="feature-big">⌘K</div>
-            <h3>Paste an Issue or PR link</h3>
-            <p>Drop a GitHub Issue or PR URL into <code>⌘K</code> or the Plan Board to pull context straight into a task instead of copying threads by hand.</p>
-            <div class="feature-foot">⌘K → github.com/…/issues/N</div>
-          </article>
-
-          <article class="feature-card reveal">
-            <span class="feature-k">CLI &amp; background</span>
-            <div class="feature-big">selt verify</div>
-            <h3>Control Selt from your shell</h3>
-            <p>Open folders, run tests, launch previews, or check blocked runs with the <code>selt</code> CLI. Closing the window does not kill running agents, and desktop alerts fire when input is needed.</p>
-            <div class="feature-foot">selt open · verify · preview · attention</div>
+            <h3>Paste Issues, run from your shell</h3>
+            <p>Drop a GitHub Issue or PR URL into <code>⌘K</code> or the Plan Board, schedule recurring tasks, or drive Selt with <code>selt open</code>, <code>verify</code>, <code>board</code>, and <code>attention</code>.</p>
+            <div class="feature-foot">⌘K → GitHub URL · Scheduled Tasks · CLI</div>
           </article>
 
           <article class="feature-card reveal">
             <span class="feature-k">Companion</span>
-            <div class="feature-big">Approve</div>
-            <h3>Approve tool calls from your phone</h3>
-            <p>Turn on the local mobile web app over LAN or Tailscale, pair with a one-time code, and approve or deny commands away from your desk. No cloud relay.</p>
-            <div class="feature-foot">Local / Tailscale PWA · live SSE</div>
+            <div class="feature-big">HTTPS</div>
+            <h3>Monitor &amp; approve from your phone</h3>
+            <p>Connect over LAN, Tailscale, or a 1-click Cloudflare Quick Tunnel with a scannable QR code. Inspect redacted agent output, send prompts, and approve tool calls away from your desk.</p>
+            <div class="feature-foot">LAN · Tailscale · Cloudflare Tunnel PWA</div>
           </article>
         </div>
       </div>
@@ -716,12 +891,12 @@
           <div class="run-item reveal">
             <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 6l4 4-4 4M10 14h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <h3>Your shell</h3>
-            <p><code>selt open</code>, <code>verify</code>, <code>preview</code>, and <code>attention</code> from any terminal.</p>
+            <p><code>selt board</code>, <code>sessions send</code>, <code>handoff</code>, <code>verify</code>, and <code>preview</code> from any terminal.</p>
           </div>
           <div class="run-item reveal">
             <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="5.5" y="2.5" width="9" height="15" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M9 15h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             <h3>Your phone</h3>
-            <p>Local Companion PWA over LAN or Tailscale to approve runs away from your desk.</p>
+            <p>Remote Companion PWA over LAN, Tailscale, or Cloudflare Quick Tunnel (HTTPS).</p>
           </div>
         </div>
       </div>
@@ -776,12 +951,12 @@
             </div>
 
             <div class="install-pane active" data-install-pane="cli">
-              <p>Control Selt from any shell:</p>
+              <p>Coordinate agents and control Selt from any shell:</p>
               <div class="cmd">
                 <pre id="cmd-cli">selt open .
-selt preview http://localhost:5173
-selt verify
-selt attention</pre>
+selt board read
+selt handoff --target claude "Implement /mcp handler"
+selt sessions send --terminal term-1 "Schema updated — re-run tests"</pre>
                 <button type="button" class="copy-btn" data-copy="cmd-cli">Copy</button>
               </div>
             </div>
@@ -830,6 +1005,7 @@ cd selt &amp;&amp; ./scripts/install.sh</pre>
           <div>
             <h4>Product</h4>
             <a href="#cockpit">Workspace</a>
+            <a href="#coordination">Multi-Agent</a>
             <a href="#worldlines">Worldlines</a>
             <a href="#capabilities">Features</a>
             <a href="#safety">Safety</a>

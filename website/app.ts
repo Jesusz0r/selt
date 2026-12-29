@@ -26,6 +26,15 @@ interface ChallengeSpec {
   bNote: string;
 }
 
+interface CoordSpec {
+  svgMode: string;
+  prompt: string;
+  cmd: string;
+  targets: string;
+  delivery: string;
+  safety: string;
+}
+
 interface ShotNote {
   title: string;
   body: string;
@@ -125,6 +134,41 @@ const CHALLENGE_DATA: Record<string, ChallengeSpec> = {
   },
 };
 
+const COORD_DATA: Record<string, CoordSpec> = {
+  messages: {
+    svgMode: "Direct peer messaging",
+    prompt: "Send a message straight to another live agent tab without interrupting your typing. Selt waits until the tab is idle, pastes safely, and can notify you when it settles.",
+    cmd: "selt sessions send --terminal term-1 --notify-on-done \"API schema pinned — re-run integration tests\"",
+    targets: "Selt agent + hook-backed Claude Code",
+    delivery: "Idle-safe live inbox (cancels if you type)",
+    safety: "Project-scoped · auto-notifies caller on settle",
+  },
+  contracts: {
+    svgMode: "Shared Plan Board contracts",
+    prompt: "Publish API shapes, SQL migrations, or ownership decisions once on the Plan Board. Every worker reads the same pinned contract before editing shared boundaries.",
+    cmd: "selt board post --kind contract --topic contract:mcp \"POST /mcp -> Bearer PAT, returns { id, scope, permissions[] }\"",
+    targets: "All CLIs (Selt, Claude, Codex, Gemini, Muse, Grok)",
+    delivery: "Pinned ahead of chatter in board_read & handoffs",
+    safety: "Named topics upsert cleanly · auto-cleaned when runs finish",
+  },
+  handoff: {
+    svgMode: "Cross-CLI tab handoff",
+    prompt: "Spawn a visible worker tab in any installed CLI with its initial prompt, current Plan Board contracts, and exclusive file claims so parallel agents never collide.",
+    cmd: "selt handoff --target claude --path internal/api --no-focus \"Implement POST /mcp per pinned board contract\"",
+    targets: "agent · claude · codex · gemini · agy · muse · grok",
+    delivery: "Visible Selt tab with live activity tracking",
+    safety: "Up to 8 disjoint path claims · blocked in Worldline clones",
+  },
+  mcp: {
+    svgMode: "Built-in stdio MCP bridge",
+    prompt: "Claude Code and Codex receive Selt's 9-tool stdio MCP bridge automatically on launch without editing your global MCP config.",
+    cmd: "board_read · board_post · sessions_list · sessions_read · sessions_search · sessions_send · sessions_close · handoff · preview",
+    targets: "Auto-injected per launch for Claude Code & Codex",
+    delivery: "Scoped Unix socket token per session (SELT_CLI_SOCK)",
+    safety: "Vaulted {{secret:...}} handles stay blocked for external CLIs",
+  },
+};
+
 const SHOT_NOTES: Record<string, ShotNote[]> = {
   editor: [
     {
@@ -172,9 +216,15 @@ function initCockpit(): (mode: string) => void {
     const showPending = mode === "intake" && intakePending;
     if (attnPill) attnPill.classList.toggle("has-attn", showPending);
     setText("cockpit-attn-text", showPending ? "Attention 1" : "Attention 0");
-    setText("rail-status-sub", showPending ? "1 working · 1 attention" : "1 working · 0 attention");
+    if (mode === "collab") {
+      setText("rail-status-sub", "3 CLIs active · 0 attention");
+    } else {
+      setText("rail-status-sub", showPending ? "1 working · 1 attention" : "1 working · 0 attention");
+    }
     if (branchEl) {
-      branchEl.textContent = mode === "intake" ? "fix/issue-418-replay" : "feat/oauth-pkce";
+      if (mode === "intake") branchEl.textContent = "fix/issue-418-replay";
+      else if (mode === "collab") branchEl.textContent = "feat/hosted-mcp";
+      else branchEl.textContent = "feat/oauth-pkce";
     }
   }
 
@@ -230,6 +280,68 @@ function initCockpit(): (mode: string) => void {
         }
       }
       syncHunkSummary();
+    });
+  }
+
+  // Mode 01B: Interactive Multi-Agent Plan Board & Cross-CLI Messaging
+  let collabContracts = 1;
+  let collabMessages = 1;
+  const collabPostBtn = document.getElementById("collab-post-contract");
+  const collabSendBtn = document.getElementById("collab-send-msg");
+  const collabFeed = document.getElementById("collab-msg-feed");
+  const collabBanner = document.getElementById("collab-status-banner");
+
+  function syncCollabBadge(): void {
+    setText(
+      "collab-board-badge",
+      `${collabContracts} contract${collabContracts === 1 ? "" : "s"} · ${collabMessages} msg${collabMessages === 1 ? "" : "s"}`
+    );
+  }
+
+  if (collabPostBtn) {
+    collabPostBtn.addEventListener("click", () => {
+      collabContracts = 2;
+      setText("collab-contract-head", "PINNED CONTRACT · contract:POST /mcp (v2)");
+      setText(
+        "collab-contract-body",
+        "Added 403 viewer-downgrade rule & Mcp-Session-Id header. Codex (term-2) unblocked via board_read."
+      );
+      const codexPill = document.getElementById("collab-codex-state");
+      if (codexPill) {
+        codexPill.textContent = "working";
+        codexPill.className = "collab-pill working";
+      }
+      if (collabBanner) {
+        collabBanner.classList.add("promoted");
+        collabBanner.innerHTML =
+          "<span>✓ Contract posted to Plan Board. Codex picked up schema v2.</span><span>board_post</span>";
+      }
+      syncCollabBadge();
+    });
+  }
+
+  if (collabSendBtn) {
+    collabSendBtn.addEventListener("click", () => {
+      collabMessages += 1;
+      const claudePill = document.getElementById("collab-claude-state");
+      if (claudePill) {
+        claudePill.textContent = "inbox received";
+        claudePill.className = "collab-pill working";
+      }
+      if (collabFeed) {
+        const msgEl = document.createElement("div");
+        msgEl.className = "collab-msg";
+        msgEl.innerHTML =
+          `<div class="collab-msg-head"><span>Selt → Claude Code (term-1)</span><span style="color:var(--green)">delivered · #${collabMessages}</span></div>` +
+          "<div class=\"tui-text\">Run integration suite against the updated /mcp contract and notify on done.</div>";
+        collabFeed.replaceChildren(msgEl);
+      }
+      if (collabBanner) {
+        collabBanner.classList.add("promoted");
+        collabBanner.innerHTML =
+          "<span>✓ Delivered to term-1 once idle via selt sessions send.</span><span>notify-on-done</span>";
+      }
+      syncCollabBadge();
     });
   }
 
@@ -339,6 +451,24 @@ function initScreenshotSwitcher(): void {
   }
 }
 
+function initCoordinationLab(): void {
+  const pills = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-coord]"));
+  for (const pill of pills) {
+    pill.addEventListener("click", () => {
+      const key = pill.dataset.coord || "messages";
+      for (const p of pills) p.setAttribute("aria-pressed", String(p === pill));
+      const spec = COORD_DATA[key];
+      if (!spec) return;
+      setText("coord-svg-mode", spec.svgMode);
+      setText("coord-prompt-text", spec.prompt);
+      setText("coord-cmd-out", spec.cmd);
+      setText("coord-meta-targets", spec.targets);
+      setText("coord-meta-delivery", spec.delivery);
+      setText("coord-meta-safety", spec.safety);
+    });
+  }
+}
+
 function initChallengeLab(): void {
   const pills = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-challenge]"));
   for (const pill of pills) {
@@ -424,15 +554,17 @@ function initCommandPalette(switchCockpitMode: (mode: string) => void): void {
 
   const commands: PaletteCommand[] = [
     { label: "Demo: Hunk review", category: "Workspace", run: () => { switchCockpitMode("diff"); document.getElementById("cockpit")?.scrollIntoView(); } },
+    { label: "Demo: Multi-Agent Board", category: "Workspace", run: () => { switchCockpitMode("collab"); document.getElementById("cockpit")?.scrollIntoView(); } },
     { label: "Demo: Worldlines", category: "Workspace", run: () => { switchCockpitMode("worldlines"); document.getElementById("cockpit")?.scrollIntoView(); } },
     { label: "Demo: Localhost inspector", category: "Workspace", run: () => { switchCockpitMode("inspector"); document.getElementById("cockpit")?.scrollIntoView(); } },
     { label: "Demo: GitHub + Companion", category: "Workspace", run: () => { switchCockpitMode("intake"); document.getElementById("cockpit")?.scrollIntoView(); } },
+    { label: "Jump to Multi-Agent Coordination", category: "Section", run: () => { document.getElementById("coordination")?.scrollIntoView(); } },
     { label: "Jump to desktop app screenshots", category: "Section", run: () => { document.getElementById("screenshots")?.scrollIntoView(); } },
     { label: "Jump to Worldlines", category: "Section", run: () => { document.getElementById("worldlines")?.scrollIntoView(); } },
     { label: "Jump to features", category: "Section", run: () => { document.getElementById("capabilities")?.scrollIntoView(); } },
     { label: "Jump to safety", category: "Section", run: () => { document.getElementById("safety")?.scrollIntoView(); } },
     { label: "Jump to download", category: "Section", run: () => { document.getElementById("install")?.scrollIntoView(); } },
-    { label: "Copy CLI commands", category: "Action", run: () => { void copyText("selt open .\nselt preview http://localhost:5173\nselt verify\nselt attention"); } },
+    { label: "Copy CLI commands", category: "Action", run: () => { void copyText("selt open .\nselt board read\nselt handoff --target claude \"Implement /mcp handler\"\nselt sessions send --terminal term-1 \"Schema updated — re-run tests\""); } },
     { label: "Open User Guide", category: "Docs", run: () => { window.location.href = "guide.html"; } },
     { label: "Open Changelog", category: "Docs", run: () => { window.location.href = "changelog.html"; } },
   ];
@@ -548,6 +680,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initReveal();
   const switchMode = initCockpit();
   initScreenshotSwitcher();
+  initCoordinationLab();
   initChallengeLab();
   initInstallConsole();
   initCommandPalette(switchMode);

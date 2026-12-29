@@ -1718,6 +1718,83 @@ h1, h2, h3 {
   font-size: 15px;
 }
 
+/* Mode 01B: Multi-Agent Plan Board & Cross-CLI Messaging */
+.collab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.collab-row {
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.collab-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+.collab-row-sub {
+  font-family: var(--code);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.collab-pill {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.collab-pill.working { background: var(--green-dim); color: var(--green); }
+.collab-pill.waiting { background: var(--accent-dim); color: var(--accent); }
+.collab-pill.idle { background: var(--purple-dim); color: var(--purple); }
+
+.collab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+}
+.collab-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.collab-msg {
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.collab-msg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text);
+}
+
+.coord-cmd {
+  margin: 0 0 18px;
+}
+.coord-cmd pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
