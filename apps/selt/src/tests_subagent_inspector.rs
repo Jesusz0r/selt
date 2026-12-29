@@ -11,8 +11,8 @@ use selt_shared::bg_jobs::{
 };
 use selt_shared::subagent_approval::SubagentApprovalRequest;
 use selt_shared::subagent_wire::{
-    SUBAGENT_TASK_VERSION, SubagentOutcome, SubagentResultFile, SubagentTaskFile,
-    append_subagent_trace_event, subagent_live_file_name, write_subagent_marker,
+    SUBAGENT_RESULT_VERSION, SUBAGENT_TASK_VERSION, SubagentOutcome, SubagentResultFile,
+    SubagentTaskFile, append_subagent_trace_event, subagent_live_file_name, write_subagent_marker,
     write_subagent_result_file, write_subagent_task_file,
 };
 use selt_shared::usage::UsageTotals;
@@ -127,10 +127,11 @@ fn desktop_inspector_lists_inspects_redacts_and_stops_background_commands_and_up
     rt.key(KeyEvent::from(Key::Text("f".into())));
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.subagent_inspector.detail_follow);
-    assert!(rt.presented("subagent-inspector-following-pill").is_none());
+    assert!(rt.find("subagent-inspector-following-pill").is_none());
     rt.key(KeyEvent::from(Key::Text("f".into())));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.subagent_inspector.detail_follow);
+    assert!(rt.find("subagent-inspector-following-pill").is_some());
 
     // 'x' requests stop via canonical `.stop` marker without blocking UI I/O.
     rt.key(KeyEvent::from(Key::Text("x".into())));
@@ -246,39 +247,23 @@ fn desktop_inspector_shows_usage_error_copy_button_and_inline_subagent_approvals
         created_at,
     };
 
-    write_subagent_task_file(&events_dir, &mk_task("bg-live", "Run migration", 2_000)).unwrap();
+    write_subagent_task_file(&events_dir, &mk_task("bg-1", "Run migration", 2_000)).unwrap();
     write_subagent_marker(
         &events_dir,
-        subagent_live_file_name(&tid, "bg-live").as_deref(),
+        subagent_live_file_name(&tid, "bg-1").as_deref(),
     );
 
-    write_subagent_task_file(&events_dir, &mk_task("bg-failed", "Build release", 3_000)).unwrap();
-    append_subagent_trace_event(
-        &events_dir,
-        &tid,
-        "bg-failed",
-        "assistant",
-        None,
-        "Step 1",
-        None,
-    );
-    append_subagent_trace_event(
-        &events_dir,
-        &tid,
-        "bg-failed",
-        "assistant",
-        None,
-        "Step 2",
-        None,
-    );
+    write_subagent_task_file(&events_dir, &mk_task("bg-2", "Build release", 3_000)).unwrap();
+    append_subagent_trace_event(&events_dir, &tid, "bg-2", "assistant", None, "Step 1", None);
+    append_subagent_trace_event(&events_dir, &tid, "bg-2", "assistant", None, "Step 2", None);
     let mut usage = UsageTotals::default();
     usage.record_turn(1_200, 400, 0, 300, Some(0.042));
     write_subagent_result_file(
         &events_dir,
         &tid,
         &SubagentResultFile {
-            version: SUBAGENT_TASK_VERSION,
-            run_id: "bg-failed".to_string(),
+            version: SUBAGENT_RESULT_VERSION,
+            run_id: "bg-2".to_string(),
             outcome: SubagentOutcome::Failed,
             result: String::new(),
             error: Some("linker failed with exit code 1".to_string()),
@@ -296,7 +281,7 @@ fn desktop_inspector_shows_usage_error_copy_button_and_inline_subagent_approvals
         .push(SubagentApprovalRequest {
             request_id: "req-1".to_string(),
             parent_terminal_id: tid.clone(),
-            run_id: "bg-live".to_string(),
+            run_id: "bg-1".to_string(),
             command: "rm -rf build/cache".to_string(),
             reason: "Clean stale build artifacts".to_string(),
             created_at: 2_500,
@@ -311,29 +296,26 @@ fn desktop_inspector_shows_usage_error_copy_button_and_inline_subagent_approvals
     // Subagent with pending approval sorts first.
     assert_eq!(
         rt.state.subagent_inspector.items[0].key,
-        format!("sub-{tid}-bg-live")
+        format!("sub-{tid}-bg-1")
     );
 
-    // Open bg-live Detail and approve inline without leaving the inspector.
+    // Open bg-1 Detail and approve inline without leaving the inspector.
     rt.key(KeyEvent::from(Key::Enter));
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("subagent-inspector-approval-req-1").is_some());
-    assert!(rt.presented("subagent-inspector-approve-req-1").is_some());
+    assert!(rt.find("subagent-inspector-approval-req-1").is_some());
+    assert!(rt.find("subagent-inspector-approve-req-1").is_some());
     rt.click("subagent-inspector-approve-req-1");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.plan_board_ui.pending_approvals.is_empty());
-    assert!(rt.presented("subagent-inspector-approval-req-1").is_none());
+    assert!(rt.find("subagent-inspector-approval-req-1").is_none());
 
-    // Switch right to bg-failed Detail: verify status pill, usage summary, copy-error button,
+    // Switch right to bg-2 Detail: verify status pill, usage summary, copy-error button,
     // and single-card Up/Down scrolling.
     rt.key(KeyEvent::from(Key::Right));
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("subagent-inspector-detail-status").is_some());
-    assert!(rt.presented("subagent-inspector-usage").is_some());
-    assert!(
-        rt.presented("subagent-inspector-copy-subagent-error")
-            .is_some()
-    );
+    assert!(rt.find("subagent-inspector-detail-status").is_some());
+    assert!(rt.find("subagent-inspector-usage").is_some());
+    assert!(rt.find("subagent-inspector-copy-subagent-error").is_some());
     assert_eq!(rt.state.subagent_inspector.detail_line_cursor, 0);
     rt.key(KeyEvent::from(Key::Down));
     rt.frame(1.0 / 60.0);

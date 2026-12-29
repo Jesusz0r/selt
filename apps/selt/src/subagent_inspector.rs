@@ -4147,7 +4147,7 @@ mod tests {
             &events_dir,
             &SubagentTaskFile {
                 version: SUBAGENT_TASK_VERSION,
-                run_id: "bg-a".to_string(),
+                run_id: "bg-1".to_string(),
                 task: "Project A work".to_string(),
                 brief: "Inspect project A".to_string(),
                 resume_run_id: None,
@@ -4168,7 +4168,7 @@ mod tests {
         .unwrap();
         write_subagent_marker(
             &events_dir,
-            subagent_live_file_name(&parent_a, "bg-a").as_deref(),
+            subagent_live_file_name(&parent_a, "bg-1").as_deref(),
         );
 
         let mut rt = test_runtime_with(state);
@@ -4212,8 +4212,8 @@ mod tests {
         rt.state.terminals.tabs.retain(|t| t.id != child_a1);
         rt.update(|s, _| rebuild_inspector_items(s));
         rt.frame(1.0 / 60.0);
-        assert!(rt.presented("subagent-inspector-ended-pill").is_some());
-        assert!(rt.presented("subagent-inspector-open-tab").is_none());
+        assert!(rt.find("subagent-inspector-ended-pill").is_some());
+        assert!(rt.find("subagent-inspector-open-tab").is_none());
         rt.key(KeyEvent::from(Key::Enter));
         rt.frame(1.0 / 60.0);
         assert!(rt.state.subagent_inspector.open);
