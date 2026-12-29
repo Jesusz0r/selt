@@ -23,6 +23,7 @@ use selt_runtime::external_cli::transcript::{
     read_external_transcript_session,
 };
 use selt_runtime::secret_vault::SecretRedactor;
+use selt_shared::bg_jobs::{BgJobSummary, list_bg_jobs};
 use selt_shared::subagent_inspector::{
     SubagentInspectDetail, SubagentInspectStatus, SubagentInspectSummary, SubagentTraceKind,
     list_subagent_runs, load_subagent_detail,
@@ -59,6 +60,9 @@ pub(crate) enum InspectorItemKind {
         parent_title: String,
         cli_label: String,
         subagent_id: String,
+        agent_type: Option<String>,
+        description: Option<String>,
+        transcript_path: Option<PathBuf>,
     },
     ChildSession {
         terminal_id: String,
@@ -119,11 +123,13 @@ pub(crate) enum InspectorDetailPayload {
 struct InspectorListJob {
     generation: u64,
     events_dir: PathBuf,
+    redactor: SecretRedactor,
 }
 
 struct InspectorListResult {
     generation: u64,
     runs: Vec<SubagentInspectSummary>,
+    bg_jobs: Vec<BgJobSummary>,
 }
 
 enum InspectorDetailJob {
@@ -163,11 +169,45 @@ struct InspectorDetailResult {
     result: Result<InspectorDetailPayload, String>,
 }
 
+fn redact_subagent_summary(
+    mut summary: SubagentInspectSummary,
+    redactor: &SecretRedactor,
+) -> SubagentInspectSummary {
+    summary.task = redactor.redact_str(&summary.task);
+    for path in &mut summary.paths {
+        *path = redactor.redact_str(path);
+    }
+    if let Some(ref act) = summary.latest_activity {
+        summary.latest_activity = Some(redactor.redact_str(act));
+    }
+    if let Some(ref err) = summary.error {
+        summary.error = Some(redactor.redact_str(err));
+    }
+    summary
+}
+
+fn redact_bg_job_summary(mut summary: BgJobSummary, redactor: &SecretRedactor) -> BgJobSummary {
+    summary.manifest.command = redactor.redact_str(&summary.manifest.command);
+    summary.manifest.cwd = redactor.redact_str(&summary.manifest.cwd);
+    if let Some(ref out) = summary.latest_output {
+        summary.latest_output = Some(redactor.redact_str(out));
+    }
+    summary
+}
+
 fn run_inspector_list_job(job: InspectorListJob) -> InspectorListResult {
-    let runs = list_subagent_runs(&job.events_dir, None);
+    let runs = list_subagent_runs(&job.events_dir, None)
+        .into_iter()
+        .map(|s| redact_subagent_summary(s, &job.redactor))
+        .collect();
+    let bg_jobs = list_bg_jobs(&job.events_dir, None)
+        .into_iter()
+        .map(|b| redact_bg_job_summary(b, &job.redactor))
+        .collect();
     InspectorListResult {
         generation: job.generation,
         runs,
+        bg_jobs,
     }
 }
 
@@ -176,9 +216,9 @@ fn redact_subagent_detail(
     redactor: &SecretRedactor,
 ) -> SubagentInspectDetail {
     detail.brief = redactor.redact_str(&detail.brief);
-    detail.summary.task = redactor.redact_str(&detail.summary.task);
-    if let Some(ref act) = detail.summary.latest_activity {
-        detail.summary.latest_activity = Some(redactor.redact_str(act));
+    detail.summary = redact_subagent_summary(detail.summary, redactor);
+    for path in &mut detail.touched {
+        *path = redactor.redact_str(path);
     }
     if let Some(ref res) = detail.result {
         detail.result = Some(redactor.redact_str(res));
@@ -203,9 +243,11 @@ fn run_inspector_detail_job(job: InspectorDetailJob) -> InspectorDetailResult {
             run_id,
             redactor,
         } => {
-            let result = load_subagent_detail(&events_dir, &parent_tid, &run_id).map(|d| {
-                InspectorDetailPayload::Subagent(Box::new(redact_subagent_detail(d, &redactor)))
-            });
+            let result = load_subagent_detail(&events_dir, &parent_tid, &run_id)
+                .map(|d| {
+                    InspectorDetailPayload::Subagent(Box::new(redact_subagent_detail(d, &redactor)))
+                })
+                .map_err(|err| redactor.redact_str(&err));
             InspectorDetailResult {
                 generation,
                 item_key,
@@ -221,6 +263,7 @@ fn run_inspector_detail_job(job: InspectorDetailJob) -> InspectorDetailResult {
             vt_fallback,
             redactor,
         } => {
+            let safe_title = redactor.redact_str(&title);
             let result = match selt_agent::tools::sessions::read_project_session(
                 &sessions_root,
                 &session_id,
@@ -232,7 +275,7 @@ fn run_inspector_detail_job(job: InspectorDetailJob) -> InspectorDetailResult {
                     let text = redactor.redact_str(&out.text);
                     let lines: Vec<String> = text.lines().map(ToString::to_string).collect();
                     Ok(InspectorDetailPayload::Transcript {
-                        header: format!("{title} · {} messages", out.total_messages),
+                        header: format!("{safe_title} · {} messages", out.total_messages),
                         lines,
                         raw_text: text,
                     })
@@ -241,12 +284,12 @@ fn run_inspector_detail_job(job: InspectorDetailJob) -> InspectorDetailResult {
                     let text = redactor.redact_str(&vt_fallback);
                     let lines: Vec<String> = text.lines().map(ToString::to_string).collect();
                     Ok(InspectorDetailPayload::Transcript {
-                        header: format!("{title} · live terminal"),
+                        header: format!("{safe_title} · live terminal"),
                         lines,
                         raw_text: text,
                     })
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(redactor.redact_str(&err)),
             };
             InspectorDetailResult {
                 generation,
@@ -313,6 +356,7 @@ pub(crate) struct SubagentInspectorState {
     pub(crate) origin_pane: ActivePane,
     pub(crate) items: Vec<InspectorItem>,
     pub(crate) cached_runs: Vec<SubagentInspectSummary>,
+    pub(crate) cached_bg_jobs: Vec<BgJobSummary>,
     pub(crate) selected: usize,
     pub(crate) user_navigated: bool,
     pub(crate) list_loading: bool,
@@ -336,6 +380,7 @@ impl Default for SubagentInspectorState {
             origin_pane: ActivePane::Terminal,
             items: Vec::new(),
             cached_runs: Vec::new(),
+            cached_bg_jobs: Vec::new(),
             selected: 0,
             user_navigated: false,
             list_loading: false,
@@ -465,7 +510,7 @@ fn rebuild_inspector_items(state: &mut AppState) {
             .tabs
             .iter()
             .find(|t| t.id == run.parent_terminal_id)
-            .map(|t| t.title.clone())
+            .map(|t| state.secret_vault.redact_str(&t.title))
             .unwrap_or_else(|| "Agent".to_string());
         subagent_items.push(InspectorItem {
             key: format!("sub-{}-{}", run.parent_terminal_id, run.run_id),
@@ -490,28 +535,45 @@ fn rebuild_inspector_items(state: &mut AppState) {
 
     // External CLI internal subagents from live SubagentStart hooks.
     for tab in &state.terminals.tabs {
-        if tab.project_key != active_proj || tab.active_subagent_ids.is_empty() {
+        if tab.project_key != active_proj
+            || tab.exited_code.is_some()
+            || tab.active_subagent_ids.is_empty()
+        {
             continue;
         }
         let cli_label = match &tab.kind {
             TerminalTabKind::ExternalCli { label, .. } => label.clone(),
             _ => "Agent".to_string(),
         };
+        let parent_title = state.secret_vault.redact_str(&tab.title);
         let mut ids: Vec<&String> = tab.active_subagent_ids.iter().collect();
         ids.sort();
         for sub_id in ids {
+            let meta = tab.active_subagent_meta.get(sub_id);
+            let agent_type = meta
+                .and_then(|m| m.agent_type.as_deref())
+                .map(|s| state.secret_vault.redact_str(s));
+            let description = meta
+                .and_then(|m| m.description.as_deref())
+                .map(|s| state.secret_vault.redact_str(s));
+            let transcript_path = meta.and_then(|m| m.transcript_path.clone());
             let display_id = if sub_id == "__anon__" {
-                "background subagent".to_string()
+                agent_type
+                    .clone()
+                    .unwrap_or_else(|| "background subagent".to_string())
             } else {
-                sub_id.clone()
+                state.secret_vault.redact_str(sub_id)
             };
             subagent_items.push(InspectorItem {
                 key: format!("extsub-{}-{}", tab.id, sub_id),
                 kind: InspectorItemKind::ExternalSubagent {
                     terminal_id: tab.id.clone(),
-                    parent_title: tab.title.clone(),
+                    parent_title: parent_title.clone(),
                     cli_label: cli_label.clone(),
                     subagent_id: display_id,
+                    agent_type,
+                    description,
+                    transcript_path,
                 },
             });
         }
@@ -549,7 +611,7 @@ fn rebuild_inspector_items(state: &mut AppState) {
             kind: InspectorItemKind::ChildSession {
                 terminal_id: tab.id.clone(),
                 session_id,
-                title: tab.title.clone(),
+                title: state.secret_vault.redact_str(&tab.title),
                 cli_label,
                 cli_id,
                 model,
@@ -612,6 +674,7 @@ pub(crate) fn refresh_inspector_list(state: &mut AppState) {
     let job = InspectorListJob {
         generation: state.subagent_inspector.list_gen,
         events_dir,
+        redactor: state.secret_vault.redactor(),
     };
     if let Some(wake) = state.bg_wake.clone() {
         state.subagent_inspector.list_loading = true;
@@ -621,6 +684,7 @@ pub(crate) fn refresh_inspector_list(state: &mut AppState) {
     } else {
         let res = run_inspector_list_job(job);
         state.subagent_inspector.cached_runs = res.runs;
+        state.subagent_inspector.cached_bg_jobs = res.bg_jobs;
         state.subagent_inspector.list_loading = false;
         rebuild_inspector_items(state);
     }
@@ -666,6 +730,7 @@ fn load_detail_for_item(state: &mut AppState, item: &InspectorItem) {
             terminal_id,
             cli_label,
             subagent_id,
+            transcript_path,
             ..
         } => {
             let Some(tab) = state.terminals.tabs.iter().find(|t| t.id == *terminal_id) else {
@@ -684,7 +749,9 @@ fn load_detail_for_item(state: &mut AppState, item: &InspectorItem) {
                 cli_kind,
                 cli_label: format!("{cli_label} · {subagent_id}"),
                 session_label: subagent_id.clone(),
-                transcript_path: tab.transcript_path.clone(),
+                transcript_path: transcript_path
+                    .clone()
+                    .or_else(|| tab.transcript_path.clone()),
                 vt_snapshot: tab.emulator.recent_text(200, 24 * 1024),
                 data_dir: state.workspace.data_dir().to_path_buf(),
                 redactor,
@@ -789,6 +856,7 @@ pub(crate) fn poll_subagent_inspector(state: &mut AppState) -> bool {
     for res in state.subagent_inspector.list_worker.drain() {
         if res.generation == state.subagent_inspector.list_gen {
             state.subagent_inspector.cached_runs = res.runs;
+            state.subagent_inspector.cached_bg_jobs = res.bg_jobs;
             state.subagent_inspector.list_loading = false;
             rebuild_inspector_items(state);
             changed = true;
@@ -1058,19 +1126,31 @@ fn list_row(
             parent_title,
             cli_label,
             subagent_id,
+            agent_type,
+            description,
             ..
-        } => (
-            subagent_id.clone(),
-            format!("Inside {parent_title}"),
-            cli_label.clone(),
-            p.purple,
-            p.purple.alpha(0.14),
-            "Running".to_string(),
-            p.accent,
-            p.accent.alpha(0.14),
-            true,
-            None,
-        ),
+        } => {
+            let title = match agent_type.as_deref() {
+                Some(kind) if kind != subagent_id => format!("{kind} ({subagent_id})"),
+                _ => subagent_id.clone(),
+            };
+            let subtitle = match description.as_deref() {
+                Some(desc) => format!("{desc} · inside {parent_title}"),
+                None => format!("Inside {parent_title}"),
+            };
+            (
+                title,
+                subtitle,
+                cli_label.clone(),
+                p.purple,
+                p.purple.alpha(0.14),
+                "Running".to_string(),
+                p.accent,
+                p.accent.alpha(0.14),
+                true,
+                None,
+            )
+        }
         InspectorItemKind::ChildSession {
             title,
             cli_label,

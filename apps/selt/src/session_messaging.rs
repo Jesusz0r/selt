@@ -1959,9 +1959,34 @@ impl AppState {
         (source_tid, source_project)
     }
 
+    /// Canonical Worldline caller check across all identity keys so mixed-field
+    /// payloads (`terminalId` normal + `sourceTerminalId` Worldline) cannot bypass isolation.
+    fn is_cli_source_worldline(&self, cmd: &Value) -> bool {
+        if cmd
+            .get("worldlineCandidate")
+            .or_else(|| cmd.get("worldline_candidate"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        ["terminalId", "sourceTerminalId", "source_terminal_id"]
+            .iter()
+            .filter_map(|k| non_empty_trimmed(cmd.get(*k)))
+            .any(|stid| self.worldlines.is_candidate_terminal(stid))
+    }
+
     pub(crate) fn handle_cli_session_list_live(&mut self, pending: PendingCliCommand) {
         let (source_tid, source_project) = self.resolve_cli_source_project(&pending.command);
+        if self.is_cli_source_worldline(&pending.command) {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "Cannot list sibling sessions across an isolated Worldline boundary",
+            ));
+            return;
+        }
 
+        let project_tasks = self.tasks_for_project(&source_project);
+        let mut tab_tids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let list: Vec<Value> = self
             .terminals
             .tabs
@@ -1970,6 +1995,7 @@ impl AppState {
                 t.project_key == source_project && !self.worldlines.is_candidate_terminal(&t.id)
             })
             .map(|tab| {
+                tab_tids.insert(tab.id.clone());
                 let (kind, session_id, cli_id) = match &tab.kind {
                     TerminalTabKind::Agent { session_id, .. } => {
                         ("agent", session_id.clone(), None)
@@ -1984,39 +2010,154 @@ impl AppState {
                     .then_some(tab.hooks_seen);
                 let is_self = source_tid.as_deref() == Some(tab.id.as_str());
                 let busy = self.is_terminal_busy(&tab.id);
+                let model = self
+                    .terminals
+                    .activity
+                    .activity_for(&tab.id)
+                    .and_then(|a| a.model.clone());
                 let parent_terminal_id = tab.handoff_parent.as_ref().map(|p| p.terminal_id.clone());
+                let board_entry = self
+                    .plan_board_ui
+                    .board_sessions
+                    .iter()
+                    .find(|s| s.project_key == source_project && s.terminal_id == tab.id);
+                let waiting_on_tasks: Vec<String> = board_entry
+                    .map(|s| s.waiting_on_tasks.clone())
+                    .unwrap_or_default();
+                let blocked_owned_task = project_tasks.iter().find(|t| {
+                    t.owner_terminal_id.as_deref() == Some(tab.id.as_str())
+                        && t.state != PlanTaskState::Done
+                        && t.blocked_reason.is_some()
+                });
+                let owned_task = blocked_owned_task.or_else(|| {
+                    project_tasks.iter().find(|t| {
+                        t.owner_terminal_id.as_deref() == Some(tab.id.as_str())
+                            && t.state != PlanTaskState::Done
+                    })
+                });
+                let blocked_reason = blocked_owned_task
+                    .and_then(|t| t.blocked_reason.as_deref())
+                    .map(|r| self.secret_vault.redact_str(r));
+                let owner_task_text = owned_task.map(|t| self.secret_vault.redact_str(&t.text));
+                let review_tasks: Vec<String> = project_tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        t.reviewer_terminal_id.as_deref() == Some(tab.id.as_str())
+                            && t.state != PlanTaskState::Done
+                    })
+                    .map(|(idx, t)| {
+                        let id = t.id.clone().unwrap_or_else(|| format!("T{}", idx + 1));
+                        if t.review_round > 1 {
+                            format!("{id} R{}", t.review_round)
+                        } else {
+                            id
+                        }
+                    })
+                    .collect();
+                let status = if tab.exited_code.is_some() {
+                    "exited"
+                } else if blocked_reason.is_some() {
+                    "blocked"
+                } else if board_entry.is_some_and(|s| {
+                    s.status == BoardSessionStatus::StandBy || !s.waiting_on_tasks.is_empty()
+                }) {
+                    "standby"
+                } else if busy {
+                    "working"
+                } else {
+                    "idle"
+                };
+                let mut active_subagent_ids: Vec<String> = if tab.exited_code.is_some() {
+                    Vec::new()
+                } else {
+                    tab.active_subagent_ids
+                        .iter()
+                        .map(|id| {
+                            if id == "__anon__" {
+                                "background".to_string()
+                            } else {
+                                self.secret_vault.redact_str(id)
+                            }
+                        })
+                        .collect()
+                };
+                active_subagent_ids.sort();
+                let active_bg_jobs = self
+                    .subagent_inspector
+                    .cached_bg_jobs
+                    .iter()
+                    .filter(|j| j.manifest.terminal_id == tab.id && j.manifest.status.is_active())
+                    .count();
+                let redacted_title = self.secret_vault.redact_str(&tab.title);
                 json!({
                     "terminalId": tab.id,
                     "sessionId": session_id,
-                    "title": tab.title,
+                    "title": redacted_title,
                     "kind": kind,
                     "cli": cli_id,
+                    "model": model,
+                    "status": status,
                     "messageable": messageable,
                     "hooksSeen": hooks_seen,
                     "isSelf": is_self,
                     "busy": busy,
                     "exited": tab.exited_code.is_some(),
                     "parentTerminalId": parent_terminal_id,
+                    "waitingOnTasks": waiting_on_tasks,
+                    "blockedReason": blocked_reason,
+                    "reviewTasks": review_tasks,
+                    "ownerTaskText": owner_task_text,
+                    "activeSubagentIds": active_subagent_ids,
+                    "activeBgJobs": active_bg_jobs,
                 })
             })
             .collect();
 
-        let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
-            "Live sessions",
-            Some(json!({ "sessions": list })),
-        ));
+        if let Some(events_dir) = self.terminals.events_dir().cloned()
+            && !tab_tids.is_empty()
+        {
+            let reply_tx = pending.reply_tx;
+            let mut enriched = list;
+            let _ = std::thread::Builder::new()
+                .name("selt-session-list-live".into())
+                .spawn(move || {
+                    let live_bg = selt_shared::bg_jobs::list_bg_jobs_for_terminals(
+                        &events_dir,
+                        Some(&tab_tids),
+                    );
+                    let mut counts: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
+                    for job in live_bg {
+                        if job.manifest.status.is_active() {
+                            *counts.entry(job.manifest.terminal_id).or_insert(0) += 1;
+                        }
+                    }
+                    for entry in &mut enriched {
+                        if let Some(obj) = entry.as_object_mut()
+                            && let Some(tid) = obj.get("terminalId").and_then(Value::as_str)
+                        {
+                            let n = counts.get(tid).copied().unwrap_or(0);
+                            obj.insert("activeBgJobs".into(), json!(n));
+                        }
+                    }
+                    let _ = reply_tx.send(CliControlResponse::ok_msg(
+                        "Live sessions",
+                        Some(json!({ "sessions": enriched })),
+                    ));
+                });
+        } else {
+            let _ = pending.reply_tx.send(CliControlResponse::ok_msg(
+                "Live sessions",
+                Some(json!({ "sessions": list })),
+            ));
+        }
     }
 
     pub(crate) fn handle_cli_session_read(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
         let (source_tid, source_project) = self.resolve_cli_source_project(cmd);
-        let source_is_worldline = cmd
-            .get("worldlineCandidate")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || source_tid
-                .as_deref()
-                .is_some_and(|stid| self.worldlines.is_candidate_terminal(stid));
+        let source_is_worldline = self.is_cli_source_worldline(cmd);
         let target_tid = first_non_empty_trimmed(cmd, &["targetTerminalId", "target_terminal_id"]);
         let target_sid = first_non_empty_trimmed(
             cmd,
@@ -2303,6 +2444,12 @@ impl AppState {
     pub(crate) fn handle_cli_session_search(&mut self, pending: PendingCliCommand) {
         let cmd = &pending.command;
         let (_, source_project) = self.resolve_cli_source_project(cmd);
+        if self.is_cli_source_worldline(cmd) {
+            let _ = pending.reply_tx.send(CliControlResponse::err(
+                "Cannot search sibling sessions across an isolated Worldline boundary",
+            ));
+            return;
+        }
         let Some(query) = non_empty_trimmed(cmd.get("query")).map(ToString::to_string) else {
             let _ = pending.reply_tx.send(CliControlResponse::err(
                 "session_search requires a non-empty query",
@@ -2311,14 +2458,18 @@ impl AppState {
         };
         let limit = cmd.get("limit").and_then(Value::as_u64).map(|n| n as usize);
         let data_dir = self.workspace.data_dir().to_path_buf();
+        let redactor = self.secret_vault.redactor();
         let reply_tx = pending.reply_tx;
         std::thread::spawn(move || {
             let root =
                 crate::commands::resolve_sessions_root_for_project(&data_dir, &source_project);
             let resp =
                 match selt_agent::tools::sessions::search_project_sessions(&root, &query, limit) {
-                    Ok(payload) => CliControlResponse::ok_msg("Session search", Some(payload)),
-                    Err(err) => CliControlResponse::err(err),
+                    Ok(mut payload) => {
+                        redactor.redact_json(&mut payload);
+                        CliControlResponse::ok_msg("Session search", Some(payload))
+                    }
+                    Err(err) => CliControlResponse::err(redactor.redact_str(&err)),
                 };
             let _ = reply_tx.send(resp);
         });

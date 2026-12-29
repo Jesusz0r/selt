@@ -1139,6 +1139,7 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
     {
         tab.user_input_dirty = false;
         tab.active_subagent_ids.clear();
+        tab.active_subagent_meta.clear();
     }
     let has_session_end = !is_subagent_event
         && facts
@@ -1153,6 +1154,7 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
         {
             tab.session_ending = true;
             tab.active_subagent_ids.clear();
+            tab.active_subagent_meta.clear();
         }
         state
             .plan_board_ui
@@ -1195,23 +1197,43 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
     {
         for fact in &facts {
             match fact {
-                HookFact::ExternalSubagentStart { id } => {
-                    if tab.active_subagent_ids.len() < 64 {
-                        tab.active_subagent_ids
-                            .insert(id.clone().unwrap_or_else(|| "__anon__".to_string()));
+                HookFact::ExternalSubagentStart {
+                    id,
+                    agent_type,
+                    description,
+                    transcript_path,
+                } => {
+                    let key = id.clone().unwrap_or_else(|| "__anon__".to_string());
+                    if tab.active_subagent_ids.len() < 64 || tab.active_subagent_ids.contains(&key)
+                    {
+                        tab.active_subagent_ids.insert(key.clone());
+                        if agent_type.is_some()
+                            || description.is_some()
+                            || transcript_path.is_some()
+                        {
+                            tab.active_subagent_meta.insert(
+                                key,
+                                selt_terminal::state::ExternalSubagentMeta {
+                                    agent_type: agent_type.clone(),
+                                    description: description.clone(),
+                                    transcript_path: transcript_path.clone(),
+                                },
+                            );
+                        } else {
+                            tab.active_subagent_meta.remove(&key);
+                        }
                     }
                 }
                 HookFact::ExternalSubagentStop { id } => {
-                    if let Some(key) = id.as_deref() {
-                        tab.active_subagent_ids.remove(key);
-                    } else {
-                        tab.active_subagent_ids.remove("__anon__");
-                    }
+                    let key = id.as_deref().unwrap_or("__anon__");
+                    tab.active_subagent_ids.remove(key);
+                    tab.active_subagent_meta.remove(key);
                 }
                 HookFact::ExternalReady
                     if !is_subagent_event && event_name == Some("SessionStart") =>
                 {
                     tab.active_subagent_ids.clear();
+                    tab.active_subagent_meta.clear();
                 }
                 _ => {}
             }

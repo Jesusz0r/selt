@@ -1102,7 +1102,214 @@ fn cli_session_list_live_filters_by_project_and_reports_busy_exited_parent() {
         .unwrap();
     assert_eq!(c_row["busy"], false);
     assert_eq!(c_row["exited"], true);
+    assert_eq!(c_row["status"], "exited");
     assert_eq!(c_row["parentTerminalId"], t_agent);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn cli_session_list_live_and_search_enforce_worldline_isolation_and_secret_redaction() {
+    use std::sync::mpsc;
+
+    use selt_runtime::cli_server::PendingCliCommand;
+    use selt_runtime::plan_board::{
+        BoardSessionEntry, BoardSessionStatus, PlanTask, PlanTaskState,
+    };
+    use selt_terminal::state::TerminalTabKind;
+    use serde_json::json;
+
+    let data_dir = temp_dir("session-ipc-sec-data");
+    let proj_dir = temp_dir("session-ipc-sec-proj");
+    let mut state = AppState::with_data_dir(data_dir.clone());
+    state.open_project_dir(&proj_dir).unwrap();
+    let proj_key = state.active_project_key();
+
+    let secret_val = "sk-live-secret-token-987654321";
+    let _ = state
+        .secret_vault
+        .store("API_KEY", "test", secret_val, 1_000);
+
+    let t_worker = state.terminals.seed_demo_tab("agent", b"w\r\n");
+    let t_done_owner = state.terminals.seed_demo_tab("agent", b"d\r\n");
+    if let Some(t) = state.terminals.tabs.iter_mut().find(|t| t.id == t_worker) {
+        t.project_key = proj_key.clone();
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-w".into()),
+            session_file: None,
+        };
+        t.active_subagent_ids.insert(format!("sub-{secret_val}"));
+    }
+    if let Some(t) = state
+        .terminals
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == t_done_owner)
+    {
+        t.project_key = proj_key.clone();
+        t.exited_code = Some(0);
+        t.kind = TerminalTabKind::Agent {
+            session_id: Some("sess-d".into()),
+            session_file: None,
+        };
+        t.active_subagent_ids.insert("ghost-sub".into());
+    }
+    state.plan_board_ui.board_sessions.push(BoardSessionEntry {
+        terminal_id: t_worker.clone(),
+        project_key: proj_key.clone(),
+        session_id: Some("sess-w".into()),
+        title: "Worker".into(),
+        parent_terminal_id: None,
+        task_text: None,
+        paths: Vec::new(),
+        status: BoardSessionStatus::StandBy,
+        messageable: true,
+        waiting_on_tasks: vec!["T2".into()],
+    });
+    // Non-blocked active task precedes blocked task: blocked_reason must still win.
+    state.plan_board_ui.tasks.push(PlanTask {
+        text: "Earlier active task".into(),
+        paths: Vec::new(),
+        state: PlanTaskState::Active,
+        model: None,
+        worker_id: None,
+        claimed: None,
+        candidate: None,
+        source: None,
+        dispatch_result: None,
+        owner_terminal_id: Some(t_worker.clone()),
+        owner_session_id: Some("sess-w".into()),
+        reviewer_terminal_id: None,
+        reviewer_target: None,
+        reviewer_model: None,
+        blocked_reason: None,
+        id: Some("T0".into()),
+        depends_on: Vec::new(),
+        invariants: Vec::new(),
+        review_round: 0,
+    });
+    state.plan_board_ui.tasks.push(PlanTask {
+        text: format!("Review auth with {secret_val}"),
+        paths: vec!["src/auth.rs".into()],
+        state: PlanTaskState::Review,
+        model: None,
+        worker_id: None,
+        claimed: None,
+        candidate: None,
+        source: None,
+        dispatch_result: None,
+        owner_terminal_id: Some(t_worker.clone()),
+        owner_session_id: Some("sess-w".into()),
+        reviewer_terminal_id: Some(t_worker.clone()),
+        reviewer_target: None,
+        reviewer_model: None,
+        blocked_reason: Some(format!("blocked by {secret_val}")),
+        id: Some("T1".into()),
+        depends_on: Vec::new(),
+        invariants: Vec::new(),
+        review_round: 2,
+    });
+    // Done task with stale blocked_reason must NOT mark its owner blocked.
+    state.plan_board_ui.tasks.push(PlanTask {
+        text: "Finished task".into(),
+        paths: Vec::new(),
+        state: PlanTaskState::Done,
+        model: None,
+        worker_id: None,
+        claimed: None,
+        candidate: None,
+        source: None,
+        dispatch_result: None,
+        owner_terminal_id: Some(t_done_owner.clone()),
+        owner_session_id: Some("sess-d".into()),
+        reviewer_terminal_id: None,
+        reviewer_target: None,
+        reviewer_model: None,
+        blocked_reason: Some("old blocker".into()),
+        id: Some("T3".into()),
+        depends_on: Vec::new(),
+        invariants: Vec::new(),
+        review_round: 0,
+    });
+
+    // Worldline callers are rejected by both session_list_live and session_search.
+    let (tx_wl_list, rx_wl_list) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({ "type": "session_list_live", "worldlineCandidate": true }),
+        reply_tx: tx_wl_list,
+    });
+    assert!(!rx_wl_list.recv().unwrap().ok);
+
+    let (tx_wl_search, rx_wl_search) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({ "type": "session_search", "query": "auth", "worldlineCandidate": true }),
+        reply_tx: tx_wl_search,
+    });
+    assert!(!rx_wl_search.recv().unwrap().ok);
+
+    // Non-worldline session_list_live returns enriched metadata with secrets redacted.
+    let (tx_live, rx_live) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({ "type": "session_list_live", "projectKey": proj_key }),
+        reply_tx: tx_live,
+    });
+    let live_resp = rx_live.recv().unwrap();
+    assert!(live_resp.ok);
+    let sessions = live_resp.data.unwrap()["sessions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let row = sessions
+        .iter()
+        .find(|s| s["terminalId"] == t_worker)
+        .unwrap();
+    assert_eq!(row["status"], "blocked");
+    assert_eq!(row["waitingOnTasks"], json!(["T2"]));
+    assert_eq!(row["reviewTasks"], json!(["T1 R2"]));
+    let sub_ids = row["activeSubagentIds"].as_array().unwrap();
+    assert_eq!(sub_ids.len(), 1);
+    assert!(!sub_ids[0].as_str().unwrap().contains(secret_val));
+    assert!(!row["blockedReason"].as_str().unwrap().contains(secret_val));
+    assert!(!row["ownerTaskText"].as_str().unwrap().contains(secret_val));
+
+    // Exited tab drops ghost activeSubagentIds and ignores stale Done task blocked_reason.
+    let done_row = sessions
+        .iter()
+        .find(|s| s["terminalId"] == t_done_owner)
+        .unwrap();
+    assert_eq!(done_row["status"], "exited");
+    assert_eq!(done_row["activeSubagentIds"], json!([]));
+    assert!(done_row["blockedReason"].is_null());
+
+    // Seed a session file containing the secret and verify session_search redacts it.
+    let sessions_root = crate::commands::resolve_sessions_root_for_project(&data_dir, &proj_key);
+    let sess_cur = sessions_root.join("sess-secret").join("current");
+    fs::create_dir_all(&sess_cur).unwrap();
+    fs::write(
+        sess_cur.join("session.jsonl"),
+        format!(
+            "{{\"type\":\"message\",\"storageSeq\":1,\"message\":{{\"role\":\"user\",\"content\":\"token is {secret_val} needle-match\"}}}}\n"
+        ),
+    )
+    .unwrap();
+    let (tx_search, rx_search) = mpsc::channel();
+    state.handle_cli_command(PendingCliCommand {
+        command: json!({
+            "type": "session_search",
+            "projectKey": proj_key,
+            "query": "needle-match",
+        }),
+        reply_tx: tx_search,
+    });
+    let search_resp = rx_search.recv().unwrap();
+    assert!(search_resp.ok);
+    let rendered = search_resp.data.unwrap().to_string();
+    assert!(rendered.contains("needle-match"));
+    assert!(
+        !rendered.contains(secret_val),
+        "session_search leaked SecretVault value: {rendered}"
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&proj_dir);

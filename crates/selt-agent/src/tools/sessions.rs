@@ -1123,6 +1123,9 @@ fn fetch_live_sessions(target: &CliDiscoveryTarget) -> Vec<Value> {
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
         }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
+        }
     }
     let Ok(resp) = send_cli_request(target, &cmd, LIVE_LIST_TIMEOUT) else {
         return Vec::new();
@@ -1730,6 +1733,11 @@ fn run_sessions_with_options(
 
     match action {
         "list" => {
+            if ctx.worldline_candidate {
+                return ToolExecResult::refused(
+                    "error: sessions list is disabled in worldline candidates",
+                );
+            }
             let limit = input
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -1924,6 +1932,11 @@ fn run_sessions_with_options(
             ))
         }
         "search" => {
+            if ctx.worldline_candidate {
+                return ToolExecResult::refused(
+                    "error: sessions search is disabled in worldline candidates",
+                );
+            }
             let raw_query = input
                 .get("query")
                 .and_then(Value::as_str)
@@ -2194,6 +2207,9 @@ fn run_sessions_send(
         }
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
+        }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
         }
     }
 
@@ -2530,6 +2546,9 @@ fn run_sessions_board_post(
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
         }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
+        }
     }
 
     match send_cli_request(&target, &cmd, PLAN_BOARD_POST_TIMEOUT) {
@@ -2605,6 +2624,9 @@ fn run_sessions_board_delete(
         }
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
+        }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
         }
     }
     match send_cli_request(&target, &cmd, PLAN_BOARD_POST_TIMEOUT) {
@@ -2896,6 +2918,9 @@ fn run_sessions_plan_add(
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
         }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
+        }
     }
     match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
         Ok(resp) if resp.ok => {
@@ -2944,6 +2969,9 @@ fn run_sessions_plan_claim_next(
         }
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
+        }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
         }
     }
     match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
@@ -3079,6 +3107,9 @@ fn run_sessions_plan_wait(
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
         }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
+        }
     }
     match send_cli_request(&target, &cmd, SESSION_SEND_TIMEOUT) {
         Ok(resp) if resp.ok => {
@@ -3126,6 +3157,9 @@ fn run_sessions_plan_claim(
         }
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
+        }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
         }
     }
     let Some(target) = cli_target else {
@@ -3215,6 +3249,9 @@ fn run_sessions_plan_submit_review(
         }
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
+        }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
         }
     }
     let Some(target) = cli_target else {
@@ -3338,6 +3375,9 @@ fn run_sessions_plan_complete(
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
         }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
+        }
     }
     let Some(target) = cli_target else {
         return ToolExecResult::err(
@@ -3445,6 +3485,9 @@ fn run_sessions_close(
         }
         if let Some(pkey) = non_empty_env("SELT_PROJECT_KEY") {
             obj.insert("projectKey".into(), json!(pkey));
+        }
+        if std::env::var("SELT_WORLDLINE_CANDIDATE").as_deref() == Ok("1") {
+            obj.insert("worldlineCandidate".into(), json!(true));
         }
     }
 

@@ -524,6 +524,47 @@ fn format_subagent_frame_safe(frame: SubagentResultFrame) -> String {
     format_subagent_result_frame(&frame)
 }
 
+fn collect_subagent_trace_secrets(active_token: &str) -> Vec<String> {
+    let mut secrets: Vec<String> = Vec::new();
+    let mut push_secret = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 8 && !secrets.iter().any(|s| s == trimmed) {
+            secrets.push(trimmed.to_string());
+        }
+    };
+    push_secret(active_token);
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "XAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENCODE_API_KEY",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ] {
+        if let Ok(val) = env::var(key) {
+            push_secret(&val);
+        }
+    }
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets
+}
+
+fn scrub_trace_secrets(input: &str, secrets: &[String]) -> String {
+    if secrets.is_empty() || input.is_empty() {
+        return input.to_string();
+    }
+    let mut out = input.to_string();
+    for secret in secrets {
+        if out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    out
+}
+
 fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     let task_path = PathBuf::from(task_path_raw);
     let task = match read_subagent_task_file(&task_path) {
@@ -584,6 +625,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
         &auth.base_url,
     )
     .map(|id| id.key);
+    let trace_secrets = collect_subagent_trace_secrets(&auth.token);
     let headers = provider_headers(
         provider,
         &auth.token,
@@ -742,7 +784,8 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     let mut pending_assistant_trace = String::new();
     let outcome = engine.run_prompt(&child_prompt, None, &mut |ev| match ev {
         EngineEvent::TextDelta(t) => {
-            print!("{t}");
+            let safe_t = scrub_trace_secrets(&t, &trace_secrets);
+            print!("{safe_t}");
             if pending_assistant_trace.len() < 4_096 {
                 pending_assistant_trace.push_str(&t);
             }
@@ -751,13 +794,14 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             if let Some(ref dir) = trace_events_dir
                 && !pending_assistant_trace.trim().is_empty()
             {
+                let safe = scrub_trace_secrets(&pending_assistant_trace, &trace_secrets);
                 selt_shared::subagent_wire::append_subagent_trace_event(
                     dir,
                     &trace_parent_tid,
                     &trace_run_id,
                     "assistant",
                     None,
-                    &pending_assistant_trace,
+                    &safe,
                     None,
                 );
             }
@@ -768,25 +812,27 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
         } => {
             if let Some(ref dir) = trace_events_dir {
                 if !pending_assistant_trace.trim().is_empty() {
+                    let safe = scrub_trace_secrets(&pending_assistant_trace, &trace_secrets);
                     selt_shared::subagent_wire::append_subagent_trace_event(
                         dir,
                         &trace_parent_tid,
                         &trace_run_id,
                         "assistant",
                         None,
-                        &pending_assistant_trace,
+                        &safe,
                         None,
                     );
                     pending_assistant_trace.clear();
                 }
                 if !output.trim().is_empty() {
+                    let safe_out = scrub_trace_secrets(&output, &trace_secrets);
                     selt_shared::subagent_wire::append_subagent_trace_event(
                         dir,
                         &trace_parent_tid,
                         &trace_run_id,
                         "tool_output",
                         Some(&name),
-                        &output,
+                        &safe_out,
                         Some(ok),
                     );
                 }
@@ -797,13 +843,14 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     if let Some(ref dir) = trace_events_dir
         && !pending_assistant_trace.trim().is_empty()
     {
+        let safe = scrub_trace_secrets(&pending_assistant_trace, &trace_secrets);
         selt_shared::subagent_wire::append_subagent_trace_event(
             dir,
             &trace_parent_tid,
             &trace_run_id,
             "assistant",
             None,
-            &pending_assistant_trace,
+            &safe,
             None,
         );
     }
@@ -814,22 +861,28 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     }
 
     match outcome {
-        Ok(sum) if sum.status == "success" => emit_subagent_frame(SubagentResultFrame {
-            ok: true,
-            result: Some(truncate_utf8(&sum.final_text, MAX_SUBAGENT_RESULT_CHARS)),
-            error: None,
-            usage,
-        }),
+        Ok(sum) if sum.status == "success" => {
+            let scrubbed = scrub_trace_secrets(&sum.final_text, &trace_secrets);
+            emit_subagent_frame(SubagentResultFrame {
+                ok: true,
+                result: Some(truncate_utf8(&scrubbed, MAX_SUBAGENT_RESULT_CHARS)),
+                error: None,
+                usage,
+            })
+        }
         Ok(sum) => emit_subagent_frame(SubagentResultFrame {
             ok: false,
             result: None,
-            error: Some(format!("settled: {}", sum.status)),
+            error: Some(scrub_trace_secrets(
+                &format!("settled: {}", sum.status),
+                &trace_secrets,
+            )),
             usage,
         }),
         Err(err) => emit_subagent_frame(SubagentResultFrame {
             ok: false,
             result: None,
-            error: Some(err),
+            error: Some(scrub_trace_secrets(&err, &trace_secrets)),
             usage,
         }),
     }

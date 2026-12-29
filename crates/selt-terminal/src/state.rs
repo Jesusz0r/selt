@@ -190,6 +190,13 @@ pub struct TerminalHandoffParent {
     pub notify_on_settle: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalSubagentMeta {
+    pub agent_type: Option<String>,
+    pub description: Option<String>,
+    pub transcript_path: Option<PathBuf>,
+}
+
 pub struct TerminalTab {
     pub id: String,
     pub title: String,
@@ -215,6 +222,7 @@ pub struct TerminalTab {
     pub last_injected_at: Option<Instant>,
     pub transcript_path: Option<PathBuf>,
     pub active_subagent_ids: HashSet<String>,
+    pub active_subagent_meta: HashMap<String, ExternalSubagentMeta>,
 }
 
 impl TerminalTab {
@@ -469,6 +477,7 @@ impl TerminalManager {
             last_injected_at: None,
             transcript_path: None,
             active_subagent_ids: HashSet::new(),
+            active_subagent_meta: HashMap::new(),
         });
         self.active = Some(self.tabs.len() - 1);
         Ok(id)
@@ -773,6 +782,7 @@ impl TerminalManager {
             last_injected_at: None,
             transcript_path: None,
             active_subagent_ids: HashSet::new(),
+            active_subagent_meta: HashMap::new(),
         });
         self.active = Some(self.tabs.len() - 1);
         id
@@ -1144,6 +1154,8 @@ impl TerminalManager {
                                 PtyEvent::Exited(code) => {
                                     tab.emulator.stop_sync();
                                     tab.exited_code = Some(code.unwrap_or(0));
+                                    tab.active_subagent_ids.clear();
+                                    tab.active_subagent_meta.clear();
                                     self.activity.on_process_exit(&tab.id, code);
                                     tab_exited = true;
                                 }

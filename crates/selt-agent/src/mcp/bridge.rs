@@ -862,9 +862,6 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
             if let Some(inc) = args.get("include_tool_results").and_then(Value::as_bool) {
                 cmd.insert("includeToolResults".into(), json!(inc));
             }
-            if worldline_candidate {
-                cmd.insert("worldlineCandidate".into(), json!(true));
-            }
         }
         "sessions_search" => {
             let Some(query) = non_empty_trimmed(args.get("query")) else {
@@ -1014,6 +1011,9 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
     if let Some(tid) = terminal_id {
         cmd.insert("terminalId".into(), json!(tid));
         cmd.insert("sourceTerminalId".into(), json!(tid));
+    }
+    if worldline_candidate {
+        cmd.insert("worldlineCandidate".into(), json!(true));
     }
     Ok(Value::Object(cmd))
 }

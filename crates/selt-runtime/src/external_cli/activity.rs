@@ -64,6 +64,9 @@ pub enum HookFact {
     },
     ExternalSubagentStart {
         id: Option<String>,
+        agent_type: Option<String>,
+        description: Option<String>,
+        transcript_path: Option<PathBuf>,
     },
     ExternalSubagentStop {
         id: Option<String>,
@@ -1223,9 +1226,33 @@ pub fn hook_facts(cli: ExternalCli, payload: &Value) -> Vec<HookFact> {
             }
         }
         Some("PostInvocation") | None => Vec::new(),
-        Some("SubagentStart") => vec![HookFact::ExternalSubagentStart {
-            id: subagent_tracking_id_from_map(map),
-        }],
+        Some("SubagentStart") => {
+            let raw_type = text_field(
+                map,
+                &[
+                    "agent_type",
+                    "agentType",
+                    "subagent_type",
+                    "subagentType",
+                    "subagent_name",
+                    "subagentName",
+                ],
+            );
+            let agent_type =
+                (!raw_type.is_empty()).then(|| selt_shared::truncate_utf8(&raw_type, 80));
+            let raw_desc = text_field(map, &["description", "task", "prompt"]);
+            let desc_collapsed: String = raw_desc.split_whitespace().collect::<Vec<_>>().join(" ");
+            let description = (!desc_collapsed.is_empty())
+                .then(|| selt_shared::truncate_utf8(&desc_collapsed, 200));
+            let raw_tp = text_field(map, &["agent_transcript_path", "agentTranscriptPath"]);
+            let transcript_path = validate_transcript_path_str(&raw_tp);
+            vec![HookFact::ExternalSubagentStart {
+                id: subagent_tracking_id_from_map(map),
+                agent_type,
+                description,
+                transcript_path,
+            }]
+        }
         Some("SubagentStop") => vec![HookFact::ExternalSubagentStop {
             id: subagent_tracking_id_from_map(map),
         }],
@@ -1808,11 +1835,50 @@ mod tests {
             hook_facts(ExternalCli::Muse, &sub_start),
             vec![HookFact::ExternalSubagentStart {
                 id: Some("child-42".into()),
+                agent_type: None,
+                description: None,
+                transcript_path: None,
             }]
         );
         assert_eq!(
             subagent_tracking_id(&sub_start).as_deref(),
             Some("child-42")
+        );
+
+        let sub_rich = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"SubagentStart","agent_id":"sub-9","agent_type":"Explore","description":"Scan   auth\nfiles","agent_transcript_path":"/tmp/claude/sub-9.jsonl"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &sub_rich),
+            vec![HookFact::ExternalSubagentStart {
+                id: Some("sub-9".into()),
+                agent_type: Some("Explore".into()),
+                description: Some("Scan auth files".into()),
+                transcript_path: Some(PathBuf::from("/tmp/claude/sub-9.jsonl")),
+            }]
+        );
+
+        let sub_bad_tp = parse_hook_payload(
+            Some(
+                r#"{"hook_event_name":"SubagentStart","agent_id":"sub-10","agent_transcript_path":"/tmp/../etc/passwd.jsonl"}"#,
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_facts(ExternalCli::Claude, &sub_bad_tp),
+            vec![HookFact::ExternalSubagentStart {
+                id: Some("sub-10".into()),
+                agent_type: None,
+                description: None,
+                transcript_path: None,
+            }]
         );
 
         let reminder_pre = parse_hook_payload(
