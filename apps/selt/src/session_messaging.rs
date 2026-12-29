@@ -3166,11 +3166,21 @@ impl AppState {
                 task_snapshot.text,
                 summary
             );
+            let worker_had_edits = self
+                .plan_board_ui
+                .external_handoff_touched
+                .get(&source_tid)
+                .is_some_and(|v| !v.is_empty());
             let mut msg = SessionInboxMessage::new(SessionInboxKind::SessionMessage, &body);
             msg.from_terminal_id = Some(source_tid.clone());
             msg.from_session_id = source_sid;
             msg.from_title = Some(source_title.clone());
-            msg.hop = hop;
+            // Real worker file edits represent forward progress; do not penalize a pure
+            // reviewer/coordinator's no-progress hop counter across multi-round reviews.
+            msg.hop = if worker_had_edits { 0 } else { hop };
+            if worker_had_edits {
+                self.set_external_no_progress_hops(&rtid, 0);
+            }
             self.record_peer_exchange(PeerExchangeEvent::new(
                 source_project.clone(),
                 Some(source_tid.clone()),

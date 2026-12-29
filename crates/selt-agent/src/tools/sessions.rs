@@ -37,7 +37,7 @@ const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SEARCH_LINES: usize = 10_000;
 const MAX_QUERY_CHARS: usize = 256;
 const MAX_SESSION_ID_CHARS: usize = 160;
-pub(crate) const MAX_OUTPUT_BYTES: usize = 24 * 1024;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 48 * 1024;
 const SNIPPET_CHARS: usize = 160;
 const TOOL_RESULT_PREVIEW_CHARS: usize = 800;
 const TOOL_SEARCH_KEYS: [&str; 5] = ["command", "pattern", "query", "url", "path"];
@@ -4236,7 +4236,7 @@ mod tests {
 
     #[test]
     fn board_read_json_truncation_drops_oldest_and_preserves_newest() {
-        let notes: Vec<Value> = (0..12)
+        let notes: Vec<Value> = (0..20)
             .map(|i| {
                 json!({
                     "topic": format!("topic-{i}"),
@@ -4254,7 +4254,7 @@ mod tests {
         assert_eq!(parsed["truncatedNotes"], true);
         let kept = parsed["notes"].as_array().unwrap();
         assert!(!kept.is_empty());
-        assert_eq!(kept.last().unwrap()["topic"], "topic-11");
+        assert_eq!(kept.last().unwrap()["topic"], "topic-19");
         assert_ne!(kept.first().unwrap()["topic"], "topic-0");
     }
 
