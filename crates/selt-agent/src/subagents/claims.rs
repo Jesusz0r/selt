@@ -1,47 +1,14 @@
 //! Live sibling-claim enforcement (`v0.1.80:agent-core/subagents/claims.ts`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use selt_shared::project_claims::{paths_overlap, read_project_claims_file};
+use selt_shared::project_claims::{
+    canonical_claim_with_root, canonicalize_best_effort, check_project_claims_mutation_block,
+    paths_overlap, read_project_claims_file,
+};
 use selt_shared::subagent_wire::{SubagentClaimSet, read_subagent_claims_file};
 
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
-
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    let mut suffix = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(c) = fs::canonicalize(cur) {
-            let mut out = c;
-            for part in suffix.into_iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        let Some(name) = cur.file_name() else {
-            break;
-        };
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        cur = parent;
-    }
-    path.to_path_buf()
-}
-
-fn canonical_claim_with_root(canon_root: &Path, raw: &str) -> String {
-    let raw_path = Path::new(raw);
-    let joined = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else {
-        canon_root.join(raw_path)
-    };
-    canonicalize_best_effort(&joined)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
 
 fn canonical_abs(path: &Path) -> String {
     canonicalize_best_effort(path)
@@ -113,30 +80,20 @@ pub fn project_claims_mutation_block(
     project_root: &Path,
     abs_path: &Path,
 ) -> Option<String> {
-    let claims = match read_project_claims_file(events_dir, project_key) {
-        Ok(None) => return None,
-        Ok(Some(c)) => c,
-        Err(e) => return Some(format!("error: {e}; write refused")),
-    };
-    let mut target: Option<String> = None;
-    let mut canon_root: Option<PathBuf> = None;
-    for claim in claims {
-        if claim.owner_terminal_id == self_tid || claim.paths.is_empty() {
-            continue;
-        }
-        let target_str = target.get_or_insert_with(|| canonical_abs(abs_path));
-        let root_buf = canon_root.get_or_insert_with(|| canonicalize_best_effort(project_root));
-        for claim_path in &claim.paths {
-            let resolved = canonical_claim_with_root(root_buf, claim_path);
-            if paths_overlap(target_str, &resolved) {
-                return Some(format!(
-                    "error: path overlaps file claim held by '{}' ({}) on '{}'; coordinate via sessions(action=\"send\") or use a Worldline for isolated edits",
-                    claim.owner_title, claim.owner_terminal_id, claim_path
-                ));
-            }
-        }
+    match check_project_claims_mutation_block(
+        events_dir,
+        project_key,
+        self_tid,
+        project_root,
+        abs_path,
+    ) {
+        Ok(None) => None,
+        Ok(Some(block)) => Some(format!(
+            "error: path overlaps file claim held by '{}' ({}) on '{}'; coordinate via sessions(action=\"send\") or use a Worldline for isolated edits",
+            block.owner_title, block.owner_terminal_id, block.claim_path
+        )),
+        Err(e) => Some(format!("error: {e}; write refused")),
     }
-    None
 }
 
 fn safe_sandbox_path(path: &str) -> Option<String> {
@@ -288,6 +245,8 @@ pub fn subagent_unconfined_tool_block(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use selt_shared::project_claims::{ProjectPathClaim, write_project_claims_file};
 

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +84,120 @@ pub fn normalize_claim_path(raw: &str) -> Result<String, String> {
         return Err("claim path must not be empty".to_string());
     }
     Ok(kept.join("/"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectClaimBlock {
+    pub owner_terminal_id: String,
+    pub owner_run_id: Option<String>,
+    pub owner_title: String,
+    pub claim_path: String,
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Best-effort canonicalization that resolves existing ancestor symlinks while
+/// preserving trailing not-yet-created path components and collapsing `..` / `.`.
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let normalized = normalize_lexical(path);
+    let mut suffix = Vec::new();
+    let mut cur = normalized.as_path();
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        cur = parent;
+    }
+    normalized
+}
+
+pub fn canonical_claim_with_root(canon_root: &Path, raw: &str) -> String {
+    let raw_path = Path::new(raw);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canon_root.join(raw_path)
+    };
+    canonicalize_best_effort(&joined)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Check whether mutating `abs_path` overlaps another live session's project-wide file claim.
+///
+/// Returns `Ok(None)` when allowed, `Ok(Some(block))` when another session holds an overlapping
+/// claim, or `Err(msg)` when `<events_dir>/project-claims-<hash>.json` is corrupt/unreadable
+/// (fail-closed).
+pub fn check_project_claims_mutation_block(
+    events_dir: &Path,
+    project_key: &str,
+    self_tid: &str,
+    project_root: &Path,
+    abs_path: &Path,
+) -> Result<Option<ProjectClaimBlock>, String> {
+    let claims = match read_project_claims_file(events_dir, project_key)? {
+        None => return Ok(None),
+        Some(c) => c,
+    };
+    let mut target: Option<String> = None;
+    let mut canon_root: Option<PathBuf> = None;
+    for claim in claims {
+        if claim.owner_terminal_id == self_tid || claim.paths.is_empty() {
+            continue;
+        }
+        let target_str = target.get_or_insert_with(|| {
+            canonicalize_best_effort(abs_path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        });
+        let root_buf = canon_root.get_or_insert_with(|| canonicalize_best_effort(project_root));
+        for claim_path in &claim.paths {
+            let resolved = canonical_claim_with_root(root_buf, claim_path);
+            if paths_overlap(target_str, &resolved) {
+                return Ok(Some(ProjectClaimBlock {
+                    owner_terminal_id: claim.owner_terminal_id,
+                    owner_run_id: claim.owner_run_id,
+                    owner_title: claim.owner_title,
+                    claim_path: claim_path.clone(),
+                }));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// True when two normalized paths are equal or one is a directory prefix of the other.
@@ -363,6 +477,115 @@ mod tests {
             let _ = std::os::unix::fs::symlink(&target, &sym);
             assert!(read_project_claims_file(&dir, "proj-sym").is_err());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_project_claims_mutation_block_enforces_siblings_and_fails_closed() {
+        let dir = temp_dir("block-check");
+        let events_dir = dir.join("events");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("src/auth")).unwrap();
+        fs::write(proj.join("src/auth/jwt.rs"), "pub fn verify() {}\n").unwrap();
+        fs::write(proj.join("src/other.rs"), "pub fn other() {}\n").unwrap();
+
+        // No claims file -> allowed.
+        assert_eq!(
+            check_project_claims_mutation_block(
+                &events_dir,
+                "proj-a",
+                "term-2",
+                &proj,
+                &proj.join("src/auth/jwt.rs"),
+            )
+            .unwrap(),
+            None
+        );
+
+        let claims = vec![sample_claim("proj-a", "term-1", &["src/auth"])];
+        write_project_claims_file(&events_dir, "proj-a", &claims).unwrap();
+
+        // Sibling editing existing or not-yet-created file inside claimed dir -> blocked.
+        let blocked = check_project_claims_mutation_block(
+            &events_dir,
+            "proj-a",
+            "term-2",
+            &proj,
+            &proj.join("src/auth/new_file.rs"),
+        )
+        .unwrap()
+        .expect("expected sibling block");
+        assert_eq!(blocked.owner_terminal_id, "term-1");
+        assert_eq!(blocked.claim_path, "src/auth");
+
+        // Relative `..` traversal through a nonexistent sibling dir into a claimed dir -> still blocked.
+        let dotdot_blocked = check_project_claims_mutation_block(
+            &events_dir,
+            "proj-a",
+            "term-2",
+            &proj,
+            &proj.join("src/nonexistent/../auth/new_file.rs"),
+        )
+        .unwrap()
+        .expect("expected .. traversal to be blocked");
+        assert_eq!(dotdot_blocked.owner_terminal_id, "term-1");
+
+        // Monorepo `../claimed_new_dir/file.rs` where claimed dir does not exist on disk yet -> still blocked.
+        let mono_claims = vec![sample_claim("proj-a", "term-1", &["packages/api"])];
+        write_project_claims_file(&events_dir, "proj-a", &mono_claims).unwrap();
+        fs::create_dir_all(proj.join("packages/web")).unwrap();
+        let mono_blocked = check_project_claims_mutation_block(
+            &events_dir,
+            "proj-a",
+            "term-2",
+            &proj,
+            &proj.join("packages/web/../api/index.ts"),
+        )
+        .unwrap()
+        .expect("expected monorepo ../api block");
+        assert_eq!(mono_blocked.claim_path, "packages/api");
+        write_project_claims_file(&events_dir, "proj-a", &claims).unwrap();
+
+        // Owner editing own claimed file -> allowed.
+        assert_eq!(
+            check_project_claims_mutation_block(
+                &events_dir,
+                "proj-a",
+                "term-1",
+                &proj,
+                &proj.join("src/auth/jwt.rs"),
+            )
+            .unwrap(),
+            None
+        );
+
+        // Sibling editing disjoint file -> allowed.
+        assert_eq!(
+            check_project_claims_mutation_block(
+                &events_dir,
+                "proj-a",
+                "term-2",
+                &proj,
+                &proj.join("src/other.rs"),
+            )
+            .unwrap(),
+            None
+        );
+
+        // Corrupt claims snapshot -> fails closed (Err).
+        let snap = events_dir.join(project_claims_file_name("proj-a"));
+        fs::write(&snap, b"{broken").unwrap();
+        assert!(
+            check_project_claims_mutation_block(
+                &events_dir,
+                "proj-a",
+                "term-2",
+                &proj,
+                &proj.join("src/other.rs"),
+            )
+            .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

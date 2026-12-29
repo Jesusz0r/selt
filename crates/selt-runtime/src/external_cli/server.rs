@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 #[cfg(unix)]
+use selt_shared::project_claims::{check_project_claims_mutation_block, read_project_claims_file};
+#[cfg(unix)]
 use selt_shared::session_inbox::{
     InboxPromptFooterStyle, apply_inbox_batch_hop, count_unread_session_inbox, drain_session_inbox,
     format_inbox_messages_for_prompt_with_style, has_unread_session_inbox, is_exempt_inbox_message,
@@ -28,7 +30,8 @@ use uuid::Uuid;
 use super::ExternalCli;
 #[cfg(unix)]
 use super::activity::{
-    has_pending_async_questions, is_external_file_mutating_tool_success, is_post_stop_payload,
+    canonical_external_mutating_tool_name, has_pending_async_questions, hook_cwd, hook_tool_name,
+    hook_tool_paths, is_external_file_mutating_tool_success, is_post_stop_payload,
     is_tracked_subagent_payload, parse_hook_payload, subagent_tracking_id,
 };
 
@@ -64,6 +67,8 @@ pub struct HookMessage {
     pub observed_at: Option<std::time::Instant>,
     /// True when a `Stop` hook returned a continuation directive (`decision: "block"` / `"continue"`).
     pub stop_continued: bool,
+    /// Non-empty deny reason when `PreToolUse` was synchronously blocked by an active sibling file claim.
+    pub pre_tool_denied_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +79,10 @@ struct BoundToken {
     allow_inbox: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
     project_key: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    project_root: Option<PathBuf>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    tab_cwd: Option<PathBuf>,
 }
 
 #[cfg(unix)]
@@ -109,6 +118,10 @@ struct PreparedHookInboxReply {
 #[cfg(unix)]
 enum HookInboxEvaluation {
     Reply(PreparedHookInboxReply),
+    PreToolDeny {
+        reply_bytes: Vec<u8>,
+        reason: String,
+    },
     OverflowOnly {
         messages: Vec<SessionInboxMessage>,
         remaining_on_disk: usize,
@@ -157,7 +170,7 @@ impl HookServer {
     }
 
     pub fn issue(&self, terminal_id: &str, generation: u64) -> String {
-        self.issue_with_inbox(terminal_id, generation, true, None)
+        self.issue_with_inbox(terminal_id, generation, true, None, None, None)
     }
 
     pub fn issue_for_project(
@@ -165,14 +178,23 @@ impl HookServer {
         terminal_id: &str,
         generation: u64,
         project_key: &str,
+        project_root: Option<PathBuf>,
+        tab_cwd: Option<PathBuf>,
     ) -> String {
-        self.issue_with_inbox(terminal_id, generation, true, Some(project_key.to_string()))
+        self.issue_with_inbox(
+            terminal_id,
+            generation,
+            true,
+            Some(project_key.to_string()),
+            project_root,
+            tab_cwd,
+        )
     }
 
     /// Issue a hook token for an isolated terminal (e.g. Worldline candidate or plain shell)
     /// that must never drain or receive main-project inbox messages via hooks.
     pub fn issue_isolated(&self, terminal_id: &str, generation: u64) -> String {
-        self.issue_with_inbox(terminal_id, generation, false, None)
+        self.issue_with_inbox(terminal_id, generation, false, None, None, None)
     }
 
     fn issue_with_inbox(
@@ -181,6 +203,8 @@ impl HookServer {
         generation: u64,
         allow_inbox: bool,
         project_key: Option<String>,
+        project_root: Option<PathBuf>,
+        tab_cwd: Option<PathBuf>,
     ) -> String {
         let token =
             format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())[..48].to_string();
@@ -192,6 +216,8 @@ impl HookServer {
                     generation,
                     allow_inbox,
                     project_key,
+                    project_root,
+                    tab_cwd,
                 },
             );
         }
@@ -381,6 +407,19 @@ impl HookServer {
                                             msg.undelivered_inbox = all;
                                         }
                                     }
+                                    HookInboxEvaluation::PreToolDeny {
+                                        reply_bytes,
+                                        reason,
+                                    } => {
+                                        let wrote_ok = stream
+                                            .write_all(&reply_bytes)
+                                            .and_then(|()| stream.flush())
+                                            .is_ok();
+                                        let _ = stream.shutdown(Shutdown::Write);
+                                        if wrote_ok {
+                                            msg.pre_tool_denied_reason = Some(reason);
+                                        }
+                                    }
                                     HookInboxEvaluation::OverflowOnly {
                                         messages,
                                         remaining_on_disk,
@@ -488,6 +527,99 @@ fn serialize_hook_inbox_reply(
     .ok()?;
     bytes.push(b'\n');
     (bytes.len() <= HOOK_REPLY_MAX_BYTES).then_some(bytes)
+}
+
+#[cfg(unix)]
+fn serialize_pre_tool_deny_reply(reason: &str) -> Option<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(&json!({
+        "preToolUseDecision": "deny",
+        "preToolUseReason": reason,
+    }))
+    .ok()?;
+    bytes.push(b'\n');
+    (bytes.len() <= HOOK_REPLY_MAX_BYTES).then_some(bytes)
+}
+
+#[cfg(unix)]
+fn is_multi_file_mutating_tool(raw_tool: &str) -> bool {
+    matches!(
+        raw_tool.trim().to_ascii_lowercase().as_str(),
+        "apply_patch" | "patch" | "multiedit" | "multi_replace_file_content"
+    )
+}
+
+#[cfg(unix)]
+fn evaluate_pre_tool_use_claim_block(
+    parsed: &Value,
+    bound: &BoundToken,
+    events_dir: &Path,
+    payload_truncated: bool,
+) -> Option<String> {
+    if !bound.allow_inbox {
+        return None;
+    }
+    let project_key = bound.project_key.as_deref()?;
+    let project_root = bound.project_root.as_deref().or(bound.tab_cwd.as_deref())?;
+    let raw_tool = hook_tool_name(parsed)?;
+    canonical_external_mutating_tool_name(&raw_tool)?;
+    let paths = hook_tool_paths(parsed);
+    let base_cwd = hook_cwd(parsed)
+        .or_else(|| bound.tab_cwd.clone())
+        .unwrap_or_else(|| project_root.to_path_buf());
+    for raw_p in &paths {
+        let p = Path::new(raw_p);
+        let abs_path = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_cwd.join(p)
+        };
+        match check_project_claims_mutation_block(
+            events_dir,
+            project_key,
+            &bound.terminal_id,
+            project_root,
+            &abs_path,
+        ) {
+            Ok(None) => continue,
+            Ok(Some(block)) => {
+                let holder = match block.owner_run_id.as_deref() {
+                    Some(run_id) => format!(
+                        "'{}' ({}, subagent {run_id})",
+                        block.owner_title, block.owner_terminal_id
+                    ),
+                    None => format!("'{}' ({})", block.owner_title, block.owner_terminal_id),
+                };
+                return Some(format!(
+                    "Blocked by Selt file claim: '{raw_p}' overlaps claim '{}' held by {holder}. Do not edit another session's claimed files; coordinate via sessions_send, wait with plan_wait, check claims_list, or work in your own claimed files.",
+                    block.claim_path
+                ));
+            }
+            Err(err) => {
+                return Some(format!("Blocked by Selt file claim guard: {err}"));
+            }
+        }
+    }
+    // Fail closed if the claims snapshot is unreadable even when no path could be extracted,
+    // or if a >32 KiB multi-file patch had its middle bytes truncated while sibling claims exist.
+    if paths.is_empty() || (payload_truncated && is_multi_file_mutating_tool(&raw_tool)) {
+        match read_project_claims_file(events_dir, project_key) {
+            Err(err) => return Some(format!("Blocked by Selt file claim guard: {err}")),
+            Ok(Some(claims))
+                if payload_truncated
+                    && is_multi_file_mutating_tool(&raw_tool)
+                    && claims.iter().any(|c| {
+                        c.owner_terminal_id != bound.terminal_id && !c.paths.is_empty()
+                    }) =>
+            {
+                return Some(
+                    "Blocked by Selt file claim guard: oversized (>32 KiB) multi-file patch cannot be fully verified while sibling file claims are active. Split the edit into smaller per-file changes or inspect claims_list."
+                        .to_string(),
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -634,6 +766,21 @@ fn prepare_hook_inbox_reply(
             observed_at: None,
         };
     };
+    if event == "PreToolUse" {
+        if let Some(reason) =
+            evaluate_pre_tool_use_claim_block(&parsed, bound, events_dir, msg.payload.is_none())
+            && let Some(reply_bytes) = serialize_pre_tool_deny_reply(&reason)
+        {
+            return HookInboxEvaluation::PreToolDeny {
+                reply_bytes,
+                reason,
+            };
+        }
+        return HookInboxEvaluation::NoDelivery {
+            authoritative_on_disk: None,
+            observed_at: None,
+        };
+    }
     let mode = match (cli, event) {
         (
             ExternalCli::Claude | ExternalCli::Codex | ExternalCli::Muse | ExternalCli::Grok,
@@ -810,6 +957,7 @@ fn accept_with_tokens(
             authoritative_on_disk: None,
             observed_at: None,
             stop_continued: false,
+            pre_tool_denied_reason: None,
         },
         bound,
     ))
@@ -913,8 +1061,8 @@ mod tests {
         fs::create_dir_all(&events_dir).unwrap();
 
         let srv = HookServer::start(sock, Some(events_dir.clone()), None).unwrap();
-        let tok_muse = srv.issue_for_project("term-muse", 1, "proj-a");
-        let tok_agy = srv.issue_for_project("term-agy", 1, "proj-a");
+        let tok_muse = srv.issue_for_project("term-muse", 1, "proj-a", None, None);
+        let tok_agy = srv.issue_for_project("term-agy", 1, "proj-a", None, None);
         let tok_wl = srv.issue_isolated("term-wl", 1);
 
         let send_hook = |wire: &str| -> String {
@@ -1041,6 +1189,254 @@ mod tests {
             r#"{{"v":1,"token":"{tok_muse}","terminalId":"term-muse","generation":1,"cli":"muse","payload":"{{\"hook_event_name\":\"Stop\"}}"}}"#
         ));
         assert!(late_stop.trim().is_empty());
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_use_enforces_sibling_project_claims_across_external_clis() {
+        use selt_shared::project_claims::{
+            ProjectPathClaim, project_claims_file_name, write_project_claims_file,
+        };
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let short = &Uuid::new_v4().simple().to_string()[..12];
+        let dir = PathBuf::from(format!("/tmp/selt-cl-{short}"));
+        let sock = dir.join("h.sock");
+        let events_dir = dir.join("events");
+        let proj = dir.join("proj");
+        fs::create_dir_all(&events_dir).unwrap();
+        fs::create_dir_all(proj.join("src/auth")).unwrap();
+        fs::write(proj.join("src/auth/jwt.rs"), "pub fn verify() {}\n").unwrap();
+        fs::write(proj.join("src/other.rs"), "pub fn other() {}\n").unwrap();
+
+        write_project_claims_file(
+            &events_dir,
+            "proj-a",
+            &[ProjectPathClaim {
+                owner_terminal_id: "term-1".into(),
+                owner_run_id: None,
+                owner_title: "Auth Worker".into(),
+                project_key: "proj-a".into(),
+                paths: vec!["src/auth".into()],
+                reason: Some("auth task".into()),
+                acquired_at_ms: 1,
+                auto_acquired: false,
+            }],
+        )
+        .unwrap();
+
+        let srv = HookServer::start(sock, Some(events_dir.clone()), None).unwrap();
+        let tok_owner = srv.issue_for_project(
+            "term-1",
+            1,
+            "proj-a",
+            Some(proj.clone()),
+            Some(proj.clone()),
+        );
+        let tok_sib = srv.issue_for_project(
+            "term-2",
+            1,
+            "proj-a",
+            Some(proj.clone()),
+            Some(proj.clone()),
+        );
+        let tok_wl = srv.issue_isolated("term-wl", 1);
+
+        let send_hook = |wire: Value| -> String {
+            let mut client = UnixStream::connect(srv.socket_path()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let raw = serde_json::to_string(&wire).unwrap();
+            client.write_all(raw.as_bytes()).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 1. Sibling Edit on claimed file is DENIED with actionable reason naming owner.
+        let edit_payload = serde_json::to_string(&json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "tu-1",
+            "tool_input": { "file_path": "src/auth/jwt.rs" },
+        }))
+        .unwrap();
+        let deny_raw = send_hook(json!({
+            "v": 1,
+            "token": tok_sib,
+            "terminalId": "term-2",
+            "generation": 1,
+            "cli": "claude",
+            "payload": edit_payload,
+        }));
+        let deny_json: Value = serde_json::from_str(deny_raw.trim()).unwrap();
+        assert_eq!(deny_json["preToolUseDecision"], "deny");
+        let reason = deny_json["preToolUseReason"].as_str().unwrap();
+        assert!(reason.contains("Auth Worker"));
+        assert!(reason.contains("term-1"));
+        assert!(reason.contains("src/auth"));
+
+        // 2. Multi-file apply_patch where second file collides is DENIED too.
+        let patch_payload = serde_json::to_string(&json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_input": { "patch": "*** Update File: src/other.rs\n*** Update File: src/auth/jwt.rs\n" },
+        }))
+        .unwrap();
+        let patch_deny = send_hook(json!({
+            "v": 1,
+            "token": tok_sib,
+            "terminalId": "term-2",
+            "generation": 1,
+            "cli": "codex",
+            "payload": patch_payload,
+        }));
+        let patch_json: Value = serde_json::from_str(patch_deny.trim()).unwrap();
+        assert_eq!(patch_json["preToolUseDecision"], "deny");
+
+        // 3. rename_file targeting a claimed destination is DENIED even if source is unclaimed.
+        let rename_payload = serde_json::to_string(&json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "rename_file",
+            "tool_input": { "old_path": "src/other.rs", "new_path": "src/auth/moved.rs" },
+        }))
+        .unwrap();
+        let rename_deny = send_hook(json!({
+            "v": 1,
+            "token": tok_sib,
+            "terminalId": "term-2",
+            "generation": 1,
+            "cli": "muse",
+            "payload": rename_payload,
+        }));
+        let rename_json: Value = serde_json::from_str(rename_deny.trim()).unwrap();
+        assert_eq!(rename_json["preToolUseDecision"], "deny");
+
+        // 4. Owner editing own claimed file is ALLOWED.
+        let owner_resp = send_hook(json!({
+            "v": 1,
+            "token": tok_owner,
+            "terminalId": "term-1",
+            "generation": 1,
+            "cli": "claude",
+            "payload": edit_payload,
+        }));
+        assert!(owner_resp.trim().is_empty());
+
+        // 5. Sibling Read on claimed file is ALLOWED.
+        let read_payload = serde_json::to_string(&json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "tool_input": { "file_path": "src/auth/jwt.rs" },
+        }))
+        .unwrap();
+        let read_resp = send_hook(json!({
+            "v": 1,
+            "token": tok_sib,
+            "terminalId": "term-2",
+            "generation": 1,
+            "cli": "claude",
+            "payload": read_payload,
+        }));
+        assert!(read_resp.trim().is_empty());
+
+        // 6. Sibling editing disjoint path is ALLOWED.
+        let disjoint_payload = serde_json::to_string(&json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_input": { "file_path": "src/other.rs" },
+        }))
+        .unwrap();
+        let disjoint_resp = send_hook(json!({
+            "v": 1,
+            "token": tok_sib,
+            "terminalId": "term-2",
+            "generation": 1,
+            "cli": "muse",
+            "payload": disjoint_payload,
+        }));
+        assert!(disjoint_resp.trim().is_empty());
+
+        // 7. Worldline isolated token is never blocked by main-tree claims.
+        let wl_resp = send_hook(json!({
+            "v": 1,
+            "token": tok_wl,
+            "terminalId": "term-wl",
+            "generation": 1,
+            "cli": "claude",
+            "payload": edit_payload,
+        }));
+        assert!(wl_resp.trim().is_empty());
+
+        // 7b. Truncated (>32 KiB) multi-file apply_patch fails closed while sibling claims exist.
+        let trunc_patch = send_hook(json!({
+            "v": 1,
+            "token": tok_sib,
+            "terminalId": "term-2",
+            "generation": 1,
+            "cli": "codex",
+            "head": r#"{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{"patch":"*** Update File: src/other.rs\n+hi"#,
+            "tail": r#"+end"}}"#,
+        }));
+        let trunc_json: Value = serde_json::from_str(trunc_patch.trim()).unwrap();
+        assert_eq!(trunc_json["preToolUseDecision"], "deny");
+        assert!(
+            trunc_json["preToolUseReason"]
+                .as_str()
+                .unwrap()
+                .contains("oversized")
+        );
+
+        // 7c. post_stop: true mutating tool still enforces sibling claims.
+        let post_stop_edit = serde_json::to_string(&json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "post_stop": true,
+            "tool_input": { "file_path": "src/auth/jwt.rs" },
+        }))
+        .unwrap();
+        let ps_deny = send_hook(json!({
+            "v": 1,
+            "token": tok_sib,
+            "terminalId": "term-2",
+            "generation": 1,
+            "cli": "muse",
+            "payload": post_stop_edit,
+        }));
+        let ps_json: Value = serde_json::from_str(ps_deny.trim()).unwrap();
+        assert_eq!(ps_json["preToolUseDecision"], "deny");
+
+        // 8. Corrupt claims snapshot fails closed (DENIED) even when tool has no extracted path.
+        fs::write(
+            events_dir.join(project_claims_file_name("proj-a")),
+            b"{corrupt",
+        )
+        .unwrap();
+        let corrupt_resp = send_hook(json!({
+            "v": 1,
+            "token": tok_sib,
+            "terminalId": "term-2",
+            "generation": 1,
+            "cli": "claude",
+            "payload": disjoint_payload,
+        }));
+        let corrupt_json: Value = serde_json::from_str(corrupt_resp.trim()).unwrap();
+        assert_eq!(corrupt_json["preToolUseDecision"], "deny");
+
+        let drained = srv.drain();
+        assert!(drained.iter().any(|m| {
+            m.pre_tool_denied_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Auth Worker"))
+        }));
 
         drop(srv);
         let _ = fs::remove_dir_all(&dir);

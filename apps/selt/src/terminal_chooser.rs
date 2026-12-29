@@ -666,7 +666,14 @@ fn spawn_external_cli_tab_with_args(
         let token = if is_worldline {
             srv.issue_isolated(&next_id, next_gen)
         } else {
-            srv.issue_for_project(&next_id, next_gen, &target_proj_key)
+            let project_root = state.project_root_for_key(&target_proj_key);
+            srv.issue_for_project(
+                &next_id,
+                next_gen,
+                &target_proj_key,
+                project_root,
+                Some(cwd.clone()),
+            )
         };
         env.push((
             "SELT_EXTERNAL_HOOK_SOCKET".to_string(),
@@ -1026,6 +1033,9 @@ pub(crate) fn apply_external_hook_message(state: &mut AppState, msg: &HookMessag
     }
 
     let mut facts = hook_facts(cli, &payload);
+    if msg.pre_tool_denied_reason.is_some() {
+        facts.retain(|f| !matches!(f, HookFact::ExternalTool { .. }));
+    }
     // Reset no-progress hops for successful file-mutating PostToolUse BEFORE applying
     // hops from any inbox messages synchronously delivered on the same hook (matching HookServer).
     if !is_subagent_event

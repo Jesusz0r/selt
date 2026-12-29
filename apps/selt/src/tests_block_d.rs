@@ -216,6 +216,7 @@ fn external_cli_three_consecutive_tool_failures_trigger_blocked_attention() {
             authoritative_on_disk: None,
             observed_at: None,
             stop_continued: false,
+            pre_tool_denied_reason: None,
         };
         assert!(crate::terminal_chooser::apply_external_hook_message(
             &mut state, &msg
@@ -255,6 +256,7 @@ fn late_external_hook_after_tab_close_does_not_resurrect_working_count() {
         authoritative_on_disk: None,
         observed_at: None,
         stop_continued: false,
+        pre_tool_denied_reason: None,
     };
     assert!(!crate::terminal_chooser::apply_external_hook_message(
         &mut state, &late_msg
@@ -289,6 +291,7 @@ fn late_external_hook_after_tab_close_does_not_resurrect_working_count() {
         authoritative_on_disk: None,
         observed_at: None,
         stop_continued: false,
+        pre_tool_denied_reason: None,
     };
     assert!(!crate::terminal_chooser::apply_external_hook_message(
         &mut state,
@@ -338,6 +341,7 @@ fn muse_post_stop_subagent_interrupt_and_permission_notifications_stay_accurate(
             authoritative_on_disk: None,
             observed_at: None,
             stop_continued: false,
+            pre_tool_denied_reason: None,
         };
         crate::terminal_chooser::apply_external_hook_message(state, &msg);
     };

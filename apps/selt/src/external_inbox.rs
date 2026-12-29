@@ -806,6 +806,7 @@ mod tests {
             authoritative_on_disk: None,
             observed_at: None,
             stop_continued: false,
+            pre_tool_denied_reason: None,
         }
     }
 

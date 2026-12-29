@@ -110,6 +110,14 @@ function parseServerReply(rawReply) {
     const parsed = JSON.parse(rawReply);
     if (
       parsed &&
+      parsed.preToolUseDecision === "deny" &&
+      typeof parsed.preToolUseReason === "string" &&
+      parsed.preToolUseReason.length > 0
+    ) {
+      return { preToolUseDecision: "deny", reason: parsed.preToolUseReason };
+    }
+    if (
+      parsed &&
       typeof parsed.inboxPrompt === "string" &&
       parsed.inboxPrompt.length > 0 &&
       typeof parsed.inboxMode === "string"
@@ -130,7 +138,20 @@ function finish(detectedEvent = "", reply = null) {
   const isClaudeLike =
     cli === "claude" || cli === "codex" || cli === "muse" || cli === "grok";
   let body = "{}\n";
-  if (reply && reply.prompt) {
+  if (reply && reply.preToolUseDecision === "deny" && reply.reason) {
+    if (cli === "gemini") {
+      body = JSON.stringify({ decision: "deny", reason: reply.reason }) + "\n";
+    } else {
+      body =
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason: reply.reason,
+          },
+        }) + "\n";
+    }
+  } else if (reply && reply.prompt) {
     if (reply.mode === "post_tool_use" && isClaudeLike) {
       body =
         JSON.stringify({
@@ -879,6 +900,9 @@ mod tests {
         assert!(!rendered_hook.contains("__SELT_CONTEXT_JSON__"));
         assert!(rendered_hook.contains("selt tools"));
         assert!(rendered_hook.contains("inboxMode"));
+        assert!(rendered_hook.contains("preToolUseDecision"));
+        assert!(rendered_hook.contains("permissionDecision"));
+        assert!(rendered_hook.contains("permissionDecisionReason"));
         assert!(rendered_hook.contains("additionalContext"));
         assert!(rendered_hook.contains("injectSteps"));
         assert_eq!(fs::read_to_string(&script).unwrap(), rendered_hook);

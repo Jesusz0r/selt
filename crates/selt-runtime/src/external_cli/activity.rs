@@ -21,7 +21,16 @@ const FILE_PATH_KEYS: &[&str] = &[
     "Path",
     "target_file",
     "notebook_path",
+    "old_path",
+    "oldPath",
     "new_path",
+    "newPath",
+    "source_path",
+    "sourcePath",
+    "destination_path",
+    "destinationPath",
+    "from_path",
+    "to_path",
     "path",
     "filename",
 ];
@@ -166,6 +175,34 @@ fn event_name(map: &Map<String, Value>) -> Option<&'static str> {
 /// Return the canonical normalized hook event name from a hook payload.
 pub fn hook_event_name(payload: &Value) -> Option<&'static str> {
     payload.as_object().and_then(event_name)
+}
+
+/// Return the normalized tool name from a hook payload when present.
+pub fn hook_tool_name(payload: &Value) -> Option<String> {
+    let map = payload.as_object()?;
+    let name = tool_name(map);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Return all extracted tool file paths from a hook payload.
+pub fn hook_tool_paths(payload: &Value) -> Vec<String> {
+    payload.as_object().map(tool_paths).unwrap_or_default()
+}
+
+/// Return a validated absolute working directory (`cwd`) from a hook payload when present.
+pub fn hook_cwd(payload: &Value) -> Option<PathBuf> {
+    let map = payload.as_object()?;
+    let raw = text_field(map, &["cwd"]);
+    validate_abs_dir_str(&raw)
+}
+
+fn validate_abs_dir_str(raw: &str) -> Option<PathBuf> {
+    let cleaned = clean_path_str(raw)?;
+    let path = PathBuf::from(cleaned);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    Some(path)
 }
 
 /// Return the `turn_id` / `turnId` field from a hook payload when present.
@@ -348,8 +385,13 @@ fn extract_patch_file_paths(patch: &str) -> Vec<String> {
                 if let Some(deleted) = prev {
                     push_unique_path(&mut out, deleted);
                 }
-            } else if let Some(p) = clean_path_str(candidate) {
-                push_unique_path(&mut out, p);
+            } else {
+                if let Some(old) = prev {
+                    push_unique_path(&mut out, old);
+                }
+                if let Some(p) = clean_path_str(candidate) {
+                    push_unique_path(&mut out, p);
+                }
             }
         } else {
             prev_minus = None;
@@ -369,7 +411,21 @@ fn paths_from_input_value(val: &Value) -> Vec<String> {
                     .and_then(clean_path_str)
                 {
                     push_unique_path(&mut out, s);
-                    break;
+                }
+            }
+            if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+                for edit in edits {
+                    if let Some(edit_obj) = edit.as_object() {
+                        for &key in FILE_PATH_KEYS {
+                            if let Some(s) = edit_obj
+                                .get(key)
+                                .and_then(Value::as_str)
+                                .and_then(clean_path_str)
+                            {
+                                push_unique_path(&mut out, s);
+                            }
+                        }
+                    }
                 }
             }
             if !out.is_empty() {
@@ -432,16 +488,17 @@ fn tool_paths(map: &Map<String, Value>) -> Vec<String> {
             }
         }
     }
+    let mut top_out = Vec::new();
     for &key in FILE_PATH_KEYS {
         if let Some(s) = map
             .get(key)
             .and_then(Value::as_str)
             .and_then(clean_path_str)
         {
-            return vec![s];
+            push_unique_path(&mut top_out, s);
         }
     }
-    Vec::new()
+    top_out
 }
 
 fn validate_transcript_path_str(raw: &str) -> Option<PathBuf> {
@@ -498,8 +555,9 @@ fn find_json_string_value_start(raw: &str, name: &str, search_from: &mut usize) 
     None
 }
 
-fn extract_json_string_field(raw: &str, name: &str, max_bytes: usize) -> Option<String> {
+fn extract_all_json_string_fields(raw: &str, name: &str, max_bytes: usize) -> Vec<String> {
     let bytes = raw.as_bytes();
+    let mut out = Vec::new();
     let mut search_from = 0usize;
     while let Some(str_start) = find_json_string_value_start(raw, name, &mut search_from) {
         let mut i = str_start + 1;
@@ -515,14 +573,23 @@ fn extract_json_string_field(raw: &str, name: &str, max_bytes: usize) -> Option<
                 if let Ok(decoded) = serde_json::from_str::<String>(&raw[str_start..=i])
                     && !decoded.trim().is_empty()
                 {
-                    return Some(decoded);
+                    out.push(decoded);
+                    if out.len() >= MAX_PATCH_PATHS {
+                        return out;
+                    }
                 }
                 break;
             }
             i += 1;
         }
     }
-    None
+    out
+}
+
+fn extract_json_string_field(raw: &str, name: &str, max_bytes: usize) -> Option<String> {
+    extract_all_json_string_fields(raw, name, max_bytes)
+        .into_iter()
+        .next()
 }
 
 /// Extract a bounded JSON string prefix even when the closing quote was cut off
@@ -709,6 +776,13 @@ fn normalized_from_map(map: &Map<String, Value>) -> Option<Value> {
             Value::String(tp.to_string_lossy().into_owned()),
         );
     }
+    let cwd_raw = text_field(map, &["cwd"]);
+    if let Some(cwd_path) = validate_abs_dir_str(&cwd_raw) {
+        out.insert(
+            "cwd".into(),
+            Value::String(cwd_path.to_string_lossy().into_owned()),
+        );
+    }
     Some(Value::Object(out))
 }
 
@@ -815,19 +889,40 @@ pub fn parse_hook_payload(
             out.insert(canonical.into(), Value::String(val));
         }
     }
-    let trunc_paths = if let Some(p) = extract_any_path_field(&both, FILE_PATH_KEYS) {
-        vec![p]
-    } else {
-        PATCH_CONTENT_KEYS
+    let mut trunc_paths = Vec::new();
+    for &key in FILE_PATH_KEYS {
+        for raw_p in extract_all_json_string_fields(&both, key, 1024) {
+            if let Some(p) = clean_path_str(&raw_p) {
+                push_unique_path(&mut trunc_paths, p);
+            }
+        }
+    }
+    if trunc_paths.is_empty() {
+        for k in PATCH_CONTENT_KEYS
             .iter()
             .chain(["tool_input", "toolInput"].iter())
-            .find_map(|k| {
-                let prefix = extract_json_string_prefix(head, k, 4096)?;
-                let paths = extract_patch_file_paths(&prefix);
-                (!paths.is_empty()).then_some(paths)
-            })
-            .unwrap_or_default()
-    };
+        {
+            if let Some(prefix) = extract_json_string_prefix(head, k, head.len()) {
+                for p in extract_patch_file_paths(&prefix) {
+                    push_unique_path(&mut trunc_paths, p);
+                }
+            }
+        }
+        if !tail.is_empty() {
+            let unescaped_tail = tail
+                .replace("\\r\\n", "\n")
+                .replace("\\n", "\n")
+                .replace("\\t", "\t");
+            // Drop potentially partial first line at the tail cut boundary.
+            let tail_body = unescaped_tail
+                .split_once('\n')
+                .map(|(_, rest)| rest)
+                .unwrap_or(&unescaped_tail);
+            for p in extract_patch_file_paths(tail_body) {
+                push_unique_path(&mut trunc_paths, p);
+            }
+        }
+    }
     if let Some(first) = trunc_paths.first() {
         out.insert("tool_path".into(), Value::String(first.clone()));
     }
@@ -843,6 +938,14 @@ pub fn parse_hook_payload(
         out.insert(
             "transcript_path".into(),
             Value::String(tp.to_string_lossy().into_owned()),
+        );
+    }
+    if let Some(cwd_raw) = extract_any_path_field(&both, &["cwd"])
+        && let Some(cwd_path) = validate_abs_dir_str(&cwd_raw)
+    {
+        out.insert(
+            "cwd".into(),
+            Value::String(cwd_path.to_string_lossy().into_owned()),
         );
     }
     Some(Value::Object(out))
@@ -2090,6 +2193,54 @@ mod tests {
             !hook_facts(ExternalCli::Muse, &codex_ask)
                 .iter()
                 .any(|f| matches!(f, HookFact::ExternalPermission { .. }))
+        );
+
+        // Multi-path rename_file and cwd extraction for PreToolUse claim checks.
+        let rename_payload = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PreToolUse","tool_name":"rename_file","cwd":"/repo/sub","tool_input":{"old_path":"src/a.rs","new_path":"src/b.rs"}}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_tool_name(&rename_payload).as_deref(),
+            Some("rename_file")
+        );
+        assert_eq!(
+            hook_tool_paths(&rename_payload),
+            vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
+        );
+        assert_eq!(hook_cwd(&rename_payload), Some(PathBuf::from("/repo/sub")));
+
+        // Unified-diff rename preserves BOTH old and new paths.
+        let diff_rename = parse_hook_payload(
+            Some(r#"{"hook_event_name":"PreToolUse","tool_name":"patch","tool_input":{"patch":"--- a/src/auth/jwt.rs\n+++ b/src/other.rs\n@@ -1 +1 @@\n-a\n+b\n"}}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_tool_paths(&diff_rename),
+            vec!["src/auth/jwt.rs".to_string(), "src/other.rs".to_string()]
+        );
+
+        // Truncated >4 KiB head + tail MultiEdit & apply_patch extract paths across full head and tail.
+        let big_pad = "x".repeat(6_000);
+        let trunc_head = format!(
+            r#"{{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{{"patch":"*** Update File: src/other.rs\n+{big_pad}\n*** Update File: src/auth/head.rs\n+ok"#
+        );
+        let trunc_tail = r#"tail-cut\n*** Update File: src/auth/tail.rs\n+end"}}"#.to_string();
+        let trunc_parsed = parse_hook_payload(None, Some(&trunc_head), Some(&trunc_tail)).unwrap();
+        let trunc_paths = hook_tool_paths(&trunc_parsed);
+        assert!(trunc_paths.contains(&"src/other.rs".to_string()));
+        assert!(trunc_paths.contains(&"src/auth/head.rs".to_string()));
+        assert!(trunc_paths.contains(&"src/auth/tail.rs".to_string()));
+
+        let multi_head = r#"{"hook_event_name":"PreToolUse","tool_name":"MultiEdit","tool_input":{"edits":[{"file_path":"src/a.rs"},{"file_path":"src/b.rs"}]}"#;
+        let multi_parsed = parse_hook_payload(None, Some(multi_head), Some("}")).unwrap();
+        assert_eq!(
+            hook_tool_paths(&multi_parsed),
+            vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
         );
     }
 }

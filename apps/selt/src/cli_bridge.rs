@@ -2535,6 +2535,7 @@ mod tests {
             authoritative_on_disk: None,
             observed_at: None,
             stop_continued: false,
+            pre_tool_denied_reason: None,
         };
         crate::terminal_chooser::apply_external_hook_message(&mut state, &hook_msg);
         assert!(
@@ -3093,6 +3094,7 @@ mod tests {
             authoritative_on_disk: None,
             observed_at: None,
             stop_continued: false,
+            pre_tool_denied_reason: None,
         };
 
         assert!(crate::terminal_chooser::apply_external_hook_message(
