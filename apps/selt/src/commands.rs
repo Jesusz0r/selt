@@ -252,7 +252,9 @@ impl AppState {
             self.subagent_inspector.origin_pane = origin;
             self.subagent_inspector.open = true;
             self.subagent_inspector.mode = crate::subagent_inspector::SubagentInspectorMode::List;
+            self.subagent_inspector.items.clear();
             self.subagent_inspector.selected = 0;
+            self.subagent_inspector.user_navigated = false;
             self.subagent_inspector.detail = None;
             self.subagent_inspector.detail_error = None;
             crate::subagent_inspector::refresh_inspector_list(self);

@@ -314,6 +314,7 @@ pub(crate) struct SubagentInspectorState {
     pub(crate) items: Vec<InspectorItem>,
     pub(crate) cached_runs: Vec<SubagentInspectSummary>,
     pub(crate) selected: usize,
+    pub(crate) user_navigated: bool,
     pub(crate) list_loading: bool,
     pub(crate) detail_item_key: Option<String>,
     pub(crate) detail: Option<InspectorDetailPayload>,
@@ -336,6 +337,7 @@ impl Default for SubagentInspectorState {
             items: Vec::new(),
             cached_runs: Vec::new(),
             selected: 0,
+            user_navigated: false,
             list_loading: false,
             detail_item_key: None,
             detail: None,
@@ -355,6 +357,7 @@ impl SubagentInspectorState {
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.mode = SubagentInspectorMode::List;
+        self.user_navigated = false;
         self.list_loading = false;
         self.detail_loading = false;
         self.list_worker.cancel();
@@ -367,14 +370,17 @@ impl SubagentInspectorState {
             self.selected = 0;
             return;
         }
+        self.user_navigated = true;
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
 
     pub(crate) fn select_first(&mut self) {
+        self.user_navigated = true;
         self.selected = 0;
     }
 
     pub(crate) fn select_last(&mut self) {
+        self.user_navigated = true;
         self.selected = self.items.len().saturating_sub(1);
     }
 
@@ -424,10 +430,16 @@ pub(crate) fn close_inspector_and_restore_focus(state: &mut AppState, tx: &mut T
 }
 
 fn rebuild_inspector_items(state: &mut AppState) {
-    let prev_key = state
-        .subagent_inspector
-        .selected_item()
-        .map(|i| i.key.clone());
+    let preserve_selection = state.subagent_inspector.user_navigated
+        || state.subagent_inspector.mode == SubagentInspectorMode::Detail;
+    let prev_key = preserve_selection
+        .then(|| {
+            state
+                .subagent_inspector
+                .selected_item()
+                .map(|i| i.key.clone())
+        })
+        .flatten();
     let active_proj = state.active_project_key();
     let active_tid = state.terminals.active_tab().map(|t| t.id.clone());
     let active_parent_tid = state
@@ -1195,6 +1207,7 @@ fn list_row(
         .hover(p.bg_hover)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.subagent_inspector.selected = idx;
+            s.subagent_inspector.user_navigated = true;
             enter_selected_inspector_detail(s, tx);
         })
         .child(lead)
