@@ -49,6 +49,7 @@ mod settings_models;
 mod settings_sounds;
 mod settings_tabs;
 mod shortcuts;
+mod subagent_inspector;
 mod terminal_chooser;
 mod terminal_images;
 mod theme;
@@ -404,6 +405,9 @@ fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(chooser) = terminal_chooser::terminal_chooser_overlay(state, p) {
         modal_host = modal_host.child(chooser);
     }
+    if let Some(inspector) = subagent_inspector::subagent_inspector_overlay(state, p) {
+        modal_host = modal_host.child(inspector);
+    }
     if let Some(unsaved) = unsaved::unsaved_confirm_overlay(state, p) {
         modal_host = modal_host.child(unsaved);
     }
@@ -458,6 +462,9 @@ fn handle_global_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> boo
     }
     if state.terminal_chooser.open {
         return terminal_chooser::handle_chooser_key(state, event, tx);
+    }
+    if state.subagent_inspector.open {
+        return subagent_inspector::handle_inspector_key(state, event, tx);
     }
     if matches!(event.key, Key::Escape) {
         if state.context_menu.is_some() {
@@ -869,6 +876,7 @@ fn handle_ime(state: &mut AppState, ime: &Ime, tx: &mut Tx) -> bool {
         && state.active_modal == ActiveModal::None
         && !state.palette.open
         && !state.terminal_chooser.open
+        && !state.subagent_inspector.open
         && state.context_menu.is_none()
         && state.pending_unsaved.is_none()
         && (!state.show_explorer || state.pending_delete.is_none())

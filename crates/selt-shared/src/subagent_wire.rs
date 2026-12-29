@@ -20,6 +20,8 @@ pub const MAX_SUBAGENT_ERROR_CHARS: usize = 4_000;
 pub const MAX_SUBAGENT_CLAIM_PATHS: usize = 20;
 pub const MAX_SUBAGENT_INBOX_MSGS: usize = 50;
 pub const MAX_SUBAGENT_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_SUBAGENT_TRACE_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_SUBAGENT_TRACE_ENTRY_BYTES: usize = 4 * 1024;
 pub const MAX_SUBAGENT_QUEUE_FILE_BYTES: usize =
     MAX_SUBAGENT_INBOX_MSGS * (MAX_SUBAGENT_MESSAGE_CHARS + 128) + 1024;
 pub const MAX_SETTLED_SUBAGENT_RUNS: usize = 10;
@@ -211,6 +213,9 @@ pub fn subagent_inbox_file_name(tid: &str, run_id: &str) -> Option<String> {
 }
 pub fn subagent_outbox_file_name(tid: &str, run_id: &str) -> Option<String> {
     leaf_name(tid, run_id, "outbox.json")
+}
+pub fn subagent_trace_file_name(tid: &str, run_id: &str) -> Option<String> {
+    leaf_name(tid, run_id, "trace.jsonl")
 }
 pub fn subagent_claims_file_name(tid: &str) -> Option<String> {
     is_valid_terminal_id(tid).then(|| format!("subagent-{tid}.claims.json"))
@@ -606,15 +611,76 @@ pub fn remove_subagent_marker(events_dir: &Path, name: Option<&str>) {
     }
 }
 
-/// Remove leftover per-run state files (`result`, `inbox`, `outbox`, `live`, `cancel`,
-/// `settling`) for `(parent_tid, run_id)` before publishing a brand-new `SubagentTaskFile`.
-/// Intentionally preserves `commit_lock` (for `flock` mutual exclusion) and `decision`
-/// (which is superseded atomically via `SubagentDecisionRead::Stale`).
+/// Append one bounded live trace event (`assistant` turn text or `tool_output` snippet)
+/// to `subagent-<parent_tid>-<run_id>.trace.jsonl` so live inspectors in both the TUI and
+/// desktop UI can stream subagent reasoning and tool outputs in real time.
+pub fn append_subagent_trace_event(
+    events_dir: &Path,
+    parent_tid: &str,
+    run_id: &str,
+    kind: &str,
+    title: Option<&str>,
+    text: &str,
+    ok: Option<bool>,
+) {
+    use std::io::Write as _;
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(name) = subagent_trace_file_name(parent_tid, run_id) else {
+        return;
+    };
+    if fs::create_dir_all(events_dir).is_err() {
+        return;
+    }
+    let path = events_dir.join(name);
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && (meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() >= MAX_SUBAGENT_TRACE_FILE_BYTES as u64)
+    {
+        return;
+    }
+    let bounded = truncate_utf8(trimmed, MAX_SUBAGENT_TRACE_ENTRY_BYTES);
+    let mut obj = serde_json::Map::new();
+    obj.insert("ts".into(), json!(crate::now_ms()));
+    obj.insert("kind".into(), json!(kind));
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("title".into(), json!(truncate_utf8(t, 256)));
+    }
+    obj.insert("text".into(), json!(bounded));
+    if let Some(flag) = ok {
+        obj.insert("ok".into(), json!(flag));
+    }
+    let Ok(mut line) = serde_json::to_string(&serde_json::Value::Object(obj)) else {
+        return;
+    };
+    line.push('\n');
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Remove leftover per-run state files (`result`, `inbox`, `outbox`, `trace`, `live`,
+/// `cancel`, `settling`) for `(parent_tid, run_id)` before publishing a brand-new
+/// `SubagentTaskFile`. Intentionally preserves `commit_lock` (for `flock` mutual exclusion)
+/// and `decision` (which is superseded atomically via `SubagentDecisionRead::Stale`).
 pub fn clear_subagent_pre_spawn_artifacts(events_dir: &Path, parent_tid: &str, run_id: &str) {
     for marker in [
         subagent_result_file_name(parent_tid, run_id),
         subagent_inbox_file_name(parent_tid, run_id),
         subagent_outbox_file_name(parent_tid, run_id),
+        subagent_trace_file_name(parent_tid, run_id),
         subagent_live_file_name(parent_tid, run_id),
         subagent_cancel_file_name(parent_tid, run_id),
         subagent_settling_file_name(parent_tid, run_id),

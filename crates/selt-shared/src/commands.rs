@@ -232,6 +232,14 @@ pub const COMMAND_DEFINITIONS: &[CommandDefinition] = &[
         scope: CommandScope::Renderer,
     },
     CommandDefinition {
+        command: "inspect-subagents",
+        label: "Inspect Subagents & Child Sessions",
+        category: CommandCategory::Terminal,
+        description: "Inspect running or finished background subagents and delegated child CLI sessions",
+        default_shortcut: "CmdOrCtrl+Shift+A",
+        scope: CommandScope::Renderer,
+    },
+    CommandDefinition {
         command: "previous-terminal",
         label: "Previous terminal",
         category: CommandCategory::Terminal,
@@ -558,7 +566,12 @@ mod tests {
 
     #[test]
     fn command_registry_contains_all_commands() {
-        assert_eq!(COMMAND_DEFINITIONS.len(), 63);
+        assert_eq!(COMMAND_DEFINITIONS.len(), 64);
+        assert!(
+            COMMAND_DEFINITIONS
+                .iter()
+                .any(|c| c.command == "inspect-subagents")
+        );
         assert!(
             COMMAND_DEFINITIONS
                 .iter()

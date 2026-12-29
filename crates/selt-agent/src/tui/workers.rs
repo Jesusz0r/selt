@@ -43,6 +43,10 @@ use crate::tui::auth_flow;
 use crate::tui::mcp_ops;
 use crate::tui::ops;
 use crate::tui::state::TuiApp;
+use crate::tui::subagents_overlay::{
+    InspectableAgent, InspectorDetailData, InspectorDetailTarget, load_inspector_detail_sync,
+    load_inspector_list_sync,
+};
 
 pub(super) enum LoopEvent {
     KeyBytes(Vec<u8>),
@@ -107,6 +111,11 @@ pub(super) enum BgWorkerMsg {
         result: Result<(), String>,
     },
     InboxMessages(Vec<SessionInboxMessage>),
+    SubagentListLoaded(Vec<InspectableAgent>),
+    SubagentDetailLoaded {
+        target: InspectorDetailTarget,
+        result: Result<InspectorDetailData, String>,
+    },
 }
 
 struct RunPromptJob {
@@ -1032,6 +1041,30 @@ pub(super) fn spawn_mcp_auth_bg(
             None,
         );
         let _ = tx_auth.send(BgWorkerMsg::McpAuthFinished { name, result });
+    });
+}
+
+pub(super) fn spawn_subagent_list_load(
+    events_dir: Option<PathBuf>,
+    parent_tid: Option<String>,
+    bg_tx: &BgSender,
+) {
+    let tx = bg_tx.clone();
+    std::thread::spawn(move || {
+        let items = load_inspector_list_sync(events_dir.as_deref(), parent_tid.as_deref());
+        let _ = tx.send(BgWorkerMsg::SubagentListLoaded(items));
+    });
+}
+
+pub(super) fn spawn_subagent_detail_load(
+    events_dir: Option<PathBuf>,
+    target: InspectorDetailTarget,
+    bg_tx: &BgSender,
+) {
+    let tx = bg_tx.clone();
+    std::thread::spawn(move || {
+        let result = load_inspector_detail_sync(events_dir.as_deref(), &target);
+        let _ = tx.send(BgWorkerMsg::SubagentDetailLoaded { target, result });
     });
 }
 

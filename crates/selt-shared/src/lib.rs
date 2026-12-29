@@ -19,6 +19,7 @@ pub mod review_hunk;
 pub mod session_inbox;
 pub mod session_meta;
 pub mod subagent_approval;
+pub mod subagent_inspector;
 pub mod subagent_wire;
 pub mod tty;
 pub mod usage;

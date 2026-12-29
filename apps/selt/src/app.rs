@@ -52,6 +52,7 @@ use crate::secret_broker::{PendingSecretClipboardClear, PendingSecretClipboardRe
 use crate::settings::SettingsTab;
 use crate::settings_mcp::McpSettingsUiState;
 use crate::shortcuts::ShortcutRecorderState;
+use crate::subagent_inspector::SubagentInspectorState;
 use crate::terminal_chooser::TerminalChooserState;
 use crate::timeline_bar::TimelineUiState;
 use crate::unsaved::{
@@ -135,6 +136,7 @@ pub(crate) enum ActiveModal {
     Attention,
     Palette,
     TerminalChooser,
+    SubagentInspector,
     Github,
     Commit,
 }
@@ -274,6 +276,7 @@ pub(crate) struct AppState {
     pub(crate) active_pane: ActivePane,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) terminal_chooser: TerminalChooserState,
+    pub(crate) subagent_inspector: SubagentInspectorState,
     pub(crate) app_updater: AppUpdateManager,
     pub(crate) app_update_state: AppUpdateState,
     pub(crate) notified_update_ready_version: Option<String>,
@@ -435,6 +438,7 @@ impl AppState {
             active_pane: ActivePane::Terminal,
             context_menu: None,
             terminal_chooser: TerminalChooserState::default(),
+            subagent_inspector: SubagentInspectorState::default(),
             app_updater,
             app_update_state,
             notified_update_ready_version: None,
@@ -1269,6 +1273,9 @@ impl AppState {
             changed = true;
         }
         if self.explorer_content.poll_bg() {
+            changed = true;
+        }
+        if crate::subagent_inspector::poll_subagent_inspector(self) {
             changed = true;
         }
         if let Some(writer) = &self.bg_draft_writer

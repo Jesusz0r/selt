@@ -28,6 +28,9 @@ use crate::tui::selection::{
     TranscriptPos, TranscriptSelection, TranscriptSelectionMode, TranscriptViewportMeta,
     extract_selected_text_with_wraps,
 };
+use crate::tui::subagents_overlay::{
+    InspectorDetailTarget, SubagentInspectorState, handle_subagent_inspector_key,
+};
 use crate::tui::term::TuiKey;
 use crate::tui::text::{
     filter_tagged_files, index_project_files, normalize_paste_text, parse_meter_input_tokens,
@@ -157,6 +160,8 @@ pub enum TuiAction {
     Interrupt,
     PollPendingImages,
     CopyClipboard(String),
+    RefreshSubagentList,
+    LoadSubagentDetail(InspectorDetailTarget),
     Exit,
 }
 
@@ -220,6 +225,7 @@ pub struct TuiApp {
     pub active_subagents: usize,
     pub attached_images: Vec<AttachedImage>,
     pub reverse_search: Option<ReverseSearchState>,
+    pub subagent_inspector: Option<SubagentInspectorState>,
     pub(crate) next_entry_id: u64,
     pub(crate) file_index: RefCell<FileIndexState>,
     pub(crate) render_cache: RefCell<TranscriptRenderCache>,
@@ -271,6 +277,7 @@ impl TuiApp {
             active_subagents: 0,
             attached_images: Vec::new(),
             reverse_search: None,
+            subagent_inspector: None,
             next_entry_id: 1,
             file_index: RefCell::new(FileIndexState::Unprimed),
             render_cache: RefCell::new(TranscriptRenderCache::default()),
@@ -434,6 +441,22 @@ impl TuiApp {
             self.composer = draft;
             self.cursor_chars = cur.min(self.composer.chars().count());
         }
+    }
+
+    /// Open the interactive subagent & child CLI session inspector while preserving composer draft.
+    pub fn open_subagent_inspector(&mut self) -> TuiAction {
+        if self.subagent_inspector.is_some() {
+            return TuiAction::RefreshSubagentList;
+        }
+        let saved_composer = std::mem::take(&mut self.composer);
+        let saved_cursor = self.cursor_chars;
+        self.cursor_chars = 0;
+        self.reverse_search = None;
+        self.subagent_inspector = Some(SubagentInspectorState::open_new(
+            saved_composer,
+            saved_cursor,
+        ));
+        TuiAction::RefreshSubagentList
     }
 
     fn cap_transcript(&mut self) {
@@ -737,6 +760,15 @@ impl TuiApp {
             TuiKey::HostRefresh => {
                 return TuiAction::PollPendingImages;
             }
+            _ => {}
+        }
+
+        // Subagent & child CLI inspector captures all navigation, scroll, Enter, and Esc keys.
+        if self.subagent_inspector.is_some() {
+            return handle_subagent_inspector_key(self, key);
+        }
+
+        match &key {
             TuiKey::ScrollUp(n) => {
                 self.scroll_transcript_by(*n as isize);
                 return TuiAction::None;
@@ -826,6 +858,12 @@ impl TuiApp {
                 );
                 return TuiAction::None;
             }
+            TuiKey::InspectSubagents => {
+                if self.secret_prompt_for.is_some() || self.choice.is_some() {
+                    return TuiAction::None;
+                }
+                return self.open_subagent_inspector();
+            }
             TuiKey::ModelPicker => {
                 if self.secret_prompt_for.is_some() || self.choice.is_some() {
                     return TuiAction::None;
@@ -894,6 +932,11 @@ impl TuiApp {
                         self.composer = std::mem::take(&mut self.draft_backup);
                     }
                     self.cursor_chars = self.composer.chars().count();
+                } else if self.composer.is_empty()
+                    && self.secret_prompt_for.is_none()
+                    && self.active_subagents > 0
+                {
+                    return self.open_subagent_inspector();
                 }
             }
             TuiKey::Tab => {

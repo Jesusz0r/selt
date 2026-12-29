@@ -347,6 +347,11 @@ struct RenderedScreen {
 }
 
 fn render_screen_rows(app: &TuiApp, cols: usize, rows: usize) -> RenderedScreen {
+    if app.subagent_inspector.is_some() {
+        let (rows, cursor) =
+            crate::tui::subagents_overlay::render_subagent_inspector_screen(app, cols, rows);
+        return RenderedScreen { rows, cursor };
+    }
     let w = cols.max(24);
     let h = rows.max(8);
 
@@ -736,7 +741,7 @@ fn build_status_bar(app: &TuiApp, w: usize, scroll_up: usize) -> String {
         extras.push(format!("{} img", app.attached_images.len()));
     }
     if app.active_subagents > 0 {
-        extras.push(format!("{} sub", app.active_subagents));
+        extras.push(format!("{} sub (^O)", app.active_subagents));
     }
     if !app.queued_prompts.is_empty() {
         extras.push(format!("queued {}", app.queued_prompts.len()));

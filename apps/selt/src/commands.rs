@@ -242,6 +242,24 @@ impl AppState {
         }
     }
 
+    pub(crate) fn open_subagent_inspector(&mut self, tx: &mut Tx) {
+        self.context_menu = None;
+        if self.active_modal == ActiveModal::SubagentInspector && self.subagent_inspector.open {
+            crate::subagent_inspector::close_inspector_and_restore_focus(self, tx);
+        } else {
+            let origin = self.active_pane;
+            self.set_active_modal(ActiveModal::SubagentInspector);
+            self.subagent_inspector.origin_pane = origin;
+            self.subagent_inspector.open = true;
+            self.subagent_inspector.mode = crate::subagent_inspector::SubagentInspectorMode::List;
+            self.subagent_inspector.selected = 0;
+            self.subagent_inspector.detail = None;
+            self.subagent_inspector.detail_error = None;
+            crate::subagent_inspector::refresh_inspector_list(self);
+            tx.focus("subagent-inspector", false);
+        }
+    }
+
     pub(crate) fn open_right_shell_pane(&mut self, tx: &mut Tx) {
         let key = self.active_project_key();
         self.shells.set_active_project(key);
@@ -414,6 +432,9 @@ impl AppState {
             }
             ActiveModal::TerminalChooser => {
                 self.terminal_chooser.close();
+            }
+            ActiveModal::SubagentInspector => {
+                self.subagent_inspector.close();
             }
             ActiveModal::Github => {
                 self.github_modal.ref_input.focused = false;
@@ -846,6 +867,9 @@ impl AppState {
                     crate::terminal_chooser::ChooserMode::Agents
                 };
                 self.open_terminal_chooser(mode, tx);
+            }
+            "inspect-subagents" => {
+                self.open_subagent_inspector(tx);
             }
             "terminal.new_agent" => {
                 if self.active_modal == ActiveModal::TerminalChooser {
@@ -1541,7 +1565,10 @@ impl AppState {
             return;
         }
 
-        if self.active_modal != ActiveModal::None || self.palette.open || self.terminal_chooser.open
+        if self.active_modal != ActiveModal::None
+            || self.palette.open
+            || self.terminal_chooser.open
+            || self.subagent_inspector.open
         {
             return;
         }

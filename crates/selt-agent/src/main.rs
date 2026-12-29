@@ -702,7 +702,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
             allow_loopback_mcp: allow_loopback_mcp(),
             subagent: SubagentRuntimeConfig {
                 depth: task.depth,
-                events_dir,
+                events_dir: events_dir.clone(),
                 terminal_id: Some(task.parent_terminal_id.clone()),
                 active_run_id: Some(task.run_id.clone()),
                 admission_timeout_ms: None,
@@ -733,11 +733,77 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
         task.run_id, task.brief
     );
 
-    let outcome = engine.run_prompt(&child_prompt, None, &mut |ev| {
-        if let EngineEvent::TextDelta(t) = ev {
+    let trace_events_dir = events_dir.clone();
+    let trace_parent_tid = task.parent_terminal_id.clone();
+    let trace_run_id = task.run_id.clone();
+    let mut pending_assistant_trace = String::new();
+    let outcome = engine.run_prompt(&child_prompt, None, &mut |ev| match ev {
+        EngineEvent::TextDelta(t) => {
             print!("{t}");
+            if pending_assistant_trace.len() < 4_096 {
+                pending_assistant_trace.push_str(&t);
+            }
         }
+        EngineEvent::ToolStart { .. } => {
+            if let Some(ref dir) = trace_events_dir
+                && !pending_assistant_trace.trim().is_empty()
+            {
+                selt_shared::subagent_wire::append_subagent_trace_event(
+                    dir,
+                    &trace_parent_tid,
+                    &trace_run_id,
+                    "assistant",
+                    None,
+                    &pending_assistant_trace,
+                    None,
+                );
+            }
+            pending_assistant_trace.clear();
+        }
+        EngineEvent::ToolEnd {
+            name, ok, output, ..
+        } => {
+            if let Some(ref dir) = trace_events_dir {
+                if !pending_assistant_trace.trim().is_empty() {
+                    selt_shared::subagent_wire::append_subagent_trace_event(
+                        dir,
+                        &trace_parent_tid,
+                        &trace_run_id,
+                        "assistant",
+                        None,
+                        &pending_assistant_trace,
+                        None,
+                    );
+                    pending_assistant_trace.clear();
+                }
+                if !output.trim().is_empty() {
+                    selt_shared::subagent_wire::append_subagent_trace_event(
+                        dir,
+                        &trace_parent_tid,
+                        &trace_run_id,
+                        "tool_output",
+                        Some(&name),
+                        &output,
+                        Some(ok),
+                    );
+                }
+            }
+        }
+        _ => {}
     });
+    if let Some(ref dir) = trace_events_dir
+        && !pending_assistant_trace.trim().is_empty()
+    {
+        selt_shared::subagent_wire::append_subagent_trace_event(
+            dir,
+            &trace_parent_tid,
+            &trace_run_id,
+            "assistant",
+            None,
+            &pending_assistant_trace,
+            None,
+        );
+    }
     let child_usage = engine.tab_usage_totals();
     let usage = (!child_usage.is_empty()).then_some(child_usage);
     if is_temp_bundle {

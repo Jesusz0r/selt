@@ -298,11 +298,30 @@ pub(crate) fn plan_board_pane(state: &AppState, p: SeltPalette) -> El {
         );
     if active_subs > 0 {
         title_group = title_group.child(
-            text(format!("{active_subs} sub"))
+            row()
                 .key("plan-header-active-subs")
-                .font(mono)
-                .color(p.accent)
-                .shrink_by(0.0),
+                .role("button")
+                .label(format!("Inspect {active_subs} active subagents"))
+                .focusable(true)
+                .h(20.0)
+                .px(7.0)
+                .shrink_by(0.0)
+                .center_y()
+                .gap(5.0)
+                .radius(999.0)
+                .cursor(Cursor::Pointer)
+                .fill(p.accent.alpha(0.14))
+                .hover(p.accent.alpha(0.22))
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.open_subagent_inspector(tx);
+                })
+                .child(el().size(5.5, 5.5).radius(3.0).fill(p.accent).a11y_hidden())
+                .child(
+                    text(format!("{active_subs} sub"))
+                        .font(mono)
+                        .color(p.accent)
+                        .a11y_hidden(),
+                ),
         );
     }
 

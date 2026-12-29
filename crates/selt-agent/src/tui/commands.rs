@@ -71,6 +71,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "List discovered skills or load <name>",
     },
     SlashCommand {
+        name: "/agents",
+        description: "Inspect background subagents and delegated child CLI sessions (Ctrl+O)",
+    },
+    SlashCommand {
+        name: "/subagents",
+        description: "Inspect background subagents and child sessions (alias for /agents)",
+    },
+    SlashCommand {
         name: "/memory",
         description: "Inspect or manage saved memories (/memory [show|delete|clear])",
     },
@@ -224,6 +232,7 @@ pub enum SlashOutcome {
         title: String,
         custom: bool,
     },
+    OpenSubagentInspector,
 }
 
 /// Execute one submitted slash command against `app`, `auth_store`, and `bundle`.
@@ -245,7 +254,7 @@ pub fn execute_slash_command(
                 lines.push(format!("  {:<14} {}", c.name, c.description));
             }
             lines.push("  !<cmd>         Run a shell command and record output in session".into());
-            lines.push("Keys: Ctrl+L model picker · Ctrl+P cycle model · Ctrl+R history search · Ctrl+Shift+H thinking · Enter fold/submit · Tab complete · PgUp/PgDn scroll · Ctrl+C cancel/quit".to_string());
+            lines.push("Keys: Ctrl+L model picker · Ctrl+P cycle model · Ctrl+O inspect subagents · Ctrl+R history search · Ctrl+Shift+H thinking · Enter fold/submit · Tab complete · PgUp/PgDn scroll · Ctrl+C cancel/quit".to_string());
             app.push_system(lines.join("\n"), false);
             SlashOutcome::Handled
         }
@@ -691,6 +700,7 @@ pub fn execute_slash_command(
             }
             SlashOutcome::Handled
         }
+        "/agents" | "/subagents" => SlashOutcome::OpenSubagentInspector,
         "/plan" => {
             let rest = raw.trim().strip_prefix("/plan").unwrap_or("").trim();
             if rest.eq_ignore_ascii_case("off") {

@@ -39,6 +39,7 @@ pub enum TuiKey {
     ModelPicker,
     CycleModel,
     ToggleThinking,
+    InspectSubagents,
     HostSetThinking(bool),
     HostToggleFold(String),
     HostSelectStart { row: usize, col: usize, clicks: u32 },
@@ -218,6 +219,10 @@ impl KeyDecoder {
                 0x0c => {
                     self.buf.drain(..1);
                     keys.push(TuiKey::ModelPicker);
+                }
+                0x0f => {
+                    self.buf.drain(..1);
+                    keys.push(TuiKey::InspectSubagents);
                 }
                 0x10 => {
                     self.buf.drain(..1);

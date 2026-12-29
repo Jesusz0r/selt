@@ -359,6 +359,9 @@ pub(crate) fn terminal_hooks() -> TerminalHooks<AppState> {
             if s.active_modal == ActiveModal::TerminalChooser || s.terminal_chooser.open {
                 return crate::terminal_chooser::handle_chooser_key(s, ev, tx);
             }
+            if s.active_modal == ActiveModal::SubagentInspector || s.subagent_inspector.open {
+                return crate::subagent_inspector::handle_inspector_key(s, ev, tx);
+            }
             s.active_pane = ActivePane::Terminal;
             if let Some(tid) = s.terminals.active_tab().map(|t| t.id.clone()) {
                 s.terminals.activity.clear_failure(&tid);
@@ -456,6 +459,7 @@ fn terminal_ime_overlay_guards(s: &AppState) -> bool {
     s.active_modal == ActiveModal::None
         && !s.palette.open
         && !s.terminal_chooser.open
+        && !s.subagent_inspector.open
         && s.pending_unsaved.is_none()
         && (!explorer_open
             || (s.pending_delete.is_none()
@@ -591,6 +595,9 @@ pub(crate) fn shell_hooks() -> TerminalHooks<AppState> {
         on_key: Rc::new(|s, ev, tx| {
             if s.active_modal == ActiveModal::TerminalChooser || s.terminal_chooser.open {
                 return crate::terminal_chooser::handle_chooser_key(s, ev, tx);
+            }
+            if s.active_modal == ActiveModal::SubagentInspector || s.subagent_inspector.open {
+                return crate::subagent_inspector::handle_inspector_key(s, ev, tx);
             }
             s.active_pane = ActivePane::Shell;
             s.shells.send_key(ev)

@@ -1037,6 +1037,23 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(crate) fn fetch_live_sessions_from_env() -> Vec<Value> {
+    let Some(target) = discover_cli_target() else {
+        return Vec::new();
+    };
+    fetch_live_sessions(&target)
+}
+
+pub(crate) fn read_live_session_from_env(
+    target_tid: Option<&str>,
+    target_sid: Option<&str>,
+) -> Result<String, String> {
+    let Some(target) = discover_cli_target() else {
+        return Err("host session socket is unavailable".to_string());
+    };
+    send_host_session_read(&target, target_tid, target_sid, None, Some(30), true)
+}
+
 fn fetch_live_sessions(target: &CliDiscoveryTarget) -> Vec<Value> {
     let mut cmd = json!({ "type": "session_list_live" });
     if let Some(obj) = cmd.as_object_mut() {
