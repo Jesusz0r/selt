@@ -590,7 +590,7 @@ pub fn load_subagent_detail(
         .as_ref()
         .map(|r| r.touched.clone())
         .unwrap_or_default();
-    let usage = result.as_ref().and_then(|r| r.usage.clone());
+    let usage = result.as_ref().and_then(|r| r.usage);
     let final_result = result
         .as_ref()
         .map(|r| r.result.trim())
