@@ -6,9 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use selt_shared::durable_write::durable_atomic_write;
-use selt_shared::external_tools::{
-    MANAGED_SKILL_MARKER, MANAGED_SKILL_NAME, render_external_tools_skill_md,
-};
+use selt_shared::external_tools::{MANAGED_SKILLS, ManagedSkillSpec};
 use serde_json::{Map, Value, json};
 
 use super::ExternalCli;
@@ -590,7 +588,7 @@ fn env_dir(name: &str) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
-/// Outcome of syncing Selt's managed `selt-tools/SKILL.md` into a skills directory.
+/// Outcome of syncing one Selt-managed `SKILL.md` into a skills directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillSyncStatus {
     Written,
@@ -608,13 +606,16 @@ impl SkillSyncStatus {
     }
 }
 
-/// Atomically install or refresh `<skills_root>/selt-tools/SKILL.md` while respecting
-/// user-customized files (lacking `MANAGED_SKILL_MARKER`) and refusing symlink targets.
-pub fn sync_managed_skill_in_dir(skills_root: &Path) -> Result<(PathBuf, SkillSyncStatus), String> {
+/// Atomically install or refresh `<skills_root>/<spec.name>/SKILL.md` while respecting
+/// user-customized files (lacking `spec.marker`) and refusing symlink targets.
+pub fn sync_managed_skill_in_dir(
+    skills_root: &Path,
+    spec: &ManagedSkillSpec,
+) -> Result<(PathBuf, SkillSyncStatus), String> {
     fs::create_dir_all(skills_root)
         .map_err(|e| format!("create skills dir {}: {e}", skills_root.display()))?;
 
-    let skill_dir = skills_root.join(MANAGED_SKILL_NAME);
+    let skill_dir = skills_root.join(spec.name);
     match fs::symlink_metadata(&skill_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(format!(
@@ -637,7 +638,7 @@ pub fn sync_managed_skill_in_dir(skills_root: &Path) -> Result<(PathBuf, SkillSy
     }
 
     let skill_file = skill_dir.join("SKILL.md");
-    let rendered = render_external_tools_skill_md();
+    let rendered = spec.render();
     match fs::symlink_metadata(&skill_file) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(format!(
@@ -654,7 +655,7 @@ pub fn sync_managed_skill_in_dir(skills_root: &Path) -> Result<(PathBuf, SkillSy
         Ok(_) => {
             let existing = fs::read_to_string(&skill_file)
                 .map_err(|e| format!("read {}: {e}", skill_file.display()))?;
-            if !existing.contains(MANAGED_SKILL_MARKER) {
+            if !existing.contains(spec.marker) {
                 return Ok((skill_file, SkillSyncStatus::PreservedUserFile));
             }
             if existing == rendered {
@@ -670,53 +671,68 @@ pub fn sync_managed_skill_in_dir(skills_root: &Path) -> Result<(PathBuf, SkillSy
     Ok((skill_file, SkillSyncStatus::Written))
 }
 
-/// Sync Selt's managed `selt-tools` skill for one external CLI under `home`.
+/// Sync all Selt-managed skills (`selt-tools`, `selt-browser-use`, `selt-computer-use`)
+/// into one skills directory.
 ///
-/// Always refreshes `<home>/.agents/skills/selt-tools/SKILL.md` (universal Agent Skills
-/// location for Codex, Muse Code, Gemini/`agy`, OpenCode, etc.), and also refreshes
-/// `<home>/.claude/skills/selt-tools/SKILL.md` for Claude Code.
+/// Fault-isolated per skill: a symlink or permission error on one skill never prevents
+/// the remaining skills from being installed or refreshed.
+pub fn sync_managed_skills_in_dir(
+    skills_root: &Path,
+) -> Vec<(PathBuf, Result<SkillSyncStatus, String>)> {
+    let mut results = Vec::with_capacity(MANAGED_SKILLS.len());
+    for spec in MANAGED_SKILLS {
+        match sync_managed_skill_in_dir(skills_root, spec) {
+            Ok((path, status)) => results.push((path, Ok(status))),
+            Err(err) => results.push((skills_root.join(spec.name).join("SKILL.md"), Err(err))),
+        }
+    }
+    results
+}
+
+/// Sync all Selt-managed skills for one external CLI under `home`.
+///
+/// Always refreshes `<home>/.agents/skills/` (universal Agent Skills location for
+/// Selt Agent, Codex, Muse Code, Gemini/`agy`, OpenCode), and also refreshes
+/// `<home>/.claude/skills/` for Claude Code.
 pub fn sync_external_tools_skills_for_cli(
     cli: ExternalCli,
     home: &Path,
-) -> Result<Vec<(PathBuf, SkillSyncStatus)>, String> {
-    let mut results = vec![sync_managed_skill_in_dir(
-        &home.join(".agents").join("skills"),
-    )?];
+) -> Vec<(PathBuf, Result<SkillSyncStatus, String>)> {
+    let mut results = sync_managed_skills_in_dir(&home.join(".agents").join("skills"));
     if cli == ExternalCli::Claude {
-        results.push(sync_managed_skill_in_dir(
+        results.extend(sync_managed_skills_in_dir(
             &home.join(".claude").join("skills"),
-        )?);
+        ));
     }
-    Ok(results)
+    results
 }
 
-/// Sync Selt's managed `selt-tools` skill on desktop startup under `home`.
+/// Sync all Selt-managed skills on desktop startup under `home`.
 ///
-/// Always refreshes `<home>/.agents/skills/selt-tools/SKILL.md` (used by Selt Agent,
-/// Codex, Muse Code, Gemini/`agy`, OpenCode), and refreshes `<home>/.claude/skills/`
-/// only when `<home>/.claude` already exists (avoids creating `~/.claude` for non-Claude users).
-pub fn sync_user_skills_on_startup(home: &Path) -> Result<Vec<(PathBuf, SkillSyncStatus)>, String> {
-    let mut results = vec![sync_managed_skill_in_dir(
-        &home.join(".agents").join("skills"),
-    )?];
+/// Always refreshes `<home>/.agents/skills/` (used by Selt Agent, Codex, Muse Code,
+/// Gemini/`agy`, OpenCode), and refreshes `<home>/.claude/skills/` only when
+/// `<home>/.claude` already exists (avoids creating `~/.claude` for non-Claude users).
+pub fn sync_user_skills_on_startup(home: &Path) -> Vec<(PathBuf, Result<SkillSyncStatus, String>)> {
+    let mut results = sync_managed_skills_in_dir(&home.join(".agents").join("skills"));
     let claude_home = home.join(".claude");
     if claude_home.is_dir() {
-        results.push(sync_managed_skill_in_dir(&claude_home.join("skills"))?);
+        results.extend(sync_managed_skills_in_dir(&claude_home.join("skills")));
     }
-    Ok(results)
+    results
 }
 
-/// Sync Selt's managed `selt-tools` skill into all supported user skill roots under `home`.
+/// Sync all Selt-managed skills into every supported user skill root under `home`.
 pub fn sync_all_external_tools_skills(
     home: &Path,
-) -> Result<Vec<(PathBuf, SkillSyncStatus)>, String> {
-    Ok(vec![
-        sync_managed_skill_in_dir(&home.join(".agents").join("skills"))?,
-        sync_managed_skill_in_dir(&home.join(".claude").join("skills"))?,
-    ])
+) -> Vec<(PathBuf, Result<SkillSyncStatus, String>)> {
+    let mut results = sync_managed_skills_in_dir(&home.join(".agents").join("skills"));
+    results.extend(sync_managed_skills_in_dir(
+        &home.join(".claude").join("skills"),
+    ));
+    results
 }
 
-/// Install observational hooks and refresh the managed `selt-tools` skill for `cli`.
+/// Install observational hooks and refresh Selt-managed skills for `cli`.
 pub fn prepare_external_cli(cli: ExternalCli, command: &str, home: &Path) -> Result<(), String> {
     // Best-effort skill sync: never block hook setup or CLI launch if a skill path is customized/read-only.
     let _ = sync_external_tools_skills_for_cli(cli, home);
@@ -933,73 +949,111 @@ mod tests {
         let home = std::env::temp_dir().join(format!("selt-cli-skill-{}", Uuid::new_v4()));
         let agents_skills = home.join(".agents").join("skills");
         let claude_skills = home.join(".claude").join("skills");
+        let n = MANAGED_SKILLS.len();
+        assert_eq!(n, 3);
+        let tools_spec = &MANAGED_SKILLS[0];
 
-        // Muse syncs only ~/.agents/skills, without creating ~/.claude.
-        let muse_res = sync_external_tools_skills_for_cli(ExternalCli::Muse, &home).unwrap();
-        assert_eq!(muse_res.len(), 1);
-        assert_eq!(muse_res[0].1, SkillSyncStatus::Written);
-        assert!(agents_skills.join("selt-tools/SKILL.md").is_file());
+        // Muse syncs all 3 skills under ~/.agents/skills, without creating ~/.claude.
+        let muse_res = sync_external_tools_skills_for_cli(ExternalCli::Muse, &home);
+        assert_eq!(muse_res.len(), n);
+        assert!(
+            muse_res
+                .iter()
+                .all(|(_, s)| matches!(s, Ok(SkillSyncStatus::Written)))
+        );
+        for spec in MANAGED_SKILLS {
+            assert!(agents_skills.join(spec.name).join("SKILL.md").is_file());
+        }
         assert!(!claude_skills.exists());
 
         // Second run is a zero-write no-op.
-        let (_, status2) = sync_managed_skill_in_dir(&agents_skills).unwrap();
+        let (_, status2) = sync_managed_skill_in_dir(&agents_skills, tools_spec).unwrap();
         assert_eq!(status2, SkillSyncStatus::UpToDate);
 
-        // Outdated managed file (still carries MANAGED_SKILL_MARKER) gets refreshed.
-        let agents_file = agents_skills.join("selt-tools/SKILL.md");
-        fs::write(&agents_file, format!("old\n{MANAGED_SKILL_MARKER}\n")).unwrap();
-        let (_, status3) = sync_managed_skill_in_dir(&agents_skills).unwrap();
+        // Outdated managed file (still carries marker) gets refreshed.
+        let agents_file = agents_skills.join(tools_spec.name).join("SKILL.md");
+        fs::write(&agents_file, format!("old\n{}\n", tools_spec.marker)).unwrap();
+        let (_, status3) = sync_managed_skill_in_dir(&agents_skills, tools_spec).unwrap();
         assert_eq!(status3, SkillSyncStatus::Written);
         assert_eq!(
             fs::read_to_string(&agents_file).unwrap(),
-            render_external_tools_skill_md()
+            tools_spec.render()
         );
 
         // User-customized file without the marker is preserved verbatim.
         let custom = "---\nname: selt-tools\n---\nMy custom instructions\n";
         fs::write(&agents_file, custom).unwrap();
-        let (_, status4) = sync_managed_skill_in_dir(&agents_skills).unwrap();
+        let (_, status4) = sync_managed_skill_in_dir(&agents_skills, tools_spec).unwrap();
         assert_eq!(status4, SkillSyncStatus::PreservedUserFile);
         assert_eq!(fs::read_to_string(&agents_file).unwrap(), custom);
 
-        // Claude syncs both ~/.agents/skills (preserved) and ~/.claude/skills (written).
-        let claude_res = sync_external_tools_skills_for_cli(ExternalCli::Claude, &home).unwrap();
-        assert_eq!(claude_res.len(), 2);
-        assert_eq!(claude_res[0].1, SkillSyncStatus::PreservedUserFile);
-        assert_eq!(claude_res[1].1, SkillSyncStatus::Written);
-        assert!(claude_skills.join("selt-tools/SKILL.md").is_file());
+        // Claude syncs both ~/.agents/skills (selt-tools preserved, others up-to-date)
+        // and ~/.claude/skills (all 3 written).
+        let claude_res = sync_external_tools_skills_for_cli(ExternalCli::Claude, &home);
+        assert_eq!(claude_res.len(), n * 2);
+        assert!(matches!(
+            claude_res[0].1,
+            Ok(SkillSyncStatus::PreservedUserFile)
+        ));
+        assert!(
+            claude_res[n..]
+                .iter()
+                .all(|(_, s)| matches!(s, Ok(SkillSyncStatus::Written)))
+        );
+        for spec in MANAGED_SKILLS {
+            assert!(claude_skills.join(spec.name).join("SKILL.md").is_file());
+        }
 
         #[cfg(unix)]
         {
             let target = home.join("outside.md");
             fs::write(&target, "untouched").unwrap();
             let sym_root = home.join("sym-skills");
-            let sym_dir = sym_root.join(MANAGED_SKILL_NAME);
+            let sym_dir = sym_root.join(tools_spec.name);
             fs::create_dir_all(&sym_dir).unwrap();
             std::os::unix::fs::symlink(&target, sym_dir.join("SKILL.md")).unwrap();
-            assert!(sync_managed_skill_in_dir(&sym_root).is_err());
+            // Fault isolation: symlink on skill 0 fails closed while skills 1.. still install!
+            let iso_res = sync_managed_skills_in_dir(&sym_root);
+            assert_eq!(iso_res.len(), n);
+            assert!(iso_res[0].1.is_err());
+            assert!(
+                iso_res[1..]
+                    .iter()
+                    .all(|(_, s)| matches!(s, Ok(SkillSyncStatus::Written)))
+            );
             assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
 
             let sym_dir_root = home.join("sym-dir-skills");
             fs::create_dir_all(&sym_dir_root).unwrap();
-            std::os::unix::fs::symlink(&home, sym_dir_root.join(MANAGED_SKILL_NAME)).unwrap();
-            assert!(sync_managed_skill_in_dir(&sym_dir_root).is_err());
+            std::os::unix::fs::symlink(&home, sym_dir_root.join(tools_spec.name)).unwrap();
+            assert!(sync_managed_skill_in_dir(&sym_dir_root, tools_spec).is_err());
         }
 
         // Startup sync refreshes ~/.agents/skills without creating ~/.claude if absent,
         // and refreshes ~/.claude/skills once ~/.claude exists.
         let startup_home =
             std::env::temp_dir().join(format!("selt-cli-startup-{}", Uuid::new_v4()));
-        let r1 = sync_user_skills_on_startup(&startup_home).unwrap();
-        assert_eq!(r1.len(), 1);
-        assert_eq!(r1[0].1, SkillSyncStatus::Written);
+        let r1 = sync_user_skills_on_startup(&startup_home);
+        assert_eq!(r1.len(), n);
+        assert!(
+            r1.iter()
+                .all(|(_, s)| matches!(s, Ok(SkillSyncStatus::Written)))
+        );
         assert!(!startup_home.join(".claude").exists());
 
         fs::create_dir_all(startup_home.join(".claude")).unwrap();
-        let r2 = sync_user_skills_on_startup(&startup_home).unwrap();
-        assert_eq!(r2.len(), 2);
-        assert_eq!(r2[0].1, SkillSyncStatus::UpToDate);
-        assert_eq!(r2[1].1, SkillSyncStatus::Written);
+        let r2 = sync_user_skills_on_startup(&startup_home);
+        assert_eq!(r2.len(), n * 2);
+        assert!(
+            r2[..n]
+                .iter()
+                .all(|(_, s)| matches!(s, Ok(SkillSyncStatus::UpToDate)))
+        );
+        assert!(
+            r2[n..]
+                .iter()
+                .all(|(_, s)| matches!(s, Ok(SkillSyncStatus::Written)))
+        );
         let _ = fs::remove_dir_all(&startup_home);
 
         let _ = fs::remove_dir_all(&home);

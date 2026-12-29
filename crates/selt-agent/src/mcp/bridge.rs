@@ -5,12 +5,19 @@
 //! Strictly env-only (`SELT_CLI_SOCK` + `SELT_CLI_TOKEN`); never reads `cli-control.json`.
 
 use std::io::{self, BufRead, ErrorKind, Write};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use selt_shared::external_tools::mcp_bridge_instructions;
+use selt_shared::external_tools::{find_external_tool, mcp_bridge_instructions};
 use selt_shared::project_keys::canonicalize_project_key;
+use selt_shared::subagent_wire::WORLDLINE_CANDIDATE_ENV;
 use serde_json::{Value, json};
 
+use crate::tools::BuiltinToolDef;
+use crate::tools::desktop::{
+    DESKTOP_TOOL_NAME, desktop_tool_definition, frame_desktop_output, parse_desktop_request,
+    resolve_desktop_engine_binary, run_desktop_with_binary, shutdown_desktop_engine,
+};
 use crate::tools::handoff::{
     HANDOFF_TOOL_NAME, handoff_tool_definition, parse_handoff_request, verify_provider_credentials,
 };
@@ -119,25 +126,63 @@ fn mcp_tool_err(text: impl Into<String>) -> Value {
     })
 }
 
+struct BridgeScope {
+    project_key: Option<String>,
+    terminal_id: Option<String>,
+    worldline_candidate: bool,
+}
+
+impl BridgeScope {
+    fn from_env<E: Fn(&str) -> Option<String>>(env_lookup: &E) -> Self {
+        let get = |key: &str| {
+            env_lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            project_key: get("SELT_PROJECT_KEY"),
+            terminal_id: get("SELT_TERMINAL_ID"),
+            worldline_candidate: get(WORLDLINE_CANDIDATE_ENV).as_deref() == Some("1"),
+        }
+    }
+
+    fn require_mutating(&self, worldline_msg: &str, unscoped_msg: &str) -> Result<(), String> {
+        if self.worldline_candidate {
+            return Err(worldline_msg.to_string());
+        }
+        if self.project_key.is_none() && self.terminal_id.is_none() {
+            return Err(unscoped_msg.to_string());
+        }
+        Ok(())
+    }
+}
+
+fn builtin_tool_mcp_entry(def: BuiltinToolDef, read_only: bool, open_world: bool) -> Value {
+    let desc = def
+        .wire_definition
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or(def.name);
+    let schema = def
+        .wire_definition
+        .get("input_schema")
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "object" }));
+    json!({
+        "name": def.name,
+        "description": desc,
+        "inputSchema": schema,
+        "annotations": {
+            "readOnlyHint": read_only,
+            "openWorldHint": open_world,
+        }
+    })
+}
+
 fn tool_definitions() -> Value {
-    let handoff_wire = handoff_tool_definition().wire_definition;
-    let handoff_desc = handoff_wire
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("Open a new visible interactive Selt terminal tab in the running Selt desktop instance.");
-    let handoff_schema = handoff_wire
-        .get("input_schema")
-        .cloned()
-        .unwrap_or_else(|| json!({ "type": "object" }));
-    let schedule_wire = schedule_tool_definition().wire_definition;
-    let schedule_desc = schedule_wire
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("Manage persistent scheduled agent tasks in Selt desktop.");
-    let schedule_schema = schedule_wire
-        .get("input_schema")
-        .cloned()
-        .unwrap_or_else(|| json!({ "type": "object" }));
+    let handoff_entry = builtin_tool_mcp_entry(handoff_tool_definition(), false, false);
+    let schedule_entry = builtin_tool_mcp_entry(schedule_tool_definition(), false, false);
+    let desktop_entry = builtin_tool_mcp_entry(desktop_tool_definition(), false, true);
     json!({
         "tools": [
             {
@@ -262,15 +307,7 @@ fn tool_definitions() -> Value {
                     "openWorldHint": false
                 }
             },
-            {
-                "name": HANDOFF_TOOL_NAME,
-                "description": handoff_desc,
-                "inputSchema": handoff_schema,
-                "annotations": {
-                    "readOnlyHint": false,
-                    "openWorldHint": false
-                }
-            },
+            handoff_entry,
             {
                 "name": PREVIEW_TOOL_NAME,
                 "description": "Control Selt's isolated Web Preview pane (open, status, reload, screenshot, snapshot, click, drag, batch, fill, type, press, wait, select_option, get, scroll, hover, back, forward, logs, viewport, handoff, close). Prefer action='batch' for multi-step UI flows with adaptive settle and observe='delta'|'screenshot'. action='open' reuses an open project tab by default (pass new_tab=true to keep existing tabs). Close unneeded tabs when done.",
@@ -499,12 +536,8 @@ fn tool_definitions() -> Value {
                 },
                 "annotations": { "readOnlyHint": true, "openWorldHint": false }
             },
-            {
-                "name": SCHEDULE_TOOL_NAME,
-                "description": schedule_desc,
-                "inputSchema": schedule_schema,
-                "annotations": { "readOnlyHint": false, "openWorldHint": false }
-            }
+            schedule_entry,
+            desktop_entry
         ]
     })
 }
@@ -594,54 +627,24 @@ fn build_tool_command<E: Fn(&str) -> Option<String>>(
     args: &Value,
     env_lookup: &E,
 ) -> Result<Value, String> {
-    let get_env = |key: &str| {
-        env_lookup(key)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
+    let scope = BridgeScope::from_env(env_lookup);
     let is_schedule_list = tool_name == SCHEDULE_TOOL_NAME
         && args
             .get("action")
             .and_then(Value::as_str)
             .map(str::trim)
             .is_some_and(|a| a.eq_ignore_ascii_case("list"));
-    let is_mutating = matches!(
-        tool_name,
-        "board_post"
-            | "board_delete"
-            | "plan_add"
-            | "plan_claim"
-            | "plan_claim_next"
-            | "plan_wait"
-            | "plan_submit_review"
-            | "plan_complete"
-            | "plan_dispatch"
-            | "claims_acquire"
-            | "claims_release"
-            | "inbox_read"
-            | "sessions_send"
-            | "sessions_close"
-            | HANDOFF_TOOL_NAME
-            | "open"
-            | "verify"
-    ) || (tool_name == SCHEDULE_TOOL_NAME && !is_schedule_list);
-    let project_key = get_env("SELT_PROJECT_KEY");
-    let terminal_id = get_env("SELT_TERMINAL_ID");
-    let worldline_candidate = get_env("SELT_WORLDLINE_CANDIDATE").as_deref() == Some("1");
+    let is_mutating = find_external_tool(tool_name).is_some_and(|spec| spec.mutating)
+        && !(tool_name == SCHEDULE_TOOL_NAME && is_schedule_list);
     if is_mutating {
-        if worldline_candidate {
-            return Err(
-                "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal."
-                    .to_string(),
-            );
-        }
-        if project_key.is_none() && terminal_id.is_none() {
-            return Err(
-                "Refusing unscoped mutating tool call: missing SELT_PROJECT_KEY and SELT_TERMINAL_ID."
-                    .to_string(),
-            );
-        }
+        scope.require_mutating(
+            "Cannot mutate the Plan Board or sibling sessions from an isolated Worldline candidate terminal.",
+            "Refusing unscoped mutating tool call: missing SELT_PROJECT_KEY and SELT_TERMINAL_ID.",
+        )?;
     }
+    let project_key = scope.project_key;
+    let terminal_id = scope.terminal_id;
+    let worldline_candidate = scope.worldline_candidate;
 
     let mut cmd = serde_json::Map::new();
     match tool_name {
@@ -996,6 +999,13 @@ where
     E: Fn(&str) -> Option<String>,
     D: Fn(&Value, Duration) -> Result<CliResponseEnvelope, String>,
 {
+    let scope = BridgeScope::from_env(env_lookup);
+    if let Err(err) = scope.require_mutating(
+        "Cannot control Web Preview from an isolated Worldline candidate terminal.",
+        "Refusing unscoped preview tool call: missing SELT_PROJECT_KEY and SELT_TERMINAL_ID.",
+    ) {
+        return mcp_tool_err(err);
+    }
     let mut cmd = match parse_preview_request_with_env(args, env_lookup) {
         Ok(c) => c,
         Err(err) => return mcp_tool_err(err),
@@ -1054,6 +1064,53 @@ where
     }
 }
 
+fn handle_desktop_tool_call<E>(args: &Value, env_lookup: &E) -> Value
+where
+    E: Fn(&str) -> Option<String>,
+{
+    let scope = BridgeScope::from_env(env_lookup);
+    if let Err(err) = scope.require_mutating(
+        "Cannot run desktop Computer Use from an isolated Worldline candidate terminal.",
+        "Refusing unscoped desktop tool call: missing SELT_PROJECT_KEY and SELT_TERMINAL_ID.",
+    ) {
+        return mcp_tool_err(err);
+    }
+    let req = match parse_desktop_request(args) {
+        Ok(r) => r,
+        Err(err) => return mcp_tool_err(err),
+    };
+    let Some(bin) = resolve_desktop_engine_binary() else {
+        return mcp_tool_err(
+            "'selt-desktop-engine' binary is unavailable on this host (Desktop Computer Use requires macOS or SELT_DESKTOP_ENGINE_BIN).",
+        );
+    };
+    let mock = env_lookup("SELT_DESKTOP_MOCK")
+        .map(|v| v.trim().to_string())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let cancel = AtomicBool::new(false);
+    let res = run_desktop_with_binary(&bin, mock, req, &cancel);
+    let mut content = vec![json!({
+        "type": "text",
+        "text": frame_desktop_output(&res.content),
+    })];
+    for img in res.images {
+        if let (Some(data), Some(mime)) = (
+            img.pointer("/source/data").and_then(Value::as_str),
+            img.pointer("/source/media_type").and_then(Value::as_str),
+        ) {
+            content.push(json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime,
+            }));
+        }
+    }
+    json!({
+        "content": content,
+        "isError": res.is_error,
+    })
+}
+
 fn handle_tool_call<E, D>(params: Option<&Value>, env_lookup: &E, dispatch: &D) -> Value
 where
     E: Fn(&str) -> Option<String>,
@@ -1068,6 +1125,9 @@ where
         .unwrap_or(&empty_args);
     if name == PREVIEW_TOOL_NAME {
         return handle_preview_tool_call(args, env_lookup, dispatch);
+    }
+    if name == DESKTOP_TOOL_NAME {
+        return handle_desktop_tool_call(args, env_lookup);
     }
     let cmd = match build_tool_command(name, args, env_lookup) {
         Ok(c) => c,
@@ -1285,12 +1345,14 @@ fn dispatch_via_env_socket(cmd: &Value, timeout: Duration) -> Result<CliResponse
 pub fn run_mcp_bridge() -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_mcp_bridge_io(
+    let code = run_mcp_bridge_io(
         stdin.lock(),
         stdout.lock(),
         |k| std::env::var(k).ok(),
         dispatch_via_env_socket,
-    )
+    );
+    shutdown_desktop_engine();
+    code
 }
 
 #[cfg(test)]
@@ -1388,6 +1450,15 @@ mod tests {
             assert!(
                 manifest_names.contains(exposed),
                 "EXTERNAL_TOOL_SPECS missing tool exposed by MCP tools/list: {exposed}"
+            );
+        }
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            let spec = find_external_tool(name).unwrap();
+            assert_eq!(
+                t["annotations"]["readOnlyHint"],
+                json!(!spec.mutating),
+                "readOnlyHint mismatch with EXTERNAL_TOOL_SPECS.mutating for {name}"
             );
         }
         assert_eq!(resps[4]["error"]["code"], -32601);
@@ -1699,6 +1770,31 @@ mod tests {
         assert_eq!(sent[3].1, Duration::from_millis(31_000));
         assert_eq!(sent[4].0["action"], "press");
         assert_eq!(sent[4].0["key"], "Cmd+V");
+
+        // Worldline candidates and unscoped callers cannot control Web Preview.
+        let (code_wl, resps_wl) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "open", "url": "http://localhost:3000"}}}),
+            ],
+            |k| match k {
+                "SELT_PROJECT_KEY" => Some("proj-web".into()),
+                "SELT_TERMINAL_ID" => Some("term-wl".into()),
+                "SELT_WORLDLINE_CANDIDATE" => Some("1".into()),
+                _ => None,
+            },
+            |_, _| unreachable!("worldline guard must reject preview before dispatch"),
+        );
+        assert_eq!(code_wl, 0);
+        assert_eq!(resps_wl[0]["result"]["isError"], true);
+        let (code_unscoped, resps_unscoped) = run_lines(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "preview", "arguments": {"action": "status"}}}),
+            ],
+            |_| None,
+            |_, _| unreachable!("unscoped preview must be rejected before dispatch"),
+        );
+        assert_eq!(code_unscoped, 0);
+        assert_eq!(resps_unscoped[0]["result"]["isError"], true);
     }
 
     #[test]
@@ -1962,5 +2058,75 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn desktop_tool_enforces_worldline_scope_and_app_denylist_guards() {
+        let wl_env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-d".to_string()),
+            "SELT_TERMINAL_ID" => Some("term-wl".to_string()),
+            "SELT_WORLDLINE_CANDIDATE" => Some("1".to_string()),
+            _ => None,
+        };
+        let (code_wl, resps_wl) = run_lines(
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "desktop", "arguments": {"action": "list_windows"}}
+            })],
+            wl_env,
+            |_, _| unreachable!("desktop does not use CLI control socket"),
+        );
+        assert_eq!(code_wl, 0);
+        assert_eq!(resps_wl[0]["result"]["isError"], true);
+        assert!(
+            resps_wl[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Worldline")
+        );
+
+        // Unscoped caller (missing project & terminal) is rejected.
+        let (code_unscoped, resps_unscoped) = run_lines(
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "desktop", "arguments": {"action": "list_windows"}}
+            })],
+            |_| None,
+            |_, _| unreachable!(),
+        );
+        assert_eq!(code_unscoped, 0);
+        assert_eq!(resps_unscoped[0]["result"]["isError"], true);
+
+        // Blocked sensitive app (Keychain Access) and invalid action fail client-side validation.
+        let scoped_env = |k: &str| match k {
+            "SELT_PROJECT_KEY" => Some("proj-d".to_string()),
+            "SELT_TERMINAL_ID" => Some("term-3".to_string()),
+            _ => None,
+        };
+        let (code_sec, resps_sec) = run_lines(
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "desktop", "arguments": {"action": "attach", "bundle_id": "com.apple.keychainaccess"}}
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "desktop", "arguments": {"action": "bogus"}}
+                }),
+            ],
+            scoped_env,
+            |_, _| unreachable!(),
+        );
+        assert_eq!(code_sec, 0);
+        assert_eq!(resps_sec[0]["result"]["isError"], true);
+        assert_eq!(resps_sec[1]["result"]["isError"], true);
     }
 }

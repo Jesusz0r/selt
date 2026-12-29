@@ -417,31 +417,71 @@ fn format_cli_response_output(
     }
 }
 
-const CLI_TOOLS_USAGE: &str = "Usage: selt tools [--json | --skill | --install-skill]";
+fn cli_tools_usage() -> String {
+    format!(
+        "Usage: selt tools [--json | --skill [{}] | --install-skill]",
+        selt_shared::external_tools::managed_skill_names_joined()
+    )
+}
 
 fn run_cli_tools_subcommand(args: &[String]) -> i32 {
     let mut want_json = false;
-    let mut want_skill = false;
+    let mut skill_name: Option<String> = None;
     let mut install_skill = false;
-    for arg in args {
-        match arg.as_str() {
-            "--json" => want_json = true,
-            "--skill" => want_skill = true,
-            "--install-skill" => install_skill = true,
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--json" => {
+                want_json = true;
+                i += 1;
+            }
+            "--skill" => {
+                let next = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with('-'))
+                    .map(String::as_str);
+                if let Some(name) = next {
+                    skill_name = Some(name.to_string());
+                    i += 2;
+                } else {
+                    skill_name =
+                        Some(selt_shared::external_tools::default_managed_skill_name().to_string());
+                    i += 1;
+                }
+            }
+            "--install-skill" => {
+                install_skill = true;
+                i += 1;
+            }
             "-h" | "--help" | "help" => {
-                println!("{CLI_TOOLS_USAGE}");
+                println!("{}", cli_tools_usage());
                 return 0;
             }
             other => {
-                eprintln!("Unknown flag for 'selt tools': {other}\n{CLI_TOOLS_USAGE}");
-                return 2;
+                if let Some(name) = other.strip_prefix("--skill=") {
+                    if name.is_empty() {
+                        eprintln!("Missing skill name for '--skill='\n{}", cli_tools_usage());
+                        return 2;
+                    }
+                    skill_name = Some(name.to_string());
+                    i += 1;
+                } else {
+                    eprintln!(
+                        "Unknown flag for 'selt tools': {other}\n{}",
+                        cli_tools_usage()
+                    );
+                    return 2;
+                }
             }
         }
     }
-    let selected = usize::from(want_json) + usize::from(want_skill) + usize::from(install_skill);
+    let selected =
+        usize::from(want_json) + usize::from(skill_name.is_some()) + usize::from(install_skill);
     if selected > 1 {
         eprintln!(
-            "Flags --json, --skill, and --install-skill are mutually exclusive\n{CLI_TOOLS_USAGE}"
+            "Flags --json, --skill, and --install-skill are mutually exclusive\n{}",
+            cli_tools_usage()
         );
         return 2;
     }
@@ -450,27 +490,29 @@ fn run_cli_tools_subcommand(args: &[String]) -> i32 {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
         else {
-            eprintln!("Cannot install skill: HOME environment variable is not set.");
+            eprintln!("Cannot install skills: HOME environment variable is not set.");
             return 1;
         };
-        return match selt_runtime::external_cli::config::sync_all_external_tools_skills(&home) {
-            Ok(results) => {
-                for (path, status) in results {
-                    println!("{}: {}", status.as_str(), path.display());
+        let mut any_err = false;
+        for (path, outcome) in
+            selt_runtime::external_cli::config::sync_all_external_tools_skills(&home)
+        {
+            match outcome {
+                Ok(status) => println!("{}: {}", status.as_str(), path.display()),
+                Err(err) => {
+                    eprintln!("error ({}): {err}", path.display());
+                    any_err = true;
                 }
-                0
             }
-            Err(err) => {
-                eprintln!("Failed to install selt-tools skill: {err}");
-                1
-            }
-        };
+        }
+        return if any_err { 1 } else { 0 };
     }
-    if want_skill {
-        print!(
-            "{}",
-            selt_shared::external_tools::render_external_tools_skill_md()
-        );
+    if let Some(name) = skill_name {
+        let Some(md) = selt_shared::external_tools::render_managed_skill_md(&name) else {
+            eprintln!("Unknown managed skill '{name}'\n{}", cli_tools_usage());
+            return 2;
+        };
+        print!("{md}");
     } else if want_json {
         let payload = selt_shared::external_tools::cli_tools_json();
         println!(
@@ -3142,8 +3184,20 @@ mod tests {
         assert_eq!(run_cli_tools_subcommand(&[]), 0);
         assert_eq!(run_cli_tools_subcommand(&["--json".to_string()]), 0);
         assert_eq!(run_cli_tools_subcommand(&["--skill".to_string()]), 0);
+        assert_eq!(
+            run_cli_tools_subcommand(&["--skill".to_string(), "selt-browser-use".to_string()]),
+            0
+        );
+        assert_eq!(
+            run_cli_tools_subcommand(&["--skill=selt-computer-use".to_string()]),
+            0
+        );
         assert_eq!(run_cli_tools_subcommand(&["--help".to_string()]), 0);
         assert_eq!(run_cli_tools_subcommand(&["--bogus".to_string()]), 2);
+        assert_eq!(
+            run_cli_tools_subcommand(&["--skill".to_string(), "nonexistent".to_string()]),
+            2
+        );
         assert_eq!(
             run_cli_tools_subcommand(&["--json".to_string(), "--skill".to_string()]),
             2
