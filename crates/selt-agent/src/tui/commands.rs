@@ -72,11 +72,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/agents",
-        description: "Inspect background subagents and delegated child CLI sessions (Ctrl+O)",
+        description: "Inspect background subagents, commands, and child CLI sessions (Ctrl+O)",
     },
     SlashCommand {
         name: "/subagents",
-        description: "Inspect background subagents and child sessions (alias for /agents)",
+        description: "Inspect background subagents, commands, and child sessions (alias for /agents)",
     },
     SlashCommand {
         name: "/memory",
@@ -748,6 +748,7 @@ pub fn execute_slash_command(
                     app.session_usage = selt_shared::usage::UsageTotals::default();
                     app.delegated_workers = 0;
                     app.active_subagents = 0;
+                    app.active_bg_jobs = 0;
                     app.single_turn_plan = false;
                     if let Some(meta) = read_session_meta(bundle.bundle_dir())
                         && meta.custom

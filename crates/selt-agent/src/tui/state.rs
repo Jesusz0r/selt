@@ -162,6 +162,7 @@ pub enum TuiAction {
     CopyClipboard(String),
     RefreshSubagentList,
     LoadSubagentDetail(InspectorDetailTarget),
+    StopInspectable(InspectorDetailTarget),
     Exit,
 }
 
@@ -223,6 +224,7 @@ pub struct TuiApp {
     pub delegated_workers: usize,
     pub spin_tick: usize,
     pub active_subagents: usize,
+    pub active_bg_jobs: usize,
     pub attached_images: Vec<AttachedImage>,
     pub reverse_search: Option<ReverseSearchState>,
     pub subagent_inspector: Option<SubagentInspectorState>,
@@ -275,6 +277,7 @@ impl TuiApp {
             delegated_workers: 0,
             spin_tick: 0,
             active_subagents: 0,
+            active_bg_jobs: 0,
             attached_images: Vec::new(),
             reverse_search: None,
             subagent_inspector: None,
@@ -426,7 +429,11 @@ impl TuiApp {
     }
 
     /// Open a choice overlay while preserving any in-progress composer draft.
+    /// Closes the full-screen inspector first so incoming approval prompts never deadlock hidden.
     pub fn open_choice(&mut self, overlay: ChoiceOverlay) {
+        if self.subagent_inspector.is_some() {
+            crate::tui::subagents_overlay::close_subagent_inspector(self);
+        }
         if self.choice.is_none() && !self.composer.is_empty() {
             self.choice_draft = Some((std::mem::take(&mut self.composer), self.cursor_chars));
             self.cursor_chars = 0;
@@ -660,13 +667,27 @@ impl TuiApp {
 
     /// Process one decoded `TuiKey` and return any host/engine command to perform.
     pub fn handle_key(&mut self, key: TuiKey) -> TuiAction {
-        // Non-composer host protocol and scroll events must never clobber reverse-i-search.
+        // Host state-sync events that stay valid even while overlays are open.
         match &key {
             TuiKey::HostSetThinking(visible) => {
                 self.thinking_visible = *visible;
                 self.transcript_selection = None;
                 return TuiAction::None;
             }
+            TuiKey::HostRefresh => {
+                return TuiAction::PollPendingImages;
+            }
+            _ => {}
+        }
+
+        // Subagent, background command & child CLI inspector captures all input and prevents
+        // mouse/selection/fold host events from mutating or copying the hidden main transcript.
+        if self.subagent_inspector.is_some() {
+            return handle_subagent_inspector_key(self, key);
+        }
+
+        // Non-composer host protocol and scroll events must never clobber reverse-i-search.
+        match &key {
             TuiKey::HostToggleFold(id) => {
                 let id = id.clone();
                 self.toggle_fold_by_id(&id);
@@ -757,15 +778,7 @@ impl TuiApp {
                 }
                 return TuiAction::None;
             }
-            TuiKey::HostRefresh => {
-                return TuiAction::PollPendingImages;
-            }
             _ => {}
-        }
-
-        // Subagent & child CLI inspector captures all navigation, scroll, Enter, and Esc keys.
-        if self.subagent_inspector.is_some() {
-            return handle_subagent_inspector_key(self, key);
         }
 
         match &key {
@@ -934,7 +947,7 @@ impl TuiApp {
                     self.cursor_chars = self.composer.chars().count();
                 } else if self.composer.is_empty()
                     && self.secret_prompt_for.is_none()
-                    && self.active_subagents > 0
+                    && (self.active_subagents > 0 || self.active_bg_jobs > 0)
                 {
                     return self.open_subagent_inspector();
                 }

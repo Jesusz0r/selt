@@ -740,8 +740,15 @@ fn build_status_bar(app: &TuiApp, w: usize, scroll_up: usize) -> String {
     if !app.attached_images.is_empty() {
         extras.push(format!("{} img", app.attached_images.len()));
     }
-    if app.active_subagents > 0 {
+    if app.active_subagents > 0 && app.active_bg_jobs > 0 {
+        extras.push(format!(
+            "{} sub · {} bg (^O)",
+            app.active_subagents, app.active_bg_jobs
+        ));
+    } else if app.active_subagents > 0 {
         extras.push(format!("{} sub (^O)", app.active_subagents));
+    } else if app.active_bg_jobs > 0 {
+        extras.push(format!("{} bg (^O)", app.active_bg_jobs));
     }
     if !app.queued_prompts.is_empty() {
         extras.push(format!("queued {}", app.queued_prompts.len()));

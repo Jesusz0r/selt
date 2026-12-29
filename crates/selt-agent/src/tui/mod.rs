@@ -41,11 +41,11 @@ use crate::providers::{ProviderId, provider_definition};
 use crate::session::SessionBundle;
 use crate::sidecar::SidecarWriter;
 use workers::{
-    BgSender, BgWorkerMsg, EngineActorHandle, LoopEvent, cleanup_on_exit, poll_pending_host_images,
-    spawn_bang_bg, spawn_file_index_scan, spawn_mcp_auth_bg, spawn_mcp_connect_bg,
-    spawn_oauth_login_bg, spawn_provider_catalog_fetch, spawn_rate_catalog_fetch,
-    spawn_session_inbox_watcher, spawn_subagent_detail_load, spawn_subagent_list_load,
-    submit_inbox_turn_to_actor, submit_or_steer_prompt, submit_turn_to_actor,
+    BgSender, BgWorkerMsg, EngineActorHandle, InspectorWorker, LoopEvent, cleanup_on_exit,
+    poll_pending_host_images, spawn_bang_bg, spawn_file_index_scan, spawn_mcp_auth_bg,
+    spawn_mcp_connect_bg, spawn_oauth_login_bg, spawn_provider_catalog_fetch,
+    spawn_rate_catalog_fetch, spawn_session_inbox_watcher, submit_inbox_turn_to_actor,
+    submit_or_steer_prompt, submit_turn_to_actor,
 };
 
 pub use crate::tui::auth_flow::{
@@ -299,8 +299,12 @@ fn run_tui_loop(
     let mut last_size = terminal_size();
     let mut last_resize_check = Instant::now();
     let mut last_spin_tick = Instant::now();
+    let mut inspector_worker = InspectorWorker::new(bg_tx.clone());
     let mut last_inspector_refresh = Instant::now();
-    let mut inspector_refresh_inflight = false;
+    let mut inspector_list_gen: u64 = 0;
+    let mut inspector_detail_gen: u64 = 0;
+    let mut inspector_list_inflight: Option<u64> = None;
+    let mut inspector_detail_inflight: Option<u64> = None;
     let mut esc_pending_since: Option<Instant> = None;
     let mut clear_screen = false;
     let mut diff_state = ScreenDiffState::default();
@@ -345,6 +349,11 @@ fn run_tui_loop(
             engine_actor.request_shutdown_nonblocking();
             return Ok(());
         }
+        let cur_bg = crate::tools::bash::active_background_bash_count();
+        if app.active_bg_jobs != cur_bg {
+            app.active_bg_jobs = cur_bg;
+            needs_redraw = true;
+        }
         if needs_redraw {
             let (cols, rows) = last_size;
             if clear_screen {
@@ -362,10 +371,12 @@ fn run_tui_loop(
 
         let wait_timeout = if decoder.has_pending_esc() {
             ESC_FLUSH_TIMEOUT
-        } else if app.busy {
-            SPINNER_TICK_INTERVAL
         } else if app.subagent_inspector.is_some() {
             Duration::from_millis(250)
+        } else if app.busy {
+            SPINNER_TICK_INTERVAL
+        } else if app.active_bg_jobs > 0 {
+            Duration::from_millis(500)
         } else {
             IDLE_POLL_TIMEOUT
         };
@@ -761,15 +772,27 @@ fn run_tui_loop(
                                 app.effort,
                             );
                         }
-                        BgWorkerMsg::SubagentListLoaded(items) => {
-                            inspector_refresh_inflight = false;
-                            if let Some(ref mut insp) = app.subagent_inspector {
+                        BgWorkerMsg::SubagentListLoaded { generation, items } => {
+                            if inspector_list_inflight == Some(generation) {
+                                inspector_list_inflight = None;
+                            }
+                            if generation == inspector_list_gen
+                                && let Some(ref mut insp) = app.subagent_inspector
+                            {
                                 insp.apply_list(items);
                             }
                         }
-                        BgWorkerMsg::SubagentDetailLoaded { target, result } => {
-                            inspector_refresh_inflight = false;
-                            if let Some(ref mut insp) = app.subagent_inspector {
+                        BgWorkerMsg::SubagentDetailLoaded {
+                            generation,
+                            target,
+                            result,
+                        } => {
+                            if inspector_detail_inflight == Some(generation) {
+                                inspector_detail_inflight = None;
+                            }
+                            if generation == inspector_detail_gen
+                                && let Some(ref mut insp) = app.subagent_inspector
+                            {
                                 insp.apply_detail(&target, result);
                             }
                         }
@@ -788,32 +811,44 @@ fn run_tui_loop(
             esc_pending_since = None;
         }
 
-        if app.busy && last_spin_tick.elapsed() >= SPINNER_TICK_INTERVAL {
+        if app.busy
+            && app.subagent_inspector.is_none()
+            && last_spin_tick.elapsed() >= SPINNER_TICK_INTERVAL
+        {
             app.spin_tick = app.spin_tick.wrapping_add(1);
             last_spin_tick = Instant::now();
             needs_redraw = true;
         }
 
+        if inspector_worker.is_worker_dead() {
+            inspector_list_inflight = None;
+            inspector_detail_inflight = None;
+        }
         if let Some(ref insp) = app.subagent_inspector
-            && !inspector_refresh_inflight
             && last_inspector_refresh.elapsed() >= Duration::from_millis(750)
         {
             last_inspector_refresh = Instant::now();
-            inspector_refresh_inflight = true;
-            match insp.mode {
-                subagents_overlay::InspectorMode::List => {
-                    spawn_subagent_list_load(
-                        opts.sidecar_events_dir.clone(),
-                        opts.terminal_id.clone(),
-                        &bg_tx,
-                    );
+            if inspector_list_inflight.is_none() {
+                inspector_list_gen = inspector_list_gen.wrapping_add(1);
+                if inspector_worker.request_list(
+                    inspector_list_gen,
+                    opts.sidecar_events_dir.clone(),
+                    opts.terminal_id.clone(),
+                ) {
+                    inspector_list_inflight = Some(inspector_list_gen);
                 }
-                subagents_overlay::InspectorMode::Detail => {
-                    if let Some(target) = insp.detail_target.clone() {
-                        spawn_subagent_detail_load(opts.sidecar_events_dir.clone(), target, &bg_tx);
-                    } else {
-                        inspector_refresh_inflight = false;
-                    }
+            }
+            if insp.mode == subagents_overlay::InspectorMode::Detail
+                && inspector_detail_inflight.is_none()
+                && let Some(target) = insp.detail_target.clone()
+            {
+                inspector_detail_gen = inspector_detail_gen.wrapping_add(1);
+                if inspector_worker.request_detail(
+                    inspector_detail_gen,
+                    opts.sidecar_events_dir.clone(),
+                    target,
+                ) {
+                    inspector_detail_inflight = Some(inspector_detail_gen);
                 }
             }
         }
@@ -856,17 +891,70 @@ fn run_tui_loop(
                 }
                 TuiAction::RefreshSubagentList => {
                     last_inspector_refresh = Instant::now();
-                    inspector_refresh_inflight = true;
-                    spawn_subagent_list_load(
+                    inspector_list_gen = inspector_list_gen.wrapping_add(1);
+                    if inspector_worker.request_list(
+                        inspector_list_gen,
                         opts.sidecar_events_dir.clone(),
                         opts.terminal_id.clone(),
-                        &bg_tx,
-                    );
+                    ) {
+                        inspector_list_inflight = Some(inspector_list_gen);
+                    } else if let Some(ref mut insp) = app.subagent_inspector {
+                        insp.list_loading = false;
+                    }
                 }
                 TuiAction::LoadSubagentDetail(target) => {
                     last_inspector_refresh = Instant::now();
-                    inspector_refresh_inflight = true;
-                    spawn_subagent_detail_load(opts.sidecar_events_dir.clone(), target, &bg_tx);
+                    inspector_detail_gen = inspector_detail_gen.wrapping_add(1);
+                    if inspector_worker.request_detail(
+                        inspector_detail_gen,
+                        opts.sidecar_events_dir.clone(),
+                        target,
+                    ) {
+                        inspector_detail_inflight = Some(inspector_detail_gen);
+                    } else if let Some(ref mut insp) = app.subagent_inspector {
+                        insp.detail_loading = false;
+                        insp.detail_error =
+                            Some("inspector background worker unavailable".to_string());
+                    }
+                }
+                TuiAction::StopInspectable(target) => {
+                    // Canonical cancellation order: persist `.cancel` / `.stop` marker FIRST
+                    // (never stalled behind slow session_read RPCs), THEN emit sidecar cancel.
+                    let _ = subagents_overlay::stop_inspectable_sync(
+                        opts.sidecar_events_dir.as_deref(),
+                        &target,
+                    );
+                    if let subagents_overlay::InspectorDetailTarget::Subagent {
+                        parent_tid,
+                        run_id,
+                        ..
+                    } = target
+                        && opts.terminal_id.as_deref() == Some(parent_tid.as_str())
+                    {
+                        sidecar.emit_subagent_cancel(&run_id);
+                    }
+                    last_inspector_refresh = Instant::now();
+                    inspector_list_gen = inspector_list_gen.wrapping_add(1);
+                    if inspector_worker.request_list(
+                        inspector_list_gen,
+                        opts.sidecar_events_dir.clone(),
+                        opts.terminal_id.clone(),
+                    ) {
+                        inspector_list_inflight = Some(inspector_list_gen);
+                    }
+                    if let Some(ref insp) = app.subagent_inspector
+                        && insp.mode == subagents_overlay::InspectorMode::Detail
+                        && let Some(cur_target) = insp.detail_target.clone()
+                    {
+                        inspector_detail_gen = inspector_detail_gen.wrapping_add(1);
+                        if inspector_worker.request_detail(
+                            inspector_detail_gen,
+                            opts.sidecar_events_dir.clone(),
+                            cur_target,
+                        ) {
+                            inspector_detail_inflight = Some(inspector_detail_gen);
+                        }
+                    }
                 }
                 TuiAction::Exit => {
                     inbox_stop.store(true, Ordering::Relaxed);
@@ -997,12 +1085,16 @@ fn run_tui_loop(
                         SlashOutcome::OpenSubagentInspector => {
                             let _ = app.open_subagent_inspector();
                             last_inspector_refresh = Instant::now();
-                            inspector_refresh_inflight = true;
-                            spawn_subagent_list_load(
+                            inspector_list_gen = inspector_list_gen.wrapping_add(1);
+                            if inspector_worker.request_list(
+                                inspector_list_gen,
                                 opts.sidecar_events_dir.clone(),
                                 opts.terminal_id.clone(),
-                                &bg_tx,
-                            );
+                            ) {
+                                inspector_list_inflight = Some(inspector_list_gen);
+                            } else if let Some(ref mut insp) = app.subagent_inspector {
+                                insp.list_loading = false;
+                            }
                         }
                         SlashOutcome::CopyClipboard(text) => {
                             let seq = selection::osc52_copy_sequence(&text);

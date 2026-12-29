@@ -6,9 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use selt_shared::permissions::{AgentPermissionMode, ProjectPermissionRules};
@@ -112,8 +111,12 @@ pub(super) enum BgWorkerMsg {
         result: Result<(), String>,
     },
     InboxMessages(Vec<SessionInboxMessage>),
-    SubagentListLoaded(Vec<InspectableAgent>),
+    SubagentListLoaded {
+        generation: u64,
+        items: Vec<InspectableAgent>,
+    },
     SubagentDetailLoaded {
+        generation: u64,
         target: InspectorDetailTarget,
         result: Result<InspectorDetailData, String>,
     },
@@ -1053,28 +1056,146 @@ pub(super) fn spawn_mcp_auth_bg(
     });
 }
 
-pub(super) fn spawn_subagent_list_load(
-    events_dir: Option<PathBuf>,
-    parent_tid: Option<String>,
-    bg_tx: &BgSender,
-) {
-    let tx = bg_tx.clone();
-    std::thread::spawn(move || {
-        let items = load_inspector_list_sync(events_dir.as_deref(), parent_tid.as_deref());
-        let _ = tx.send(BgWorkerMsg::SubagentListLoaded(items));
-    });
+#[derive(Default)]
+struct InspectorWorkerSlot {
+    list_req: Option<(u64, Option<PathBuf>, Option<String>)>,
+    detail_req: Option<(u64, Option<PathBuf>, InspectorDetailTarget)>,
+    shutdown: bool,
 }
 
-pub(super) fn spawn_subagent_detail_load(
-    events_dir: Option<PathBuf>,
-    target: InspectorDetailTarget,
-    bg_tx: &BgSender,
-) {
-    let tx = bg_tx.clone();
-    std::thread::spawn(move || {
-        let result = load_inspector_detail_sync(events_dir.as_deref(), &target);
-        let _ = tx.send(BgWorkerMsg::SubagentDetailLoaded { target, result });
-    });
+/// Single lazily-spawned, latest-wins coalescing worker for TUI inspector I/O.
+/// Prevents per-tick thread pileup, respawns if the worker thread ever exits,
+/// and tags replies with monotonic generation numbers.
+pub(super) struct InspectorWorker {
+    bg_tx: BgSender,
+    slot: Arc<(Mutex<InspectorWorkerSlot>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InspectorWorker {
+    pub(super) fn new(bg_tx: BgSender) -> Self {
+        Self {
+            bg_tx,
+            slot: Arc::new((Mutex::new(InspectorWorkerSlot::default()), Condvar::new())),
+            handle: None,
+        }
+    }
+
+    fn ensure_started(&mut self) -> bool {
+        if self.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            return true;
+        }
+        self.handle = None;
+        let slot = Arc::clone(&self.slot);
+        let tx = self.bg_tx.clone();
+        match std::thread::Builder::new()
+            .name("selt-tui-inspector".into())
+            .spawn(move || {
+                loop {
+                    let (list_job, detail_job, shutdown) = {
+                        let Ok(mut guard) = slot.0.lock() else {
+                            return;
+                        };
+                        while !guard.shutdown
+                            && guard.list_req.is_none()
+                            && guard.detail_req.is_none()
+                        {
+                            let Ok(next) = slot.1.wait(guard) else {
+                                return;
+                            };
+                            guard = next;
+                        }
+                        let list_job = guard.list_req.take();
+                        let detail_job = guard.detail_req.take();
+                        let shutdown = guard.shutdown;
+                        (list_job, detail_job, shutdown)
+                    };
+                    if shutdown {
+                        return;
+                    }
+                    if let Some((generation, events_dir, parent_tid)) = list_job {
+                        let items =
+                            load_inspector_list_sync(events_dir.as_deref(), parent_tid.as_deref());
+                        if tx
+                            .send(BgWorkerMsg::SubagentListLoaded { generation, items })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    if let Some((generation, events_dir, target)) = detail_job {
+                        let result = load_inspector_detail_sync(events_dir.as_deref(), &target);
+                        if tx
+                            .send(BgWorkerMsg::SubagentDetailLoaded {
+                                generation,
+                                target,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }) {
+            Ok(h) => {
+                self.handle = Some(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(super) fn is_worker_dead(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+    }
+
+    pub(super) fn request_list(
+        &mut self,
+        generation: u64,
+        events_dir: Option<PathBuf>,
+        parent_tid: Option<String>,
+    ) -> bool {
+        if !self.ensure_started() {
+            return false;
+        }
+        if let Ok(mut guard) = self.slot.0.lock() {
+            guard.list_req = Some((generation, events_dir, parent_tid));
+            self.slot.1.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn request_detail(
+        &mut self,
+        generation: u64,
+        events_dir: Option<PathBuf>,
+        target: InspectorDetailTarget,
+    ) -> bool {
+        if !self.ensure_started() {
+            return false;
+        }
+        if let Ok(mut guard) = self.slot.0.lock() {
+            guard.detail_req = Some((generation, events_dir, target));
+            self.slot.1.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for InspectorWorker {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.0.lock() {
+            guard.shutdown = true;
+            self.slot.1.notify_all();
+        }
+    }
 }
 
 pub(super) fn poll_pending_host_images(app: &mut TuiApp, opts: &InteractiveLaunchOpts) {
