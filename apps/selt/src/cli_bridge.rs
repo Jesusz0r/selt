@@ -417,22 +417,61 @@ fn format_cli_response_output(
     }
 }
 
+const CLI_TOOLS_USAGE: &str = "Usage: selt tools [--json | --skill | --install-skill]";
+
 fn run_cli_tools_subcommand(args: &[String]) -> i32 {
     let mut want_json = false;
+    let mut want_skill = false;
+    let mut install_skill = false;
     for arg in args {
         match arg.as_str() {
             "--json" => want_json = true,
+            "--skill" => want_skill = true,
+            "--install-skill" => install_skill = true,
             "-h" | "--help" | "help" => {
-                println!("Usage: selt tools [--json]");
+                println!("{CLI_TOOLS_USAGE}");
                 return 0;
             }
             other => {
-                eprintln!("Unknown flag for 'selt tools': {other}\nUsage: selt tools [--json]");
+                eprintln!("Unknown flag for 'selt tools': {other}\n{CLI_TOOLS_USAGE}");
                 return 2;
             }
         }
     }
-    if want_json {
+    let selected = usize::from(want_json) + usize::from(want_skill) + usize::from(install_skill);
+    if selected > 1 {
+        eprintln!(
+            "Flags --json, --skill, and --install-skill are mutually exclusive\n{CLI_TOOLS_USAGE}"
+        );
+        return 2;
+    }
+    if install_skill {
+        let Some(home) = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+        else {
+            eprintln!("Cannot install skill: HOME environment variable is not set.");
+            return 1;
+        };
+        return match selt_runtime::external_cli::config::sync_all_external_tools_skills(&home) {
+            Ok(results) => {
+                for (path, status) in results {
+                    println!("{}: {}", status.as_str(), path.display());
+                }
+                0
+            }
+            Err(err) => {
+                eprintln!("Failed to install selt-tools skill: {err}");
+                1
+            }
+        };
+    }
+    if want_skill {
+        print!(
+            "{}",
+            selt_shared::external_tools::render_external_tools_skill_md()
+        );
+    } else if want_json {
         let payload = selt_shared::external_tools::cli_tools_json();
         println!(
             "{}",
@@ -3099,10 +3138,15 @@ mod tests {
     }
 
     #[test]
-    fn cli_tools_subcommand_accepts_text_json_help_and_rejects_unknown_flags() {
+    fn cli_tools_subcommand_accepts_text_json_skill_help_and_rejects_invalid_flags() {
         assert_eq!(run_cli_tools_subcommand(&[]), 0);
         assert_eq!(run_cli_tools_subcommand(&["--json".to_string()]), 0);
+        assert_eq!(run_cli_tools_subcommand(&["--skill".to_string()]), 0);
         assert_eq!(run_cli_tools_subcommand(&["--help".to_string()]), 0);
         assert_eq!(run_cli_tools_subcommand(&["--bogus".to_string()]), 2);
+        assert_eq!(
+            run_cli_tools_subcommand(&["--json".to_string(), "--skill".to_string()]),
+            2
+        );
     }
 }

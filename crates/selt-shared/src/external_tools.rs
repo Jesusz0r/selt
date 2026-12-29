@@ -10,6 +10,12 @@ use std::fmt::Write as _;
 
 use serde_json::{Value, json};
 
+/// Directory name under `~/.agents/skills/` and `~/.claude/skills/` for Selt's managed skill.
+pub const MANAGED_SKILL_NAME: &str = "selt-tools";
+
+/// Sentinel HTML comment proving a `SKILL.md` file is managed by Selt and safe to auto-refresh.
+pub const MANAGED_SKILL_MARKER: &str = "<!-- selt-managed: selt-tools-skill -->";
+
 /// Specification for one Selt tool exposed to external CLIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExternalToolSpec {
@@ -313,6 +319,72 @@ pub fn cli_tools_json() -> Value {
     })
 }
 
+/// Canonical `SKILL.md` content for the managed `selt-tools` skill installed for external CLIs.
+///
+/// Generated directly from `EXTERNAL_TOOL_SPECS` so the skill stays synchronized with Selt's
+/// MCP bridge and `selt` CLI across upgrades. Users who remove `MANAGED_SKILL_MARKER` keep
+/// full ownership of their customized file.
+pub fn render_external_tools_skill_md() -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "---");
+    let _ = writeln!(out, "name: {MANAGED_SKILL_NAME}");
+    let _ = writeln!(
+        out,
+        "description: Selt desktop tools for external CLIs — Plan Board, claims, sessions, handoff, Web Preview, verify, and schedules."
+    );
+    let _ = writeln!(out, "---");
+    out.push('\n');
+    let _ = writeln!(out, "{MANAGED_SKILL_MARKER}");
+    let _ = writeln!(
+        out,
+        "<!-- Auto-maintained by Selt v{}. Remove the marker above to customize without overwrite. -->",
+        env!("CARGO_PKG_VERSION")
+    );
+    out.push('\n');
+    out.push_str("# Selt Desktop Tools\n\n");
+    out.push_str(
+        "Use this guide when running an external coding CLI (Claude Code, Codex, Muse Code, Grok, Gemini/`agy`) inside Selt desktop. Prefer the attached `selt` MCP tools when available; otherwise call the equivalent `selt` CLI command on `PATH`.\n\n",
+    );
+    out.push_str("## Core Workflows\n\n");
+    out.push_str(
+        "1. **Multi-agent Plan Board & contracts:** Read the board (`board_read`), publish shared interfaces before parallel edits (`board_post` with `kind=\"contract\"`, `topic=\"contract:<area>\"`), create structured DAG tasks (`plan_add`), and claim or dispatch work (`plan_claim_next`, `plan_dispatch`, or `handoff`).\n",
+    );
+    out.push_str(
+        "2. **Safe parallel edits & peer messaging:** Acquire exclusive file ownership (`claims_acquire`) before modifying shared files, submit or complete tasks (`plan_submit_review`, `plan_complete`), read peer mail (`inbox_read`), inspect or message live sessions (`sessions_list`, `sessions_read`, `sessions_send`), and close finished worker tabs (`sessions_close`).\n",
+    );
+    out.push_str(
+        "3. **Web Preview, verification & schedules:** Automate or inspect web apps in Selt's isolated browser via `preview` (prefer `action=\"batch\"` for multi-step flows), run configured checks with `verify` (`wait=true` waits up to 5 minutes), jump the user to code via `open`, check alerts via `attention`, or manage recurring tasks via `schedule`.\n",
+    );
+    out.push_str(
+        "4. **Worldline isolation:** Inside an isolated Worldline candidate (`SELT_WORLDLINE_CANDIDATE=1`), read-only tools (`board_read`, `claims_list`, `sessions_list`, `sessions_read`, `sessions_search`, `attention`, `schedule(action=\"list\")`) work while mutating host calls are blocked.\n\n",
+    );
+    out.push_str("## Tool Reference\n\n");
+    out.push_str("| Category | MCP tool | `selt` CLI | Access | Purpose |\n");
+    out.push_str("| --- | --- | --- | --- | --- |\n");
+    for spec in EXTERNAL_TOOL_SPECS {
+        let access = if spec.mutating {
+            "mutating"
+        } else {
+            "read-only"
+        };
+        let cli_cell = match spec.cli_command {
+            Some(cmd) => format!("`{}`", cmd.replace('|', "\\|")),
+            None => "*(MCP only)*".to_string(),
+        };
+        let summary = spec.summary.replace('|', "\\|");
+        let _ = writeln!(
+            out,
+            "| {} | `{}` | {} | {} | {} |",
+            spec.category, spec.mcp_tool, cli_cell, access, summary
+        );
+    }
+    out.push_str("\n## Live Discovery\n\n");
+    out.push_str("- Full text catalog: `selt tools`\n");
+    out.push_str("- Machine-readable JSON: `selt tools --json`\n");
+    out.push_str("- Per-command flags: `selt <command> --help` (e.g. `selt preview --help`, `selt board --help`)\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -378,5 +450,25 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
         );
+    }
+
+    #[test]
+    fn managed_skill_markdown_has_frontmatter_marker_and_all_tools() {
+        let md = render_external_tools_skill_md();
+        assert!(md.starts_with("---\nname: selt-tools\n"));
+        assert!(md.contains(MANAGED_SKILL_MARKER));
+        assert!(
+            md.len() < 8_192,
+            "skill markdown unexpectedly large: {}",
+            md.len()
+        );
+        for spec in EXTERNAL_TOOL_SPECS {
+            assert!(
+                md.contains(&format!("`{}`", spec.mcp_tool)),
+                "skill markdown missing MCP tool {}",
+                spec.mcp_tool
+            );
+        }
+        assert!(md.contains("selt tools --json"));
     }
 }
