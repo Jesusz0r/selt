@@ -18,6 +18,7 @@ use selt_shared::web_preview::{
     PreviewMouseButton, PreviewScrollDirection, ScreenshotFormat, WebPreviewRect,
     WebPreviewViewport, validate_preview_batch_steps,
 };
+use selt_shared::{print_stdout_safe, println_stderr_safe, println_stdout_safe};
 use serde_json::{Value, json};
 
 use crate::app::AppState;
@@ -445,6 +446,21 @@ fn cli_tools_usage() -> String {
     )
 }
 
+fn emit_cli_stdout(text: &str, newline: bool) -> i32 {
+    let res = if newline {
+        println_stdout_safe(text)
+    } else {
+        print_stdout_safe(text)
+    };
+    match res {
+        Ok(_) => 0,
+        Err(err) => {
+            println_stderr_safe(&format!("stdout write failed: {err}"));
+            1
+        }
+    }
+}
+
 fn run_cli_tools_subcommand(args: &[String]) -> i32 {
     let mut want_json = false;
     let mut skill_name: Option<String> = None;
@@ -476,22 +492,24 @@ fn run_cli_tools_subcommand(args: &[String]) -> i32 {
                 i += 1;
             }
             "-h" | "--help" | "help" => {
-                println!("{}", cli_tools_usage());
-                return 0;
+                return emit_cli_stdout(&cli_tools_usage(), true);
             }
             other => {
                 if let Some(name) = other.strip_prefix("--skill=") {
                     if name.is_empty() {
-                        eprintln!("Missing skill name for '--skill='\n{}", cli_tools_usage());
+                        println_stderr_safe(&format!(
+                            "Missing skill name for '--skill='\n{}",
+                            cli_tools_usage()
+                        ));
                         return 2;
                     }
                     skill_name = Some(name.to_string());
                     i += 1;
                 } else {
-                    eprintln!(
+                    println_stderr_safe(&format!(
                         "Unknown flag for 'selt tools': {other}\n{}",
                         cli_tools_usage()
-                    );
+                    ));
                     return 2;
                 }
             }
@@ -500,10 +518,10 @@ fn run_cli_tools_subcommand(args: &[String]) -> i32 {
     let selected =
         usize::from(want_json) + usize::from(skill_name.is_some()) + usize::from(install_skill);
     if selected > 1 {
-        eprintln!(
+        println_stderr_safe(&format!(
             "Flags --json, --skill, and --install-skill are mutually exclusive\n{}",
             cli_tools_usage()
-        );
+        ));
         return 2;
     }
     if install_skill {
@@ -511,17 +529,34 @@ fn run_cli_tools_subcommand(args: &[String]) -> i32 {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
         else {
-            eprintln!("Cannot install skills: HOME environment variable is not set.");
+            println_stderr_safe("Cannot install skills: HOME environment variable is not set.");
             return 1;
         };
         let mut any_err = false;
+        let mut stdout_open = true;
         for (path, outcome) in
             selt_runtime::external_cli::config::sync_all_external_tools_skills(&home)
         {
             match outcome {
-                Ok(status) => println!("{}: {}", status.as_str(), path.display()),
+                Ok(status) => {
+                    if stdout_open {
+                        match println_stdout_safe(&format!(
+                            "{}: {}",
+                            status.as_str(),
+                            path.display()
+                        )) {
+                            Ok(true) => {}
+                            Ok(false) => stdout_open = false,
+                            Err(err) => {
+                                println_stderr_safe(&format!("stdout write failed: {err}"));
+                                stdout_open = false;
+                                any_err = true;
+                            }
+                        }
+                    }
+                }
                 Err(err) => {
-                    eprintln!("error ({}): {err}", path.display());
+                    println_stderr_safe(&format!("error ({}): {err}", path.display()));
                     any_err = true;
                 }
             }
@@ -530,20 +565,21 @@ fn run_cli_tools_subcommand(args: &[String]) -> i32 {
     }
     if let Some(name) = skill_name {
         let Some(md) = selt_shared::external_tools::render_managed_skill_md(&name) else {
-            eprintln!("Unknown managed skill '{name}'\n{}", cli_tools_usage());
+            println_stderr_safe(&format!(
+                "Unknown managed skill '{name}'\n{}",
+                cli_tools_usage()
+            ));
             return 2;
         };
-        print!("{md}");
+        emit_cli_stdout(&md, false)
     } else if want_json {
         let payload = selt_shared::external_tools::cli_tools_json();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-        );
+        let rendered =
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        emit_cli_stdout(&rendered, true)
     } else {
-        println!("{}", selt_shared::external_tools::format_cli_tools_text());
+        emit_cli_stdout(&selt_shared::external_tools::format_cli_tools_text(), true)
     }
-    0
 }
 
 /// If the process was invoked as a `selt` CLI subcommand (`open`, `verify`, `preview`,
@@ -555,12 +591,13 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
         Some("mcp-bridge") => return Some(selt_agent::mcp::bridge::run_mcp_bridge()),
         Some("tools") => return Some(run_cli_tools_subcommand(&args[1..])),
         Some("-h" | "--help" | "help") => {
-            println!("{CLI_USAGE}");
-            return Some(0);
+            return Some(emit_cli_stdout(CLI_USAGE, true));
         }
         Some("-V" | "--version") => {
-            println!("selt {}", env!("CARGO_PKG_VERSION"));
-            return Some(0);
+            return Some(emit_cli_stdout(
+                &format!("selt {}", env!("CARGO_PKG_VERSION")),
+                true,
+            ));
         }
         _ => {}
     }
@@ -568,7 +605,7 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     let command = match parsed {
         Ok(c) => c,
         Err(usage) => {
-            eprintln!("{usage}");
+            println_stderr_safe(&usage);
             return Some(2);
         }
     };
@@ -576,7 +613,7 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
         match prepare_cli_command_with_env(command, |k| std::env::var(k).ok()) {
             Ok(pair) => pair,
             Err(err) => {
-                eprintln!("{err}");
+                println_stderr_safe(&err);
                 return Some(1);
             }
         };
@@ -587,7 +624,7 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
         .to_string();
     let data_dir = crate::app::default_data_dir();
     let Some((sock, token)) = discover_cli_control(Some(&data_dir)) else {
-        eprintln!("Selt desktop is not running (no CLI control socket found).");
+        println_stderr_safe("Selt desktop is not running (no CLI control socket found).");
         return Some(1);
     };
     let is_long_wait = (cmd_type == "preview"
@@ -613,16 +650,26 @@ pub(crate) fn maybe_run_cli_subcommand() -> Option<i32> {
     };
     match send_cli_command(&sock, &token, &command, timeout) {
         Ok(resp) => {
-            if let Some(out) = format_cli_response_output(&cmd_type, want_json, &resp) {
-                println!("{out}");
+            let mut stdout_err = false;
+            if let Some(out) = format_cli_response_output(&cmd_type, want_json, &resp)
+                && let Err(err) = println_stdout_safe(&out)
+            {
+                println_stderr_safe(&format!("stdout write failed: {err}"));
+                stdout_err = true;
             }
             if let Some(err) = &resp.error {
-                eprintln!("{err}");
+                println_stderr_safe(err);
             }
-            Some(resp.exit_code)
+            Some(if resp.exit_code != 0 {
+                resp.exit_code
+            } else if stdout_err {
+                1
+            } else {
+                0
+            })
         }
         Err(err) => {
-            eprintln!("{err}");
+            println_stderr_safe(&err);
             Some(1)
         }
     }

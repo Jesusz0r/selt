@@ -2152,10 +2152,10 @@ pub(crate) fn run_cef_main() -> io::Result<()> {
         std::ptr::null_mut(),
     ) == 0
     {
-        eprintln!(
+        selt_shared::println_stderr_safe(&format!(
             "cef::initialize failed for cache dir {} (profile may be locked by another Selt instance)",
             root_cache_dir.display()
-        );
+        ));
         return Err(io::Error::other("cef::initialize returned 0"));
     }
 

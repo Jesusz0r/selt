@@ -1306,10 +1306,10 @@ pub(crate) fn build_shared_request_context(root_cache_dir: &Path) -> Option<Requ
     // Never fall back to the global context so Worker/SW SSRF policy fails closed.
     let ctx = cef::request_context_create_context(Some(&settings), Some(&mut handler));
     if ctx.is_none() {
-        eprintln!(
+        selt_shared::println_stderr_safe(&format!(
             "Failed to create CEF shared RequestContext for {}",
             shared_dir.display()
-        );
+        ));
     }
     ctx
 }
@@ -1321,7 +1321,7 @@ pub(crate) fn build_private_request_context() -> Option<RequestContext> {
     let mut handler = crate::cef_requests::create_request_context_handler();
     let ctx = cef::request_context_create_context(Some(&settings), Some(&mut handler));
     if ctx.is_none() {
-        eprintln!("Failed to create CEF private RequestContext");
+        selt_shared::println_stderr_safe("Failed to create CEF private RequestContext");
     }
     ctx
 }

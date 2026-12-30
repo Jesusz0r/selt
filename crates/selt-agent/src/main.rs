@@ -49,30 +49,36 @@ fn default_user_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     (Some(agents.join("AGENTS.md")), Some(agents.join("skills")))
 }
 
-fn print_help() {
-    println!("selt-agent {}", env!("CARGO_PKG_VERSION"));
-    println!("Usage:");
-    println!(
-        "  selt-agent --prefix-measure [dir]       Measure deterministic Zone 1 byte breakdown"
-    );
-    println!(
-        "  selt-agent --doctor [dir]               Print frozen front-matter & skill diagnostics"
-    );
-    println!("  selt-agent -p <prompt> [options]        Run one headless prompt and print output");
-    println!(
-        "    --provider <id>                       Provider id (default: first authenticated)"
-    );
-    println!("    --model <id>                          Model id override");
-    println!("    --cwd <dir>                           Project working directory");
-    println!("    --effort <level>                      off|minimal|low|medium|high|xhigh|max");
-    println!("    --permissions <mode>                  ask|dangerous|always");
-    println!(
-        "  selt-agent --complete [prompt]          Single-turn summary completion (reads stdin if omitted)"
-    );
-    println!("  selt-agent --version                    Print binary version");
+fn emit_stdout_line(text: &str) -> ExitCode {
+    match selt_shared::println_stdout_safe(text) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            selt_shared::println_stderr_safe(&format!("error: stdout write failed: {err}"));
+            ExitCode::from(1)
+        }
+    }
 }
 
-fn run_prefix_measure(dir: PathBuf) {
+fn print_help() -> ExitCode {
+    let text = format!(
+        "selt-agent {}\n\
+         Usage:\n\
+         \x20 selt-agent --prefix-measure [dir]       Measure deterministic Zone 1 byte breakdown\n\
+         \x20 selt-agent --doctor [dir]               Print frozen front-matter & skill diagnostics\n\
+         \x20 selt-agent -p <prompt> [options]        Run one headless prompt and print output\n\
+         \x20   --provider <id>                       Provider id (default: first authenticated)\n\
+         \x20   --model <id>                          Model id override\n\
+         \x20   --cwd <dir>                           Project working directory\n\
+         \x20   --effort <level>                      off|minimal|low|medium|high|xhigh|max\n\
+         \x20   --permissions <mode>                  ask|dangerous|always\n\
+         \x20 selt-agent --complete [prompt]          Single-turn summary completion (reads stdin if omitted)\n\
+         \x20 selt-agent --version                    Print binary version",
+        env!("CARGO_PKG_VERSION")
+    );
+    emit_stdout_line(&text)
+}
+
+fn run_prefix_measure(dir: PathBuf) -> ExitCode {
     let (user_agents_path, user_skill_dir) = default_user_paths();
     let memory_root = selt_agent::prefs::default_memory_root();
     let project_key = selt_agent::prefs::resolve_project_key_for_cwd(&dir, false);
@@ -85,7 +91,7 @@ fn run_prefix_measure(dir: PathBuf) {
         memory_root,
         project_key,
     });
-    println!("System UTF-8 bytes: {}", frozen.system.len());
+    let mut lines = vec![format!("System UTF-8 bytes: {}", frozen.system.len())];
     for section in [
         "identity",
         "environment",
@@ -95,17 +101,18 @@ fn run_prefix_measure(dir: PathBuf) {
         "memory_index",
     ] {
         let bytes = frozen.section_bytes.get(section).copied().unwrap_or(0);
-        println!("  {section}: {bytes}");
+        lines.push(format!("  {section}: {bytes}"));
     }
-    println!(
+    lines.push(format!(
         "  skills discovered: {}, omitted: {}, scan_capped: {}",
         frozen.diagnostics.skills_discovered,
         frozen.diagnostics.skills_omitted,
         frozen.diagnostics.scan_capped
-    );
+    ));
+    emit_stdout_line(&lines.join("\n"))
 }
 
-fn run_doctor(dir: PathBuf) {
+fn run_doctor(dir: PathBuf) -> ExitCode {
     let (user_agents_path, user_skill_dir) = default_user_paths();
     let memory_root = selt_agent::prefs::default_memory_root();
     let project_key = selt_agent::prefs::resolve_project_key_for_cwd(&dir, false);
@@ -135,23 +142,22 @@ fn run_doctor(dir: PathBuf) {
         memory_root,
         project_key,
     });
-    println!("selt-agent doctor:");
-    println!(
-        "  user_instructions: {}",
-        frozen.diagnostics.user_instructions.as_str()
+    let report = format!(
+        "selt-agent doctor:\n\
+         \x20 user_instructions: {}\n\
+         \x20 project_instructions: {}\n\
+         \x20 skills_discovered: {}\n\
+         \x20 skills_omitted: {}\n\
+         \x20 scan_capped: {}\n\
+         \x20 memories_user: {memories_user}\n\
+         \x20 memories_project: {memories_project}",
+        frozen.diagnostics.user_instructions.as_str(),
+        frozen.diagnostics.project_instructions.as_str(),
+        frozen.diagnostics.skills_discovered,
+        frozen.diagnostics.skills_omitted,
+        frozen.diagnostics.scan_capped,
     );
-    println!(
-        "  project_instructions: {}",
-        frozen.diagnostics.project_instructions.as_str()
-    );
-    println!(
-        "  skills_discovered: {}",
-        frozen.diagnostics.skills_discovered
-    );
-    println!("  skills_omitted: {}", frozen.diagnostics.skills_omitted);
-    println!("  scan_capped: {}", frozen.diagnostics.scan_capped);
-    println!("  memories_user: {memories_user}");
-    println!("  memories_project: {memories_project}");
+    emit_stdout_line(&report)
 }
 
 fn run_print_prompt(args: &[String]) -> ExitCode {
@@ -207,12 +213,12 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     }
 
     let Some(prompt_text) = prompt.filter(|s| !s.trim().is_empty()) else {
-        eprintln!("error: -p/--print requires a non-empty prompt");
+        selt_shared::println_stderr_safe("error: -p/--print requires a non-empty prompt");
         return ExitCode::from(2);
     };
 
     let Some(auth_path) = default_auth_path() else {
-        eprintln!("error: HOME not set; cannot locate auth store");
+        selt_shared::println_stderr_safe("error: HOME not set; cannot locate auth store");
         return ExitCode::from(1);
     };
     let store = AuthStore::new(auth_path);
@@ -221,14 +227,14 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
         Some(raw) => match ProviderId::from_id(raw) {
             Some(id) => id,
             None => {
-                eprintln!("error: unsupported provider '{raw}'");
+                selt_shared::println_stderr_safe(&format!("error: unsupported provider '{raw}'"));
                 return ExitCode::from(2);
             }
         },
         None => match store.first_authenticated_provider(env_lookup) {
             Some(id) => id,
             None => {
-                eprintln!("error: no authenticated provider found");
+                selt_shared::println_stderr_safe("error: no authenticated provider found");
                 return ExitCode::from(1);
             }
         },
@@ -237,7 +243,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     let auth = match store.resolve_credential(provider, env_lookup) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("error: {e}");
+            selt_shared::println_stderr_safe(&format!("error: {e}"));
             return ExitCode::from(1);
         }
     };
@@ -286,6 +292,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
     let agent_home_dir = default_auth_path().and_then(|p| p.parent().map(Path::to_path_buf));
     let permission_rules = selt_agent::tui::load_project_permission_rules(&cwd);
     let mem_cwd = cwd.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut engine = AgentEngine::new_with_memory(
         AgentConfig {
             provider,
@@ -310,7 +317,7 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
             allow_loopback_mcp: allow_loopback_mcp(),
             subagent: SubagentRuntimeConfig::default(),
             approve_bash: None,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::clone(&cancel),
         },
         client,
         selt_agent::prefs::default_memory_root(),
@@ -326,27 +333,56 @@ fn run_print_prompt(args: &[String]) -> ExitCode {
         let _ = engine.replay_existing();
     }
 
+    let mut stdout_closed = false;
+    let mut stdout_err: Option<std::io::Error> = None;
     let result = engine.run_prompt(&prompt_text, None, &mut |ev| {
-        if let EngineEvent::TextDelta(t) = ev {
-            print!("{t}");
+        if let EngineEvent::TextDelta(t) = ev
+            && !stdout_closed
+            && stdout_err.is_none()
+        {
+            match selt_shared::print_stdout_safe(&t) {
+                Ok(true) => {}
+                Ok(false) => {
+                    stdout_closed = true;
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(err) => {
+                    stdout_err = Some(err);
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
     });
     if is_temp_bundle {
         let _ = std::fs::remove_dir_all(&bundle_dir);
     }
 
+    if let Some(err) = stdout_err {
+        selt_shared::println_stderr_safe(&format!("error: stdout write failed: {err}"));
+        return ExitCode::from(1);
+    }
+    if stdout_closed {
+        return ExitCode::SUCCESS;
+    }
+
     match result {
         Ok(summary) => {
-            println!();
+            if let Err(err) = selt_shared::println_stdout_safe("") {
+                selt_shared::println_stderr_safe(&format!("error: stdout write failed: {err}"));
+                return ExitCode::from(1);
+            }
             if summary.status == "success" {
                 ExitCode::SUCCESS
             } else {
-                eprintln!("settled: {} ({:?})", summary.status, summary.critical_class);
+                selt_shared::println_stderr_safe(&format!(
+                    "settled: {} ({:?})",
+                    summary.status, summary.critical_class
+                ));
                 ExitCode::from(1)
             }
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            selt_shared::println_stderr_safe(&format!("error: {err}"));
             ExitCode::from(1)
         }
     }
@@ -410,8 +446,8 @@ fn run_interactive(args: &[String]) -> ExitCode {
                 hide_thinking = true;
             }
             other => {
-                eprintln!("unknown argument: {other}");
-                print_help();
+                selt_shared::println_stderr_safe(&format!("unknown argument: {other}"));
+                let _ = print_help();
                 return ExitCode::from(2);
             }
         }
@@ -500,15 +536,18 @@ fn run_interactive(args: &[String]) -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            selt_shared::println_stderr_safe(&format!("error: {err}"));
             ExitCode::from(1)
         }
     }
 }
 
 fn emit_subagent_frame_code(frame: SubagentResultFrame, err_code: u8) -> ExitCode {
-    println!();
-    println!("{}", format_subagent_frame_safe(frame.clone()));
+    let rendered = format!("\n{}", format_subagent_frame_safe(frame.clone()));
+    if let Err(err) = selt_shared::println_stdout_safe(&rendered) {
+        selt_shared::println_stderr_safe(&format!("error: stdout write failed: {err}"));
+        return ExitCode::from(1);
+    }
     if frame.ok {
         ExitCode::SUCCESS
     } else {
@@ -785,7 +824,7 @@ fn run_subagent_task(task_path_raw: &str) -> ExitCode {
     let outcome = engine.run_prompt(&child_prompt, None, &mut |ev| match ev {
         EngineEvent::TextDelta(t) => {
             let safe_t = scrub_trace_secrets(&t, &trace_secrets);
-            print!("{safe_t}");
+            let _ = selt_shared::print_stdout_safe(&safe_t);
             if pending_assistant_trace.len() < 4_096 {
                 pending_assistant_trace.push_str(&t);
             }
@@ -903,11 +942,11 @@ fn run_complete(args: &[String]) -> ExitCode {
         prompt = buf;
     }
     if prompt.trim().is_empty() {
-        eprintln!("error: --complete requires a prompt argument or stdin");
+        selt_shared::println_stderr_safe("error: --complete requires a prompt argument or stdin");
         return ExitCode::from(2);
     }
     let Some(auth_path) = default_auth_path() else {
-        eprintln!("error: HOME not set");
+        selt_shared::println_stderr_safe("error: HOME not set");
         return ExitCode::from(1);
     };
     let store = AuthStore::new(auth_path);
@@ -938,7 +977,7 @@ fn run_complete(args: &[String]) -> ExitCode {
         Some(pair) => pair,
         None => {
             let Some(provider) = store.first_authenticated_provider(env_lookup) else {
-                eprintln!("error: no authenticated provider");
+                selt_shared::println_stderr_safe("error: no authenticated provider");
                 return ExitCode::from(1);
             };
             let def = provider_definition(provider);
@@ -951,7 +990,7 @@ fn run_complete(args: &[String]) -> ExitCode {
         match selt_agent::engine_runtime::build_summary_client(provider, protocol, &session_id) {
             Ok(parts) => parts,
             Err(msg) => {
-                eprintln!("{msg}");
+                selt_shared::println_stderr_safe(&msg);
                 return ExitCode::from(1);
             }
         };
@@ -991,17 +1030,16 @@ fn run_complete(args: &[String]) -> ExitCode {
                 matches!(resp.stop_reason, StopReason::Other(ref s) if s == "stream_interrupted");
             if stream_interrupted || text.is_empty() {
                 if stream_interrupted {
-                    eprintln!("error: completion stream interrupted");
+                    selt_shared::println_stderr_safe("error: completion stream interrupted");
                 } else {
-                    eprintln!("error: completion returned empty output");
+                    selt_shared::println_stderr_safe("error: completion returned empty output");
                 }
                 return ExitCode::from(1);
             }
-            println!("{text}");
-            ExitCode::SUCCESS
+            emit_stdout_line(text)
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            selt_shared::println_stderr_safe(&format!("error: {err}"));
             ExitCode::from(1)
         }
     }
@@ -1065,25 +1103,19 @@ fn main() -> ExitCode {
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            run_prefix_measure(dir);
-            ExitCode::SUCCESS
+            run_prefix_measure(dir)
         }
         Some("--doctor") => {
             let dir = args
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            run_doctor(dir);
-            ExitCode::SUCCESS
+            run_doctor(dir)
         }
         Some("--version" | "-V") => {
-            println!("selt-agent {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
+            emit_stdout_line(&format!("selt-agent {}", env!("CARGO_PKG_VERSION")))
         }
-        Some("--help" | "-h") => {
-            print_help();
-            ExitCode::SUCCESS
-        }
+        Some("--help" | "-h") => print_help(),
         _ => {
             spawn_termination_reaper(true);
             run_interactive(&args)

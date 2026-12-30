@@ -26,6 +26,49 @@ pub mod tty;
 pub mod usage;
 pub mod web_preview;
 
+/// Writes `text` (optionally followed by `\n`) to `writer` and flushes, returning
+/// `Ok(true)` on success, `Ok(false)` when the downstream pipe has closed
+/// (`ErrorKind::BrokenPipe`), or `Err` on any other I/O error. Used by CLI entrypoints
+/// so piping into `head`/`grep` never panics with `Broken pipe (os error 32)`.
+pub fn write_cli_output(
+    writer: &mut impl std::io::Write,
+    text: &str,
+    newline: bool,
+) -> std::io::Result<bool> {
+    let mut res = writer.write_all(text.as_bytes());
+    if res.is_ok() && newline {
+        res = writer.write_all(b"\n");
+    }
+    if res.is_ok() {
+        res = writer.flush();
+    }
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Writes `text` to stdout without panicking on `BrokenPipe` (closed downstream pipe).
+/// Returns `Ok(true)` on success, `Ok(false)` on `BrokenPipe`, or `Err` on other I/O errors.
+pub fn print_stdout_safe(text: &str) -> std::io::Result<bool> {
+    let mut out = std::io::stdout().lock();
+    write_cli_output(&mut out, text, false)
+}
+
+/// Writes `text` + `\n` to stdout without panicking on `BrokenPipe` (closed downstream pipe).
+/// Returns `Ok(true)` on success, `Ok(false)` on `BrokenPipe`, or `Err` on other I/O errors.
+pub fn println_stdout_safe(text: &str) -> std::io::Result<bool> {
+    let mut out = std::io::stdout().lock();
+    write_cli_output(&mut out, text, true)
+}
+
+/// Writes `text` + `\n` to stderr without panicking on `BrokenPipe`.
+pub fn println_stderr_safe(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = write_cli_output(&mut err, text, true);
+}
+
 /// Canonical `~` / `~/` expansion against a non-empty `HOME` environment variable.
 pub fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
     if raw == "~"
@@ -624,5 +667,55 @@ mod tests {
                 home_pb.join("etc/passwd")
             );
         }
+    }
+
+    #[test]
+    fn write_cli_output_handles_normal_writes_broken_pipe_and_other_errors() {
+        struct FailingWriter(std::io::ErrorKind);
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "simulated"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FlushBrokenPipeWriter(Vec<u8>);
+        impl std::io::Write for FlushBrokenPipeWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed on flush",
+                ))
+            }
+        }
+
+        let mut buf = Vec::new();
+        assert!(write_cli_output(&mut buf, "hello", true).unwrap());
+        assert_eq!(buf, b"hello\n");
+
+        buf.clear();
+        assert!(write_cli_output(&mut buf, "", true).unwrap());
+        assert_eq!(buf, b"\n");
+
+        buf.clear();
+        assert!(write_cli_output(&mut buf, "raw", false).unwrap());
+        assert_eq!(buf, b"raw");
+
+        let mut broken = FailingWriter(std::io::ErrorKind::BrokenPipe);
+        assert!(!write_cli_output(&mut broken, "ignored", true).unwrap());
+
+        let mut broken_flush = FlushBrokenPipeWriter(Vec::new());
+        assert!(!write_cli_output(&mut broken_flush, "buffered", true).unwrap());
+        assert_eq!(broken_flush.0, b"buffered\n");
+
+        let mut denied = FailingWriter(std::io::ErrorKind::PermissionDenied);
+        let err = write_cli_output(&mut denied, "fail", true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }
