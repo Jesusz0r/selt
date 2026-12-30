@@ -7,6 +7,11 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.47] - 2026-12-30
+
+### Fixed
+- **Broken-pipe CLI crash (`SIGABRT` / `os error 32`)**: Replaced bare `print!`/`println!`/`eprintln!` calls across `selt` CLI subcommands, `selt-agent`, and `selt-browser-engine` with `BrokenPipe`-safe writers so piping CLI output into `head`/`grep` or closing a downstream reader exits cleanly without panicking or generating crash reports, cancels `selt-agent -p` streams early when stdout closes, and still fails loudly on genuine I/O errors such as `ENOSPC`.
+
 ## [v0.3.46] - 2026-12-30
 
 ### Improved
