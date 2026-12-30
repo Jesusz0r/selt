@@ -25,7 +25,9 @@ use selt_shared::web_preview::{
     BatchResultEnvelope, PreviewMouseButton, PreviewScrollDirection, build_batch_result_json,
 };
 
-use crate::backend::{DesktopBackend, reconcile_capture_bounds, select_best_window};
+use crate::backend::{
+    CapturedWindowFrame, DesktopBackend, reconcile_capture_bounds, select_best_window,
+};
 
 const MAX_DESKTOP_BATCH_BUDGET_MS: u64 = 20_000;
 /// Maximum edge (px) for non-`full_scale` screenshot PNGs; Retina frames downscale to fit.
@@ -206,6 +208,8 @@ struct DesktopSession {
     last_ocr_frame_seq: u64,
     ocr_dirty_bbox: Option<ScreenRect>,
     last_ax_warning: Option<String>,
+    last_snapshot_nodes: Option<Vec<SemanticNode>>,
+    last_snapshot_interactive: bool,
 }
 
 impl DesktopSession {
@@ -224,6 +228,8 @@ impl DesktopSession {
             last_ocr_frame_seq: 0,
             ocr_dirty_bbox: None,
             last_ax_warning: None,
+            last_snapshot_nodes: None,
+            last_snapshot_interactive: true,
         }
     }
 
@@ -240,6 +246,8 @@ impl DesktopSession {
         self.last_ocr_frame_seq = 0;
         self.ocr_dirty_bbox = None;
         self.last_ax_warning = None;
+        self.last_snapshot_nodes = None;
+        self.last_snapshot_interactive = true;
     }
 
     /// Canonical logical screen-space rectangle matching the captured framebuffer, OCR spans,
@@ -645,6 +653,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
 
         if let Some(existing) = windows.iter().find(|w| w.window_id == current_wid).cloned() {
             let old_bounds = sess.window.bounds;
+            if existing.bounds != old_bounds {
+                sess.last_snapshot_nodes = None;
+            }
             sess.capture_bounds =
                 reconcile_capture_bounds(old_bounds, existing.bounds, sess.capture_bounds);
             sess.window = existing;
@@ -675,14 +686,15 @@ impl<B: DesktopBackend> DesktopEngine<B> {
 
     /// Ensures an off-screen or non-frontmost window is activated and has finished any
     /// Space-switch animation before reading its `effective_bounds()` for Plane-3 pointer input.
+    /// Returns `true` when activation was actually triggered.
     fn sync_before_foreground_pointer(
         &mut self,
         sess: &mut DesktopSession,
         known_pid_windows: &mut HashSet<u32>,
         allow_foreground: bool,
-    ) {
+    ) -> bool {
         if !allow_foreground {
-            return;
+            return false;
         }
         let is_front = self
             .backend
@@ -690,7 +702,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             .as_deref()
             .is_some_and(|f| f.eq_ignore_ascii_case(&sess.window.bundle_id));
         if sess.window.is_on_screen && is_front {
-            return;
+            return false;
         }
         if matches!(
             self.backend
@@ -700,7 +712,83 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             self.backend
                 .wait_window_settled(sess.window.pid, sess.window.window_id);
             let _ = self.sync_or_rebind_window(sess, known_pid_windows, false);
+            return true;
         }
+        false
+    }
+
+    /// Multi-step recovery for transient ScreenCaptureKit failures (Space transitions, Chrome
+    /// IOSurface reallocation, off-screen/minimized windows when foreground recovery is permitted,
+    /// or a closed/replaced window ID).
+    fn recover_window_capture(
+        &mut self,
+        sess: &mut DesktopSession,
+        allow_activate_offscreen: bool,
+    ) -> Result<CapturedWindowFrame, String> {
+        if let Ok(windows) = self.backend.list_windows() {
+            if let Some(live) = windows
+                .iter()
+                .find(|w| w.window_id == sess.window.window_id)
+                .cloned()
+            {
+                let old_bounds = sess.window.bounds;
+                if live.bounds != old_bounds {
+                    sess.last_snapshot_nodes = None;
+                }
+                sess.capture_bounds =
+                    reconcile_capture_bounds(old_bounds, live.bounds, sess.capture_bounds);
+                sess.window = live.clone();
+                if allow_activate_offscreen
+                    && (!live.is_on_screen || live.is_minimized)
+                    && matches!(
+                        self.backend
+                            .launch_or_activate_app(Some(&live.app_name), Some(&live.bundle_id)),
+                        Ok(true)
+                    )
+                {
+                    self.backend.wait_window_settled(live.pid, live.window_id);
+                    if let Ok(refreshed) =
+                        self.backend.find_window(None, None, Some(live.window_id))
+                    {
+                        sess.window = refreshed;
+                    }
+                }
+            } else {
+                let mut known = HashSet::new();
+                if self.sync_or_rebind_window(sess, &mut known, false) {
+                    return self.backend.capture_window_rgba(sess.window.window_id);
+                }
+                return Err(format!(
+                    "Attached window {} ({}) is no longer open; call list_windows or attach",
+                    sess.window.window_id, sess.window.app_name
+                ));
+            }
+        }
+
+        // First backoff: brief pause covers single-frame compositor / Space-animation glitches.
+        std::thread::sleep(Duration::from_millis(120));
+        if let Ok(frame) = self.backend.capture_window_rgba(sess.window.window_id) {
+            return Ok(frame);
+        }
+
+        // Second backoff: passively wait for window settle + longer pause, re-checking for
+        // replacement windows before the final ScreenCaptureKit attempt.
+        self.backend
+            .wait_window_settled(sess.window.pid, sess.window.window_id);
+        std::thread::sleep(Duration::from_millis(200));
+        if let Ok(windows) = self.backend.list_windows()
+            && !windows.iter().any(|w| w.window_id == sess.window.window_id)
+        {
+            let mut known = HashSet::new();
+            if self.sync_or_rebind_window(sess, &mut known, false) {
+                return self.backend.capture_window_rgba(sess.window.window_id);
+            }
+            return Err(format!(
+                "Attached window {} ({}) is no longer open; call list_windows or attach",
+                sess.window.window_id, sess.window.app_name
+            ));
+        }
+        self.backend.capture_window_rgba(sess.window.window_id)
     }
 
     /// Captures a new RGBA8 frame into `sess.latest_rgba`, updates `TileGrid`, and when
@@ -710,30 +798,18 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         sess: &mut DesktopSession,
         run_dirty_ocr: bool,
     ) -> Result<(), String> {
+        self.refresh_frame_with_recovery(sess, run_dirty_ocr, false)
+    }
+
+    fn refresh_frame_with_recovery(
+        &mut self,
+        sess: &mut DesktopSession,
+        run_dirty_ocr: bool,
+        allow_activate_offscreen: bool,
+    ) -> Result<(), String> {
         let cap = match self.backend.capture_window_rgba(sess.window.window_id) {
             Ok(frame) => Ok(frame),
-            Err(_first_err) => {
-                // Distinguish a closed/replaced window (e.g. Open dialog -> Untitled document)
-                // from a transient ScreenCaptureKit failure (e.g. mid-Space-switch / animation).
-                if let Ok(windows) = self.backend.list_windows()
-                    && !windows.iter().any(|w| w.window_id == sess.window.window_id)
-                {
-                    let mut known = HashSet::new();
-                    if self.sync_or_rebind_window(sess, &mut known, false) {
-                        self.backend.capture_window_rgba(sess.window.window_id)
-                    } else {
-                        Err(format!(
-                            "Attached window {} ({}) is no longer open; call list_windows or attach",
-                            sess.window.window_id, sess.window.app_name
-                        ))
-                    }
-                } else {
-                    // Always retry once after a brief pause for transient ScreenCaptureKit errors,
-                    // including plain `screenshot` and `batch(observe="screenshot")`.
-                    std::thread::sleep(Duration::from_millis(120));
-                    self.backend.capture_window_rgba(sess.window.window_id)
-                }
-            }
+            Err(_first_err) => self.recover_window_capture(sess, allow_activate_offscreen),
         };
         let mut full_reset = false;
         match cap {
@@ -753,6 +829,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 if bounds_changed {
                     sess.text_map = ScreenTextMap::new();
                     sess.last_ocr_frame_seq = 0;
+                    sess.last_snapshot_nodes = None;
                 }
                 if full_reset && fw > 0 && fh > 0 {
                     sess.ocr_dirty_bbox = Some(ScreenRect::new(0, 0, fw, fh));
@@ -935,6 +1012,8 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         delta_since_last: bool,
     ) -> Result<serde_json::Value, String> {
         let (nodes, has_sheet) = self.build_fused_nodes(sess, interactive, false)?;
+        sess.last_snapshot_nodes = Some(nodes.clone());
+        sess.last_snapshot_interactive = interactive;
         let cur_map = build_semantic_map(&nodes);
         let total = nodes.len().min(DESKTOP_SNAPSHOT_MAX_NODES);
 
@@ -1088,16 +1167,18 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let mut queue: VecDeque<(usize, DesktopBatchStep)> =
             steps.into_iter().enumerate().collect();
         let mut step_results: Vec<serde_json::Value> = Vec::with_capacity(total_steps);
-        let mut cached_nodes: Option<Vec<SemanticNode>> = None;
+        let mut cached_nodes: Option<Vec<SemanticNode>> = sess.last_snapshot_nodes.clone();
+        let mut mutated_ui = false;
         let mut aborted_reason: Option<ComputerBatchAbortReason> = None;
         let mut abort_detail: Option<serde_json::Value> = None;
         let mut failed_step: Option<usize> = None;
         let mut error_message: Option<String> = None;
-        let mut focus_stolen = false;
+        let mut used_foreground_plane = false;
         let initial_frontmost = self.backend.frontmost_bundle_id();
-        let mut saw_target_frontmost = initial_frontmost
+        let started_frontmost = initial_frontmost
             .as_deref()
             .is_some_and(|f| f.eq_ignore_ascii_case(&sess.window.bundle_id));
+        let mut saw_target_frontmost = started_frontmost;
         let mut compiled_reflex_steps: Vec<ReflexStep> = Vec::new();
         let mut fill_slot_counter: usize = 0;
         let mut reflex_param_names: Vec<String> = Vec::new();
@@ -1251,6 +1332,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                                 break;
                             }
                             compiled_reflex_steps.push(ReflexStep::MenuCommand { query: q });
+                            mutated_ui = true;
                             cached_nodes = None;
                             let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, false);
                             step_results.push(serde_json::json!({
@@ -1288,16 +1370,21 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     then,
                 } => {
                     let needs_ocr = text.is_some();
-                    let nodes =
-                        match self.ensure_nodes(&mut sess, &mut cached_nodes, true, needs_ocr) {
-                            Ok(n) => n,
-                            Err(e) => {
-                                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                                failed_step = Some(step_idx);
-                                error_message = Some(e);
-                                break;
-                            }
-                        };
+                    let interactive_only = selector.is_none() || sess.last_snapshot_interactive;
+                    let nodes = match self.ensure_nodes(
+                        &mut sess,
+                        &mut cached_nodes,
+                        interactive_only,
+                        needs_ocr,
+                    ) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(e);
+                            break;
+                        }
+                    };
                     let mut matched = true;
                     if let Some(ref q) = intent {
                         matched &=
@@ -1361,11 +1448,14 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             found = true;
                             break;
                         }
-                        self.sync_before_foreground_pointer(
+                        if self.sync_before_foreground_pointer(
                             &mut sess,
                             &mut known_pid_windows,
                             allow_foreground,
-                        );
+                        ) {
+                            used_foreground_plane = true;
+                        }
+                        mutated_ui = true;
                         if let Ok(plane) = self.backend.ax_scroll(
                             sess.window.pid,
                             sess.window.window_id,
@@ -1375,7 +1465,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             allow_foreground,
                         ) && plane == DesktopExecutionPlane::MicroLeaseTeleport
                         {
-                            focus_stolen = true;
+                            used_foreground_plane = true;
                         }
                         let _ = self.refresh_frame(&mut sess, text.is_some());
                     }
@@ -1404,17 +1494,21 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     title_contains,
                     absent,
                 } => {
-                    let nodes =
-                        match self.ensure_nodes(&mut sess, &mut cached_nodes, true, text.is_some())
-                        {
-                            Ok(n) => n,
-                            Err(e) => {
-                                aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
-                                failed_step = Some(step_idx);
-                                error_message = Some(e);
-                                break;
-                            }
-                        };
+                    let interactive_only = selector.is_none() || sess.last_snapshot_interactive;
+                    let nodes = match self.ensure_nodes(
+                        &mut sess,
+                        &mut cached_nodes,
+                        interactive_only,
+                        text.is_some(),
+                    ) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            aborted_reason = Some(ComputerBatchAbortReason::StepFailed);
+                            failed_step = Some(step_idx);
+                            error_message = Some(e);
+                            break;
+                        }
+                    };
                     let mut present = true;
                     if let Some(ref q) = intent {
                         present &= match resolve_intent(&nodes, q) {
@@ -1570,11 +1664,13 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             label: icon_label,
                             signature: lm.signature,
                         });
-                        self.sync_before_foreground_pointer(
+                        if self.sync_before_foreground_pointer(
                             &mut sess,
                             &mut known_pid_windows,
                             allow_foreground,
-                        );
+                        ) {
+                            used_foreground_plane = true;
+                        }
                         match self.backend.post_targeted_click(
                             sess.window.pid,
                             sess.effective_bounds(),
@@ -1630,11 +1726,13 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                             (px, py)
                         };
                         last_clicked_point = Some((fx, fy));
-                        self.sync_before_foreground_pointer(
+                        if self.sync_before_foreground_pointer(
                             &mut sess,
                             &mut known_pid_windows,
                             allow_foreground,
-                        );
+                        ) {
+                            used_foreground_plane = true;
+                        }
                         match self.backend.post_targeted_click(
                             sess.window.pid,
                             sess.effective_bounds(),
@@ -1691,11 +1789,13 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                                     }
                                     DesktopExecutionPlane::ShadowAx
                                 } else {
-                                    self.sync_before_foreground_pointer(
+                                    if self.sync_before_foreground_pointer(
                                         &mut sess,
                                         &mut known_pid_windows,
                                         allow_foreground,
-                                    );
+                                    ) {
+                                        used_foreground_plane = true;
+                                    }
                                     match self.backend.post_targeted_click(
                                         sess.window.pid,
                                         sess.effective_bounds(),
@@ -1738,8 +1838,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                         }
                     };
                     if plane == DesktopExecutionPlane::MicroLeaseTeleport {
-                        focus_stolen = true;
+                        used_foreground_plane = true;
                     }
+                    mutated_ui = true;
                     cached_nodes = None;
                     let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, false);
                     step_results.push(serde_json::json!({
@@ -1783,11 +1884,13 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                                 DesktopExecutionPlane::ShadowAx
                             } else {
                                 let (cx, cy) = node.rect.center();
-                                self.sync_before_foreground_pointer(
+                                if self.sync_before_foreground_pointer(
                                     &mut sess,
                                     &mut known_pid_windows,
                                     allow_foreground,
-                                );
+                                ) {
+                                    used_foreground_plane = true;
+                                }
                                 let p1 = self.backend.post_targeted_click(
                                     sess.window.pid,
                                     sess.effective_bounds(),
@@ -1821,8 +1924,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                                 }
                             };
                             if plane == DesktopExecutionPlane::MicroLeaseTeleport {
-                                focus_stolen = true;
+                                used_foreground_plane = true;
                             }
+                            mutated_ui = true;
                             if let (Some(q), Some(fp)) = (intent.as_ref(), used_fp.clone()) {
                                 let sc = sess.scope_key();
                                 self.ui_memory.remember_intent(&sc, q, &node.selector, fp);
@@ -1874,11 +1978,13 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                         ) {
                             Ok((node, _)) => {
                                 let (cx, cy) = node.rect.center();
-                                self.sync_before_foreground_pointer(
+                                if self.sync_before_foreground_pointer(
                                     &mut sess,
                                     &mut known_pid_windows,
                                     allow_foreground,
-                                );
+                                ) {
+                                    used_foreground_plane = true;
+                                }
                                 match self.backend.post_targeted_click(
                                     sess.window.pid,
                                     sess.effective_bounds(),
@@ -1889,7 +1995,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                                     allow_foreground,
                                 ) {
                                     Ok(DesktopExecutionPlane::MicroLeaseTeleport) => {
-                                        focus_stolen = true;
+                                        used_foreground_plane = true;
                                     }
                                     Ok(_) => {}
                                     Err(e) => {
@@ -1915,8 +2021,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     {
                         Ok(plane) => {
                             if plane == DesktopExecutionPlane::MicroLeaseTeleport {
-                                focus_stolen = true;
+                                used_foreground_plane = true;
                             }
+                            mutated_ui = true;
                             let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, true);
                             step_results.push(serde_json::json!({
                                 "index": step_idx,
@@ -1954,11 +2061,13 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                         ) {
                             Ok((node, _)) => {
                                 let (cx, cy) = node.rect.center();
-                                self.sync_before_foreground_pointer(
+                                if self.sync_before_foreground_pointer(
                                     &mut sess,
                                     &mut known_pid_windows,
                                     allow_foreground,
-                                );
+                                ) {
+                                    used_foreground_plane = true;
+                                }
                                 match self.backend.post_targeted_click(
                                     sess.window.pid,
                                     sess.effective_bounds(),
@@ -1969,7 +2078,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                                     allow_foreground,
                                 ) {
                                     Ok(DesktopExecutionPlane::MicroLeaseTeleport) => {
-                                        focus_stolen = true;
+                                        used_foreground_plane = true;
                                     }
                                     Ok(_) => {}
                                     Err(e) => {
@@ -1995,8 +2104,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     {
                         Ok(plane) => {
                             if plane == DesktopExecutionPlane::MicroLeaseTeleport {
-                                focus_stolen = true;
+                                used_foreground_plane = true;
                             }
+                            mutated_ui = true;
                             cached_nodes = None;
                             let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, false);
                             step_results.push(serde_json::json!({
@@ -2019,11 +2129,13 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 } => {
                     let dir = direction.unwrap_or(PreviewScrollDirection::Down);
                     let amt = amount.unwrap_or(400);
-                    self.sync_before_foreground_pointer(
+                    if self.sync_before_foreground_pointer(
                         &mut sess,
                         &mut known_pid_windows,
                         allow_foreground,
-                    );
+                    ) {
+                        used_foreground_plane = true;
+                    }
                     match self.backend.ax_scroll(
                         sess.window.pid,
                         sess.window.window_id,
@@ -2034,8 +2146,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     ) {
                         Ok(plane) => {
                             if plane == DesktopExecutionPlane::MicroLeaseTeleport {
-                                focus_stolen = true;
+                                used_foreground_plane = true;
                             }
+                            mutated_ui = true;
                             cached_nodes = None;
                             let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, true);
                             step_results.push(serde_json::json!({
@@ -2061,11 +2174,13 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     steps: drag_steps,
                     ..
                 } => {
-                    self.sync_before_foreground_pointer(
+                    if self.sync_before_foreground_pointer(
                         &mut sess,
                         &mut known_pid_windows,
                         allow_foreground,
-                    );
+                    ) {
+                        used_foreground_plane = true;
+                    }
                     match self.backend.post_drag(
                         sess.window.pid,
                         sess.effective_bounds(),
@@ -2078,8 +2193,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     ) {
                         Ok(plane) => {
                             if plane == DesktopExecutionPlane::MicroLeaseTeleport {
-                                focus_stolen = true;
+                                used_foreground_plane = true;
                             }
+                            mutated_ui = true;
                             cached_nodes = None;
                             let _ = self.settle_step(&mut sess, pre_paint_seq, has_more, false);
                             step_results.push(serde_json::json!({
@@ -2177,7 +2293,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                     saw_target_frontmost = true;
                 } else if stop_on_app_switch
                     && !queue.is_empty()
-                    && focus_stolen
+                    && used_foreground_plane
                     && pre_title == sess.window.title
                 {
                     // Ignore the pre-batch host app (e.g. Selt) if target focus hasn't settled yet;
@@ -2220,7 +2336,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         let _ = self.sync_or_rebind_window(&mut sess, &mut known_pid_windows, true);
 
         // Final observation (semantic ax_delta + Net-Diff foveated crop + `visualUnchanged`).
-        let final_frame_res = self.refresh_frame(&mut sess, false);
+        let final_frame_res = self.refresh_frame_with_recovery(&mut sess, false, allow_foreground);
         let final_frame_ok = final_frame_res.is_ok();
         let (lw, lh) = sess.logical_size();
         let net_decision = sess.tile_grid.plan_net_foveated_crop(lw, lh);
@@ -2255,6 +2371,9 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             self.capture_fused_observation(&mut sess, true, true, delta)
                 .ok()
         } else {
+            if mutated_ui {
+                sess.last_snapshot_nodes = None;
+            }
             None
         };
 
@@ -2278,7 +2397,11 @@ impl<B: DesktopBackend> DesktopEngine<B> {
             visual_unchanged,
             elapsed_ms: started_at.elapsed().as_millis() as u64,
         });
+        let focus_stolen = used_foreground_plane && !started_frontmost;
         payload["focusStolen"] = serde_json::json!(focus_stolen);
+        if used_foreground_plane {
+            payload["usedForeground"] = serde_json::json!(true);
+        }
         if sess.window.window_id != initial_window_id {
             payload["reboundWindow"] = serde_json::json!({
                 "windowId": sess.window.window_id,
@@ -2416,15 +2539,33 @@ impl<B: DesktopBackend> DesktopEngine<B> {
         intent: Option<&IntentQuery>,
     ) -> Result<TargetResolveOk, TargetResolveErr> {
         let (lw, lh) = sess.logical_size();
+        // Fast path 0: if a selector matches the cached snapshot from `desktop:snapshot` (or a
+        // prior step in this batch), resolve it directly so `@dN`/`@ocrN` refs never shift when
+        // the prior snapshot used `interactive: false`.
+        if let Some(sel) = selector {
+            if let Some(nodes) = cached.as_ref()
+                && let Some(found) = nodes
+                    .iter()
+                    .find(|n| n.ref_id == sel || n.selector == sel)
+                    .cloned()
+            {
+                return Ok((found, None));
+            }
+            if cached.is_some() {
+                *cached = None;
+            }
+        }
+
         // Fast path 1: check `UiMemory` remembered AX selector before even scanning if cache is cold!
         let sc = sess.scope_key();
         let mem_hint = intent.and_then(|q| self.ui_memory.lookup_intent(&sc, q).cloned());
 
+        let interactive_only = selector.is_none() || sess.last_snapshot_interactive;
         let want_ocr = selector.is_some_and(|s| s.starts_with("@ocr") || s.starts_with("ocr:"));
-        let nodes = match self.ensure_nodes(sess, cached, true, want_ocr) {
+        let nodes = match self.ensure_nodes(sess, cached, interactive_only, want_ocr) {
             Ok(n) => n,
             Err(_) => self
-                .ensure_nodes(sess, cached, true, true)
+                .ensure_nodes(sess, cached, interactive_only, true)
                 .map_err(|e| (ComputerBatchAbortReason::StepFailed, None, e))?,
         };
 
@@ -2437,7 +2578,7 @@ impl<B: DesktopBackend> DesktopEngine<B> {
                 return Ok((found, None));
             }
             if !want_ocr
-                && let Ok(with_ocr) = self.ensure_nodes(sess, cached, true, true)
+                && let Ok(with_ocr) = self.ensure_nodes(sess, cached, interactive_only, true)
                 && let Some(found) = with_ocr
                     .into_iter()
                     .find(|n| n.ref_id == sel || n.selector == sel)

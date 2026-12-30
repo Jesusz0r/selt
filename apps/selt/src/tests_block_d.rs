@@ -1013,3 +1013,35 @@ fn background_handoff_persists_to_target_roster_and_merges_with_unrestored_tabs(
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn general_workspace_fallback_cwd_avoids_filesystem_root() {
+    use std::path::PathBuf;
+
+    let home = temp_dir("general-cwd-home");
+    let proj = temp_dir("general-cwd-proj");
+
+    // macOS .app bundles launched from Finder/Dock inherit current_dir() == "/".
+    let root = PathBuf::from("/");
+    assert_eq!(
+        crate::app::resolve_fallback_terminal_cwd(Some(root), Some(home.clone())),
+        home,
+        "filesystem root must fall back to HOME"
+    );
+
+    // Launching from a real non-root directory (e.g. CLI) preserves that directory.
+    assert_eq!(
+        crate::app::resolve_fallback_terminal_cwd(Some(proj.clone()), Some(home.clone())),
+        proj,
+        "non-root working directory should be preserved"
+    );
+
+    // Missing current_dir falls back to HOME.
+    assert_eq!(
+        crate::app::resolve_fallback_terminal_cwd(None, Some(home.clone())),
+        home
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&proj);
+}

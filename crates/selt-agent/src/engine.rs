@@ -308,6 +308,7 @@ pub struct AgentEngine<T: ProviderTransport> {
     pub mid_turn_inbox: MidTurnInboxQueue,
     live_permission_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
     permission_rules_dirty: Option<Arc<AtomicBool>>,
+    live_context_window: Option<Arc<std::sync::atomic::AtomicU64>>,
     open_preview_tabs: Vec<String>,
     pub(crate) preferences_path: Option<PathBuf>,
     pub(crate) memory_root: Option<PathBuf>,
@@ -416,6 +417,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
             mid_turn_inbox: MidTurnInboxQueue::default(),
             live_permission_mode: None,
             permission_rules_dirty: None,
+            live_context_window: None,
             open_preview_tabs: Vec::new(),
             preferences_path: None,
             memory_root,
@@ -462,6 +464,22 @@ impl<T: ProviderTransport> AgentEngine<T> {
     ) {
         self.live_permission_mode = Some(mode);
         self.permission_rules_dirty = Some(rules_dirty);
+    }
+
+    pub fn set_live_context_window(&mut self, window: Arc<std::sync::atomic::AtomicU64>) {
+        self.live_context_window = Some(window);
+    }
+
+    pub(crate) fn current_usable_window(&self) -> u64 {
+        if let Some(ref shared) = self.live_context_window {
+            let live = shared.load(Ordering::Acquire);
+            if live > 0 {
+                return live;
+            }
+        }
+        self.config
+            .context_window
+            .unwrap_or_else(|| fallback_context_window(self.config.provider, &self.config.model))
     }
 
     pub(crate) fn sync_live_permission_mode(&mut self) {
@@ -1161,9 +1179,6 @@ impl<T: ProviderTransport> AgentEngine<T> {
             cfg.catalog_hints.effort_slice(),
         );
         let (effort, effort_control) = clamp_effort(cfg.effort, &supported_efforts);
-        let usable_window = cfg
-            .context_window
-            .unwrap_or_else(|| fallback_context_window(cfg.provider, &cfg.model));
 
         let (mut wire_tools, mut tool_schema_tokens, mut tool_schema_hash) =
             self.build_wire_tools();
@@ -1211,6 +1226,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 return self.finish_settled("failure", None, String::new(), turns, run_started);
             }
             let turn_started = Instant::now();
+            let usable_window = self.current_usable_window();
             if !self.steering.is_empty() {
                 let drained = self.steering.drain_all();
                 if self.append_steering_prompts(drained, &mut steer_count, prompt)? {

@@ -150,6 +150,21 @@ pub(crate) fn default_data_dir() -> PathBuf {
     home.join(".selt").join("app")
 }
 
+/// Resolves a usable fallback cwd when no project is active. macOS `.app` bundles launched
+/// from Finder/Spotlight/Dock inherit `current_dir() == "/"`, which is read-only and forces
+/// General workspace sessions/subagents to prefix every command with `cd`. Prefer `home_dir`
+/// whenever `current_dir` is the filesystem root (`parent().is_none()`) or missing.
+pub(crate) fn resolve_fallback_terminal_cwd(
+    current_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+) -> PathBuf {
+    let usable_current = current_dir.filter(|p| p.is_dir() && p.parent().is_some());
+    let usable_home = home_dir.filter(|p| p.is_dir());
+    usable_current
+        .or(usable_home)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 pub(crate) type PendingCliHandoffWaiter = (Option<u64>, mpsc::Sender<CliControlResponse>);
 
 pub(crate) struct AppState {
@@ -740,9 +755,15 @@ impl AppState {
     }
 
     pub(crate) fn default_terminal_cwd(&self) -> PathBuf {
-        self.active_root()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(std::env::temp_dir)
+        self.active_root().unwrap_or_else(|| {
+            resolve_fallback_terminal_cwd(
+                std::env::current_dir().ok(),
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from),
+            )
+        })
     }
 
     pub(crate) fn sync_watcher_roots(&mut self) {

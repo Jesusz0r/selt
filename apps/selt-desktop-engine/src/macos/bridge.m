@@ -970,7 +970,7 @@ uint8_t *selt_mac_capture_window_rgba(
                 if (err || !content) {
                     [lock lock];
                     if (!timedOut) {
-                        errMsg = err ? [NSString stringWithFormat:@"SCShareableContent failed: %@", err.localizedDescription]
+                        errMsg = err ? [NSString stringWithFormat:@"SCShareableContent failed (%@ %ld): %@", err.domain, (long)err.code, err.localizedDescription]
                                      : @"SCShareableContent returned nil";
                     }
                     [lock unlock];
@@ -1087,7 +1087,7 @@ uint8_t *selt_mac_capture_window_rgba(
                             captured = CGImageRetain(image);
                             capturedLogicalRect = resolvedLogical;
                         } else if (capErr) {
-                            errMsg = [NSString stringWithFormat:@"SCScreenshotManager failed: %@", capErr.localizedDescription];
+                            errMsg = [NSString stringWithFormat:@"SCScreenshotManager failed (%@ %ld): %@", capErr.domain, (long)capErr.code, capErr.localizedDescription];
                         } else {
                             errMsg = @"SCScreenshotManager returned empty image";
                         }

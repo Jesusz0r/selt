@@ -186,6 +186,7 @@ pub(super) struct EngineActorHandle {
     pub(super) mid_turn_inbox: MidTurnInboxQueue,
     pub(super) turn_active: Arc<AtomicBool>,
     live_permissions: LivePermissionSync,
+    live_context_window: Arc<AtomicU64>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -204,6 +205,8 @@ impl EngineActorHandle {
         let turn_active_bg = Arc::clone(&turn_active);
         let live_permissions = LivePermissionSync::new(opts.permission_mode);
         let live_permissions_bg = live_permissions.clone();
+        let live_context_window = Arc::new(AtomicU64::new(0));
+        let live_context_window_bg = Arc::clone(&live_context_window);
 
         let handle = std::thread::spawn(move || {
             run_engine_actor(
@@ -215,6 +218,7 @@ impl EngineActorHandle {
                 mid_turn_inbox_bg,
                 turn_active_bg,
                 live_permissions_bg,
+                live_context_window_bg,
             );
         });
         Self {
@@ -223,6 +227,7 @@ impl EngineActorHandle {
             mid_turn_inbox,
             turn_active,
             live_permissions,
+            live_context_window,
             handle: Some(handle),
         }
     }
@@ -232,6 +237,11 @@ impl EngineActorHandle {
             crate::engine::encode_permission_mode(mode),
             Ordering::Release,
         );
+    }
+
+    pub(super) fn set_context_window(&self, context_window: u64) {
+        self.live_context_window
+            .store(context_window, Ordering::Release);
     }
 
     pub(super) fn mark_permission_rules_dirty(&self) {
@@ -277,6 +287,7 @@ impl EngineActorHandle {
             .unwrap_or_default();
         let permission_rules = ops::load_project_permission_rules(&app.cwd);
         self.set_permission_mode(app.permission_mode);
+        self.set_context_window(app.context_window);
         let _ = self.cmd_tx.send(EngineCmd::CompactNow(Box::new(CompactJob {
             provider,
             model: app.model.clone(),
@@ -359,6 +370,7 @@ struct EngineBuildParams {
     catalog_hints: CatalogRouteHints,
     permission_mode: AgentPermissionMode,
     live_permissions: LivePermissionSync,
+    live_context_window: Arc<AtomicU64>,
     permission_rules: ProjectPermissionRules,
     plan_mode: bool,
     cancel: Arc<AtomicBool>,
@@ -384,6 +396,7 @@ fn build_engine_for_route(
         catalog_hints,
         permission_mode,
         live_permissions,
+        live_context_window,
         permission_rules,
         plan_mode,
         cancel,
@@ -489,6 +502,7 @@ fn build_engine_for_route(
     engine.steering = steering.clone();
     engine.mid_turn_inbox = mid_turn_inbox.clone();
     engine.set_live_permission_sync(live_permissions.mode, live_permissions.rules_dirty);
+    engine.set_live_context_window(live_context_window);
     if let Some(cat) = rate_catalog {
         engine.set_rate_catalog(Arc::clone(cat));
     }
@@ -506,6 +520,7 @@ fn run_engine_actor(
     mid_turn_inbox: MidTurnInboxQueue,
     turn_active: Arc<AtomicBool>,
     live_permissions: LivePermissionSync,
+    live_context_window: Arc<AtomicU64>,
 ) {
     let mut engine: Option<AgentEngine<UreqProviderClient>> = None;
     let mut active_route: Option<RouteKey> = None;
@@ -561,6 +576,7 @@ fn run_engine_actor(
                             catalog_hints: job.catalog_hints,
                             permission_mode: job.permission_mode,
                             live_permissions: live_permissions.clone(),
+                            live_context_window: Arc::clone(&live_context_window),
                             permission_rules: job.permission_rules,
                             plan_mode: job.plan_mode,
                             cancel: job.cancel,
@@ -635,6 +651,7 @@ fn run_engine_actor(
                             catalog_hints: job.catalog_hints,
                             permission_mode: job.permission_mode,
                             live_permissions: live_permissions.clone(),
+                            live_context_window: Arc::clone(&live_context_window),
                             permission_rules: job.permission_rules,
                             plan_mode: job.plan_mode,
                             cancel: job.cancel,
@@ -749,6 +766,7 @@ pub(super) fn submit_turn_to_actor(
         .unwrap_or_default();
     let permission_rules = ops::load_project_permission_rules(&app.cwd);
     actor.set_permission_mode(app.permission_mode);
+    actor.set_context_window(app.context_window);
 
     let _ = actor
         .cmd_tx
@@ -847,6 +865,7 @@ pub(super) fn submit_inbox_turn_to_actor(
         .unwrap_or_default();
     let permission_rules = ops::load_project_permission_rules(&app.cwd);
     actor.set_permission_mode(app.permission_mode);
+    actor.set_context_window(app.context_window);
 
     let _ = actor
         .cmd_tx
@@ -1287,6 +1306,7 @@ mod tests {
             mid_turn_inbox: MidTurnInboxQueue::default(),
             turn_active: Arc::new(AtomicBool::new(false)),
             live_permissions: LivePermissionSync::new(AgentPermissionMode::Ask),
+            live_context_window: Arc::new(AtomicU64::new(0)),
             handle: None,
         };
         let mut app = test_app();
@@ -1339,6 +1359,7 @@ mod tests {
             mid_turn_inbox: MidTurnInboxQueue::default(),
             turn_active: Arc::new(AtomicBool::new(false)),
             live_permissions: LivePermissionSync::new(AgentPermissionMode::Ask),
+            live_context_window: Arc::new(AtomicU64::new(0)),
             handle: None,
         };
         let mut app = test_app();

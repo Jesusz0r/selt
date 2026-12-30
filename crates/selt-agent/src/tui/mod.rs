@@ -246,6 +246,7 @@ fn run_tui_loop(
     }
     let mut engine_actor =
         EngineActorHandle::spawn(auth_store.clone(), opts.clone(), bg_tx.clone());
+    engine_actor.set_context_window(app.context_window);
     sidecar.emit_session_ready(&opts.session_id, &app.model);
     if let Some(title) = app.session_title.as_deref() {
         sidecar.emit_session_title(title, app.session_title_custom);
@@ -273,19 +274,38 @@ fn run_tui_loop(
     {
         let auth_bg = auth_store.clone();
         let tx_boot = bg_tx.clone();
+        let active_prov = app.provider;
         std::thread::spawn(move || {
-            let (catalogs, _errors) = load_authenticated_catalogs(
-                &auth_bg,
-                |k| std::env::var(k).ok(),
-                &BTreeMap::new(),
-                true,
-            );
-            let _ = tx_boot.send(BgWorkerMsg::CatalogLoaded {
-                catalogs,
-                errors: Vec::new(),
-                list_query: None,
-                banner_provider: None,
-            });
+            let mut seeded = BTreeMap::new();
+            // Fetch the active provider's catalog first so live context_window and model hints
+            // arrive immediately without waiting on slow or unreachable sibling providers.
+            if let Some(prov) = active_prov
+                && crate::catalog::provider_has_credential(&auth_bg, prov, &|k| {
+                    std::env::var(k).ok()
+                })
+                && let Ok(models) =
+                    crate::catalog::load_provider_models(&auth_bg, prov, |k| std::env::var(k).ok())
+            {
+                let mut first = BTreeMap::new();
+                first.insert(prov, models.clone());
+                seeded.insert(prov, models);
+                let _ = tx_boot.send(BgWorkerMsg::CatalogLoaded {
+                    catalogs: first,
+                    errors: Vec::new(),
+                    list_query: None,
+                    banner_provider: None,
+                });
+            }
+            let (catalogs, _errors) =
+                load_authenticated_catalogs(&auth_bg, |k| std::env::var(k).ok(), &seeded, false);
+            if !catalogs.is_empty() {
+                let _ = tx_boot.send(BgWorkerMsg::CatalogLoaded {
+                    catalogs,
+                    errors: Vec::new(),
+                    list_query: None,
+                    banner_provider: None,
+                });
+            }
         });
     }
     let mut decoder = KeyDecoder::default();
@@ -642,6 +662,7 @@ fn run_tui_loop(
                                         .to_string();
                                     app.context_window =
                                         fallback_context_window(provider, &app.model);
+                                    engine_actor.set_context_window(app.context_window);
                                     app.push_system(summary, false);
                                     spawn_provider_catalog_fetch(auth_store, provider, &bg_tx);
                                 }
@@ -750,6 +771,7 @@ fn run_tui_loop(
                                             &app.model,
                                             &app.catalogs,
                                         );
+                                    engine_actor.set_context_window(app.context_window);
                                 }
                             }
                         }
@@ -771,6 +793,7 @@ fn run_tui_loop(
                                 &app.model,
                                 app.effort,
                             );
+                            engine_actor.set_context_window(app.context_window);
                         }
                         BgWorkerMsg::SubagentListLoaded { generation, items } => {
                             if inspector_list_inflight == Some(generation) {
@@ -977,6 +1000,7 @@ fn run_tui_loop(
                                 .main
                                 .to_string();
                             app.context_window = fallback_context_window(provider, &app.model);
+                            engine_actor.set_context_window(app.context_window);
                             app.push_system(
                                 format!("Saved API key for {}.", provider.as_str()),
                                 false,
@@ -1200,6 +1224,7 @@ fn run_tui_loop(
                                     &app.model,
                                     app.effort,
                                 );
+                                engine_actor.set_context_window(app.context_window);
                             }
                         }
                         SlashOutcome::ResetPermissions => {

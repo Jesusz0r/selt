@@ -656,9 +656,11 @@ mod tests {
         secure_input: bool,
         secure_holder: Option<String>,
         fail_captures_remaining: usize,
+        fail_captures_when_offscreen: bool,
         capture_logical_bounds: Option<ScreenRect>,
         capture_bounds_after_key: Option<ScreenRect>,
         settle_bounds_on_wait: Option<ScreenRect>,
+        ax_nodes: Vec<SemanticNode>,
         wait_settled_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         clicked_screen_points: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>,
         typed_texts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -674,9 +676,11 @@ mod tests {
                 secure_input: false,
                 secure_holder: None,
                 fail_captures_remaining: 0,
+                fail_captures_when_offscreen: false,
                 capture_logical_bounds: None,
                 capture_bounds_after_key: None,
                 settle_bounds_on_wait: None,
+                ax_nodes: Vec::new(),
                 wait_settled_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 clicked_screen_points: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 typed_texts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -760,10 +764,19 @@ mod tests {
             _pid: i32,
             _window_id: u32,
             _window_bounds: ScreenRect,
-            _interactive_only: bool,
+            interactive_only: bool,
             _timeout_ms: u64,
         ) -> Result<(Vec<SemanticNode>, bool), String> {
-            Ok((Vec::new(), false))
+            let mut out = Vec::new();
+            for node in &self.ax_nodes {
+                if interactive_only && !node.interactive {
+                    continue;
+                }
+                let mut cloned = node.clone();
+                cloned.ref_id = format!("@d{}", out.len() + 1);
+                out.push(cloned);
+            }
+            Ok((out, false))
         }
 
         fn ax_press(
@@ -802,8 +815,11 @@ mod tests {
                 self.fail_captures_remaining -= 1;
                 return Err("transient capture failure".into());
             }
-            if !self.windows.iter().any(|w| w.window_id == window_id) {
+            let Some(win) = self.windows.iter().find(|w| w.window_id == window_id) else {
                 return Err("ScreenCaptureKit capture failed".into());
+            };
+            if self.fail_captures_when_offscreen && !win.is_on_screen {
+                return Err("ScreenCaptureKit off-screen capture failed".into());
             }
             Ok(CapturedWindowFrame {
                 width: 64,
@@ -1583,11 +1599,11 @@ mod tests {
             is_minimized: false,
         };
 
-        // Verify a single transient failure during plain `screenshot` recovers via retry.
+        // Verify repeated transient failures during plain `screenshot` recover via multi-step retry.
         let mut retry_backend = RegressionBackend::new(vec![win.clone()]);
         retry_backend.frontmost = "com.google.Chrome".into();
-        // Attach warm-up consumes 2 (attempt + retry), screenshot consumes 1 then retries and succeeds.
-        retry_backend.fail_captures_remaining = 3;
+        // Attach warm-up consumes 3 (initial + 2 retries); screenshot fails twice then succeeds on 3rd.
+        retry_backend.fail_captures_remaining = 5;
         let mut retry_engine = DesktopEngine::new(retry_backend);
         let _ = unwrap_ok(retry_engine.handle_command(DesktopEngineCommand::Attach {
             request_id: "a2".into(),
@@ -1748,5 +1764,248 @@ mod tests {
             vec![(1470 + 1800, 25 + 1100)],
             "moving to a larger display mid-session must preserve fresh composited capture_bounds"
         );
+    }
+
+    #[test]
+    fn snapshot_non_interactive_refs_remain_aligned_in_subsequent_batch() {
+        let win = DesktopWindowInfo {
+            window_id: 601,
+            pid: 6010,
+            bundle_id: "com.google.Chrome".into(),
+            app_name: "Google Chrome".into(),
+            title: "Launch Assistant".into(),
+            bounds: ScreenRect::new(0, 33, 1470, 801),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+        let mut backend = RegressionBackend::new(vec![win]);
+        backend.frontmost = "com.google.Chrome".into();
+        backend.ax_nodes = vec![
+            SemanticNode {
+                ref_id: "@d1".into(),
+                role: "button".into(),
+                tag: "AXButton".into(),
+                name: "Back".into(),
+                text: "Back".into(),
+                selector: "ax:0/0".into(),
+                rect: ScreenRect::new(20, 40, 80, 30),
+                interactive: true,
+                disabled: false,
+                ancestor_text: String::new(),
+            },
+            SemanticNode {
+                ref_id: "@d2".into(),
+                role: "statictext".into(),
+                tag: "AXStaticText".into(),
+                name: "Optional add-ons".into(),
+                text: "Optional add-ons".into(),
+                selector: "ax:0/1".into(),
+                rect: ScreenRect::new(20, 90, 200, 20),
+                interactive: false,
+                disabled: false,
+                ancestor_text: String::new(),
+            },
+            SemanticNode {
+                ref_id: "@d3".into(),
+                role: "checkbox".into(),
+                tag: "AXCheckBox".into(),
+                name: "PostgreSQL".into(),
+                text: "0".into(),
+                selector: "ax:0/2".into(),
+                rect: ScreenRect::new(20, 130, 160, 24),
+                interactive: true,
+                disabled: false,
+                ancestor_text: String::new(),
+            },
+            SemanticNode {
+                ref_id: "@d4".into(),
+                role: "button".into(),
+                tag: "AXButton".into(),
+                name: "Review launch plan".into(),
+                text: "Review launch plan".into(),
+                selector: "ax:0/3".into(),
+                rect: ScreenRect::new(400, 700, 180, 36),
+                interactive: true,
+                disabled: false,
+                ancestor_text: String::new(),
+            },
+        ];
+        let clicks = backend.clicked_screen_points.clone();
+        let mut engine = DesktopEngine::new(backend);
+
+        let _ = unwrap_ok(engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "rwy".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(601),
+        }));
+
+        // Non-interactive snapshot includes `@d2` statictext, placing Review launch plan at `@d4`.
+        let snap = unwrap_ok(engine.handle_command(DesktopEngineCommand::Snapshot {
+            request_id: "s1".into(),
+            session_id: "rwy".into(),
+            interactive: false,
+            compact: true,
+            delta_since_last: false,
+        }));
+        let snap_text = snap["snapshot"].as_str().unwrap();
+        assert!(snap_text.contains("[@d2] statictext \"Optional add-ons\""));
+        assert!(snap_text.contains("[@d4] button \"Review launch plan\""));
+
+        // Clicking `@d4` in batch must resolve the exact button instead of failing or shifting refs.
+        let batch = unwrap_ok(engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "rwy".into(),
+            steps: vec![DesktopBatchStep::Click {
+                selector: Some("@d4".into()),
+                intent: None,
+                icon: None,
+                x: None,
+                y: None,
+                button: None,
+                clicks: None,
+                snap: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(batch["completed"], true);
+        // Center of (400, 700, 180, 36) is (490, 718) + window origin (0, 33) = (490, 751).
+        assert_eq!(*clicks.lock().unwrap(), vec![(490, 751)]);
+    }
+
+    #[test]
+    fn focus_stolen_reflects_actual_app_switch_and_offscreen_capture_recovers() {
+        let win = DesktopWindowInfo {
+            window_id: 701,
+            pid: 7010,
+            bundle_id: "com.google.Chrome".into(),
+            app_name: "Google Chrome".into(),
+            title: "Search Console".into(),
+            bounds: ScreenRect::new(0, 33, 1470, 801),
+            scale_factor: 2.0,
+            is_on_screen: true,
+            is_minimized: false,
+        };
+
+        // 1. When another app (`com.selt.app`) is frontmost, foreground batch steals focus.
+        let mut switch_backend = RegressionBackend::new(vec![win.clone()]);
+        switch_backend.frontmost = "com.selt.app".into();
+        let mut switch_engine = DesktopEngine::new(switch_backend);
+        let _ = unwrap_ok(switch_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a1".into(),
+            session_id: "s1".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(701),
+        }));
+        let b_switched = unwrap_ok(switch_engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b1".into(),
+            session_id: "s1".into(),
+            steps: vec![DesktopBatchStep::Press {
+                key: "Tab".into(),
+                selector: None,
+                intent: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(b_switched["focusStolen"], true);
+        assert_eq!(b_switched["usedForeground"], true);
+
+        // 2. When Chrome is already frontmost, foreground batch does NOT report focusStolen.
+        let mut stay_backend = RegressionBackend::new(vec![win.clone()]);
+        stay_backend.frontmost = "com.google.Chrome".into();
+        let mut stay_engine = DesktopEngine::new(stay_backend);
+        let _ = unwrap_ok(stay_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a2".into(),
+            session_id: "s2".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(701),
+        }));
+        let b_stayed = unwrap_ok(stay_engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b2".into(),
+            session_id: "s2".into(),
+            steps: vec![DesktopBatchStep::Press {
+                key: "Tab".into(),
+                selector: None,
+                intent: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::None,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(b_stayed["focusStolen"], false);
+        assert_eq!(b_stayed["usedForeground"], true);
+
+        // 3. Off-screen window failing capture on `batch(observe="screenshot", allow_foreground=true)`
+        //    activates the window and recovers cleanly with a PNG screenshot.
+        let mut offscreen_win = win;
+        offscreen_win.is_on_screen = false;
+        let mut off_backend = RegressionBackend::new(vec![offscreen_win.clone()]);
+        off_backend.frontmost = "com.google.Chrome".into();
+        // Attach warms up (activates offscreen window, capture succeeds); Press("Tab") then puts
+        // the window off-screen again so final observe fails capture once, activates it, and recovers.
+        let mut off_again = offscreen_win;
+        off_again.is_on_screen = false;
+        off_backend.windows_after_key = Some(vec![off_again]);
+        off_backend.fail_captures_when_offscreen = true;
+        let waits = off_backend.wait_settled_calls.clone();
+        let mut off_engine = DesktopEngine::new(off_backend);
+        let _ = unwrap_ok(off_engine.handle_command(DesktopEngineCommand::Attach {
+            request_id: "a3".into(),
+            session_id: "s3".into(),
+            app: Some("Google Chrome".into()),
+            bundle_id: None,
+            window_id: Some(701),
+        }));
+        let before_waits = waits.load(std::sync::atomic::Ordering::Relaxed);
+        let b_off = unwrap_ok(off_engine.handle_command(DesktopEngineCommand::Batch {
+            request_id: "b3".into(),
+            session_id: "s3".into(),
+            steps: vec![DesktopBatchStep::Press {
+                key: "Tab".into(),
+                selector: None,
+                intent: None,
+                expect: None,
+            }],
+            observe: ComputerObserveMode::Screenshot,
+            expected_bundle_id: None,
+            allow_foreground: true,
+            stop_on_app_switch: false,
+            stop_on_sheet: false,
+            abort_on_no_effect: false,
+            save_reflex: None,
+        }));
+        assert_eq!(b_off["completed"], true);
+        assert!(b_off.get("screenshotError").is_none());
+        assert_eq!(b_off["mediaType"], "image/png");
+        assert!(
+            waits.load(std::sync::atomic::Ordering::Relaxed) > before_waits,
+            "off-screen capture failure must trigger activation + settle recovery"
+        );
+        if let Some(p) = b_off["imagePath"].as_str() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

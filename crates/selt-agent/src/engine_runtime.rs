@@ -26,7 +26,7 @@ use crate::host::{
     admit_host_mutation, read_context_files_dedup_mailbox, read_protected_paths,
     visible_assistant_text,
 };
-use crate::models::{EffortLevel, clamp_effort, fallback_context_window, supported_effort_levels};
+use crate::models::{EffortLevel, clamp_effort, supported_effort_levels};
 use crate::projection::{DEFAULT_OVERLAY_BYTES, WireMessage};
 use crate::protocol::client::ProviderTransport;
 use crate::protocol::wire::{ResponseUsage, TurnRequestParams};
@@ -763,11 +763,7 @@ impl<T: ProviderTransport> AgentEngine<T> {
                 estimated_tokens: 0,
             });
         }
-        let usable_window = self
-            .config
-            .context_window
-            .unwrap_or_else(|| fallback_context_window(self.config.provider, &self.config.model))
-            .max(1_000);
+        let usable_window = self.current_usable_window().max(1_000);
         let mut reclaimed = 0usize;
         let mut picks = plan_reclamation(
             &self.history,

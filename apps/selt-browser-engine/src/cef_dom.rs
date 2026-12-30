@@ -45,6 +45,7 @@ function getOrInitRefState() {
   }
   const fresh = {
     url: location.href,
+    origin: location.origin,
     map: new _Map(),
     elToRef: new _WeakMap(),
     nextId: 1,
@@ -422,12 +423,25 @@ function resolveElementWithError(sel) {
     if (!entry || !(entry.map instanceof _Map)) {
       return { el: null, error: 'Stale ref: ' + s + ' (no snapshot yet — run snapshot first)' };
     }
-    if (entry.url !== location.href) {
+    const urlChanged = entry.url !== location.href;
+    if (urlChanged && entry.origin !== location.origin) {
       return { el: null, error: 'Stale ref: ' + s + ' (page navigated — run snapshot again)' };
     }
     const el = entry.map.get(s);
-    if (!el) return { el: null, error: 'Unknown ref: ' + s };
-    if (!isDeepConnected(el)) return { el: null, error: 'Stale ref: ' + s + ' (element detached — run snapshot again)' };
+    if (!el) {
+      return {
+        el: null,
+        error: urlChanged
+          ? 'Stale ref: ' + s + ' (page navigated — run snapshot again)'
+          : 'Unknown ref: ' + s,
+      };
+    }
+    if (!isDeepConnected(el) || (urlChanged && !isVisible(el))) {
+      return {
+        el: null,
+        error: 'Stale ref: ' + s + (urlChanged ? ' (page navigated — run snapshot again)' : ' (element detached — run snapshot again)'),
+      };
+    }
     return { el, error: null };
   }
   const pwPseudos = [[':has-text(', 'contains'], [':text-is(', 'exactFirst'], [':text(', 'contains']];
@@ -561,6 +575,44 @@ function scrollGeometry(scroller) {
     clientHeight: Math.round(window.innerHeight || de.clientHeight || 0)
   };
 }
+function isElementScrollable(el, isHoriz) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'html' || tag === 'body') return false;
+  if (!isVisible(el)) return false;
+  const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  const st = win.getComputedStyle(el);
+  if (!st) return false;
+  const ov = isHoriz ? st.overflowX : st.overflowY;
+  if (ov !== 'auto' && ov !== 'scroll' && ov !== 'overlay') return false;
+  return isHoriz
+    ? (el.scrollWidth > el.clientWidth + 4 && el.clientWidth >= 60)
+    : (el.scrollHeight > el.clientHeight + 4 && el.clientHeight >= 60);
+}
+function findPrimaryScroller(isHoriz) {
+  const cx = Math.round((window.innerWidth || 0) / 2);
+  const cy = Math.round((window.innerHeight || 0) / 2);
+  if (cx > 0 && cy > 0) {
+    let cur = deepElementFromPoint(cx, cy);
+    while (cur) {
+      if (isElementScrollable(cur, isHoriz)) return cur;
+      cur = cur.parentNode || cur.host || null;
+    }
+  }
+  let best = null;
+  let bestArea = 0;
+  const all = deepQueryAll(document, '*');
+  for (const el of all) {
+    if (!isElementScrollable(el, isHoriz)) continue;
+    const r = el.getBoundingClientRect();
+    const area = Math.max(0, r.width) * Math.max(0, r.height);
+    if (area > bestArea) {
+      bestArea = area;
+      best = el;
+    }
+  }
+  return best;
+}
 function cssSelectorFor(el) {
   if (!el || el.nodeType !== 1) return 'body';
   if (el.id) {
@@ -599,13 +651,13 @@ _store.H = {
   deepQueryAll, deepQueryFirst, frameContentOffset, isDeepConnected,
   scrollIntoViewDeep, deepElementFromPoint, isHitTarget, deepRectObj,
   cloneWithRedactedSecrets, redactedOuterHtml, redactedText,
-  resolveElementWithError, setNativeValue, scrollGeometry, cssSelectorFor,
+  resolveElementWithError, setNativeValue, scrollGeometry, findPrimaryScroller, cssSelectorFor,
 };
 return _store;
 })()"#;
 
-/// Tiny ~470-byte binding header injected into per-action scripts instead of recompiling helpers.
-const JS_HELPERS_BIND: &str = "const { _Map, _WeakMap, _defineProperty, _getOwnPropDesc, getRefEntry, getOrInitRefState, redactedElementValue, normText, isEditable, isSecretInput, isVisible, isInteractive, isDisabled, defaultRole, ariaStates, elementLabel, ancestorLabel, collectRoots, deepQueryAll, deepQueryFirst, frameContentOffset, isDeepConnected, scrollIntoViewDeep, deepElementFromPoint, isHitTarget, deepRectObj, cloneWithRedactedSecrets, redactedOuterHtml, redactedText, resolveElementWithError, setNativeValue, scrollGeometry, cssSelectorFor } = __SELT_REF_STORE__.H;";
+/// Tiny ~500-byte binding header injected into per-action scripts instead of recompiling helpers.
+const JS_HELPERS_BIND: &str = "const { _Map, _WeakMap, _defineProperty, _getOwnPropDesc, getRefEntry, getOrInitRefState, redactedElementValue, normText, isEditable, isSecretInput, isVisible, isInteractive, isDisabled, defaultRole, ariaStates, elementLabel, ancestorLabel, collectRoots, deepQueryAll, deepQueryFirst, frameContentOffset, isDeepConnected, scrollIntoViewDeep, deepElementFromPoint, isHitTarget, deepRectObj, cloneWithRedactedSecrets, redactedOuterHtml, redactedText, resolveElementWithError, setNativeValue, scrollGeometry, findPrimaryScroller, cssSelectorFor } = __SELT_REF_STORE__.H;";
 
 /// Builds the `expected_origin` guard JS. Exact match always passes; a `.localhost`
 /// root host (e.g. `docklyx.localhost`) additionally passes same-scheme/same-port
@@ -663,7 +715,7 @@ if (rootSel) {{
   if (!res.el) return {{ ok: false, error: res.error }};
   root = res.el;
 }}
-if (!root) return {{ ok: true, data: {{ mode: 'snapshot', snapshot: '', refs: [], truncated: false, total: 0 }} }};
+if (!root) return {{ ok: true, data: {{ mode: 'snapshot', snapshot: '(empty snapshot: no document root, readyState=' + (document.readyState || 'unknown') + ', url=' + normText(location.href || '', 160) + ' — retry with wait or screenshot)', refs: [], truncated: false, total: 0 }} }};
 const interactiveOnly = {interactive};
 const compact = {compact};
 const includeUrls = {urls};
@@ -762,6 +814,9 @@ const buildRefs = () => keptEls.map(([el, refId, label, role, inter]) => ({{
   ancestorText: ancestorLabel(el)
 }}));
 
+const snapText = lines.length > 0
+  ? lines.join('\n')
+  : '(empty snapshot: total=0, interactive=' + interactiveOnly + ', readyState=' + (document.readyState || 'unknown') + ', url=' + normText(location.href || '', 160) + (interactiveOnly ? ' — retry with interactive:false, wait, or screenshot' : ' — page may still be loading or canvas-rendered; try wait or screenshot') + ')';
 if (wantDelta && prevSemantics instanceof _Map && prevSemantics.size > 0 && prevMode === snapMode && !rootSel) {{
   const added = [];
   const removed = [];
@@ -804,14 +859,14 @@ if (wantDelta && prevSemantics instanceof _Map && prevSemantics.size > 0 && prev
     data: {{
       mode: 'snapshot',
       deltaFallback: 'high_churn',
-      snapshot: lines.join('\n'),
+      snapshot: snapText,
       refs: buildRefs(),
       truncated,
       total
     }}
   }};
 }}
-return {{ ok: true, data: {{ mode: 'snapshot', snapshot: lines.join('\n'), refs: buildRefs(), truncated, total }} }};
+return {{ ok: true, data: {{ mode: 'snapshot', snapshot: snapText, refs: buildRefs(), truncated, total }} }};
 "#
             )
         }
@@ -1067,6 +1122,7 @@ const sel = {sel_json};
 const dir = {dir_json};
 const amt = {amt};
 let scroller = null;
+let autoScrolled = false;
 if (sel) {{
   const res = resolveElementWithError(sel);
   if (!res.el) return {{ ok: false, error: res.error }};
@@ -1078,15 +1134,31 @@ if (!dir && scroller) {{
   geom.intoView = true;
   return {{ ok: true, data: geom }};
 }}
-const t = scroller || window;
 const d = dir || 'down';
+const isHoriz = d === 'left' || d === 'right';
+if (!scroller) {{
+  const docEl = document.scrollingElement || document.documentElement || document.body;
+  const docCanScroll = docEl && (isHoriz
+    ? (docEl.scrollWidth > docEl.clientWidth + 2)
+    : (docEl.scrollHeight > docEl.clientHeight + 2));
+  if (!docCanScroll) {{
+    const inner = findPrimaryScroller(isHoriz);
+    if (inner) {{
+      scroller = inner;
+      autoScrolled = true;
+    }}
+  }}
+}}
+const t = scroller || window;
 if (d === 'up') t.scrollBy({{ left: 0, top: -amt, behavior: 'instant' }});
 else if (d === 'down') t.scrollBy({{ left: 0, top: amt, behavior: 'instant' }});
 else if (d === 'left') t.scrollBy({{ left: -amt, top: 0, behavior: 'instant' }});
 else if (d === 'right') t.scrollBy({{ left: amt, top: 0, behavior: 'instant' }});
 else if (d === 'top') t.scrollTo({{ left: 0, top: 0, behavior: 'instant' }});
 else if (d === 'bottom') t.scrollTo({{ left: 0, top: (scroller ? scroller.scrollHeight : document.documentElement.scrollHeight), behavior: 'instant' }});
-return {{ ok: true, data: scrollGeometry(scroller) }};
+const out = scrollGeometry(scroller);
+if (autoScrolled) out.autoScroller = cssSelectorFor(scroller);
+return {{ ok: true, data: out }};
 "#
             )
         }
@@ -1592,5 +1664,50 @@ mod tests {
         assert!(js.contains("const sel = null;"));
         assert!(js.contains("document.activeElement"));
         assert!(js.contains("No focused element to type into"));
+    }
+
+    #[test]
+    fn spa_scroll_refs_and_empty_snapshot_diagnostics() {
+        // 1. Scroll falls back to primary inner scrollable container when document cannot scroll.
+        let scroll_js = build_dom_action_js(
+            &PreviewDomAction::Scroll {
+                direction: Some(PreviewScrollDirection::Down),
+                amount: Some(700),
+                selector: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(scroll_js.contains("findPrimaryScroller(isHoriz)"));
+        assert!(scroll_js.contains("out.autoScroller"));
+        assert!(REF_STORE_INIT_JS.contains("function findPrimaryScroller(isHoriz)"));
+
+        // 2. Same-origin SPA URL changes preserve connected, visible `@eN` refs while rejecting
+        //    cross-origin, detached, or hidden refs.
+        assert!(REF_STORE_INIT_JS.contains("const urlChanged = entry.url !== location.href;"));
+        assert!(REF_STORE_INIT_JS.contains("entry.origin !== location.origin"));
+        assert!(
+            REF_STORE_INIT_JS.contains("!isDeepConnected(el) || (urlChanged && !isVisible(el))")
+        );
+
+        // 3. Empty snapshots emit diagnostic hints instead of a blank string.
+        let snap_js = build_dom_action_js(
+            &PreviewDomAction::Snapshot {
+                interactive: true,
+                compact: true,
+                urls: false,
+                selector: None,
+                delta_since_last: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(snap_js.contains("(empty snapshot:"));
+        assert!(snap_js.contains("document.readyState"));
+        assert!(
+            snap_js.len() < 8_000,
+            "snapshot JS must stay compact, got {} B",
+            snap_js.len()
+        );
     }
 }

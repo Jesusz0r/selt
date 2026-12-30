@@ -413,6 +413,7 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
 
     let cli_catalog = external_cli_options();
     let fallback_cwd = state.default_terminal_cwd();
+    let is_general = key == crate::unsaved::GENERAL_WORKSPACE_KEY;
     for entry in loaded.entries {
         if state
             .terminals
@@ -426,7 +427,7 @@ pub(crate) fn restore_active_roster(state: &mut AppState) {
             .cwd
             .as_deref()
             .map(PathBuf::from)
-            .filter(|p| p.is_dir())
+            .filter(|p| p.is_dir() && (!is_general || p.parent().is_some()))
             .unwrap_or_else(|| fallback_cwd.clone());
         match entry.kind {
             RosterTerminalType::Agent => {

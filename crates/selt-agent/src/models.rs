@@ -11,8 +11,10 @@ pub const UNKNOWN_CONTEXT_FLOOR: u64 = 128_000;
 pub const ANTHROPIC_HAIKU_CONTEXT_WINDOW: u64 = 200_000;
 pub const ANTHROPIC_DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
 pub const GOOGLE_DEFAULT_CONTEXT_WINDOW: u64 = 1_048_576;
+pub const DEEPSEEK_V4_CONTEXT_WINDOW: u64 = 1_048_576;
 pub const XAI_DEFAULT_CONTEXT_WINDOW: u64 = 500_000;
 pub const OPENAI_MODERN_CONTEXT_WINDOW: u64 = 1_050_000;
+pub const OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW: u64 = 272_000;
 pub const OPENAI_GPT5_CONTEXT_WINDOW: u64 = 400_000;
 pub const OPENAI_O_SERIES_CONTEXT_WINDOW: u64 = 200_000;
 
@@ -247,6 +249,17 @@ pub fn fallback_context_window(provider: ProviderId, model: &str) -> u64 {
         } else {
             GOOGLE_DEFAULT_CONTEXT_WINDOW
         };
+    }
+    if leaf.starts_with("deepseek-v4") {
+        return DEEPSEEK_V4_CONTEXT_WINDOW;
+    }
+    if provider == ProviderId::OpenAiCodex {
+        // OpenAI Codex /codex/models reports `context_window = 272_000` (operational / long-context
+        // pricing boundary) separately from `max_context_window = 1_050_000`. Match that base
+        // boundary before the live catalog arrives so ctx% and compaction never jump mid-session.
+        return openai_context_window(&leaf).map_or(OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW, |w| {
+            w.min(OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW)
+        });
     }
     if provider == ProviderId::Google {
         return if model_looks_gemini(&leaf) && !model_looks_gemma(&leaf) {
@@ -779,6 +792,33 @@ mod tests {
         assert_eq!(
             fallback_context_window(ProviderId::Mistral, "mistral-large-latest"),
             1_048_576
+        );
+
+        // OpenAI Codex operational context boundary (272k) vs direct OpenAI API (1.05M),
+        // and DeepSeek V4/V4.1 native 1M context window.
+        assert_eq!(
+            fallback_context_window(ProviderId::OpenAiCodex, "gpt-6.3-astra"),
+            OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(
+            fallback_context_window(ProviderId::OpenAiCodex, "gpt-5.4"),
+            OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(
+            fallback_context_window(ProviderId::OpenAiCodex, "gpt-5.3-codex-spark"),
+            UNKNOWN_CONTEXT_FLOOR
+        );
+        assert_eq!(
+            fallback_context_window(ProviderId::OpenAi, "gpt-6.3-astra"),
+            OPENAI_MODERN_CONTEXT_WINDOW
+        );
+        assert_eq!(
+            fallback_context_window(ProviderId::OpenCodeGo, "deepseek-v4.1-flash"),
+            DEEPSEEK_V4_CONTEXT_WINDOW
+        );
+        assert_eq!(
+            fallback_context_window(ProviderId::OpenRouter, "deepseek/deepseek-v4-pro"),
+            DEEPSEEK_V4_CONTEXT_WINDOW
         );
     }
 
