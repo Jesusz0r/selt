@@ -7,6 +7,17 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.46] - 2026-12-30
+
+### Improved
+- **Web Preview SPA scrolling, persistent refs, and empty-snapshot diagnostics**: `preview` `scroll` without a selector now falls back automatically to the primary visible inner scrollable container when the document viewport is fixed (e.g. Google Search Console and dashboard SPAs), `@eN` refs remain valid across same-origin SPA URL/overlay updates when the element stays connected and visible, and empty snapshots return actionable diagnostics (`readyState`, `url`, and fallback hints) instead of a blank string.
+- **Active-provider-first catalog loading & live context-window sync**: `selt-agent` now loads the active provider's live model catalog first on startup and propagates updated context windows into in-flight runs and scheduled sessions, while matching OpenAI Codex's 272K operational context boundary and DeepSeek V4/V4.1's 1M native context window before the live catalog arrives.
+- **Desktop Computer Use capture recovery & accurate `focusStolen` reporting**: `selt-desktop-engine` now recovers from repeated transient `ScreenCaptureKit` failures with multi-stage backoff and off-screen window reactivation (when foreground execution is allowed), includes Apple `NSError` domain/code details in capture diagnostics, and reports `focusStolen: true` only when focus actually switched away from another app (separately from `usedForeground`).
+
+### Fixed
+- **Desktop Computer Use `@dN` ref drift after non-interactive snapshots**: Preserved the most recent `desktop` snapshot's node mapping and `interactive` mode across subsequent `batch` steps so clicking `@dN` refs from `snapshot(interactive: false)` never shifts onto the wrong control or fails with `not found`.
+- **General workspace defaulting to `/` on macOS app launch**: Launching `Selt.app` from Finder, Spotlight, or the Dock no longer seeds General workspace terminals, subagents, or background commands with `cwd: "/"` — new and restored General workspace tabs now fall back cleanly to `$HOME`.
+
 ## [v0.3.45] - 2026-12-30
 
 ### Added
