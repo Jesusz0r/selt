@@ -7,6 +7,26 @@ and Selt follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.45] - 2026-12-30
+
+### Added
+- **Unified Subagent, Background Command, Verify & Child CLI Inspector (`Cmd+Shift+A` / `Ctrl+O`)**: Added a keyboard-navigable inspector across both the Desktop app (`Cmd+Shift+A`, `Terminal` menu, and bottom Activity strip) and the `selt-agent` TUI (`Ctrl+O` or `Down` on an empty composer) to inspect running or finished background subagents, external CLI internal subagents (`SubagentStart`), `bash(background=true)` commands, Verify runs, and delegated child CLI sessions. Navigate with `Up`/`Down` (`j`/`k`), inspect with `Enter`, switch siblings with `Left`/`Right`, toggle live tail following with `f`, stop or cancel active jobs with `x`, approve or deny pending subagent commands inline, and jump directly to live tabs or Checks.
+- **Inspectable bounded background shell commands (`bash(background=true)`)**: Added a private per-terminal background job registry with collision-free `bgcmd-N` IDs, `2 MiB` rolling log caps, live output tailing, graceful stop markers (`SIGTERM` → `SIGKILL` escalation), and signal-safe process-group reaping when agents exit or cancel.
+- **Cross-model reviewer routing & host-verified review rounds (`plan_submit_review`)**: Submitting a Plan Board task for review can automatically route to a cross-model reviewer session (reusing live reviewers across rounds), attaches host-verified git/diff evidence, tracks multi-round iterations (`Review T# R#`), and surfaces reviewer badges in live listings and the inspector.
+- **Plan Board batch fan-in, invariants & question notes**: Added `mode: "all" | "any"` batch fan-in and `until: "review"` waiting to `plan_wait`, structured task `invariants`, `question` board notes, and automatic peer broadcasts when contract notes are revised.
+- **Sibling file-claim enforcement for external CLIs**: External CLI `PreToolUse` hooks now check Plan Board file claims so sibling CLIs cannot silently overwrite files claimed by another active agent.
+
+### Improved
+- **Symmetric per-pair peer hop guard**: Scoped `no_progress_hops` per peer pair with bilateral disk-edit resets so parallel multi-peer coordination and iterative reviews do not trip loop guards across unrelated peers.
+- **Enriched `session_list_live` & external CLI subagent metadata**: Live session listings now report model, canonical status (`working`, `standby`, `blocked`, `idle`, `exited`), `waitingOnTasks`, `blockedReason`, `reviewTasks`, `ownerTaskText`, active subagent IDs, and live `activeBgJobs`; external CLI `SubagentStart` hooks now preserve validated `agent_type`, `description`, and dedicated `agent_transcript_path` metadata across full and truncated payloads.
+- **Inspector UI craft polish**: Applied Mineral Precision design-system refinements across the inspector modal and bottom Activity strip, including a theme-aware backdrop scrim, uniform `28px` Detail header actions, token and cost summaries (`detail.usage`), `Copy error` buttons on failure cards, key-pinned row clicks, and removal of idle status dots when no background work is actively running.
+
+### Fixed
+- **Atomic `plan_complete` task reopening**: Reopening a task from `plan_complete` now atomically reconciles file claims, wakes waiting sessions, and gates in-flight work.
+- **Subagent artifact retention, trace ordering & non-reaping kill safety**: Preserved settled subagent artifacts for post-run inspection, stabilized chronological trace ordering, guarded process signaling against PID reuse (`waitid(..., WNOWAIT)` and locked `.settling` writes), and ensured pre-admission cancel markers fail closed off the UI thread.
+- **Worldline IPC isolation & `SecretVault` redaction**: Enforced strict Worldline candidate isolation across `session_list_live`, `session_read`, `session_search`, and the Desktop inspector, and extended `SecretVault` redaction across `session_search`, subagent traces/results, background command logs, Verify reports, and inspector metadata.
+- **Desktop & TUI inspector stability**: Eliminated idle/loading `WakeKey` spin, pinned Detail views by item key (`Ended / Closed` badge when a tab closes mid-inspection), sealed modal shortcuts while preserving `Cmd/Ctrl+C` copy and exact focus restoration, fixed TUI Detail cell scrolling and `PromptBashApproval` handoff, and prevented follow-tail mode from snapping manual scroll positions on unchanged refreshes.
+
 ## [v0.3.44] - 2026-12-29
 
 ### Added
